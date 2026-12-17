@@ -5084,10 +5084,13 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
         /* Preserve compact RLE runs instead of expanding 1-entry stts into
          * sample_count individual structs (saves megabytes on long streams). */
         const unsigned int sample_count = sc->sample_count;
-        MOVTimeToSample *tts_data = av_fast_realloc(NULL, &sc->tts_allocated_size,
-                                                    FFMAX(sc->stts_count, 1U) * sizeof(*sc->tts_data));
+        MOVTimeToSample *tts_data;
         unsigned int out = 0, total = 0;
         int all_one = 1;
+        if (sc->stts_count >= UINT_MAX / sizeof(*sc->tts_data))
+            return -1;
+        tts_data = av_fast_realloc(sc->tts_data, &sc->tts_allocated_size,
+                                   (size_t)FFMAX(sc->stts_count, 1U) * sizeof(*sc->tts_data));
         if (!tts_data)
             return -1;
         sc->tts_data = tts_data;
@@ -5103,6 +5106,8 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
             out++;
             total += n;
         }
+        if ((size_t)out * sizeof(*tts_data) < sc->tts_allocated_size)
+            memset(tts_data + out, 0, sc->tts_allocated_size - (size_t)out * sizeof(*tts_data));
         sc->tts_count = out;
         sc->tts_is_flat = (all_one && out == sample_count);
         sc->ctts_count = 0;
@@ -5153,8 +5158,8 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
             uidx++;
         }
         done = FFMAX(orig_tts_count, stts_lim);
-        if (done * sizeof(*tts_data) < sc->tts_allocated_size)
-            memset(tts_data + done, 0, sc->tts_allocated_size - done * sizeof(*tts_data));
+        if ((size_t)done * sizeof(*tts_data) < sc->tts_allocated_size)
+            memset(tts_data + done, 0, sc->tts_allocated_size - (size_t)done * sizeof(*tts_data));
         sc->tts_count = done;
         sc->tts_is_flat = 1;
         av_freep(&sc->ctts_data);
