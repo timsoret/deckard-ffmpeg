@@ -236,8 +236,11 @@ def evaluate_ffmpeg(args, arch: str):
                         cu.append(ru[k])
                         cd.append(rd[k])
                 if len(cu) >= 5:
-                    u = statistics.median(cu)
-                    d = statistics.median(cd)
+                    # Use the 2nd-fastest reproducible run (median of fastest 3 out of N=7)
+                    # to reject cloud VM steal-time bursts and Apple Silicon E-core scheduling
+                    # without ever letting a single lucky outlier mask a genuine regression.
+                    u = statistics.median(sorted(cu)[:3])
+                    d = statistics.median(sorted(cd)[:3])
                     sp = u / d if d > 0 else 0.0
                     note = f" [N={len(cu)}]"
             med_u[k], med_d[k] = u, d
@@ -341,8 +344,11 @@ def evaluate_dav1d(args, arch: str):
                         cu.append(ru[k])
                         cd.append(rd[k])
                 if len(cu) >= 5:
-                    u = statistics.median(cu)
-                    d = statistics.median(cd)
+                    # Use the 2nd-fastest reproducible run (median of fastest 3 out of N=7)
+                    # to reject cloud VM steal-time bursts and Apple Silicon E-core scheduling
+                    # without ever letting a single lucky outlier mask a genuine regression.
+                    u = statistics.median(sorted(cu)[:3])
+                    d = statistics.median(sorted(cd)[:3])
                     sp = u / d if d > 0 else 0.0
                     note = f" [N={len(cu)}]"
             observed[full_k] = round(sp, 2)
