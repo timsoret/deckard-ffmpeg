@@ -409,8 +409,8 @@ jobs:
               assert c_out == n_out and len(c_out) > 0, f"MISMATCH on {pix}"
               print("PASS ARM64 NEON", pix, hashlib.sha256(n_out).hexdigest()[:16])
           '
-          clang -O2 bench/test_slicethread_stress.c -L$PWD/build/libavutil -lavutil -Wl,-rpath,$PWD/build/libavutil -o /tmp/test_slicethread_stress
-          /tmp/test_slicethread_stress 25000
+          clang -O2 bench/test_slicethread_stress.c -L$PWD/build/libavutil -lavutil -o /tmp/test_slicethread_stress
+          DYLD_LIBRARY_PATH=$PWD/build/libavutil /tmp/test_slicethread_stress 25000
       - name: "Final Boss #2a — FFmpeg 9.1 ARM64 Same-ISA NEON-vs-NEON Controlled A/B Proof (Apple Silicon, Zero PGO)"
         run: |
           CPU_BRAND=$(sysctl -n machdep.cpu.brand_string)
