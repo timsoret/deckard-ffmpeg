@@ -211,15 +211,10 @@ ALIGN 64
 .nextrow:
     mov        xq, widthq
 .loop:
-%if cpuflag(avx)
-    pxor           m0, m2, [topq + xq]
-    pxor           m1, m2, [bottomq + xq]
-%else
     movu           m0, [topq + xq]
     movu           m1, [bottomq + xq]
     pxor           m0, m2
     pxor           m1, m2
-%endif
     pavg%2         m0, m1
     pxor           m0, m2
     movu  [dstq + xq], m0
