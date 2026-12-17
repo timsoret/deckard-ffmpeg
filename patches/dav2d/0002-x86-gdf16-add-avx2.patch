@@ -1,0 +1,141 @@
+diff --git a/src/meson.build b/src/meson.build
+index b4bb29a..bca4a55 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,4 +1,4 @@
+-# Copyright © 2018-2019, VideoLAN and dav2d authors
++# Copyright Â© 2018-2019, VideoLAN and dav2d authors
+ # All rights reserved.
+ #
+ # Redistribution and use in source and binary forms, with or without
+@@ -221,6 +221,7 @@ if is_asm_enabled
+                 'x86/filmgrain16_avx2.asm',
+                 'x86/ipred16_avx2.asm',
+                 'x86/itx16_avx2.asm',
++                'x86/looprestoration16_avx2.asm',
+                 'x86/mc16_avx2.asm',
+                 'x86/stx16_avx2.asm',
+                 'x86/cdef16_sse.asm',
+diff --git a/src/x86/looprestoration.h b/src/x86/looprestoration.h
+index 6599465..b78a694 100644
+--- a/src/x86/looprestoration.h
++++ b/src/x86/looprestoration.h
+@@ -79,6 +79,8 @@ static ALWAYS_INLINE void loop_restoration_dsp_init_x86(Dav2dLoopRestorationDSPC
+     c->ns_wiener_single = BF(wiener_single, avx2);
+     c->wiener_uv_chroma = BF(dav2d_wiener_uv_chroma, avx2);
+     c->wiener_uv_luma[2] = BF(dav2d_wiener_uv_luma_420, avx2);
++#elif BITDEPTH == 16
++    c->gdf_add = BF(dav2d_gdf_add, avx2);
+ #endif
+ 
+ }
+diff --git a/src/x86/looprestoration16_avx2.asm b/src/x86/looprestoration16_avx2.asm
+new file mode 100644
+index 0000000..ae9c465
+--- /dev/null
++++ b/src/x86/looprestoration16_avx2.asm
+@@ -0,0 +1,104 @@
++; Copyright © 2026, VideoLAN and dav2d authors
++; Copyright © 2026, Deckard FFmpeg contributors
++; All rights reserved.
++;
++; Redistribution and use in source and binary forms, with or without
++; modification, are permitted provided that the following conditions are met:
++;
++; 1. Redistributions of source code must retain the above copyright notice, this
++;    list of conditions and the following disclaimer.
++;
++; 2. Redistributions in binary form must reproduce the above copyright notice,
++;    this list of conditions and the following disclaimer in the documentation
++;    and/or other materials provided with the distribution.
++;
++; THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++; ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++; WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++; DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++; ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++; (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++; ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++; (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++; SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++%include "config.asm"
++%include "ext/x86/x86inc.asm"
++
++SECTION_RODATA 32
++
++pq_gdf_shl0: dq 63, 62, 61, 60
++pq_gdf_shl1: dq 59, 58, 57, 56
++pq_gdf_shl2: dq 55, 54, 53, 52
++pq_gdf_shl3: dq 51, 50, 49, 48
++
++SECTION .text
++
++%macro GDF_ADD16_32PX 2 ; err_off, dst_base
++    vpmovsxbw         m0, [errq+(%1)+ 0]
++    vpmovsxbw         m1, [errq+(%1)+16]
++    pmullw            m0, m5
++    pmullw            m1, m5
++    pabsw             m2, m0
++    pabsw             m3, m1
++    paddw             m2, m9
++    paddw             m3, m9
++    vpsrlw            m2, m2, xm8
++    vpsrlw            m3, m3, xm8
++    psignw            m2, m0
++    psignw            m3, m1
++    movu              m0, [%2+ 0]
++    movu              m1, [%2+32]
++    paddw             m2, m0
++    paddw             m3, m1
++    pmaxsw            m2, m7
++    pmaxsw            m3, m7
++    pminsw            m2, m6
++    pminsw            m3, m6
++    vblendvpd         m2, m2, m0, m10
++    vblendvpd         m3, m3, m1, m11
++    movu         [%2+ 0], m2
++    movu         [%2+32], m3
++%endmacro
++
++INIT_YMM avx2
++cglobal gdf_add_16bpc, 4, 8, 13, p, ps, err, llm, w, h, scale, bdmax
++    vpbroadcastw      m5, scalem
++    vpbroadcastw      m6, bdmaxm
++    pxor             xm7, xm7
++    mov              r7d, bdmaxm
++    shr              r7d, 11        ; 0 for 10bpc (0x3ff), 1 for 12bpc (0xfff)
++    xor              r7d, 1         ; 1 for 10bpc, 0 for 12bpc
++    add              r7d, r7d       ; 2 for 10bpc (shift=2, rnd=2), 0 for 12bpc
++    vmovd            xm8, r7d
++    vpbroadcastw      m9, xm8
++    mov               hd, hm
++    movifnidn         wd, wm
++    lea             llmq, [llmq+hq*2]
++    neg               hq
++    lea               r6, [psq*3]
++.loop:
++    movzx            r7d, word [llmq+hq*2]
++    vmovd           xm12, r7d
++    vpbroadcastq     m12, xm12
++    vpsllvq          m10, m12, [pq_gdf_shl0]
++    vpsllvq          m11, m12, [pq_gdf_shl1]
++    GDF_ADD16_32PX  64*0, pq+psq*0+64*0
++    GDF_ADD16_32PX  64*1, pq+psq*1+64*0
++    add             errq, 64*4
++    GDF_ADD16_32PX -64*2, pq+psq*2+64*0
++    GDF_ADD16_32PX -64*1, pq+r6   +64*0
++    cmp               wd, 32
++    jle .loop_end
++    vpsllvq          m10, m12, [pq_gdf_shl2]
++    vpsllvq          m11, m12, [pq_gdf_shl3]
++    GDF_ADD16_32PX -64*4+32, pq+psq*0+64*1
++    GDF_ADD16_32PX -64*3+32, pq+psq*1+64*1
++    GDF_ADD16_32PX -64*2+32, pq+psq*2+64*1
++    GDF_ADD16_32PX -64*1+32, pq+r6   +64*1
++.loop_end:
++    lea               pq, [pq+psq*4]
++    add               hq, 4
++    jl .loop
++    RET

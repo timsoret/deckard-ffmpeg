@@ -1,0 +1,983 @@
+diff --git a/src/arm/64/ccso.S b/src/arm/64/ccso.S
+new file mode 100644
+index 0000000..2b0f897
+--- /dev/null
++++ b/src/arm/64/ccso.S
+@@ -0,0 +1,333 @@
++/*
++ * Copyright © 2026, VideoLAN and dav2d authors
++ * Copyright © 2026, Deckard FFmpeg contributors
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright notice, this
++ *    list of conditions and the following disclaimer.
++ *
++ * 2. Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "src/arm/asm.S"
++#include "util.S"
++
++const ccso_llm_bits_8, align=4
++        .word 1, 2, 4, 8
++endconst
++
++// Score 8x int16_t pixels in vc, vp0, vp1 using v27=-shift, v28=q_pos, v29=-q, v30=40
++// Clobbers vt0..vt3; outputs result in vc.8h
++.macro CCSO_SCORE8H vc, vp0, vp1, vt0, vt1, vt2, vt3
++        sub             \vt0\().8h, \vp0\().8h, \vc\().8h
++        sub             \vt1\().8h, \vp1\().8h, \vc\().8h
++        cmgt            \vt2\().8h, \vt0\().8h, v28.8h
++        cmgt            \vt3\().8h, v29.8h,     \vt0\().8h
++        sub             \vt0\().8h, \vt3\().8h, \vt2\().8h
++        cmgt            \vt2\().8h, \vt1\().8h, v28.8h
++        cmgt            \vt3\().8h, v29.8h,     \vt1\().8h
++        sub             \vt1\().8h, \vt3\().8h, \vt2\().8h
++        ushl            \vc\().8h,  \vc\().8h,  v27.8h
++        shl             \vt0\().8h, \vt0\().8h, #5
++        shl             \vt1\().8h, \vt1\().8h, #3
++        add             \vc\().8h,  \vc\().8h,  v30.8h
++        add             \vt0\().8h, \vt0\().8h, \vt1\().8h
++        add             \vc\().8h,  \vc\().8h,  \vt0\().8h
++.endm
++
++// Score 16x uint8_t pixels in v0 (c), v1 (p0), v2 (p1) -> packed 16 bytes in v0.16b
++.macro CCSO_SCORE16B
++        uxtl2           v3.8h,  v0.16b
++        uxtl2           v4.8h,  v1.16b
++        uxtl2           v5.8h,  v2.16b
++        uxtl            v0.8h,  v0.8b
++        uxtl            v1.8h,  v1.8b
++        uxtl            v2.8h,  v2.8b
++        CCSO_SCORE8H    v0, v1, v2, v16, v17, v18, v19
++        CCSO_SCORE8H    v3, v4, v5, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v3.16b
++.endm
++
++.macro UNPACK_CLF_PARAMS regx, regw
++        and             w10, \regw, #0xff
++        neg             w10, w10
++        dup             v27.8h, w10
++        ubfx            x10, \regx, #8, #16
++        dup             v28.8h, w10
++        ubfx            x10, \regx, #24, #16
++        neg             w10, w10
++        dup             v29.8h, w10
++        mov             w10, #40
++        dup             v30.8h, w10
++.endm
++
++// void dav2d_ccso_prep_444_bo_8bpc_neon(uint8_t *dst, const uint8_t *src,
++//                                       ptrdiff_t src_stride, unsigned max_band_log2, int w)
++function ccso_prep_444_bo_8bpc_neon, export=1
++        sub             w10, w3, #8                     // -shift = max_band_log2 - 8
++        dup             v30.16b, w10
++        mov             w9, #8
++1:
++        ldp             q0, q1, [x1]
++        ldp             q2, q3, [x1, #32]
++        add             x1, x1, x2
++        ushl            v0.16b, v0.16b, v30.16b
++        ushl            v1.16b, v1.16b, v30.16b
++        ushl            v2.16b, v2.16b, v30.16b
++        ushl            v3.16b, v3.16b, v30.16b
++        stp             q0, q1, [x0]
++        stp             q2, q3, [x0, #32]
++        add             x0, x0, #64
++        subs            w9, w9, #1
++        b.gt            1b
++        ret
++endfunc
++
++function ccso_prep_422_bo_8bpc_neon, export=1
++        sub             w10, w3, #8
++        dup             v30.16b, w10
++        mov             w9, #8
++1:
++        mov             x11, x1
++        ld2             {v0.16b, v1.16b}, [x11], #32
++        ld2             {v2.16b, v3.16b}, [x11]
++        add             x1, x1, x2
++        ushl            v0.16b, v0.16b, v30.16b
++        ushl            v2.16b, v2.16b, v30.16b
++        stp             q0, q2, [x0], #32
++        subs            w9, w9, #1
++        b.gt            1b
++        ret
++endfunc
++
++function ccso_prep_420_bo_8bpc_neon, export=1
++        sub             w10, w3, #8
++        dup             v30.16b, w10
++        mov             w9, #4
++1:
++        mov             x11, x1
++        ld2             {v0.16b, v1.16b}, [x11], #32
++        ld2             {v2.16b, v3.16b}, [x11]
++        add             x1, x1, x2, lsl #1
++        ushl            v0.16b, v0.16b, v30.16b
++        ushl            v2.16b, v2.16b, v30.16b
++        stp             q0, q2, [x0], #32
++        subs            w9, w9, #1
++        b.gt            1b
++        ret
++endfunc
++
++// Helper macro for 1 row of ccso_add_packed_8bpc_neon (16 pixels)
++.macro CCSO_ADD8_ROW vidx, dst_addr
++        ushr            v16.16b, \vidx\().16b, #1
++        tbl             v17.16b, {v24.16b, v25.16b, v26.16b, v27.16b}, v16.16b
++        ushr            v18.16b, v17.16b, #4
++        shl             \vidx\().16b, \vidx\().16b, #7
++        cmlt            \vidx\().16b, \vidx\().16b, #0
++        bsl             \vidx\().16b, v18.16b, v17.16b
++        and             \vidx\().16b, \vidx\().16b, v29.16b
++        tbl             \vidx\().16b, {v28.16b}, \vidx\().16b
++        bic             \vidx\().16b, \vidx\().16b, v23.16b
++        ldr             q19, [\dst_addr]
++        usqadd          v19.16b, \vidx\().16b
++        str             q19, [\dst_addr]
++.endm
++
++// void dav2d_ccso_add_packed_8bpc_neon(uint8_t *dst, ptrdiff_t dst_stride,
++//                                      const uint8_t *idx, ptrdiff_t idx_stride,
++//                                      const uint8_t *offset_idxs, const int8_t *offset_lut,
++//                                      const uint16_t (*ll_mask)[4], uint64_t wh_bdmax)
++function ccso_add_packed_8bpc_neon, export=1
++        and             w8,  w7, #0xffff
++        ubfx            w9,  w7, #16, #16
++        ld1             {v24.16b, v25.16b, v26.16b, v27.16b}, [x4]
++        ldr             d28, [x5]
++        movi            v29.16b, #7
++        movrel          x10, ccso_llm_bits_8
++        ldr             q30, [x10]
++        lsl             x11, x1, #1
++        add             x12, x11, x1
++        lsl             x13, x3, #1
++        add             x14, x13, x3
++1:
++        ldrh            w15, [x6], #8
++        mov             w16, w8
++        mov             x4,  x0
++        mov             x5,  x2
++2:
++        dup             v23.4s, w15
++        cmtst           v23.4s, v23.4s, v30.4s
++        lsr             w15, w15, #4
++        ldr             q0,  [x5]
++        ldr             q1,  [x5, x3]
++        ldr             q2,  [x5, x13]
++        ldr             q3,  [x5, x14]
++        CCSO_ADD8_ROW   v0,  x4
++        add             x17, x4, x1
++        CCSO_ADD8_ROW   v1,  x17
++        add             x17, x4, x11
++        CCSO_ADD8_ROW   v2,  x17
++        add             x17, x4, x12
++        CCSO_ADD8_ROW   v3,  x17
++        add             x5,  x5, #16
++        add             x4,  x4, #16
++        subs            w16, w16, #16
++        b.gt            2b
++        add             x0,  x0, x1, lsl #2
++        add             x2,  x2, x3, lsl #2
++        subs            w9,  w9, #4
++        b.gt            1b
++        ret
++endfunc
++
++// Process 64 bytes (4x16) from cur=x8, p0=x7, p1=x9 -> dst=x0 (advances x0 by 64)
++.macro CCSO_CLF8_444_ROW
++        ldr             q0, [x8, #0]
++        ldr             q1, [x7, #0]
++        ldr             q2, [x9, #0]
++        CCSO_SCORE16B
++        str             q0, [x0, #0]
++        ldr             q0, [x8, #16]
++        ldr             q1, [x7, #16]
++        ldr             q2, [x9, #16]
++        CCSO_SCORE16B
++        str             q0, [x0, #16]
++        ldr             q0, [x8, #32]
++        ldr             q1, [x7, #32]
++        ldr             q2, [x9, #32]
++        CCSO_SCORE16B
++        str             q0, [x0, #32]
++        ldr             q0, [x8, #48]
++        ldr             q1, [x7, #48]
++        ldr             q2, [x9, #48]
++        CCSO_SCORE16B
++        str             q0, [x0, #48]
++        add             x0, x0, #64
++.endm
++
++// Process 64 luma bytes -> 32 subsampled even bytes from cur=x8, p0=x7, p1=x9 -> dst=x0 (advances x0 by 32)
++.macro CCSO_CLF8_SUB_ROW
++        mov             x11, x8
++        mov             x12, x7
++        mov             x13, x9
++        ld2             {v0.16b, v6.16b}, [x11], #32
++        ld2             {v1.16b, v6.16b}, [x12], #32
++        ld2             {v2.16b, v6.16b}, [x13], #32
++        CCSO_SCORE16B
++        str             q0, [x0, #0]
++        ld2             {v0.16b, v6.16b}, [x11]
++        ld2             {v1.16b, v6.16b}, [x12]
++        ld2             {v2.16b, v6.16b}, [x13]
++        CCSO_SCORE16B
++        str             q0, [x0, #16]
++        add             x0, x0, #32
++.endm
++
++// f0 fast paths: dst=x0, src=x1, ss=x2, top=x3, bottom=x4, packed=x5, edges=w6
++function ccso_prep_444_clf_f0_8bpc_neon, export=1
++        UNPACK_CLF_PARAMS x5, w5
++        mov             x8, x1
++        add             x9, x1, x2
++        tst             w6, #4
++        csel            x7, x3, x1, ne
++        mov             w14, #7
++1:
++        CCSO_CLF8_444_ROW
++        mov             x7, x8
++        mov             x8, x9
++        add             x9, x9, x2
++        subs            w14, w14, #1
++        b.gt            1b
++        b.lt            2f
++        tst             w6, #8
++        csel            x9, x4, x8, ne
++        b               1b
++2:
++        ret
++endfunc
++
++function ccso_prep_422_clf_f0_8bpc_neon, export=1
++        UNPACK_CLF_PARAMS x5, w5
++        mov             x8, x1
++        add             x9, x1, x2
++        tst             w6, #4
++        csel            x7, x3, x1, ne
++        mov             w14, #7
++1:
++        CCSO_CLF8_SUB_ROW
++        mov             x7, x8
++        mov             x8, x9
++        add             x9, x9, x2
++        subs            w14, w14, #1
++        b.gt            1b
++        b.lt            2f
++        tst             w6, #8
++        csel            x9, x4, x8, ne
++        b               1b
++2:
++        ret
++endfunc
++
++function ccso_prep_420_clf_f0_8bpc_neon, export=1
++        UNPACK_CLF_PARAMS x5, w5
++        mov             x8, x1
++        add             x9, x1, x2
++        tst             w6, #4
++        csel            x7, x3, x1, ne
++        mov             w14, #4
++1:
++        CCSO_CLF8_SUB_ROW
++        mov             x7, x9
++        add             x8, x8, x2, lsl #1
++        add             x9, x9, x2, lsl #1
++        subs            w14, w14, #1
++        b.gt            1b
++        ret
++endfunc
++
++// General paths: dst=x0, tmp=x1, luma_off_bytes=x2, packed=x3, h=w4, [row_step_bytes=x5]
++function ccso_prep_444_clf_gen_8bpc_neon, export=1
++        UNPACK_CLF_PARAMS x3, w3
++        mov             x8, x1
++        add             x7, x1, x2
++        sub             x9, x1, x2
++1:
++        CCSO_CLF8_444_ROW
++        add             x8, x8, #80
++        add             x7, x7, #80
++        add             x9, x9, #80
++        subs            w4, w4, #1
++        b.gt            1b
++        ret
++endfunc
++
++function ccso_prep_sub_clf_gen_8bpc_neon, export=1
++        UNPACK_CLF_PARAMS x3, w3
++        mov             x8, x1
++        add             x7, x1, x2
++        sub             x9, x1, x2
++1:
++        CCSO_CLF8_SUB_ROW
++        add             x8, x8, x5
++        add             x7, x7, x5
++        add             x9, x9, x5
++        subs            w4, w4, #1
++        b.gt            1b
++        ret
++endfunc
+diff --git a/src/arm/64/ccso16.S b/src/arm/64/ccso16.S
+new file mode 100644
+index 0000000..4807fbf
+--- /dev/null
++++ b/src/arm/64/ccso16.S
+@@ -0,0 +1,373 @@
++/*
++ * Copyright © 2026, VideoLAN and dav2d authors
++ * Copyright © 2026, Deckard FFmpeg contributors
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright notice, this
++ *    list of conditions and the following disclaimer.
++ *
++ * 2. Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "src/arm/asm.S"
++#include "util.S"
++
++const ccso_llm_bits_16, align=4
++        .word 1, 2, 4, 8
++endconst
++
++.macro CCSO_SCORE8H vc, vp0, vp1, vt0, vt1, vt2, vt3
++        sub             \vt0\().8h, \vp0\().8h, \vc\().8h
++        sub             \vt1\().8h, \vp1\().8h, \vc\().8h
++        cmgt            \vt2\().8h, \vt0\().8h, v28.8h
++        cmgt            \vt3\().8h, v29.8h,     \vt0\().8h
++        sub             \vt0\().8h, \vt3\().8h, \vt2\().8h
++        cmgt            \vt2\().8h, \vt1\().8h, v28.8h
++        cmgt            \vt3\().8h, v29.8h,     \vt1\().8h
++        sub             \vt1\().8h, \vt3\().8h, \vt2\().8h
++        ushl            \vc\().8h,  \vc\().8h,  v27.8h
++        shl             \vt0\().8h, \vt0\().8h, #5
++        shl             \vt1\().8h, \vt1\().8h, #3
++        add             \vc\().8h,  \vc\().8h,  v30.8h
++        add             \vt0\().8h, \vt0\().8h, \vt1\().8h
++        add             \vc\().8h,  \vc\().8h,  \vt0\().8h
++.endm
++
++.macro UNPACK_CLF_PARAMS regx, regw
++        and             w10, \regw, #0xff
++        neg             w10, w10
++        dup             v27.8h, w10
++        ubfx            x10, \regx, #8, #16
++        dup             v28.8h, w10
++        ubfx            x10, \regx, #24, #16
++        neg             w10, w10
++        dup             v29.8h, w10
++        mov             w10, #40
++        dup             v30.8h, w10
++.endm
++
++// void dav2d_ccso_prep_444_bo_16bpc_neon(uint8_t *dst, const uint16_t *src,
++//                                        ptrdiff_t src_stride, unsigned max_band_log2,
++//                                        int w, int bitdepth_max)
++function ccso_prep_444_bo_16bpc_neon, export=1
++        clz             w5, w5
++        add             w10, w5, w3
++        sub             w10, w10, #32                   // -shift = max_band_log2 - bpc
++        dup             v30.8h, w10
++        mov             w9, #8
++1:
++        ldp             q0, q1, [x1]
++        ldp             q2, q3, [x1, #32]
++        ldp             q4, q5, [x1, #64]
++        ldp             q6, q7, [x1, #96]
++        add             x1, x1, x2
++        ushl            v0.8h, v0.8h, v30.8h
++        ushl            v1.8h, v1.8h, v30.8h
++        ushl            v2.8h, v2.8h, v30.8h
++        ushl            v3.8h, v3.8h, v30.8h
++        ushl            v4.8h, v4.8h, v30.8h
++        ushl            v5.8h, v5.8h, v30.8h
++        ushl            v6.8h, v6.8h, v30.8h
++        ushl            v7.8h, v7.8h, v30.8h
++        uzp1            v0.16b, v0.16b, v1.16b
++        uzp1            v2.16b, v2.16b, v3.16b
++        uzp1            v4.16b, v4.16b, v5.16b
++        uzp1            v6.16b, v6.16b, v7.16b
++        stp             q0, q2, [x0]
++        stp             q4, q6, [x0, #32]
++        add             x0, x0, #64
++        subs            w9, w9, #1
++        b.gt            1b
++        ret
++endfunc
++
++function ccso_prep_422_bo_16bpc_neon, export=1
++        clz             w5, w5
++        add             w10, w5, w3
++        sub             w10, w10, #32
++        dup             v30.8h, w10
++        mov             w9, #8
++1:
++        mov             x11, x1
++        ld2             {v0.8h, v4.8h}, [x11], #32
++        ld2             {v1.8h, v5.8h}, [x11], #32
++        ld2             {v2.8h, v6.8h}, [x11], #32
++        ld2             {v3.8h, v7.8h}, [x11]
++        add             x1, x1, x2
++        ushl            v0.8h, v0.8h, v30.8h
++        ushl            v1.8h, v1.8h, v30.8h
++        ushl            v2.8h, v2.8h, v30.8h
++        ushl            v3.8h, v3.8h, v30.8h
++        uzp1            v0.16b, v0.16b, v1.16b
++        uzp1            v2.16b, v2.16b, v3.16b
++        stp             q0, q2, [x0], #32
++        subs            w9, w9, #1
++        b.gt            1b
++        ret
++endfunc
++
++function ccso_prep_420_bo_16bpc_neon, export=1
++        clz             w5, w5
++        add             w10, w5, w3
++        sub             w10, w10, #32
++        dup             v30.8h, w10
++        mov             w9, #4
++1:
++        mov             x11, x1
++        ld2             {v0.8h, v4.8h}, [x11], #32
++        ld2             {v1.8h, v5.8h}, [x11], #32
++        ld2             {v2.8h, v6.8h}, [x11], #32
++        ld2             {v3.8h, v7.8h}, [x11]
++        add             x1, x1, x2, lsl #1
++        ushl            v0.8h, v0.8h, v30.8h
++        ushl            v1.8h, v1.8h, v30.8h
++        ushl            v2.8h, v2.8h, v30.8h
++        ushl            v3.8h, v3.8h, v30.8h
++        uzp1            v0.16b, v0.16b, v1.16b
++        uzp1            v2.16b, v2.16b, v3.16b
++        stp             q0, q2, [x0], #32
++        subs            w9, w9, #1
++        b.gt            1b
++        ret
++endfunc
++
++.macro CCSO_ADD16_ROW vidx, dst_addr
++        ushr            v16.16b, \vidx\().16b, #1
++        tbl             v17.16b, {v24.16b, v25.16b, v26.16b, v27.16b}, v16.16b
++        ushr            v18.16b, v17.16b, #4
++        shl             \vidx\().16b, \vidx\().16b, #7
++        cmlt            \vidx\().16b, \vidx\().16b, #0
++        bsl             \vidx\().16b, v18.16b, v17.16b
++        and             \vidx\().16b, \vidx\().16b, v29.16b
++        tbl             \vidx\().16b, {v28.16b}, \vidx\().16b
++        bic             \vidx\().16b, \vidx\().16b, v23.16b
++        sxtl            v16.8h,  \vidx\().8b
++        sxtl2           v17.8h,  \vidx\().16b
++        ldp             q19, q20, [\dst_addr]
++        usqadd          v19.8h,  v16.8h
++        usqadd          v20.8h,  v17.8h
++        umin            v19.8h,  v19.8h, v31.8h
++        umin            v20.8h,  v20.8h, v31.8h
++        stp             q19, q20, [\dst_addr]
++.endm
++
++// void dav2d_ccso_add_packed_16bpc_neon(uint16_t *dst, ptrdiff_t dst_stride,
++//                                       const uint8_t *idx, ptrdiff_t idx_stride,
++//                                       const uint8_t *offset_idxs, const int8_t *offset_lut,
++//                                       const uint16_t (*ll_mask)[4], uint64_t wh_bdmax)
++function ccso_add_packed_16bpc_neon, export=1
++        and             w8,  w7, #0xffff
++        ubfx            w9,  w7, #16, #16
++        lsr             x10, x7, #32
++        dup             v31.8h, w10
++        ld1             {v24.16b, v25.16b, v26.16b, v27.16b}, [x4]
++        ldr             d28, [x5]
++        movi            v29.16b, #7
++        movrel          x10, ccso_llm_bits_16
++        ldr             q30, [x10]
++        lsl             x11, x1, #1
++        add             x12, x11, x1
++        lsl             x13, x3, #1
++        add             x14, x13, x3
++1:
++        ldrh            w15, [x6], #8
++        mov             w16, w8
++        mov             x4,  x0
++        mov             x5,  x2
++2:
++        dup             v23.4s, w15
++        cmtst           v23.4s, v23.4s, v30.4s
++        lsr             w15, w15, #4
++        ldr             q0,  [x5]
++        ldr             q1,  [x5, x3]
++        ldr             q2,  [x5, x13]
++        ldr             q3,  [x5, x14]
++        CCSO_ADD16_ROW  v0,  x4
++        add             x17, x4, x1
++        CCSO_ADD16_ROW  v1,  x17
++        add             x17, x4, x11
++        CCSO_ADD16_ROW  v2,  x17
++        add             x17, x4, x12
++        CCSO_ADD16_ROW  v3,  x17
++        add             x5,  x5, #16
++        add             x4,  x4, #32
++        subs            w16, w16, #16
++        b.gt            2b
++        add             x0,  x0, x1, lsl #2
++        add             x2,  x2, x3, lsl #2
++        subs            w9,  w9, #4
++        b.gt            1b
++        ret
++endfunc
++
++// Process 64x uint16_t pixels (128 bytes) -> 64 bytes
++.macro CCSO_CLF16_444_ROW
++        ldp             q0, q3, [x8, #0]
++        ldp             q1, q4, [x7, #0]
++        ldp             q2, q5, [x9, #0]
++        CCSO_SCORE8H    v0, v1, v2, v16, v17, v18, v19
++        CCSO_SCORE8H    v3, v4, v5, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v3.16b
++        str             q0, [x0, #0]
++
++        ldp             q0, q3, [x8, #32]
++        ldp             q1, q4, [x7, #32]
++        ldp             q2, q5, [x9, #32]
++        CCSO_SCORE8H    v0, v1, v2, v16, v17, v18, v19
++        CCSO_SCORE8H    v3, v4, v5, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v3.16b
++        str             q0, [x0, #16]
++
++        ldp             q0, q3, [x8, #64]
++        ldp             q1, q4, [x7, #64]
++        ldp             q2, q5, [x9, #64]
++        CCSO_SCORE8H    v0, v1, v2, v16, v17, v18, v19
++        CCSO_SCORE8H    v3, v4, v5, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v3.16b
++        str             q0, [x0, #32]
++
++        ldp             q0, q3, [x8, #96]
++        ldp             q1, q4, [x7, #96]
++        ldp             q2, q5, [x9, #96]
++        CCSO_SCORE8H    v0, v1, v2, v16, v17, v18, v19
++        CCSO_SCORE8H    v3, v4, v5, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v3.16b
++        str             q0, [x0, #48]
++        add             x0, x0, #64
++.endm
++
++// Process 64x uint16_t luma pixels -> 32 subsampled even bytes
++.macro CCSO_CLF16_SUB_ROW
++        mov             x11, x8
++        mov             x12, x7
++        mov             x13, x9
++        ld2             {v0.8h, v6.8h}, [x11], #32
++        ld2             {v1.8h, v6.8h}, [x12], #32
++        ld2             {v2.8h, v6.8h}, [x13], #32
++        ld2             {v3.8h, v6.8h}, [x11], #32
++        ld2             {v4.8h, v6.8h}, [x12], #32
++        ld2             {v5.8h, v6.8h}, [x13], #32
++        CCSO_SCORE8H    v0, v1, v2, v16, v17, v18, v19
++        CCSO_SCORE8H    v3, v4, v5, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v3.16b
++        str             q0, [x0, #0]
++
++        ld2             {v0.8h, v6.8h}, [x11], #32
++        ld2             {v1.8h, v6.8h}, [x12], #32
++        ld2             {v2.8h, v6.8h}, [x13], #32
++        ld2             {v3.8h, v6.8h}, [x11]
++        ld2             {v4.8h, v6.8h}, [x12]
++        ld2             {v5.8h, v6.8h}, [x13]
++        CCSO_SCORE8H    v0, v1, v2, v16, v17, v18, v19
++        CCSO_SCORE8H    v3, v4, v5, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v3.16b
++        str             q0, [x0, #16]
++        add             x0, x0, #32
++.endm
++
++function ccso_prep_444_clf_f0_16bpc_neon, export=1
++        UNPACK_CLF_PARAMS x5, w5
++        mov             x8, x1
++        add             x9, x1, x2
++        tst             w6, #4
++        csel            x7, x3, x1, ne
++        mov             w14, #7
++1:
++        CCSO_CLF16_444_ROW
++        mov             x7, x8
++        mov             x8, x9
++        add             x9, x9, x2
++        subs            w14, w14, #1
++        b.gt            1b
++        b.lt            2f
++        tst             w6, #8
++        csel            x9, x4, x8, ne
++        b               1b
++2:
++        ret
++endfunc
++
++function ccso_prep_422_clf_f0_16bpc_neon, export=1
++        UNPACK_CLF_PARAMS x5, w5
++        mov             x8, x1
++        add             x9, x1, x2
++        tst             w6, #4
++        csel            x7, x3, x1, ne
++        mov             w14, #7
++1:
++        CCSO_CLF16_SUB_ROW
++        mov             x7, x8
++        mov             x8, x9
++        add             x9, x9, x2
++        subs            w14, w14, #1
++        b.gt            1b
++        b.lt            2f
++        tst             w6, #8
++        csel            x9, x4, x8, ne
++        b               1b
++2:
++        ret
++endfunc
++
++function ccso_prep_420_clf_f0_16bpc_neon, export=1
++        UNPACK_CLF_PARAMS x5, w5
++        mov             x8, x1
++        add             x9, x1, x2
++        tst             w6, #4
++        csel            x7, x3, x1, ne
++        mov             w14, #4
++1:
++        CCSO_CLF16_SUB_ROW
++        mov             x7, x9
++        add             x8, x8, x2, lsl #1
++        add             x9, x9, x2, lsl #1
++        subs            w14, w14, #1
++        b.gt            1b
++        ret
++endfunc
++
++function ccso_prep_444_clf_gen_16bpc_neon, export=1
++        UNPACK_CLF_PARAMS x3, w3
++        mov             x8, x1
++        add             x7, x1, x2
++        sub             x9, x1, x2
++1:
++        CCSO_CLF16_444_ROW
++        add             x8, x8, #160
++        add             x7, x7, #160
++        add             x9, x9, #160
++        subs            w4, w4, #1
++        b.gt            1b
++        ret
++endfunc
++
++function ccso_prep_sub_clf_gen_16bpc_neon, export=1
++        UNPACK_CLF_PARAMS x3, w3
++        mov             x8, x1
++        add             x7, x1, x2
++        sub             x9, x1, x2
++1:
++        CCSO_CLF16_SUB_ROW
++        add             x8, x8, x5
++        add             x7, x7, x5
++        add             x9, x9, x5
++        subs            w4, w4, #1
++        b.gt            1b
++        ret
++endfunc
+diff --git a/src/arm/ccso.h b/src/arm/ccso.h
+new file mode 100644
+index 0000000..1891f40
+--- /dev/null
++++ b/src/arm/ccso.h
+@@ -0,0 +1,213 @@
++/*
++ * Copyright © 2026, VideoLAN and dav2d authors
++ * Copyright © 2026, Deckard FFmpeg contributors
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright notice, this
++ *    list of conditions and the following disclaimer.
++ *
++ * 2. Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include <string.h>
++
++#include "src/cpu.h"
++#include "src/ccso.h"
++
++#if ARCH_AARCH64
++
++decl_ccso_prep_bo_fn(BF(dav2d_ccso_prep_444_bo, neon));
++decl_ccso_prep_bo_fn(BF(dav2d_ccso_prep_422_bo, neon));
++decl_ccso_prep_bo_fn(BF(dav2d_ccso_prep_420_bo, neon));
++
++void BF(dav2d_ccso_add_packed, neon)(pixel *dst, ptrdiff_t dst_stride,
++                                     const uint8_t *idx, ptrdiff_t idx_stride,
++                                     const uint8_t *offset_idxs,
++                                     const int8_t *offset_lut,
++                                     const uint16_t (*ll_mask)[4],
++                                     uint64_t wh_bdmax);
++
++void BF(dav2d_ccso_prep_444_clf_f0, neon)(uint8_t *dst, const pixel *src,
++                                          ptrdiff_t src_stride,
++                                          const pixel *top, const pixel *bottom,
++                                          uint64_t packed, unsigned edges);
++void BF(dav2d_ccso_prep_422_clf_f0, neon)(uint8_t *dst, const pixel *src,
++                                          ptrdiff_t src_stride,
++                                          const pixel *top, const pixel *bottom,
++                                          uint64_t packed, unsigned edges);
++void BF(dav2d_ccso_prep_420_clf_f0, neon)(uint8_t *dst, const pixel *src,
++                                          ptrdiff_t src_stride,
++                                          const pixel *top, const pixel *bottom,
++                                          uint64_t packed, unsigned edges);
++
++void BF(dav2d_ccso_prep_444_clf_gen, neon)(uint8_t *dst, const pixel *tmp,
++                                           ptrdiff_t luma_off_bytes,
++                                           uint64_t packed, int h);
++void BF(dav2d_ccso_prep_sub_clf_gen, neon)(uint8_t *dst, const pixel *tmp,
++                                           ptrdiff_t luma_off_bytes,
++                                           uint64_t packed, int h,
++                                           ptrdiff_t row_step_bytes);
++
++static void ccso_add_neon_wrap(pixel *dst, const ptrdiff_t dst_stride,
++                               const uint8_t *idx, const ptrdiff_t idx_stride,
++                               const uint8_t *const offset_idxs,
++                               const int8_t *const offset_lut,
++                               const uint16_t (*ll_mask)[4],
++                               const int w, const int h HIGHBD_DECL_SUFFIX)
++{
++    const uint64_t wh_bdmax = (uint64_t)(uint16_t)w |
++                              ((uint64_t)(uint16_t)h << 16) |
++                              ((uint64_t)(uint16_t)bitdepth_max << 32);
++    BF(dav2d_ccso_add_packed, neon)(dst, dst_stride, idx, idx_stride,
++                                    offset_idxs, offset_lut, ll_mask, wh_bdmax);
++}
++
++static inline void ccso_pad_row_neon(pixel *const dst_row, const pixel *const p_row,
++                                     const pixel *const left_pair, const int w_luma,
++                                     const enum CdefEdgeFlags edges)
++{
++    memcpy(dst_row, p_row, (size_t)w_luma * sizeof(pixel));
++    if (edges & CDEF_HAVE_LEFT) {
++        if (left_pair) {
++            dst_row[-2] = left_pair[0];
++            dst_row[-1] = left_pair[1];
++        } else {
++            dst_row[-2] = p_row[-2];
++            dst_row[-1] = p_row[-1];
++        }
++    } else {
++        dst_row[-2] = dst_row[-1] = dst_row[0];
++    }
++    if (edges & CDEF_HAVE_RIGHT) {
++        dst_row[w_luma]     = p_row[w_luma];
++        dst_row[w_luma + 1] = p_row[w_luma + 1];
++    } else {
++        dst_row[w_luma] = dst_row[w_luma + 1] = dst_row[w_luma - 1];
++    }
++}
++
++static void ccso_prep_clf_neon_common(uint8_t *const dst,
++                                      const pixel *const src,
++                                      const ptrdiff_t src_stride,
++                                      const pixel (*left)[2],
++                                      const pixel *const top,
++                                      const pixel *const bottom,
++                                      const unsigned max_band_log2,
++                                      const unsigned ext_filter,
++                                      const unsigned quant_step,
++                                      const int edge_clf,
++                                      const int w,
++                                      const enum CdefEdgeFlags edges,
++                                      const int ss_hor, const int ss_ver
++                                      HIGHBD_DECL_SUFFIX)
++{
++    const unsigned shift = bitdepth_from_max(bitdepth_max) - max_band_log2;
++    const uint16_t q_pos = edge_clf ? 0x7fff : (uint16_t)quant_step;
++    const uint64_t packed = (uint64_t)(shift & 0xff) |
++                            ((uint64_t)q_pos << 8) |
++                            ((uint64_t)(uint16_t)quant_step << 24);
++
++    if (ext_filter == 0) {
++        if (!ss_hor) {
++            BF(dav2d_ccso_prep_444_clf_f0, neon)(dst, src, src_stride, top,
++                                                 bottom, packed, edges);
++        } else if (!ss_ver) {
++            BF(dav2d_ccso_prep_422_clf_f0, neon)(dst, src, src_stride, top,
++                                                 bottom, packed, edges);
++        } else {
++            BF(dav2d_ccso_prep_420_clf_f0, neon)(dst, src, src_stride, top,
++                                                 bottom, packed, edges);
++        }
++        return;
++    }
++
++    ALIGN_STK_16(pixel, tmp_buf, 10 * 80,);
++    pixel *const tmp = tmp_buf + 80 + 8;
++    const int w_luma = w << ss_hor;
++    const ptrdiff_t s_px = PXSTRIDE(src_stride);
++
++    if (edges & CDEF_HAVE_TOP)
++        ccso_pad_row_neon(tmp - 80, top, NULL, w_luma, edges);
++    else
++        ccso_pad_row_neon(tmp - 80, src, left[0], w_luma, edges);
++
++    for (int y = 0; y < 8; y++)
++        ccso_pad_row_neon(tmp + y * 80, src + y * s_px, left[y], w_luma, edges);
++
++    if (!ss_ver) {
++        if (edges & CDEF_HAVE_BOTTOM)
++            ccso_pad_row_neon(tmp + 8 * 80, bottom, NULL, w_luma, edges);
++        else
++            ccso_pad_row_neon(tmp + 8 * 80, src + 7 * s_px, left[7], w_luma, edges);
++    }
++
++    const ptrdiff_t luma_off_bytes =
++        ((ptrdiff_t)ccso_pos[ext_filter][1] +
++         (ptrdiff_t)ccso_pos[ext_filter][0] * 80) * (ptrdiff_t)sizeof(pixel);
++
++    if (!ss_hor) {
++        BF(dav2d_ccso_prep_444_clf_gen, neon)(dst, tmp, luma_off_bytes, packed, 8);
++    } else {
++        BF(dav2d_ccso_prep_sub_clf_gen, neon)(dst, tmp, luma_off_bytes, packed,
++                                              8 >> ss_ver,
++                                              (ptrdiff_t)(80 << ss_ver) * (ptrdiff_t)sizeof(pixel));
++    }
++}
++
++#define CCSO_PREP_CLF_NEON_WRAP(ss_hor, ss_ver, name) \
++static void ccso_prep_##name##_clf_neon(uint8_t *const dst, \
++                                        const pixel *const src, \
++                                        const ptrdiff_t src_stride, \
++                                        const pixel (*left)[2], \
++                                        const pixel *const top, \
++                                        const pixel *const bottom, \
++                                        const unsigned max_band_log2, \
++                                        const unsigned ext_filter, \
++                                        const unsigned quant_step, \
++                                        const int edge_clf, \
++                                        const int w, \
++                                        const enum CdefEdgeFlags edges \
++                                        HIGHBD_DECL_SUFFIX) \
++{ \
++    ccso_prep_clf_neon_common(dst, src, src_stride, left, top, bottom, \
++                              max_band_log2, ext_filter, quant_step, edge_clf, \
++                              w, edges, ss_hor, ss_ver HIGHBD_TAIL_SUFFIX); \
++}
++
++CCSO_PREP_CLF_NEON_WRAP(0, 0, 444)
++CCSO_PREP_CLF_NEON_WRAP(1, 0, 422)
++CCSO_PREP_CLF_NEON_WRAP(1, 1, 420)
++
++static ALWAYS_INLINE void ccso_dsp_init_arm(Dav2dCcsoDSPContext *const c) {
++    const unsigned flags = dav2d_get_cpu_flags();
++
++    if (!(flags & DAV2D_ARM_CPU_FLAG_NEON)) return;
++
++    c->prep_bo[0] = BF(dav2d_ccso_prep_444_bo, neon);
++    c->prep_bo[1] = BF(dav2d_ccso_prep_422_bo, neon);
++    c->prep_bo[2] = BF(dav2d_ccso_prep_420_bo, neon);
++
++    c->prep_clf[0] = ccso_prep_444_clf_neon;
++    c->prep_clf[1] = ccso_prep_422_clf_neon;
++    c->prep_clf[2] = ccso_prep_420_clf_neon;
++
++    c->add = ccso_add_neon_wrap;
++}
++
++#endif /* ARCH_AARCH64 */
+diff --git a/src/ccso_tmpl.c b/src/ccso_tmpl.c
+index 6a94c57..4608d63 100644
+--- a/src/ccso_tmpl.c
++++ b/src/ccso_tmpl.c
+@@ -192,7 +192,9 @@ static void ccso_add_c(pixel *line, const ptrdiff_t dst_stride,
+ }
+ 
+ #if HAVE_ASM
+-#if ARCH_X86
++#if ARCH_AARCH64
++#include "src/arm/ccso.h"
++#elif ARCH_X86
+ #include "src/x86/ccso.h"
+ #endif
+ #endif
+@@ -209,7 +211,9 @@ COLD void bitfn(dav2d_ccso_dsp_init)(Dav2dCcsoDSPContext *const c) {
+     c->add = ccso_add_c;
+ 
+ #if HAVE_ASM
+-#if ARCH_X86
++#if ARCH_AARCH64
++    ccso_dsp_init_arm(c);
++#elif ARCH_X86
+     ccso_dsp_init_x86(c);
+ #endif
+ #endif
+diff --git a/src/meson.build b/src/meson.build
+index bca4a55..41774f5 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -103,6 +103,7 @@ if is_asm_enabled
+ 
+             if dav2d_bitdepths.contains('8')
+                 libdav2d_sources_asm += files(
++                    'arm/64/ccso.S',
+                     'arm/64/cdef.S',
+                     'arm/64/deblock.S',
+                     'arm/64/filmgrain.S',
+@@ -117,6 +118,7 @@ if is_asm_enabled
+ 
+             if dav2d_bitdepths.contains('16')
+                 libdav2d_sources_asm += files(
++                    'arm/64/ccso16.S',
+                     'arm/64/cdef16.S',
+                     'arm/64/deblock16.S',
+                     'arm/64/filmgrain16.S',

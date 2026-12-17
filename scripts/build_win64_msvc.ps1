@@ -16,6 +16,7 @@ $ErrorActionPreference = "Stop"
 # Self-contained LGPL-2.1+ Windows x64 MSVC build script for deckard-ffmpeg
 # Pinned third-party dependencies:
 #   - dav1d            commit 12da134  (BSD-2-Clause) https://code.videolan.org/videolan/dav1d.git
+#   - dav2d            commit 3a55fdf  (BSD-2-Clause) https://code.videolan.org/videolan/dav2d.git
 #   - zlib-ng          tag    2.3.3    (zlib License) https://github.com/zlib-ng/zlib-ng.git
 #   - nv-codec-headers tag    n12.2.72.0 (MIT License, opt-in via -EnableNvidiaCuda) https://github.com/FFmpeg/nv-codec-headers.git
 
@@ -103,6 +104,13 @@ if (-not (Test-Path (Join-Path $dav1dSrc "meson.build"))) {
     }
     & git -C $dav1dSrc checkout 12da134
     if ($LASTEXITCODE -ne 0) { throw "Failed to checkout pinned dav1d 12da134" }
+}
+$dav2dSrc = Join-Path $depsDir "dav2d"
+if (-not (Test-Path (Join-Path $dav2dSrc "meson.build"))) {
+    & git clone https://code.videolan.org/videolan/dav2d.git $dav2dSrc
+    if ($LASTEXITCODE -ne 0) { throw "Failed to clone dav2d" }
+    & git -C $dav2dSrc checkout 3a55fdf
+    if ($LASTEXITCODE -ne 0) { throw "Failed to checkout pinned dav2d 3a55fdf" }
 }
 if ($EnableNvidiaCuda) {
     $nvHdrSrc = Join-Path $depsDir "nv-codec-headers"
@@ -209,10 +217,54 @@ if errorlevel 1 exit /b 1
         }
     }
 
+    # 2a. Static dav2d (commit 3a55fdf + deckard patches, LTO + runtime CPUID SIMD, NO global /arch:AVX2)
+    $dav2dPatchDir = Join-Path $jSrc "patches\dav2d"
+    if (Test-Path $dav2dPatchDir) {
+        $dav2dSrcTree = Join-Path $jBld "deps\dav2d"
+        foreach ($pf in (Get-ChildItem -LiteralPath $dav2dPatchDir -Filter "*.patch" | Sort-Object Name)) {
+            cmd /c "git -C `"$dav2dSrcTree`" apply --reverse --check `"$($pf.FullName)`" >nul 2>nul"
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Applying dav2d patch $($pf.Name)..."
+                cmd /c "git -C `"$dav2dSrcTree`" apply `"$($pf.FullName)`""
+                if ($LASTEXITCODE -ne 0) { throw "Failed to apply dav2d patch $($pf.Name)" }
+            }
+        }
+    }
+    $dav2dPrefix = Join-Path $jBld "prefix-dav2d"
+    $dav2dLib    = Join-Path $dav2dPrefix "lib\dav2d.lib"
+    $dav2dPc     = Join-Path $dav2dPrefix "lib\pkgconfig\dav2d.pc"
+    if (-not (Test-Path $dav2dLib) -or -not (Test-Path $dav2dPc)) {
+        $dav2dObj = Join-Path $jBld "obj-dav2d"
+        if (Test-Path $dav2dObj) { Remove-Item -LiteralPath $dav2dObj -Recurse -Force }
+        $dav2dPrefixW = $dav2dPrefix -replace '\\', '/'
+        $dav2dBat = Join-Path $jBld "build_dav2d.cmd"
+        $ninjaDir = Split-Path -Parent $vsNinja
+        Set-Content -LiteralPath $dav2dBat -Encoding ASCII -Value @"
+@echo off
+call "$vcvars" >nul
+if errorlevel 1 exit /b 1
+set "PATH=$ninjaDir;%PATH%"
+set "CL=$clPathMap"
+meson setup "$dav2dObj" "$jBld\deps\dav2d" --prefix="$dav2dPrefixW" --buildtype=release -Ddefault_library=static -Db_vscrt=md -Db_lto=true -Dc_args="-Ob2 -Gy -Gw -Oi" -Dlogging=false -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false
+if errorlevel 1 exit /b 1
+meson compile -C "$dav2dObj" -j $Jobs
+if errorlevel 1 exit /b 1
+meson install -C "$dav2dObj"
+if errorlevel 1 exit /b 1
+"@
+        cmd /c "`"$dav2dBat`""
+        if ($LASTEXITCODE -ne 0) { throw "dav2d build failed" }
+        $dav2dA = Join-Path $dav2dPrefix "lib\libdav2d.a"
+        if ((Test-Path $dav2dA) -and -not (Test-Path $dav2dLib)) {
+            Copy-Item -LiteralPath $dav2dA -Destination $dav2dLib -Force
+        }
+    }
+
     # 2b. Combined neutral-path pkgconfig dir (+ MIT nv-codec-headers when -EnableNvidiaCuda)
     $pcDir = Join-Path $jBld "pkgconfig"
     New-Item -ItemType Directory -Force -Path $pcDir | Out-Null
     Copy-Item -LiteralPath $dav1dPc -Destination (Join-Path $pcDir "dav1d.pc") -Force
+    Copy-Item -LiteralPath $dav2dPc -Destination (Join-Path $pcDir "dav2d.pc") -Force
     if ($EnableNvidiaCuda) {
         $nvPrefix  = Join-Path $jBld "prefix-ffnvcodec"
         $nvIncDst  = Join-Path $nvPrefix "include\ffnvcodec"
@@ -269,11 +321,11 @@ Cflags: -I`${includedir}
         }
     }
 
-    $decoders = "h264,hevc,vp8,vp9,av1,libdav1d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,vc1,wmv3,flv,vp6,vp6f,vp6a,flashsv,flashsv2,gif,apng,png,exr,dpx,tiff,targa,webp,bmp,ppm,rawvideo,v210,ffv1,cfhd,utvideo,jpeg2000,aac,aac_latm,mp3,mp2,opus,vorbis,flac,alac,ac3,eac3,dca,truehd,mlp,nellymoser,adpcm_swf,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,subrip,srt,ass,ssa,webvtt,movtext,dvdsub,pgssub,text"
+    $decoders = "h264,hevc,vp8,vp9,av1,libdav1d,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,vc1,wmv3,flv,vp6,vp6f,vp6a,flashsv,flashsv2,gif,apng,png,exr,dpx,tiff,targa,webp,bmp,ppm,rawvideo,v210,ffv1,cfhd,utvideo,jpeg2000,aac,aac_latm,mp3,mp2,opus,vorbis,flac,alac,ac3,eac3,dca,truehd,mlp,nellymoser,adpcm_swf,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,subrip,srt,ass,ssa,webvtt,movtext,dvdsub,pgssub,text"
     $hwaccels = "h264_d3d11va,h264_d3d11va2,h264_d3d12va,h264_dxva2,hevc_d3d11va,hevc_d3d11va2,hevc_d3d12va,hevc_dxva2,vp9_d3d11va,vp9_d3d11va2,vp9_d3d12va,vp9_dxva2,av1_d3d11va,av1_d3d11va2,av1_d3d12va,av1_dxva2,mpeg2_d3d11va,mpeg2_d3d11va2,mpeg2_d3d12va,mpeg2_dxva2,vc1_d3d11va,vc1_d3d11va2,vc1_d3d12va,vc1_dxva2,wmv3_d3d11va,wmv3_d3d11va2,wmv3_d3d12va,wmv3_dxva2"
     $encoders = "h264_mf,hevc_mf,aac_mf,gif,rawvideo,pcm_s16le,movtext"
-    $demuxers = "mov,matroska,avi,flv,mpegts,mpegps,mxf,ogg,wav,flac,mp3,aac,aiff,gif,image2,image2pipe,rawvideo,srt,ass,webvtt,apng,webp,png_pipe,exr_pipe,dpx_pipe,tiff_pipe,jpeg_pipe,bmp_pipe,ppm_pipe,image_j2k_pipe,concat"
-    $muxers   = "mp4,mov,matroska,webm,gif,rawvideo,wav,null"
+    $demuxers = "mov,matroska,avi,flv,mpegts,mpegps,mxf,ogg,wav,flac,mp3,aac,aiff,gif,image2,image2pipe,rawvideo,srt,ass,webvtt,apng,webp,png_pipe,exr_pipe,dpx_pipe,tiff_pipe,jpeg_pipe,bmp_pipe,ppm_pipe,image_j2k_pipe,concat,av2,ivf"
+    $muxers   = "mp4,mov,matroska,webm,gif,rawvideo,wav,null,ivf"
     $filters  = "scale,fps,trim,setpts,split,palettegen,paletteuse,format,aformat,anull,null,buffer,buffersink,abuffer,abuffersink,crop,aresample"
 
     $nvCfgArgs = @()
@@ -333,6 +385,7 @@ Cflags: -I`${includedir}
         "--enable-avfilter",
         "--enable-zlib",
         "--enable-libdav1d",
+        "--enable-libdav2d",
         "--enable-d3d11va",
         "--enable-d3d12va",
         "--enable-dxva2",
@@ -456,6 +509,8 @@ make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
         $ErrorActionPreference = "Continue"
         $verOut = & (Join-Path $binDir "ffprobe.exe") -version 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0 -or $verOut -match '--enable-gpl|--enable-nonfree') { throw "LGPL/nonfree verification failed." }
+        $decOut = & (Join-Path $binDir "ffmpeg.exe") -v error -decoders 2>&1 | Out-String
+        if ($decOut -notmatch '\blibdav2d\b') { throw "Missing expected AV2 decoder: libdav2d" }
         if ($EnableNvidiaCuda) {
             $encOut = & (Join-Path $binDir "ffmpeg.exe") -v error -encoders 2>&1 | Out-String
             $fltOut = & (Join-Path $binDir "ffmpeg.exe") -v error -filters 2>&1 | Out-String

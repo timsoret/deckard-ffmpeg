@@ -21,8 +21,24 @@ jobs:
           fetch-depth: 1
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev meson ninja-build
+      - name: Build static dav2d (3a55fdf + Deckard AVX2 SIMD patches) for libdav2d
+        run: |
+          git clone https://code.videolan.org/videolan/dav2d.git /tmp/dav2d-up
+          git -C /tmp/dav2d-up checkout 3a55fdf
+          cp -a /tmp/dav2d-up /tmp/dav2d-dk
+          for pf in patches/dav2d/*.patch; do
+            echo "Applying $pf ..."
+            git -C /tmp/dav2d-dk apply "$PWD/$pf"
+          done
+          meson setup /tmp/dav2d-dk/build-lib /tmp/dav2d-dk \
+            --prefix=/tmp/dav2d-prefix --libdir=lib --buildtype=release \
+            -Ddefault_library=static -Db_staticpic=true \
+            -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false
+          ninja -C /tmp/dav2d-dk/build-lib
+          meson install -C /tmp/dav2d-dk/build-lib
       - name: Configure LGPL-2.1+ shared build
         run: |
+          export PKG_CONFIG_PATH=/tmp/dav2d-prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}
           mkdir -p build && cd build
           ../configure \
             --enable-shared --disable-static --disable-debug --disable-doc \
@@ -30,11 +46,11 @@ jobs:
             --enable-ffmpeg --enable-ffprobe \
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
-            --enable-zlib --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,aac,mp3,opus,vorbis,flac,pcm_s16le \
+            --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,aac,mp3,opus,vorbis,flac,pcm_s16le \
             --enable-encoder=rawvideo,prores_ks,v210,pcm_s16le \
-            --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav \
-            --enable-muxer=mp4,mov,matroska,rawvideo,null \
+            --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav,av2,ivf \
+            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf \
             --enable-parser=h264,hevc,vvc,vp9,av1,aac,opus \
             --enable-filter=scale,format,null,anull,gblur,blend
       - name: Build FFmpeg & checkasm
@@ -170,6 +186,62 @@ jobs:
             --deckard /tmp/dav1d-dk/build/tests/checkasm \
             --highwater bench/highwater.json \
             --cpu "$CPU_MODEL"
+      - name: "Bleeding-Edge AV2 — libdav2d x86-64 AVX2 checkasm, Controlled A/B Proof & Bit-Exact Decode"
+        run: |
+          CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
+          meson setup /tmp/dav2d-up/build /tmp/dav2d-up --buildtype=release -Dtrim_dsp=false -Denable_tests=true -Denable_tools=true -Denable_examples=false
+          ninja -C /tmp/dav2d-up/build tests/checkasm tools/dav2d
+          meson setup /tmp/dav2d-dk/build /tmp/dav2d-dk --buildtype=release -Dtrim_dsp=false -Denable_tests=true -Denable_tools=true -Denable_examples=false
+          if ! ninja -C /tmp/dav2d-dk/build tests/checkasm tools/dav2d > /tmp/dav2d_build.log 2>&1; then
+            tail -n 60 /tmp/dav2d_build.log
+            echo "::error title=dav2d Linux build failed::$(tail -n 25 /tmp/dav2d_build.log | tr '\n' ' ')"
+            exit 1
+          fi
+          for seed in 1 2 3; do
+            echo "=== dav2d x86-64 FULL checkasm seed=$seed ==="
+            if ! /tmp/dav2d-dk/build/tests/checkasm $seed > /tmp/dav2d_chk.log 2>&1 || ! grep -q "tests passed" /tmp/dav2d_chk.log; then
+              grep -B2 -A4 -E "FAILED|SIG|crash" /tmp/dav2d_chk.log | head -n 40 || true
+              tail -n 30 /tmp/dav2d_chk.log
+              echo "::error title=dav2d Linux checkasm seed=$seed failed::$(tail -n 20 /tmp/dav2d_chk.log | tr '\n' ' ')"
+              exit 1
+            fi
+            tail -n 5 /tmp/dav2d_chk.log
+          done
+          echo "=== dav2d x86-64 Controlled A/B Benchmark ($CPU_MODEL) ==="
+          CCSO_B=$(/tmp/dav2d-dk/build/tests/checkasm --test=ccso_16bpc --bench --duration=50000 1 2>&1)
+          GDF_B=$(/tmp/dav2d-dk/build/tests/checkasm --test=looprestoration_16bpc --function="gdf_add*" --bench --duration=50000 1 2>&1)
+          echo "$CCSO_B"
+          echo "$GDF_B"
+          SUMMARY=$(printf "%s\n%s\n" "$CCSO_B" "$GDF_B" | grep -E 'avx2:' | tr '\n' ' ')
+          echo "::notice title=AV2 dav2d 10/12-bit HDR AVX2 Bench ($CPU_MODEL)::$SUMMARY"
+          git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-td
+          git -C /tmp/dav2d-td sparse-checkout set --no-cone \
+            /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
+            /avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu \
+            /avm-10bit/avm.mandel.200x112.l10.12bit.fg13.obu
+          export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
+          for sample in \
+            avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
+            avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu \
+            avm-10bit/avm.mandel.200x112.l10.12bit.fg13.obu; do
+            /tmp/dav2d-up/build/tools/dav2d -i "/tmp/dav2d-td/$sample" -o /tmp/gt.yuv --muxer yuv -q
+            ./build/ffmpeg -v error -y -i "/tmp/dav2d-td/$sample" -fps_mode passthrough -f rawvideo /tmp/ff.yuv
+            H_GT=$(sha256sum /tmp/gt.yuv | awk '{print $1}')
+            H_FF=$(sha256sum /tmp/ff.yuv | awk '{print $1}')
+            echo "AV2 parity $sample: gt=$H_GT ff=$H_FF"
+            test "$H_GT" = "$H_FF"
+          done
+          ./build/ffmpeg -v error -y -i /tmp/dav2d-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -c:v copy /tmp/av2_rt.ivf
+          ./build/ffmpeg -v error -y -i /tmp/dav2d-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -c:v copy /tmp/av2_rt.mkv
+          /tmp/dav2d-up/build/tools/dav2d -i /tmp/dav2d-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -o /tmp/gt0.yuv --muxer yuv -q
+          H_GT0=$(sha256sum /tmp/gt0.yuv | awk '{print $1}')
+          for ct in /tmp/av2_rt.ivf /tmp/av2_rt.mkv; do
+            ./build/ffmpeg -v error -y -i "$ct" -fps_mode passthrough -f rawvideo /tmp/ct.yuv
+            H_CT=$(sha256sum /tmp/ct.yuv | awk '{print $1}')
+            echo "AV2 container parity $ct: $H_CT"
+            test "$H_GT0" = "$H_CT"
+          done
+          echo "::notice title=AV2 Bit-Exact Decode Parity (Linux x86_64)::3/3 conformance bitstreams (8b/10b-422/12b-FG) + IVF & MKV container roundtrip SHA-256 bit-exact vs stock dav2d"
       - name: End-to-end 10-bit swscale C vs SIMD SHA-256 parity & regression suite
         run: |
           export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
@@ -212,7 +284,7 @@ jobs:
         with:
           fetch-depth: 1
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev meson ninja-build
       - name: ThreadSanitizer (TSan) — libavutil/slicethread.c concurrency stress
         run: |
           mkdir -p build-tsan && (
@@ -239,6 +311,18 @@ jobs:
           echo "::notice title=TSan SliceThread Concurrency::$(cat /tmp/tsan.log | tr '\n' ' ')"
       - name: AddressSanitizer + LeakSanitizer + UBSan — Regressions, Demuxers, File I/O & swscale
         run: |
+          git clone https://code.videolan.org/videolan/dav2d.git /tmp/dav2d-san
+          git -C /tmp/dav2d-san checkout 3a55fdf
+          for pf in patches/dav2d/*.patch; do
+            git -C /tmp/dav2d-san apply "$PWD/$pf"
+          done
+          meson setup /tmp/dav2d-san/build /tmp/dav2d-san \
+            --prefix=/tmp/dav2d-san-prefix --libdir=lib --buildtype=release \
+            -Ddefault_library=static -Db_staticpic=true \
+            -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false
+          ninja -C /tmp/dav2d-san/build
+          meson install -C /tmp/dav2d-san/build
+          export PKG_CONFIG_PATH=/tmp/dav2d-san-prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}
           mkdir -p build-asan && (
             cd build-asan
             ../configure \
@@ -247,11 +331,11 @@ jobs:
               --disable-avdevice --disable-network --disable-everything \
               --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
-              --enable-zlib --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vp9,mpeg4,prores,rawvideo,pcm_s16le \
+              --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
+              --enable-decoder=h264,hevc,vp9,mpeg4,prores,rawvideo,pcm_s16le,libdav2d \
               --enable-encoder=rawvideo \
-              --enable-demuxer=mov,matroska,rawvideo,dsf,iff \
-              --enable-muxer=mp4,mov,matroska,rawvideo,null \
+              --enable-demuxer=mov,matroska,rawvideo,dsf,iff,av2,ivf \
+              --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf \
               --enable-filter=scale,format,null,v360,blend \
               --extra-cflags="-fno-sanitize=alignment,shift-base -fno-sanitize-recover=all"
             make -j$(nproc) ffmpeg
@@ -313,15 +397,44 @@ jobs:
             exit 1
           fi
           cat /tmp/asan_sws.log
-          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (5/5, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4)"
+          git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-san-td
+          git -C /tmp/dav2d-san-td sparse-checkout set --no-cone \
+            /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
+            /avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu
+          if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+               ./build-asan/ffmpeg -v error -y -i /tmp/dav2d-san-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -f null - > /tmp/asan_av2.log 2>&1 || \
+             ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+               ./build-asan/ffmpeg -v error -y -i /tmp/dav2d-san-td/avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu -f null - >> /tmp/asan_av2.log 2>&1; then
+            cat /tmp/asan_av2.log
+            echo "::error title=ASan/LSan/UBSan Failure on libdav2d+av2dec::$(tail -n 30 /tmp/asan_av2.log | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (5/5, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (8b+10b, 0 leaks)"
 
   macos-arm64:
     name: macOS Apple Silicon (ARM64 Clang + checkasm)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Install Meson, Ninja & pkg-config and build static dav2d (3a55fdf + ARM64 NEON patches)
+        run: |
+          brew install meson ninja pkg-config
+          git clone https://code.videolan.org/videolan/dav2d.git /tmp/dav2d-up
+          git -C /tmp/dav2d-up checkout 3a55fdf
+          cp -a /tmp/dav2d-up /tmp/dav2d-dk
+          for pf in patches/dav2d/*.patch; do
+            echo "Applying $pf ..."
+            git -C /tmp/dav2d-dk apply "$PWD/$pf"
+          done
+          meson setup /tmp/dav2d-dk/build-lib /tmp/dav2d-dk \
+            --prefix=/tmp/dav2d-prefix --libdir=lib --buildtype=release \
+            -Ddefault_library=static \
+            -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false
+          ninja -C /tmp/dav2d-dk/build-lib
+          meson install -C /tmp/dav2d-dk/build-lib
       - name: Configure LGPL-2.1+ ARM64 build
         run: |
+          export PKG_CONFIG_PATH=/tmp/dav2d-prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}
           mkdir -p build && cd build
           ../configure \
             --enable-shared --disable-static --disable-debug --disable-doc \
@@ -329,11 +442,11 @@ jobs:
             --enable-ffmpeg --enable-ffprobe \
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
-            --enable-zlib --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,prores,dnxhd,mjpeg,rawvideo,aac,opus,flac,pcm_s16le \
+            --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,rawvideo,aac,opus,flac,pcm_s16le \
             --enable-encoder=rawvideo,prores_ks \
-            --enable-demuxer=mov,matroska,rawvideo \
-            --enable-muxer=mp4,mov,matroska,rawvideo,null \
+            --enable-demuxer=mov,matroska,rawvideo,av2,ivf \
+            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf \
             --enable-parser=h264,hevc,vvc,vp9,av1,aac \
             --enable-filter=scale,format,null,nlmeans
       - name: Build FFmpeg & checkasm on ARM64
@@ -410,7 +523,6 @@ jobs:
       - name: "Final Boss #2b — libdav1d 1.5.5 ARM64 Same-ISA NEON-vs-NEON Controlled A/B Proof (Apple Silicon, Zero PGO)"
         run: |
           CPU_BRAND=$(sysctl -n machdep.cpu.brand_string)
-          brew install meson ninja
           git clone https://github.com/videolan/dav1d.git /tmp/dav1d-up || git clone https://code.videolan.org/videolan/dav1d.git /tmp/dav1d-up
           git -C /tmp/dav1d-up checkout 12da134
           cp -a /tmp/dav1d-up /tmp/dav1d-dk
@@ -441,6 +553,49 @@ jobs:
             --deckard /tmp/dav1d-dk/build/tests/checkasm \
             --highwater bench/highwater.json \
             --cpu "$CPU_BRAND"
+      - name: "Bleeding-Edge AV2 — libdav2d Apple Silicon ARM64 NEON checkasm, A/B Proof & Bit-Exact Decode"
+        run: |
+          CPU_BRAND=$(sysctl -n machdep.cpu.brand_string)
+          meson setup /tmp/dav2d-up/build /tmp/dav2d-up --buildtype=release -Dtrim_dsp=false -Denable_tests=true -Denable_tools=true -Denable_examples=false
+          ninja -C /tmp/dav2d-up/build tests/checkasm tools/dav2d
+          meson setup /tmp/dav2d-dk/build /tmp/dav2d-dk --buildtype=release -Dtrim_dsp=false -Denable_tests=true -Denable_tools=true -Denable_examples=false
+          if ! ninja -C /tmp/dav2d-dk/build tests/checkasm tools/dav2d > /tmp/dav2d_arm_build.log 2>&1; then
+            tail -n 60 /tmp/dav2d_arm_build.log
+            echo "::error title=dav2d ARM64 build failed::$(tail -n 25 /tmp/dav2d_arm_build.log | tr '\n' ' ')"
+            exit 1
+          fi
+          for seed in 1 2 3; do
+            echo "=== dav2d ARM64 FULL checkasm seed=$seed ==="
+            if ! /tmp/dav2d-dk/build/tests/checkasm $seed > /tmp/dav2d_arm_chk.log 2>&1 || ! grep -q "tests passed" /tmp/dav2d_arm_chk.log; then
+              tail -n 40 /tmp/dav2d_arm_chk.log
+              echo "::error title=dav2d ARM64 checkasm seed=$seed failed::$(tail -n 25 /tmp/dav2d_arm_chk.log | tr '\n' ' ')"
+              exit 1
+            fi
+            tail -n 5 /tmp/dav2d_arm_chk.log
+          done
+          echo "=== dav2d Apple Silicon CCSO NEON Benchmark ($CPU_BRAND) ==="
+          CCSO8=$(/tmp/dav2d-dk/build/tests/checkasm --test=ccso_8bpc --bench --duration=50000 1 2>&1)
+          CCSO16=$(/tmp/dav2d-dk/build/tests/checkasm --test=ccso_16bpc --bench --duration=50000 1 2>&1)
+          echo "$CCSO8"
+          echo "$CCSO16"
+          SUMMARY=$(printf "%s\n%s\n" "$CCSO8" "$CCSO16" | grep -E 'neon:' | tr '\n' ' ')
+          echo "::notice title=Apple Silicon AV2 dav2d CCSO NEON Bench ($CPU_BRAND)::$SUMMARY"
+          git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-td
+          git -C /tmp/dav2d-td sparse-checkout set --no-cone \
+            /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
+            /avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu
+          export DYLD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
+          for sample in \
+            avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
+            avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu; do
+            /tmp/dav2d-up/build/tools/dav2d -i "/tmp/dav2d-td/$sample" -o /tmp/gt.yuv --muxer yuv -q
+            ./build/ffmpeg -v error -y -i "/tmp/dav2d-td/$sample" -fps_mode passthrough -f rawvideo /tmp/ff.yuv
+            H_GT=$(shasum -a 256 /tmp/gt.yuv | awk '{print $1}')
+            H_FF=$(shasum -a 256 /tmp/ff.yuv | awk '{print $1}')
+            echo "ARM64 AV2 parity $sample: gt=$H_GT ff=$H_FF"
+            test "$H_GT" = "$H_FF"
+          done
+          echo "::notice title=AV2 Bit-Exact Decode Parity (Apple Silicon ARM64)::2/2 conformance bitstreams (8b + 10b-422) SHA-256 bit-exact vs stock dav2d"
 
   windows-x64-msvc:
     name: Windows x64 (MSVC LTO + 40-case swscale parity)
@@ -510,6 +665,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit 1 }
           } finally { $env:PATH = $oldP }
           & "C:\b\ff\ci-out\bin\ffmpeg.exe" -version
+          & "C:\b\ff\ci-out\bin\ffmpeg.exe" -v error -decoders | Select-String 'dav2d'
           & "C:\b\ff\ci-out\bin\ffmpeg.exe" -v error -encoders | Select-String 'nvenc'
           & "C:\b\ff\ci-out\bin\ffmpeg.exe" -v error -filters | Select-String '_cuda'
       - name: Package Win64 LGPL Release Zip (on tag)

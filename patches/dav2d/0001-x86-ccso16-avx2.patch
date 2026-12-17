@@ -1,0 +1,579 @@
+diff --git a/src/meson.build b/src/meson.build
+index eb7c9f4..b4bb29a 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -216,6 +216,7 @@ if is_asm_enabled
+ #                'x86/mc16_avx512.asm',
+                 'x86/stx16_avx512.asm',
+                 'x86/cdef16_avx2.asm',
++                'x86/ccso16_avx2.asm',
+                 'x86/cfl16_avx2.asm',
+                 'x86/filmgrain16_avx2.asm',
+                 'x86/ipred16_avx2.asm',
+diff --git a/src/x86/ccso.h b/src/x86/ccso.h
+index 229088f..b20ed97 100644
+--- a/src/x86/ccso.h
++++ b/src/x86/ccso.h
+@@ -31,8 +31,10 @@
+ #include "src/ccso.h"
+ 
+ decl_ccso_prep_bo_fn(BF(dav2d_ccso_prep_444_bo, avx2));
++decl_ccso_prep_bo_fn(BF(dav2d_ccso_prep_422_bo, avx2));
+ decl_ccso_prep_bo_fn(BF(dav2d_ccso_prep_420_bo, avx2));
+ decl_ccso_prep_clf_fn(BF(dav2d_ccso_prep_444_clf, avx2));
++decl_ccso_prep_clf_fn(BF(dav2d_ccso_prep_422_clf, avx2));
+ decl_ccso_prep_clf_fn(BF(dav2d_ccso_prep_420_clf, avx2));
+ decl_ccso_add_fn(BF(dav2d_ccso_add, avx2));
+ 
+@@ -41,11 +43,15 @@ static ALWAYS_INLINE void ccso_dsp_init_x86(Dav2dCcsoDSPContext *const c) {
+ 
+     if (!(flags & DAV2D_X86_CPU_FLAG_AVX2)) return;
+ 
+-#if BITDEPTH == 8
+     c->prep_bo[0] = BF(dav2d_ccso_prep_444_bo, avx2);
++#if BITDEPTH == 16
++    c->prep_bo[1] = BF(dav2d_ccso_prep_422_bo, avx2);
++#endif
+     c->prep_bo[2] = BF(dav2d_ccso_prep_420_bo, avx2);
+     c->prep_clf[0] = BF(dav2d_ccso_prep_444_clf, avx2);
++#if BITDEPTH == 16
++    c->prep_clf[1] = BF(dav2d_ccso_prep_422_clf, avx2);
++#endif
+     c->prep_clf[2] = BF(dav2d_ccso_prep_420_clf, avx2);
+     c->add = BF(dav2d_ccso_add, avx2);
+-#endif
+ }
+diff --git a/src/x86/ccso16_avx2.asm b/src/x86/ccso16_avx2.asm
+new file mode 100644
+index 0000000..01b0b57
+--- /dev/null
++++ b/src/x86/ccso16_avx2.asm
+@@ -0,0 +1,528 @@
++; Copyright © 2026, VideoLAN and dav2d authors
++; Copyright © 2026, Deckard FFmpeg contributors
++; All rights reserved.
++;
++; Redistribution and use in source and binary forms, with or without
++; modification, are permitted provided that the following conditions are met:
++;
++; 1. Redistributions of source code must retain the above copyright notice, this
++;    list of conditions and the following disclaimer.
++;
++; 2. Redistributions in binary form must reproduce the above copyright notice,
++;    this list of conditions and the following disclaimer in the documentation
++;    and/or other materials provided with the distribution.
++;
++; THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++; ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++; WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++; DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++; ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++; (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++; ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++; (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++; SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++%include "config.asm"
++%include "ext/x86/x86inc.asm"
++
++SECTION_RODATA 32
++
++pq_llm_shl0: dq 63, 62, 61, 60
++pq_llm_shl1: dq 59, 58, 57, 56
++pq_llm_shl2: dq 55, 54, 53, 52
++pq_llm_shl3: dq 51, 50, 49, 48
++pd_deint:    dd 0, 4, 1, 5, 2, 6, 3, 7
++pd_even_mask: times 8 dd 0x0000ffff
++
++pb_127: times 4 db 127
++pw_40:  times 2 dw 40
++; Byte offsets in tmp_buf (TMP_STRIDE = 80 pixels = 160 bytes) for ccso_pos[7]:
++; { -1, 0 }, { 0, -1 }, { -1, -1 }, { -1, 1 }, { -1, -2 }, { 1, -2 }, { 0, 2 }
++ccso_off_16: dd -160, -2, -162, -158, -164, 156, 4
++
++SECTION .text
++
++; ============================================================================
++; ccso_add_16bpc_avx2
++; ============================================================================
++INIT_YMM avx2
++cglobal ccso_add_16bpc, 7, 11, 16, line, dst_stride, idx_line, idx_stride, \
++                                   offset_idxs, offset_lut, ll_mask, w, h, \
++                                   bdmax, tmp
++    vpbroadcastw      m11, bdmaxm
++    pxor             xm12, xm12
++    mov                hd, hm
++    movifnidn          wd, wm
++    lea          ll_maskq, [ll_maskq+hq*2]
++    neg                hq
++    vpbroadcastd       m5, [pb_127]
++    vbroadcasti128     m6, [offset_idxsq+16*0]
++    vbroadcasti128     m7, [offset_idxsq+16*1]
++    vbroadcasti128     m8, [offset_idxsq+16*2]
++    vbroadcasti128     m9, [offset_idxsq+16*3]
++    vpbroadcastq      m10, [offset_lutq]
++DEFINE_ARGS line, dst_stride, idx_line, idx_stride, \
++            idx_stride3, dst_stride3, ll_mask, w, h, line_p, mask_tmp
++    lea      idx_stride3q, [idx_strideq*3]
++    lea      dst_stride3q, [dst_strideq*3]
++.loop:
++    movzx       mask_tmpd, word [ll_maskq+hq*2]
++    vmovd            xm15, mask_tmpd
++    vpbroadcastq      m15, xm15
++    vpsllvq           m13, m15, [pq_llm_shl0]
++    vpsllvq           m14, m15, [pq_llm_shl1]
++    mova               m4, [idx_lineq+idx_strideq*0+32*0]
++    lea           line_pq, [lineq+dst_strideq*0+64*0]
++    call .main
++    mova               m4, [idx_lineq+idx_strideq*1+32*0]
++    lea           line_pq, [lineq+dst_strideq*1+64*0]
++    call .main
++    mova               m4, [idx_lineq+idx_strideq*2+32*0]
++    lea           line_pq, [lineq+dst_strideq*2+64*0]
++    call .main
++    mova               m4, [idx_lineq+idx_stride3q+32*0]
++    lea           line_pq, [lineq+dst_stride3q+64*0]
++    call .main
++    cmp                wd, 32
++    jle .loop_end
++    vpsllvq           m13, m15, [pq_llm_shl2]
++    vpsllvq           m14, m15, [pq_llm_shl3]
++    mova               m4, [idx_lineq+idx_strideq*0+32*1]
++    lea           line_pq, [lineq+dst_strideq*0+64*1]
++    call .main
++    mova               m4, [idx_lineq+idx_strideq*1+32*1]
++    lea           line_pq, [lineq+dst_strideq*1+64*1]
++    call .main
++    mova               m4, [idx_lineq+idx_strideq*2+32*1]
++    lea           line_pq, [lineq+dst_strideq*2+64*1]
++    call .main
++    mova               m4, [idx_lineq+idx_stride3q+32*1]
++    lea           line_pq, [lineq+dst_stride3q+64*1]
++    call .main
++.loop_end:
++    lea             lineq, [lineq+dst_strideq*4]
++    lea         idx_lineq, [idx_lineq+idx_strideq*4]
++    add                hq, 4
++    jl .loop
++    RET
++.main:
++    psrlw              m3, m4, 1
++    pand               m3, m5      ; byte_idx
++    paddb              m0, m4, m4  ; byte_idx & 32
++    pshufb             m1, m6, m3
++    pshufb             m2, m8, m3
++    pblendvb           m1, m2, m0
++    pshufb             m2, m7, m3
++    pshufb             m3, m9, m3
++    pblendvb           m2, m3, m0
++    paddb              m0, m0      ; byte_idx & 16
++    pblendvb           m1, m2, m0  ; offset_idxs[byte_idx]
++    psllw              m4, 7       ; half_idx
++    psrlw              m2, m1, 4
++    pblendvb           m1, m2, m4
++    pshufb             m1, m10, m1 ; 32x signed int8_t offset_lut[offset_idx]
++    vpmovsxbw          m0, xm1
++    vextracti128      xm1, m1, 1
++    vpmovsxbw          m1, xm1
++    mova               m2, [line_pq+0]
++    mova               m3, [line_pq+32]
++    paddw              m0, m2
++    paddw              m1, m3
++    pmaxsw             m0, m12
++    pmaxsw             m1, m12
++    pminsw             m0, m11
++    pminsw             m1, m11
++    vblendvpd          m0, m0, m2, m13
++    vblendvpd          m1, m1, m3, m14
++    mova      [line_pq+0], m0
++    mova     [line_pq+32], m1
++    ret
++
++; ============================================================================
++; ccso_prep_{444,422,420}_bo_16bpc_avx2
++; ============================================================================
++INIT_YMM avx2
++cglobal ccso_prep_444_bo_16bpc, 4, 6, 5, dst, src, ss, mbl2, w, bdmax
++    mov               r4d, bdmaxm
++    bsr               r4d, r4d
++    inc               r4d
++    sub               r4d, mbl2d   ; shift = bpc - max_band_log2
++    vmovd             xm0, r4d
++    mov             mbl2d, 8
++.loop_y:
++    mova               m1, [srcq+0*32]
++    mova               m2, [srcq+1*32]
++    mova               m3, [srcq+2*32]
++    mova               m4, [srcq+3*32]
++    add              srcq, ssq
++    vpsrlw             m1, m1, xm0
++    vpsrlw             m2, m2, xm0
++    vpsrlw             m3, m3, xm0
++    vpsrlw             m4, m4, xm0
++    packuswb           m1, m2
++    packuswb           m3, m4
++    vpermq             m1, m1, q3120
++    vpermq             m3, m3, q3120
++    mova        [dstq+ 0], m1
++    mova        [dstq+32], m3
++    add              dstq, 64
++    dec             mbl2d
++    jg .loop_y
++    RET
++
++%macro CCSO_PREP_SUB_BO_16 3 ; name, h, stride_shift
++cglobal ccso_prep_%1_bo_16bpc, 4, 6, 5, dst, src, ss, mbl2, w, bdmax
++    mov               r4d, bdmaxm
++    bsr               r4d, r4d
++    inc               r4d
++    sub               r4d, mbl2d
++    add               r4d, 16      ; 16 + shift (even pixel extraction + shift)
++    vmovd             xm0, r4d
++    mov             mbl2d, %2
++.loop_y:
++    mova               m1, [srcq+0*32]
++    mova               m2, [srcq+1*32]
++    mova               m3, [srcq+2*32]
++    mova               m4, [srcq+3*32]
++%if %3 == 1
++    lea              srcq, [srcq+ssq*2]
++%else
++    add              srcq, ssq
++%endif
++    REPX    {vpslld x, x, 16}, m1, m2, m3, m4
++    REPX   {vpsrld x, x, xm0}, m1, m2, m3, m4
++    packusdw           m1, m3      ; [A0 C0 | A1 C1]
++    packusdw           m2, m4      ; [B0 D0 | B1 D1]
++    vpermq             m1, m1, q3120 ; [A0 A1 | C0 C1]
++    vpermq             m2, m2, q3120 ; [B0 B1 | D0 D1]
++    packuswb           m1, m2      ; [0..15 | 16..31]
++    mova           [dstq], m1
++    add              dstq, 32
++    dec             mbl2d
++    jg .loop_y
++    RET
++%endmacro
++
++CCSO_PREP_SUB_BO_16 422, 8, 0
++CCSO_PREP_SUB_BO_16 420, 4, 1
++
++; ============================================================================
++; ccso_prep_{444,422,420}_clf_16bpc_avx2
++; ============================================================================
++; Score 16x uint16_t pixels:
++;   inputs:  %1 = c, %2 = p0, %3 = p1
++;            m10 = shift (xm10), m11 = q_pos, m12 = -q, m13 = pw_40
++;   clobber: %4, %5, %6, %7
++;   output:  %1 = uint16_t[(cls0 << 5) | (cls1 << 3) | band]
++%macro CCSO_SCORE16 7 ; c(inout), p0, p1, t0, t1, t2, t3
++    vpsubw             %4, %2, %1  ; diff0 = p0 - c
++    vpsubw             %5, %3, %1  ; diff1 = p1 - c
++    vpcmpgtw           %6, %4, m11 ; gt0 = (diff0 > q_pos) ? -1 : 0
++    vpcmpgtw           %7, m12, %4 ; lt0 = (-q > diff0) ? -1 : 0
++    vpsubw             %4, %7, %6  ; s0 = lt0 - gt0 in {-1, 0, +1}
++    vpcmpgtw           %6, %5, m11 ; gt1
++    vpcmpgtw           %7, m12, %5 ; lt1
++    vpsubw             %5, %7, %6  ; s1 = lt1 - gt1 in {-1, 0, +1}
++    vpsrlw             %1, %1, xm10 ; band
++    vpsllw             %4, %4, 5
++    vpsllw             %5, %5, 3
++    vpaddw             %1, %1, m13 ; band + 40
++    vpaddw             %4, %4, %5
++    vpaddw             %1, %1, %4
++%endmacro
++
++; Extract 16 even uint16_t pixels from [ptr + 0..63] into %1 (in packusdw order)
++%macro LOAD_EVEN16 3 ; dst, tmp, mem_base
++    movu               %1, [%3+ 0]
++    movu               %2, [%3+32]
++    vpand              %1, %1, m14
++    vpand              %2, %2, m14
++    packusdw           %1, %2
++%endmacro
++
++; Copy 64 pixels (128 bytes) from src_ptr (%1) to tmp_row (%2) and apply left/right clamping
++; Clobbers m0..m3 and %5 (scratch GP)
++; %3 = w_luma_bytes (w_luma * 2), %4 = edgesd, %6 = left_ptr (or 0 if reading [src_ptr - 4])
++%macro PAD_ROW 6 ; src_ptr, tmp_row, w_bytes, edges_reg, tmp_gp, left_src_mode
++    movu               m0, [%1+ 0]
++    movu               m1, [%1+32]
++    movu               m2, [%1+64]
++    movu               m3, [%1+96]
++    mova          [%2+ 0], m0
++    mova          [%2+32], m1
++    mova          [%2+64], m2
++    mova          [%2+96], m3
++    test        %4 %+ b, 1         ; CDEF_HAVE_LEFT
++    jz %%no_left
++%ifidn %6, direct
++    mov           %5 %+ d, [%1-4]
++%else
++    mov           %5 %+ d, [%6]
++%endif
++    mov            [%2-4], %5 %+ d
++    jmp %%left_done
++%%no_left:
++    movzx         %5 %+ d, word [%2]
++    mov            [%2-2], %5 %+ w
++    mov            [%2-4], %5 %+ w
++%%left_done:
++    test        %4 %+ b, 2         ; CDEF_HAVE_RIGHT
++    jz %%no_right
++    mov           %5 %+ d, [%1+%3]
++    mov         [%2+%3+0], %5 %+ d
++    jmp %%right_done
++%%no_right:
++    movzx         %5 %+ d, word [%2+%3-2]
++    mov         [%2+%3+0], %5 %+ w
++    mov         [%2+%3+2], %5 %+ w
++%%right_done:
++%endmacro
++
++; Helper macro for 444 (ss_hor=0, ss_ver=0, h=8), 422 (ss_hor=1, ss_ver=0, h=8), 420 (ss_hor=1, ss_ver=1, h=4)
++; Stack: 10 rows * 160 bytes (80 pixels/row) = 1600 bytes, aligned 32 bytes.
++; tmp_row(y) = rsp + (y + 1) * 160 + 16 (y in -1..8), 16-byte aligned!
++%macro CCSO_PREP_CLF_16 3 ; name, ss_hor, ss_ver
++INIT_YMM avx2
++cglobal ccso_prep_%1_clf_16bpc, 4, 12, 16, 0-1664, dst, src, ss, left, top, bottom, \
++                                                   mbl2, flt, qstep, edge_clf, w, edges, bdmax
++    ; Compute shift = bpc - max_band_log2 -> xm10
++    mov               r6d, bdmaxm
++    bsr               r6d, r6d
++    inc               r6d
++    sub               r6d, mbl2m
++    vmovd            xm10, r6d
++
++    ; Compute m11 = edge_clf ? 0x7fff : qstep, m12 = -qstep, m13 = pw_40
++    mov               r6d, qstepm
++    mov               r7d, edge_clfm
++    mov               r8d, 0x7fff
++    test              r7d, r7d
++    cmovnz            r7d, r8d
++    cmovz             r7d, r6d
++    vmovd            xm11, r7d
++    vpbroadcastw      m11, xm11
++    neg               r6d
++    vmovd            xm12, r6d
++    vpbroadcastw      m12, xm12
++    vpbroadcastd      m13, [pw_40]
++%if %2 == 1
++    mova              m14, [pd_even_mask]
++    mova              m15, [pd_deint]
++%endif
++
++    mov               r6d, fltm
++    mov              r10d, edgesm
++    test              r6d, r6d
++    jnz .general
++
++    ; ========================================================================
++    ; Fast path: ext_filter == 0 (dy=-1, dx=0) — ZERO stack buffer copy!
++    ; ========================================================================
++    movifnidn        topq, topmp
++    movifnidn     bottomq, bottommp
++%if %3 == 0
++    ; 444 or 422 (h = 8 rows, y = 0..7)
++    ; r7 = prev row ptr, r8 = cur row ptr, r9 = next row ptr, r11 = h counter
++    mov                r8, srcq
++    lea                r9, [srcq+ssq]
++    test             r10b, 4       ; CDEF_HAVE_TOP
++    cmovnz             r7, topq
++    cmovz              r7, srcq
++    mov              r11d, 7
++.f0_loop:
++%if %2 == 0
++    ; 444: 64 pixels in 2x32-pixel chunks
++    movu               m0, [r8+ 0]
++    movu               m1, [r7+ 0]
++    movu               m2, [r9+ 0]
++    CCSO_SCORE16       m0, m1, m2, m3, m4, m5, m6
++    movu               m1, [r8+32]
++    movu               m2, [r7+32]
++    movu               m3, [r9+32]
++    CCSO_SCORE16       m1, m2, m3, m4, m5, m6, m7
++    packuswb           m0, m1
++    vpermq             m0, m0, q3120
++    mova        [dstq+ 0], m0
++
++    movu               m0, [r8+64]
++    movu               m1, [r7+64]
++    movu               m2, [r9+64]
++    CCSO_SCORE16       m0, m1, m2, m3, m4, m5, m6
++    movu               m1, [r8+96]
++    movu               m2, [r7+96]
++    movu               m3, [r9+96]
++    CCSO_SCORE16       m1, m2, m3, m4, m5, m6, m7
++    packuswb           m0, m1
++    vpermq             m0, m0, q3120
++    mova        [dstq+32], m0
++    add              dstq, 64
++%else
++    ; 422: 32 subsampled even pixels from 64 luma pixels
++    LOAD_EVEN16        m0, m3, r8+0
++    LOAD_EVEN16        m1, m3, r7+0
++    LOAD_EVEN16        m2, m3, r9+0
++    CCSO_SCORE16       m0, m1, m2, m3, m4, m5, m6
++    LOAD_EVEN16        m1, m4, r8+64
++    LOAD_EVEN16        m2, m4, r7+64
++    LOAD_EVEN16        m3, m4, r9+64
++    CCSO_SCORE16       m1, m2, m3, m4, m5, m6, m7
++    packuswb           m0, m1
++    vpermd             m0, m15, m0
++    mova           [dstq], m0
++    add              dstq, 32
++%endif
++    mov                r7, r8
++    mov                r8, r9
++    add                r9, ssq
++    dec              r11d
++    jg .f0_loop
++    jl .f0_done
++    ; Last row (y == 7): next row is bottom if CDEF_HAVE_BOTTOM else cur row (r8)
++    test             r10b, 8
++    cmovnz             r9, bottomq
++    cmovz              r9, r8
++    jmp .f0_loop
++.f0_done:
++    RET
++%else
++    ; 420 (h = 4 rows, luma y = 0, 2, 4, 6; next row is always y+1 = 1, 3, 5, 7!)
++    mov                r8, srcq
++    lea                r9, [srcq+ssq]
++    test             r10b, 4       ; CDEF_HAVE_TOP
++    cmovnz             r7, topq
++    cmovz              r7, srcq
++    mov              r11d, 4
++.f0_loop420:
++    LOAD_EVEN16        m0, m3, r8+0
++    LOAD_EVEN16        m1, m3, r7+0
++    LOAD_EVEN16        m2, m3, r9+0
++    CCSO_SCORE16       m0, m1, m2, m3, m4, m5, m6
++    LOAD_EVEN16        m1, m4, r8+64
++    LOAD_EVEN16        m2, m4, r7+64
++    LOAD_EVEN16        m3, m4, r9+64
++    CCSO_SCORE16       m1, m2, m3, m4, m5, m6, m7
++    packuswb           m0, m1
++    vpermd             m0, m15, m0
++    mova           [dstq], m0
++    add              dstq, 32
++    mov                r7, r9      ; prev for y+2 is y+1!
++    lea                r8, [r8+ssq*2]
++    lea                r9, [r9+ssq*2]
++    dec              r11d
++    jg .f0_loop420
++    RET
++%endif
++
++    ; ========================================================================
++    ; General path: ext_filter 1..6 via aligned 16-bit L1 stack buffer
++    ; ========================================================================
++.general:
++    ; r6 = flt, r10 = edges
++    movifnidn        topq, topmp
++    movifnidn     bottomq, bottommp
++    mov               r8d, wm
++%if %2 == 1
++    shl               r8d, 2       ; w_luma_bytes = (w << 1) * 2
++%else
++    shl               r8d, 1       ; w_luma_bytes = w * 2
++%endif
++    ; r8 = w_luma_bytes, r7 = tmp_row ptr (32-byte aligned!)
++    lea                r7, [rsp+32] ; row -1 (offset 32 in first 160B row)
++
++    ; --- Row -1 (top) ---
++    test             r10b, 4       ; CDEF_HAVE_TOP
++    jz .pad_no_top
++    PAD_ROW          topq, r7, r8, r10, r9, direct
++    jmp .pad_top_done
++.pad_no_top:
++    PAD_ROW          srcq, r7, r8, r10, r9, leftq
++.pad_top_done:
++
++    ; --- Rows 0..7 (src) ---
++    mov                r4, srcq    ; cur src row (topq no longer needed!)
++    mov               r11d, 8
++.pad_mid_loop:
++    add                r7, 160
++    PAD_ROW            r4, r7, r8, r10, r9, leftq
++    add                r4, ssq
++    add             leftq, 4
++    dec              r11d
++    jg .pad_mid_loop
++
++%if %3 == 0
++    ; --- Row 8 (bottom) — needed for 444 & 422 (y=7, dy=+1 -> row 8) ---
++    add                r7, 160
++    test             r10b, 8       ; CDEF_HAVE_BOTTOM
++    jz .pad_no_bot
++    PAD_ROW       bottomq, r7, r8, r10, r9, direct
++    jmp .pad_bot_done
++.pad_no_bot:
++    sub                r4, ssq     ; src[7]
++    sub             leftq, 4       ; left[7]
++    PAD_ROW            r4, r7, r8, r10, r9, leftq
++.pad_bot_done:
++%endif
++
++    ; Lookup luma_offset_bytes = ccso_off_16[flt]
++    lea                r9, [ccso_off_16]
++    movsxd             r6, [r9+r6*4] ; signed byte offset!
++    lea                r7, [rsp+160+32] ; row 0, pixel 0 (32-byte aligned!)
++    lea                r8, [r7+r6] ; p0 = tmp + luma_offset
++    neg                r6
++    lea                r9, [r7+r6] ; p1 = tmp - luma_offset
++    mov              r11d, 8 >> %3
++
++.clf_loop:
++%if %2 == 0
++    ; 444: 64 pixels
++    mova               m0, [r7+ 0]
++    movu               m1, [r8+ 0]
++    movu               m2, [r9+ 0]
++    CCSO_SCORE16       m0, m1, m2, m3, m4, m5, m6
++    mova               m1, [r7+32]
++    movu               m2, [r8+32]
++    movu               m3, [r9+32]
++    CCSO_SCORE16       m1, m2, m3, m4, m5, m6, m7
++    packuswb           m0, m1
++    vpermq             m0, m0, q3120
++    mova        [dstq+ 0], m0
++
++    mova               m0, [r7+64]
++    movu               m1, [r8+64]
++    movu               m2, [r9+64]
++    CCSO_SCORE16       m0, m1, m2, m3, m4, m5, m6
++    mova               m1, [r7+96]
++    movu               m2, [r8+96]
++    movu               m3, [r9+96]
++    CCSO_SCORE16       m1, m2, m3, m4, m5, m6, m7
++    packuswb           m0, m1
++    vpermq             m0, m0, q3120
++    mova        [dstq+32], m0
++    add              dstq, 64
++%else
++    ; 422 / 420: 32 subsampled even pixels from 64 luma pixels
++    LOAD_EVEN16        m0, m3, r7+0
++    LOAD_EVEN16        m1, m3, r8+0
++    LOAD_EVEN16        m2, m3, r9+0
++    CCSO_SCORE16       m0, m1, m2, m3, m4, m5, m6
++    LOAD_EVEN16        m1, m4, r7+64
++    LOAD_EVEN16        m2, m4, r8+64
++    LOAD_EVEN16        m3, m4, r9+64
++    CCSO_SCORE16       m1, m2, m3, m4, m5, m6, m7
++    packuswb           m0, m1
++    vpermd             m0, m15, m0
++    mova           [dstq], m0
++    add              dstq, 32
++%endif
++    add                r7, 160 << %3
++    add                r8, 160 << %3
++    add                r9, 160 << %3
++    dec              r11d
++    jg .clf_loop
++    RET
++%endmacro
++
++CCSO_PREP_CLF_16 444, 0, 0
++CCSO_PREP_CLF_16 422, 1, 0
++CCSO_PREP_CLF_16 420, 1, 1
