@@ -402,9 +402,9 @@ jobs:
             /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
             /avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu
           if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-               ./build-asan/ffmpeg -v error -y -i /tmp/dav2d-san-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -f null - > /tmp/asan_av2.log 2>&1 || \
+               ./build-asan/ffmpeg -v error -y -i /tmp/dav2d-san-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -fps_mode passthrough -c:v rawvideo -f rawvideo /dev/null > /tmp/asan_av2.log 2>&1 || \
              ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-               ./build-asan/ffmpeg -v error -y -i /tmp/dav2d-san-td/avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu -f null - >> /tmp/asan_av2.log 2>&1; then
+               ./build-asan/ffmpeg -v error -y -i /tmp/dav2d-san-td/avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu -fps_mode passthrough -c:v rawvideo -f rawvideo /dev/null >> /tmp/asan_av2.log 2>&1; then
             cat /tmp/asan_av2.log
             echo "::error title=ASan/LSan/UBSan Failure on libdav2d+av2dec::$(tail -n 30 /tmp/asan_av2.log | tr '\n' ' ')"
             exit 1

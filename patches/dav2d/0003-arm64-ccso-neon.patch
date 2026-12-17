@@ -718,7 +718,7 @@ index 0000000..4807fbf
 +endfunc
 diff --git a/src/arm/ccso.h b/src/arm/ccso.h
 new file mode 100644
-index 0000000..1891f40
+index 0000000..e307c98
 --- /dev/null
 +++ b/src/arm/ccso.h
 @@ -0,0 +1,213 @@
@@ -797,7 +797,7 @@ index 0000000..1891f40
 +{
 +    const uint64_t wh_bdmax = (uint64_t)(uint16_t)w |
 +                              ((uint64_t)(uint16_t)h << 16) |
-+                              ((uint64_t)(uint16_t)bitdepth_max << 32);
++                              ((uint64_t)(uint16_t)BITDEPTH_MAX << 32);
 +    BF(dav2d_ccso_add_packed, neon)(dst, dst_stride, idx, idx_stride,
 +                                    offset_idxs, offset_lut, ll_mask, wh_bdmax);
 +}
@@ -841,7 +841,7 @@ index 0000000..1891f40
 +                                      const int ss_hor, const int ss_ver
 +                                      HIGHBD_DECL_SUFFIX)
 +{
-+    const unsigned shift = bitdepth_from_max(bitdepth_max) - max_band_log2;
++    const unsigned shift = bitdepth_from_max(BITDEPTH_MAX) - max_band_log2;
 +    const uint16_t q_pos = edge_clf ? 0x7fff : (uint16_t)quant_step;
 +    const uint64_t packed = (uint64_t)(shift & 0xff) |
 +                            ((uint64_t)q_pos << 8) |
