@@ -1,9 +1,9 @@
 diff --git a/src/arm/64/ccso.S b/src/arm/64/ccso.S
 new file mode 100644
-index 0000000..2b0f897
+index 0000000..13f4f4a
 --- /dev/null
 +++ b/src/arm/64/ccso.S
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,349 @@
 +/*
 + * Copyright © 2026, VideoLAN and dav2d authors
 + * Copyright © 2026, Deckard FFmpeg contributors
@@ -232,15 +232,31 @@ index 0000000..2b0f897
 +        mov             x11, x8
 +        mov             x12, x7
 +        mov             x13, x9
-+        ld2             {v0.16b, v6.16b}, [x11], #32
-+        ld2             {v1.16b, v6.16b}, [x12], #32
-+        ld2             {v2.16b, v6.16b}, [x13], #32
-+        CCSO_SCORE16B
++        ld2             {v0.16b, v1.16b}, [x11], #32
++        ld2             {v2.16b, v3.16b}, [x12], #32
++        ld2             {v4.16b, v5.16b}, [x13], #32
++        uxtl2           v1.8h,  v0.16b
++        uxtl2           v3.8h,  v2.16b
++        uxtl2           v5.8h,  v4.16b
++        uxtl            v0.8h,  v0.8b
++        uxtl            v2.8h,  v2.8b
++        uxtl            v4.8h,  v4.8b
++        CCSO_SCORE8H    v0, v2, v4, v16, v17, v18, v19
++        CCSO_SCORE8H    v1, v3, v5, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v1.16b
 +        str             q0, [x0, #0]
-+        ld2             {v0.16b, v6.16b}, [x11]
-+        ld2             {v1.16b, v6.16b}, [x12]
-+        ld2             {v2.16b, v6.16b}, [x13]
-+        CCSO_SCORE16B
++        ld2             {v0.16b, v1.16b}, [x11]
++        ld2             {v2.16b, v3.16b}, [x12]
++        ld2             {v4.16b, v5.16b}, [x13]
++        uxtl2           v1.8h,  v0.16b
++        uxtl2           v3.8h,  v2.16b
++        uxtl2           v5.8h,  v4.16b
++        uxtl            v0.8h,  v0.8b
++        uxtl            v2.8h,  v2.8b
++        uxtl            v4.8h,  v4.8b
++        CCSO_SCORE8H    v0, v2, v4, v16, v17, v18, v19
++        CCSO_SCORE8H    v1, v3, v5, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v1.16b
 +        str             q0, [x0, #16]
 +        add             x0, x0, #32
 +.endm
@@ -339,7 +355,7 @@ index 0000000..2b0f897
 +endfunc
 diff --git a/src/arm/64/ccso16.S b/src/arm/64/ccso16.S
 new file mode 100644
-index 0000000..4807fbf
+index 0000000..c373009
 --- /dev/null
 +++ b/src/arm/64/ccso16.S
 @@ -0,0 +1,373 @@
@@ -450,18 +466,18 @@ index 0000000..4807fbf
 +        mov             w9, #8
 +1:
 +        mov             x11, x1
-+        ld2             {v0.8h, v4.8h}, [x11], #32
-+        ld2             {v1.8h, v5.8h}, [x11], #32
-+        ld2             {v2.8h, v6.8h}, [x11], #32
-+        ld2             {v3.8h, v7.8h}, [x11]
++        ld2             {v0.8h, v1.8h}, [x11], #32
++        ld2             {v2.8h, v3.8h}, [x11], #32
++        ld2             {v4.8h, v5.8h}, [x11], #32
++        ld2             {v6.8h, v7.8h}, [x11]
 +        add             x1, x1, x2
 +        ushl            v0.8h, v0.8h, v30.8h
-+        ushl            v1.8h, v1.8h, v30.8h
 +        ushl            v2.8h, v2.8h, v30.8h
-+        ushl            v3.8h, v3.8h, v30.8h
-+        uzp1            v0.16b, v0.16b, v1.16b
-+        uzp1            v2.16b, v2.16b, v3.16b
-+        stp             q0, q2, [x0], #32
++        ushl            v4.8h, v4.8h, v30.8h
++        ushl            v6.8h, v6.8h, v30.8h
++        uzp1            v0.16b, v0.16b, v2.16b
++        uzp1            v4.16b, v4.16b, v6.16b
++        stp             q0, q4, [x0], #32
 +        subs            w9, w9, #1
 +        b.gt            1b
 +        ret
@@ -475,18 +491,18 @@ index 0000000..4807fbf
 +        mov             w9, #4
 +1:
 +        mov             x11, x1
-+        ld2             {v0.8h, v4.8h}, [x11], #32
-+        ld2             {v1.8h, v5.8h}, [x11], #32
-+        ld2             {v2.8h, v6.8h}, [x11], #32
-+        ld2             {v3.8h, v7.8h}, [x11]
++        ld2             {v0.8h, v1.8h}, [x11], #32
++        ld2             {v2.8h, v3.8h}, [x11], #32
++        ld2             {v4.8h, v5.8h}, [x11], #32
++        ld2             {v6.8h, v7.8h}, [x11]
 +        add             x1, x1, x2, lsl #1
 +        ushl            v0.8h, v0.8h, v30.8h
-+        ushl            v1.8h, v1.8h, v30.8h
 +        ushl            v2.8h, v2.8h, v30.8h
-+        ushl            v3.8h, v3.8h, v30.8h
-+        uzp1            v0.16b, v0.16b, v1.16b
-+        uzp1            v2.16b, v2.16b, v3.16b
-+        stp             q0, q2, [x0], #32
++        ushl            v4.8h, v4.8h, v30.8h
++        ushl            v6.8h, v6.8h, v30.8h
++        uzp1            v0.16b, v0.16b, v2.16b
++        uzp1            v4.16b, v4.16b, v6.16b
++        stp             q0, q4, [x0], #32
 +        subs            w9, w9, #1
 +        b.gt            1b
 +        ret
@@ -602,26 +618,26 @@ index 0000000..4807fbf
 +        mov             x11, x8
 +        mov             x12, x7
 +        mov             x13, x9
-+        ld2             {v0.8h, v6.8h}, [x11], #32
-+        ld2             {v1.8h, v6.8h}, [x12], #32
-+        ld2             {v2.8h, v6.8h}, [x13], #32
-+        ld2             {v3.8h, v6.8h}, [x11], #32
-+        ld2             {v4.8h, v6.8h}, [x12], #32
-+        ld2             {v5.8h, v6.8h}, [x13], #32
-+        CCSO_SCORE8H    v0, v1, v2, v16, v17, v18, v19
-+        CCSO_SCORE8H    v3, v4, v5, v16, v17, v18, v19
-+        uzp1            v0.16b, v0.16b, v3.16b
++        ld2             {v0.8h,  v1.8h},  [x11], #32
++        ld2             {v2.8h,  v3.8h},  [x12], #32
++        ld2             {v4.8h,  v5.8h},  [x13], #32
++        ld2             {v6.8h,  v7.8h},  [x11], #32
++        ld2             {v20.8h, v21.8h}, [x12], #32
++        ld2             {v22.8h, v23.8h}, [x13], #32
++        CCSO_SCORE8H    v0, v2,  v4,  v16, v17, v18, v19
++        CCSO_SCORE8H    v6, v20, v22, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v6.16b
 +        str             q0, [x0, #0]
 +
-+        ld2             {v0.8h, v6.8h}, [x11], #32
-+        ld2             {v1.8h, v6.8h}, [x12], #32
-+        ld2             {v2.8h, v6.8h}, [x13], #32
-+        ld2             {v3.8h, v6.8h}, [x11]
-+        ld2             {v4.8h, v6.8h}, [x12]
-+        ld2             {v5.8h, v6.8h}, [x13]
-+        CCSO_SCORE8H    v0, v1, v2, v16, v17, v18, v19
-+        CCSO_SCORE8H    v3, v4, v5, v16, v17, v18, v19
-+        uzp1            v0.16b, v0.16b, v3.16b
++        ld2             {v0.8h,  v1.8h},  [x11], #32
++        ld2             {v2.8h,  v3.8h},  [x12], #32
++        ld2             {v4.8h,  v5.8h},  [x13], #32
++        ld2             {v6.8h,  v7.8h},  [x11]
++        ld2             {v20.8h, v21.8h}, [x12]
++        ld2             {v22.8h, v23.8h}, [x13]
++        CCSO_SCORE8H    v0, v2,  v4,  v16, v17, v18, v19
++        CCSO_SCORE8H    v6, v20, v22, v16, v17, v18, v19
++        uzp1            v0.16b, v0.16b, v6.16b
 +        str             q0, [x0, #16]
 +        add             x0, x0, #32
 +.endm
