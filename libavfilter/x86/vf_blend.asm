@@ -38,7 +38,7 @@ pb_127:   times 16 db 127
 pb_128:   times 16 db 128
 pb_255:   times 16 db 255
 
-SECTION .text
+SECTION .text align=64
 
 %macro BLEND_INIT 2-3 0
 %if ARCH_X86_64
@@ -70,17 +70,13 @@ RET
 
 %macro BLEND_SIMPLE 2-3 0
 BLEND_INIT %1, 2, %3
+ALIGN 64
 .nextrow:
     mov        xq, widthq
-ALIGN 32
     .loop:
         movu            m0, [topq + xq]
-%if cpuflag(avx)
-        p%2             m0, [bottomq + xq]
-%else
         movu            m1, [bottomq + xq]
         p%2             m0, m1
-%endif
         movu   [dstq + xq], m0
         add             xq, mmsize
     jl .loop
@@ -98,9 +94,9 @@ BLEND_INIT %1, 6, %4
 %endif
     test widthd, mmsize
     jnz .odd_row
+ALIGN 32
 .nextrow:
     mov        xq, widthq
-ALIGN 32
     .loop2:
 %if cpuflag(avx)
         pxor           m0, m5, [topq + xq]
@@ -186,9 +182,9 @@ BLEND_INIT screen, 8
     VBROADCASTI128 m5, [pw_1]
     VBROADCASTI128 m6, [pw_257]
     pcmpeqb        m7, m7
+ALIGN 32
 .nextrow:
     mov        xq, widthq
-ALIGN 32
     .loop:
 %if cpuflag(avx)
         pxor            m0, m7, [topq + xq]
@@ -211,9 +207,9 @@ BLEND_END
 %macro AVERAGE 2-3 0
 BLEND_INIT %1, 3, %3
     pcmpeqb        m2, m2
+ALIGN 64
 .nextrow:
     mov        xq, widthq
-ALIGN 32
 .loop:
 %if cpuflag(avx)
     pxor           m0, m2, [topq + xq]
@@ -243,9 +239,9 @@ BLEND_INIT %1, 6, %4
 %endif
     test widthd, mmsize
     jnz .odd_row
+ALIGN 32
 .nextrow:
     mov        xq, widthq
-ALIGN 32
     .loop2:
 %if cpuflag(avx)
         pxor           m0, m5, [topq + xq]
@@ -297,9 +293,9 @@ BLEND_INIT hardmix, 5
     pcmpeqb              m4, m4
     test widthd, mmsize
     jnz .odd_row
+ALIGN 32
 .nextrow:
     mov        xq, widthq
-ALIGN 32
     .loop2:
         movu            m0, [topq + xq]
         movu            m2, [topq + xq + mmsize]
@@ -375,9 +371,9 @@ BLEND_INIT %1, 6, %3
     pcmpeqb         m5, m5
     test widthd, mmsize
     jnz .odd_row
+ALIGN 32
 .nextrow:
     mov        xq, widthq
-ALIGN 32
     .loop2:
         movu            m0, [topq + xq]
         movu            m1, [bottomq + xq]
@@ -422,9 +418,9 @@ RET
 BLEND_INIT %1, 6, %4
     test widthd, mmsize
     jnz .odd_row
+ALIGN 32
 .nextrow:
     mov        xq, widthq
-ALIGN 32
     .loop2:
         movu            m0, [topq + xq]
         movu            m1, [bottomq + xq]
@@ -467,9 +463,9 @@ BLEND_INIT %1, 6, %4
     pcmpeqb         m5, m5
     test widthd, mmsize
     jnz .odd_row
+ALIGN 32
 .nextrow:
     mov        xq, widthq
-ALIGN 32
     .loop2:
 %if cpuflag(avx)
         pxor            m0, m5, [topq + xq]
@@ -521,9 +517,9 @@ BLEND_INIT %1, 6, %4
     pcmpeqb         m5, m5
     test widthd, mmsize
     jnz .odd_row
+ALIGN 32
 .nextrow:
     mov        xq, widthq
-ALIGN 32
     .loop2:
 %if cpuflag(avx)
         pxor            m0, m5, [topq + xq]

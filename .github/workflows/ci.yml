@@ -455,6 +455,7 @@ jobs:
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
               --enable-decoder=h264,hevc,vp9,mpeg4,prores,rawvideo,pcm_s16le \
+              --enable-encoder=rawvideo \
               --enable-demuxer=mov,matroska,rawvideo,dsf,iff \
               --enable-muxer=mp4,mov,matroska,rawvideo,null \
               --enable-filter=scale,format,null,v360,blend \
