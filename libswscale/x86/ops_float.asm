@@ -291,7 +291,181 @@ IF W,   mulps mw2, m12
 %endmacro
 
 ;---------------------------------------------------------
-; 256-bit YMM lane-paired 4x4 transposed horizontal filtering
+; 4x4 transposed horizontal filtering (lean XMM path for single-chunk / point filters)
+
+%macro ILOAD_SWS_PIXEL_U8 2 ; dst, src
+        pmovzxbw %1, %2
+%endmacro
+
+%macro ILOAD_SWS_PIXEL_U16 2 ; dst, src
+        movu %1, %2
+        psubw %1, [bias16] ; shift into signed I16 range
+%endmacro
+
+%macro ILOAD_SWS_PIXEL_F32 2 ; dst, src
+        movu %1, %2
+%endmacro
+
+; filter 4 adjacent pixels at the same time
+%macro filter_h4_4x4 2 ; dst, src
+%ifidn TYPE, SWS_PIXEL_F32
+    %xdefine MUL mulps
+    %xdefine ADD addps
+%else
+    %xdefine MUL pmaddwd
+    %xdefine ADD paddd
+%endif
+
+        ILOAD_PX xm8,  [%2 + offset0q] ; {a0, a1, a2, a3}
+        ILOAD_PX xm9,  [%2 + offset1q] ; {b0, b1, b2, b3}
+        ILOAD_PX xm10, [%2 + offset2q] ; {c0, c1, c2, c3}
+        ILOAD_PX xm11, [%2 + offset3q] ; {d0, d1, d2, d3}
+        MUL xm8,  [weights]
+        MUL xm9,  [weights + 16]
+        MUL xm10, [weights + 32]
+        MUL xm11, [weights + 48]
+        mov bxq, fltsize
+        sub bxq, 64
+        jz %%done
+        push weights
+        push %2
+%%loop:
+        add weights, 64
+        add %2, (16 / SIZEOF_WEIGHT) * BYTES ; pixels per xmm reg
+        ILOAD_PX xm14, [%2 + offset0q]
+        ILOAD_PX xm15, [%2 + offset1q]
+        MUL xm14, [weights]
+        MUL xm15, [weights + 16]
+        ADD xm8, xm14
+        ADD xm9, xm15
+        ILOAD_PX xm14, [%2 + offset2q]
+        ILOAD_PX xm15, [%2 + offset3q]
+        MUL xm14, [weights + 32]
+        MUL xm15, [weights + 48]
+        ADD xm10, xm14
+        ADD xm11, xm15
+        sub bxq, 64
+        jnz %%loop
+        pop %2
+        pop weights
+%%done:
+        ; 4x4 transpose (on XMM size)
+        punpckhdq  xm15, xm8,  xm9  ; {a2, b2, a3, b3}
+        punpckldq  xm8,  xm9        ; {a0, b0, a1, b1}
+        punpckhdq  xm9,  xm10, xm11 ; {c2, d2, c3, d3}
+        punpckldq  xm10, xm11       ; {c0, d0, c1, d1}
+        punpckhqdq xm11, xm8,  xm10 ; {a1, b1, c1, d1}
+        punpcklqdq xm8,  xm10       ; {a0, b0, c0, d0}
+        punpckhqdq xm10, xm15, xm9  ; {a3, b3, c3, d3}
+        punpcklqdq xm15, xm9        ; {a2, b2, c2, d2}
+        ADD xm8,  xm11 ; sum all even terms
+        ADD xm15, xm10 ; sum all odd terms
+        ADD %1, xm8, xm15
+%undef MUL
+%undef ADD
+%endmacro
+
+; filter low and high lanes separately and combine results for each plane
+%macro filter_h8_4x4 1-2 ; offsets, dst_suffix
+        movsxd offset0q, dword [%1 +  0]
+        movsxd offset1q, dword [%1 +  4]
+        movsxd offset2q, dword [%1 +  8]
+        movsxd offset3q, dword [%1 + 12]
+IF X,   filter_h4_4x4 xmx%2, in0q
+IF Y,   filter_h4_4x4 xmy%2, in1q
+IF Z,   filter_h4_4x4 xmz%2, in2q
+IF W,   filter_h4_4x4 xmw%2, in3q
+        add weights, fltsize
+        movsxd offset0q, dword [%1 + 16]
+        movsxd offset1q, dword [%1 + 20]
+        movsxd offset2q, dword [%1 + 24]
+        movsxd offset3q, dword [%1 + 28]
+IF X,   filter_h4_4x4 xm12, in0q
+IF Y,   filter_h4_4x4 xm13, in1q
+IF X,   vinsertf128 mx%2, mx%2, xmm12, 1
+IF Y,   vinsertf128 my%2, my%2, xmm13, 1
+IF Z,   filter_h4_4x4 xm12, in2q
+IF W,   filter_h4_4x4 xm13, in3q
+IF Z,   vinsertf128 mz%2, mz%2, xmm12, 1
+IF W,   vinsertf128 mw%2, mw%2, xmm13, 1
+    %ifidn TYPE, SWS_PIXEL_U16
+        VBROADCASTI128 m15, [bias32]
+IF X,   paddd mx%2, m15
+IF Y,   paddd my%2, m15
+IF Z,   paddd mz%2, m15
+IF W,   paddd mw%2, m15
+    %endif
+    %ifnidn TYPE, SWS_PIXEL_F32
+IF X,   vcvtdq2ps mx%2, mx%2
+IF Y,   vcvtdq2ps my%2, my%2
+IF Z,   vcvtdq2ps mz%2, mz%2
+IF W,   vcvtdq2ps mw%2, mw%2
+    %endif
+%endmacro
+
+%macro READ_PLANAR_FH_4X4 1
+%xdefine FILTER_TYPE %1
+%xdefine offset0q out0q
+%xdefine offset1q out1q
+%xdefine offset2q out2q
+%xdefine offset3q out3q
+%xdefine weights  tmp0q
+%xdefine offsets  tmp2q
+%xdefine fltsize  tmp1q
+%xdefine ILOAD_PX ILOAD_ %+ TYPE
+
+assert_idn FILTER_TYPE, SWS_PIXEL_F32
+%ifidn TYPE, SWS_PIXEL_F32
+    %assign SIZEOF_WEIGHT 4 ; F32
+%else
+    %assign SIZEOF_WEIGHT 2 ; I16
+%endif
+
+        ; reserve some registers for the inner loops
+        push bxq
+        push offset0q
+        push offset1q
+        push offset2q
+        push offset3q
+        shl_log2 bxq, FILTER_WIDTH ; x := bx * FILTER_WIDTH
+        mov weights, [implq + SwsOpImpl.priv]        ; int16_t *weights
+        mov tmp1d,   [implq + SwsOpImpl.priv + 8]    ; size_t filter_size
+        mov offsets, [execq + SwsOpExec.in_offset_x] ; int32_t *offsets
+        lea offsets, [offsets + 4 * bxq] ; offsets += x * sizeof(int32_t)
+        imul bxq, fltsize
+        add weights, bxq ; weights += x * filter_size
+        shl fltsize, 2   ; fltsize *= 4 (number of pixels / iter)
+        filter_h8_4x4 offsets
+        add weights, fltsize
+        filter_h8_4x4 offsets + 32, 2
+        VBROADCASTI128 m10, [scale_inv]
+        pop offset3q
+        pop offset2q
+        pop offset1q
+        pop offset0q
+        pop bxq
+        LOAD_CONT tmp0q
+IF X,   mulps mx, m10
+IF Y,   mulps my, m10
+IF Z,   mulps mz, m10
+IF W,   mulps mw, m10
+IF X,   mulps mx2, m10
+IF Y,   mulps my2, m10
+IF Z,   mulps mz2, m10
+IF W,   mulps mw2, m10
+        CONTINUE tmp0q
+%undef offset0q
+%undef offset1q
+%undef offset2q
+%undef offset3q
+%undef weights
+%undef offsets
+%undef fltsize
+%undef ILOAD_PX
+%endmacro
+
+;---------------------------------------------------------
+; 256-bit YMM lane-paired 8x4 transposed horizontal filtering (multi-chunk filters)
 ; Pairs pixel i (low 128b lane) with pixel i+4 (high 128b lane) so all
 ; multiply-adds and the 4x4 transpose execute at full 256-bit AVX2 width.
 
@@ -372,7 +546,7 @@ IF W,   mulps mw2, m12
 %endmacro
 
 ; filter 8 pixels across all active planes directly into full YMM outputs
-%macro filter_h8_4x4 1-2 ; offsets_mem_base, dst_suffix
+%macro filter_h8_8x4 1-2 ; offsets_mem_base, dst_suffix
         movsxd offset0q, dword [%1 +  0]
         movsxd offset1q, dword [%1 +  4]
         movsxd offset2q, dword [%1 +  8]
@@ -403,7 +577,7 @@ IF W,   vcvtdq2ps mw%2, mw%2
     %endif
 %endmacro
 
-%macro READ_PLANAR_FH_4X4 1
+%macro READ_PLANAR_FH_8X4 1
 %xdefine FILTER_TYPE %1
 %xdefine offset0q out0q
 %xdefine offset1q out1q
@@ -442,10 +616,10 @@ assert_idn FILTER_TYPE, SWS_PIXEL_F32
         add weights, bxq ; weights += x * aligned_size * sizeof_weight
         shl fltsize, 3   ; fltsize *= 8 (8 pixels / YMM group)
         push tmp2q       ; save offsets ptr across first 8 pixels
-        filter_h8_4x4 tmp2q
+        filter_h8_8x4 tmp2q
         pop tmp2q        ; restore offsets ptr for second 8 pixels
         add weights, fltsize
-        filter_h8_4x4 tmp2q + 32, 2
+        filter_h8_8x4 tmp2q + 32, 2
         VBROADCASTI128 m10, [scale_inv]
         pop out3q
         pop out2q
@@ -691,6 +865,7 @@ IF W,   addps mw2, m11
 ; Instantiate above macros to generate all uop kernels
 
 %macro decl_filter_ops 1 ; type
+    decl_suffix _8x4,   DECL_%1_READ_PLANAR_FH (READ_PLANAR_FH_8X4)
     decl_suffix _4x4,   DECL_%1_READ_PLANAR_FH (READ_PLANAR_FH_4X4)
 
     DECL_%1_READ_PLANAR_FH      (READ_PLANAR_FH)

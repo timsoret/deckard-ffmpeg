@@ -69,44 +69,18 @@ RET
 %endmacro
 
 %macro BLEND_SIMPLE 2-3 0
-BLEND_INIT %1, 4, %3
-    test widthd, mmsize
-    jnz .odd_row
+BLEND_INIT %1, 2, %3
 .nextrow:
     mov        xq, widthq
-ALIGN 32
-    .loop2:
-        movu            m0, [topq + xq]
-        movu            m2, [topq + xq + mmsize]
-%if cpuflag(avx)
-        p%2             m0, [bottomq + xq]
-        p%2             m2, [bottomq + xq + mmsize]
-%else
-        movu            m1, [bottomq + xq]
-        movu            m3, [bottomq + xq + mmsize]
-        p%2             m0, m1
-        p%2             m2, m3
-%endif
-        movu   [dstq + xq], m0
-        movu   [dstq + xq + mmsize], m2
-        add             xq, 2 * mmsize
-    jl .loop2
-BLEND_END
-.odd_row:
-    mov        xq, widthq
-    .odd_loop:
+
+    .loop:
         movu            m0, [topq + xq]
         movu            m1, [bottomq + xq]
         p%2             m0, m1
         movu   [dstq + xq], m0
         add             xq, mmsize
-    jl .odd_loop
-    add          topq, top_linesizeq
-    add       bottomq, bottom_linesizeq
-    add          dstq, dst_linesizeq
-    sub          endd, 1
-    jg .odd_row
-RET
+    jl .loop
+BLEND_END
 %endmacro
 
 ; %1 name , %2 src (b or w), %3 inter (w or d), %4 (1 if 16bit, not set if 8 bit)

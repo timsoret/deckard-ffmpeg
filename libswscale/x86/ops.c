@@ -185,7 +185,68 @@ static bool check_filter_h_4x4(const SwsImplParams *params)
            uop->type == SWS_PIXEL_F32 && filter->filter_size > 1;
 }
 
+static bool check_filter_h_8x4(const SwsImplParams *params)
+{
+    const SwsUOp *uop = params->uop;
+    const SwsFilterWeights *filter = uop->data.kernel;
+    const int taps_per_lane = 16 / hscale_sizeof_weight(uop);
+    if (filter->filter_size <= taps_per_lane)
+        return false; /* single-chunk filters (point / <=4..8 taps): lean 4x4 XMM wins */
+    return check_filter_h_4x4(params);
+}
+
 static int setup_filter_h_4x4(const SwsImplParams *params, SwsImplResult *out)
+{
+    const SwsUOp *uop = params->uop;
+    const SwsFilterWeights *filter = uop->data.kernel;
+    const int pixel_size = ff_sws_pixel_type_size(uop->type);
+    const int sizeof_weights = hscale_sizeof_weight(uop);
+    const int block_size = params->table->block_size;
+    const int taps_align = 16 / sizeof_weights; /* taps per iteration (XMM) */
+    const int pixels_align = 4; /* pixels per iteration */
+    const int filter_size = filter->filter_size;
+    const size_t aligned_size = FFALIGN(filter_size, taps_align);
+    const int line_size = FFALIGN(filter->dst_size, block_size);
+    av_assert1(FFALIGN(line_size, pixels_align) == line_size);
+
+    union {
+        void *ptr;
+        int16_t *i16;
+        float *f32;
+    } weights;
+
+    weights.ptr = av_calloc(line_size, aligned_size * sizeof_weights);
+    if (!weights.ptr)
+        return AVERROR(ENOMEM);
+
+    for (int x = 0; x < filter->dst_size; x++) {
+        for (int j = 0; j < filter_size; j++) {
+            const int xb = x & ~(pixels_align - 1);
+            const int jb = j & ~(taps_align - 1);
+            const int xi = x - xb, ji = j - jb;
+            const int w = filter->weights[x * filter_size + j];
+            const int idx = xb * aligned_size + jb * pixels_align + xi * taps_align + ji;
+
+            switch (uop->type) {
+            case SWS_PIXEL_U8:  weights.i16[idx] = w; break;
+            case SWS_PIXEL_U16: weights.i16[idx] = w; break;
+            case SWS_PIXEL_F32: weights.f32[idx] = w; break;
+            }
+        }
+    }
+
+    out->priv.ptr = weights.ptr;
+    out->priv.uptr[1] = aligned_size * sizeof_weights;
+    out->free = ff_op_priv_free;
+
+    for (int i = 0; i < 4; i++) {
+        if (uop->mask & SWS_COMP(i))
+            out->over_read[i] = (aligned_size - filter_size) * pixel_size;
+    }
+    return 0;
+}
+
+static int setup_filter_h_8x4(const SwsImplParams *params, SwsImplResult *out)
 {
     const SwsUOp *uop = params->uop;
     const SwsFilterWeights *filter = uop->data.kernel;
@@ -211,15 +272,6 @@ static int setup_filter_h_4x4(const SwsImplParams *params, SwsImplResult *out)
 
     /**
      * Desired memory layout: [w/8][taps/taps_align][row 0..3][lane 0..1][taps_align]
-     *
-     * Pairs pixel i (low 128-bit lane) with pixel i+4 (high 128-bit lane) so each
-     * 32-byte YMM load supplies weights for two pixels simultaneously without
-     * increasing source over_read:
-     *   YMM 0: [px0 taps 0..k-1 | px4 taps 0..k-1]
-     *   YMM 1: [px1 taps 0..k-1 | px5 taps 0..k-1]
-     *   YMM 2: [px2 taps 0..k-1 | px6 taps 0..k-1]
-     *   YMM 3: [px3 taps 0..k-1 | px7 taps 0..k-1]
-     *   repeat for next tap chunk, then move on to pixels 8..15, etc.
      */
     for (int x = 0; x < filter->dst_size; x++) {
         for (int j = 0; j < filter_size; j++) {
@@ -466,6 +518,12 @@ SWS_FOR_STRUCT(F32, TO_U16, DECL_ENTRY, EXT, NULL, NULL)                        
 SWS_FOR_STRUCT(U8,  READ_PLANAR_FH, DECL_ENTRY, EXT, NULL, setup_filter_h)      \
 SWS_FOR_STRUCT(U16, READ_PLANAR_FH, DECL_ENTRY, EXT, NULL, setup_filter_h)      \
 SWS_FOR_STRUCT(F32, READ_PLANAR_FH, DECL_ENTRY, EXT, NULL, setup_filter_h)      \
+SWS_FOR_STRUCT(U8,  READ_PLANAR_FH, DECL_ENTRY, _8x4##EXT,                      \
+               check_filter_h_8x4, setup_filter_h_8x4)                          \
+SWS_FOR_STRUCT(U16, READ_PLANAR_FH, DECL_ENTRY, _8x4##EXT,                      \
+               check_filter_h_8x4, setup_filter_h_8x4)                          \
+SWS_FOR_STRUCT(F32, READ_PLANAR_FH, DECL_ENTRY, _8x4##EXT,                      \
+               check_filter_h_8x4, setup_filter_h_8x4)                          \
 SWS_FOR_STRUCT(U8,  READ_PLANAR_FH, DECL_ENTRY, _4x4##EXT,                      \
                check_filter_h_4x4, setup_filter_h_4x4)                          \
 SWS_FOR_STRUCT(U16, READ_PLANAR_FH, DECL_ENTRY, _4x4##EXT,                      \
@@ -488,6 +546,9 @@ static const SwsUOpTable uops_f32##EXT = {                                      
         SWS_FOR(F32, TO_U8,  REF_ENTRY, EXT)                                    \
         SWS_FOR(U16, TO_F32, REF_ENTRY, EXT)                                    \
         SWS_FOR(F32, TO_U16, REF_ENTRY, EXT)                                    \
+        SWS_FOR(U8,  READ_PLANAR_FH, REF_ENTRY, _8x4##EXT)                      \
+        SWS_FOR(U16, READ_PLANAR_FH, REF_ENTRY, _8x4##EXT)                      \
+        SWS_FOR(F32, READ_PLANAR_FH, REF_ENTRY, _8x4##EXT)                      \
         SWS_FOR(U8,  READ_PLANAR_FH, REF_ENTRY, _4x4##EXT)                      \
         SWS_FOR(U16, READ_PLANAR_FH, REF_ENTRY, _4x4##EXT)                      \
         SWS_FOR(F32, READ_PLANAR_FH, REF_ENTRY, _4x4##EXT)                      \
