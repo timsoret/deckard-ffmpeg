@@ -202,7 +202,7 @@ jobs:
           if warnings:
               print("::warning title=Same-ISA Kernels 0.94x-0.98x::" + " | ".join(warnings))
           if hard_failures:
-              print("::error title=Hard FFmpeg Same-ISA Regression (<0.94x, N=7 confirmed)::" + " | ".join(hard_failures))
+              print("::error title=Hard FFmpeg Same-ISA Regression (<0.94x N=7 confirmed)::" + " | ".join(hard_failures))
               raise SystemExit(1)
           PYEOF
           # Real-footage 4K HEVC 10-bit HDR10 & 8-bit 1T Zero-PGO Upstream-vs-Deckard decode benchmark
@@ -373,7 +373,7 @@ jobs:
           if warnings:
               print("::warning title=dav1d x86-64 Kernels 0.95x-0.98x::" + " | ".join(warnings))
           if hard_failures:
-              print("::error title=Hard dav1d Same-ISA Regression (<0.95x, N=7 confirmed)::" + " | ".join(hard_failures))
+              print("::error title=Hard dav1d Same-ISA Regression (<0.95x N=7 confirmed)::" + " | ".join(hard_failures))
               raise SystemExit(1)
           PYEOF
       - name: End-to-end 10-bit swscale C vs SIMD SHA-256 parity & regression suite
@@ -404,9 +404,9 @@ jobs:
           gcc -O2 bench/test_slicethread_stress.c -L$PWD/build/libavutil -lavutil -Wl,-rpath,$PWD/build/libavutil -o /tmp/test_slicethread_stress
           timeout 60 /tmp/test_slicethread_stress 25000
           gcc -O2 -Wall -Wextra bench/test_regressions.c -I$PWD -I$PWD/build \
-            -L$PWD/build/libavformat -L$PWD/build/libavcodec -L$PWD/build/libavutil \
+            -L$PWD/build/libavformat -L$PWD/build/libavcodec -L$PWD/build/libavutil -L$PWD/build/libswresample \
             -lavformat -lavcodec -lavutil \
-            -Wl,-rpath,$PWD/build/libavformat:$PWD/build/libavcodec:$PWD/build/libavutil \
+            -Wl,-rpath,$PWD/build/libavformat:$PWD/build/libavcodec:$PWD/build/libavutil:$PWD/build/libswresample \
             -o /tmp/test_regressions
           timeout 60 /tmp/test_regressions
 
@@ -461,13 +461,18 @@ jobs:
               --extra-cflags="-fno-sanitize=alignment,shift-base -fno-sanitize-recover=all"
             make -j$(nproc) ffmpeg
           )
-          gcc -fsanitize=address,undefined -fno-sanitize=alignment,shift-base -fno-sanitize-recover=all \
+          export LD_LIBRARY_PATH=$PWD/build-asan/libavcodec:$PWD/build-asan/libavformat:$PWD/build-asan/libavutil:$PWD/build-asan/libswscale:$PWD/build-asan/libswresample:$PWD/build-asan/libavfilter
+          if ! gcc -fsanitize=address,undefined -fno-sanitize=alignment,shift-base -fno-sanitize-recover=all \
             -O1 -g -fno-omit-frame-pointer bench/test_regressions.c \
             -I$PWD -I$PWD/build-asan \
-            -L$PWD/build-asan/libavformat -L$PWD/build-asan/libavcodec -L$PWD/build-asan/libavutil \
+            -L$PWD/build-asan/libavformat -L$PWD/build-asan/libavcodec -L$PWD/build-asan/libavutil -L$PWD/build-asan/libswresample \
             -lavformat -lavcodec -lavutil \
-            -Wl,-rpath,$PWD/build-asan/libavformat:$PWD/build-asan/libavcodec:$PWD/build-asan/libavutil \
-            -o /tmp/test_regressions_asan
+            -Wl,-rpath,$PWD/build-asan/libavformat:$PWD/build-asan/libavcodec:$PWD/build-asan/libavutil:$PWD/build-asan/libswresample \
+            -o /tmp/test_regressions_asan > /tmp/asan_cc.log 2>&1; then
+            cat /tmp/asan_cc.log
+            echo "::error title=ASan test_regressions compile failed::$(tail -n 25 /tmp/asan_cc.log | tr '\n' ' ')"
+            exit 1
+          fi
           if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
                timeout 90 /tmp/test_regressions_asan > /tmp/asan_reg.log 2>&1; then
             cat /tmp/asan_reg.log
@@ -486,10 +491,9 @@ jobs:
             exit 1
           fi
           cat /tmp/asan_st.log
-          export LD_LIBRARY_PATH=$PWD/build-asan/libavcodec:$PWD/build-asan/libavformat:$PWD/build-asan/libavutil:$PWD/build-asan/libswscale:$PWD/build-asan/libswresample:$PWD/build-asan/libavfilter
           export ASAN_OPTIONS="halt_on_error=1:detect_leaks=0"
           export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
-          python3 -c '
+          if ! python3 -c '
           import subprocess
           raw = "/tmp/in10_asan.raw"
           w, h = 128, 64
@@ -508,7 +512,12 @@ jobs:
               s_out = subprocess.check_output(["./build-asan/ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{w}x{h}", "-i", raw, "-vf", vf, "-pix_fmt", pix, "-f", "rawvideo", "-"])
               assert c_out == s_out and len(c_out) > 0, f"ASan MISMATCH on {vf}->{pix}"
               print("PASS ASan+UBSan", vf, pix)
-          '
+          ' > /tmp/asan_sws.log 2>&1; then
+            cat /tmp/asan_sws.log
+            echo "::error title=ASan/UBSan Failure on swscale::$(tail -n 30 /tmp/asan_sws.log | tr '\n' ' ')"
+            exit 1
+          fi
+          cat /tmp/asan_sws.log
           echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (5/5, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4)"
 
   macos-arm64:
@@ -569,9 +578,15 @@ jobs:
           clang -O2 bench/test_slicethread_stress.c -L$PWD/build/libavutil -lavutil -o /tmp/test_slicethread_stress
           DYLD_LIBRARY_PATH=$PWD/build/libavutil /tmp/test_slicethread_stress 25000
           clang -O2 -Wall -Wextra bench/test_regressions.c -I$PWD -I$PWD/build \
-            -L$PWD/build/libavformat -L$PWD/build/libavcodec -L$PWD/build/libavutil \
+            -L$PWD/build/libavformat -L$PWD/build/libavcodec -L$PWD/build/libavutil -L$PWD/build/libswresample \
             -lavformat -lavcodec -lavutil -o /tmp/test_regressions
-          DYLD_LIBRARY_PATH=$PWD/build/libavformat:$PWD/build/libavcodec:$PWD/build/libavutil /tmp/test_regressions
+          if ! DYLD_LIBRARY_PATH=$PWD/build/libavformat:$PWD/build/libavcodec:$PWD/build/libavutil:$PWD/build/libswresample:$PWD/build/libswscale:$PWD/build/libavfilter \
+               /tmp/test_regressions > /tmp/mac_reg.log 2>&1; then
+            cat /tmp/mac_reg.log
+            echo "::error title=macOS test_regressions failed::$(tail -n 25 /tmp/mac_reg.log | tr '\n' ' ')"
+            exit 1
+          fi
+          cat /tmp/mac_reg.log
       - name: "Final Boss #2a — FFmpeg 9.1 ARM64 Same-ISA NEON-vs-NEON Controlled A/B Proof (Apple Silicon, Zero PGO)"
         run: |
           CPU_BRAND=$(sysctl -n machdep.cpu.brand_string)

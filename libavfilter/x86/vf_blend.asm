@@ -72,11 +72,15 @@ RET
 BLEND_INIT %1, 2, %3
 .nextrow:
     mov        xq, widthq
-
+ALIGN 32
     .loop:
         movu            m0, [topq + xq]
+%if cpuflag(avx)
+        p%2             m0, [bottomq + xq]
+%else
         movu            m1, [bottomq + xq]
         p%2             m0, m1
+%endif
         movu   [dstq + xq], m0
         add             xq, mmsize
     jl .loop
@@ -205,56 +209,27 @@ BLEND_END
 
 ;%1 name, %2 (b or w), %3 (set if 16 bit)
 %macro AVERAGE 2-3 0
-BLEND_INIT %1, 5, %3
-    pcmpeqb        m4, m4
-    test widthd, mmsize
-    jnz .odd_row
+BLEND_INIT %1, 3, %3
+    pcmpeqb        m2, m2
 .nextrow:
     mov        xq, widthq
 ALIGN 32
-.loop2:
+.loop:
 %if cpuflag(avx)
-    pxor           m0, m4, [topq + xq]
-    pxor           m1, m4, [bottomq + xq]
-    pxor           m2, m4, [topq + xq + mmsize]
-    pxor           m3, m4, [bottomq + xq + mmsize]
+    pxor           m0, m2, [topq + xq]
+    pxor           m1, m2, [bottomq + xq]
 %else
     movu           m0, [topq + xq]
     movu           m1, [bottomq + xq]
-    movu           m2, [topq + xq + mmsize]
-    movu           m3, [bottomq + xq + mmsize]
-    pxor           m0, m4
-    pxor           m1, m4
-    pxor           m2, m4
-    pxor           m3, m4
+    pxor           m0, m2
+    pxor           m1, m2
 %endif
     pavg%2         m0, m1
-    pavg%2         m2, m3
-    pxor           m0, m4
-    pxor           m2, m4
-    movu  [dstq + xq], m0
-    movu  [dstq + xq + mmsize], m2
-    add            xq, 2 * mmsize
-    jl .loop2
-BLEND_END
-.odd_row:
-    mov        xq, widthq
-.odd_loop:
-    movu           m0, [topq + xq]
-    movu           m1, [bottomq + xq]
-    pxor           m0, m4
-    pxor           m1, m4
-    pavg%2         m0, m1
-    pxor           m0, m4
+    pxor           m0, m2
     movu  [dstq + xq], m0
     add            xq, mmsize
-    jl .odd_loop
-    add          topq, top_linesizeq
-    add       bottomq, bottom_linesizeq
-    add          dstq, dst_linesizeq
-    sub          endd, 1
-    jg .odd_row
-RET
+    jl .loop
+BLEND_END
 %endmacro
 
 ; %1 name , %2 src (b or w), %3 inter (w or d), %4 (1 if 16bit, not set if 8 bit)
