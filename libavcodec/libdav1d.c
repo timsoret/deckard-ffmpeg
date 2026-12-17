@@ -734,8 +734,7 @@ static int libdav1d_receive_frame(AVCodecContext *c, AVFrame *frame)
         int has_fg = fg->num_y_points || fg->num_uv_points[0] ||
                      fg->num_uv_points[1] || (fg->clip_to_restricted_range &&
                                               fg->chroma_scaling_from_luma);
-        if (has_fg && c->skip_frame < AVDISCARD_NONREF &&
-            !(upkt && (upkt->flags & AV_PKT_FLAG_DISCARD))) {
+        if (has_fg && !(upkt && (upkt->flags & AV_PKT_FLAG_DISCARD))) {
             Dav1dPicture grained = { 0 };
             res = dav1d_apply_grain(dav1d->c, &grained, p);
             if (res < 0) {
