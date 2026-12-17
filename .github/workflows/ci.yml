@@ -351,6 +351,8 @@ jobs:
               print("PASS", vf, pix, hashlib.sha256(s_out).hexdigest()[:16])
           '
           bash -n bench/run_public_bench.sh
+          gcc -O2 bench/test_slicethread_stress.c -L$PWD/build/libavutil -lavutil -Wl,-rpath,$PWD/build/libavutil -o /tmp/test_slicethread_stress
+          timeout 60 /tmp/test_slicethread_stress 25000
 
   macos-arm64:
     name: macOS Apple Silicon (ARM64 Clang + checkasm)
@@ -407,6 +409,8 @@ jobs:
               assert c_out == n_out and len(c_out) > 0, f"MISMATCH on {pix}"
               print("PASS ARM64 NEON", pix, hashlib.sha256(n_out).hexdigest()[:16])
           '
+          clang -O2 bench/test_slicethread_stress.c -L$PWD/build/libavutil -lavutil -Wl,-rpath,$PWD/build/libavutil -o /tmp/test_slicethread_stress
+          /tmp/test_slicethread_stress 25000
       - name: "Final Boss #2a — FFmpeg 9.1 ARM64 Same-ISA NEON-vs-NEON Controlled A/B Proof (Apple Silicon, Zero PGO)"
         run: |
           CPU_BRAND=$(sysctl -n machdep.cpu.brand_string)
@@ -630,12 +634,16 @@ jobs:
           if errorlevel 1 exit /b 1
           cl /nologo /O2 /EHsc /MD /std:c++20 /I"C:\b\ff\ci-out\include" bench\bench_ffmpeg.cpp /Fe:"C:\b\ff\ci-out\bin\bench_ffmpeg.exe" /link /LIBPATH:"C:\b\ff\ci-out\imports" avcodec.lib avformat.lib avutil.lib swscale.lib d3d11.lib ole32.lib /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /Brepro
           if errorlevel 1 exit /b 1
+          cl /nologo /O2 /MD bench\test_slicethread_stress.c /Fe:"C:\b\ff\test_slicethread_stress.exe" /link /LIBPATH:"C:\b\ff\ci-out\imports" avutil.lib
+          if errorlevel 1 exit /b 1
           "@
           Set-Content -Path build_ci_bench.bat -Value $bat -Encoding ASCII
           cmd /c build_ci_bench.bat
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & "C:\b\ff\ci-out\bin\bench_swscale.exe" --parity-only
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          $oldP = $env:PATH; $env:PATH = "C:\b\ff\ci-out\bin;$oldP"
+          try { & "C:\b\ff\test_slicethread_stress.exe" 25000; if ($LASTEXITCODE -ne 0) { exit 1 } } finally { $env:PATH = $oldP }
           & "C:\b\ff\ci-out\bin\ffmpeg.exe" -version
           & "C:\b\ff\ci-out\bin\ffmpeg.exe" -v error -encoders | Select-String 'nvenc'
           & "C:\b\ff\ci-out\bin\ffmpeg.exe" -v error -filters | Select-String '_cuda'
