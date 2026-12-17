@@ -8,6 +8,7 @@ param(
     [string]$PgoDir = "",
     [string]$OutDir = "",
     [string]$WorkDir = "",
+    [ValidateSet("Core", "VintageLegacy")][string]$CodecProfile = "Core",
     [switch]$EnableNvidiaCuda
 )
 
@@ -326,7 +327,15 @@ Cflags: -I`${includedir}
     $encoders = "h264_mf,hevc_mf,aac_mf,gif,rawvideo,pcm_s16le,movtext"
     $demuxers = "mov,matroska,avi,flv,mpegts,mpegps,mxf,ogg,wav,flac,mp3,aac,aiff,gif,image2,image2pipe,rawvideo,srt,ass,webvtt,apng,webp,png_pipe,exr_pipe,dpx_pipe,tiff_pipe,jpeg_pipe,bmp_pipe,ppm_pipe,image_j2k_pipe,concat,av2,ivf"
     $muxers   = "mp4,mov,matroska,webm,gif,rawvideo,wav,null,ivf"
+    $parsers  = "h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,vc1,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3,dca,mjpeg,png,webp,bmp,gif,jpeg2000"
     $filters  = "scale,fps,trim,setpts,split,palettegen,paletteuse,format,aformat,anull,null,buffer,buffersink,abuffer,abuffersink,crop,aresample"
+
+    if ($CodecProfile -eq "VintageLegacy") {
+        # Optional strictly LGPL-2.1+ Vintage Legacy Codecs superset (ABI-identical avcodec-63 + avformat-63)
+        $decoders += ",vvc,dvvideo,mpeg1video,qtrle,hap,dxv,magicyuv,bink,smacker,theora,vp3,vp5,vp7,rv10,rv20,rv30,rv40,msmpeg4v1,msmpeg4v2,msmpeg4v3,svq1,svq3,indeo2,indeo3,indeo4,indeo5,cinepak,mss1,mss2,msa1,mts2,wmv1,wmv2,wmv3image,vc1image,truemotion1,truemotion2,rpza,smc,mjpegb,h261,h263,h263p,h263i,wavpack,ape,tta,mpc7,mpc8,tak,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,wmav1,wmav2,wmapro,wmalossless,wmavoice,amrnb,amrwb,adpcm_ima_wav,adpcm_ms,adpcm_ima_qt,adpcm_adx,adpcm_yamaha,adpcm_g722,adpcm_g726,pcm_mulaw,pcm_alaw,pcm_bluray,pcm_dvd,pcm_s8,speex,gsm,gsm_ms,cook,sipr,ra_144,ra_288,ralf,atrac3,atrac3p,mp1,binkaudio_dct,binkaudio_rdft,smackaud,dvbsub,ccaption,xsub,jacosub,microdvd,sami,realtext,subviewer,vplayer,pjs,mpl2"
+        $demuxers += ",vvc,dv,rm,bink,binka,smacker,wv,ape,tta,mpc,mpc8,tak,dsf,iff,amr,gsm,asf,vobsub,mpegvideo,m4v,h261,h263,dvbsub,dvbtxt,caf,au,voc,jacosub,microdvd,sami,realtext,subviewer,subviewer1,vplayer,pjs,mpl2"
+        $parsers  += ",vvc,rv34,vp3,h261,h263,amr,cook,sipr,gsm,tak,dvbsub,dvdsub,dvaudio"
+    }
 
     $nvCfgArgs = @()
     $nvPathPrefix = ""
@@ -397,7 +406,7 @@ Cflags: -I`${includedir}
         "--enable-encoder=$encoders",
         "--enable-demuxer=$demuxers",
         "--enable-muxer=$muxers",
-        "--enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,vc1,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3,dca,mjpeg,png,webp,bmp,gif,jpeg2000",
+        "--enable-parser=$parsers",
         "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,av1_frame_split,av1_frame_merge,extract_extradata",
         "--enable-filter=$filters"
     ) + $nvCfgArgs + @(
@@ -460,6 +469,18 @@ make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
 
     Copy-Item (Join-Path $ffSrc "COPYING.LGPLv2.1") -Destination (Join-Path $OutDir "COPYING.LGPLv2.1") -Force
     Copy-Item (Join-Path $ffSrc "COPYING.LGPLv2.1") -Destination (Join-Path $OutDir "LICENSE.txt") -Force
+    $gitHead = (cmd /c "git -C `"$ffSrc`" rev-parse --short HEAD 2>nul")
+    if (-not $gitHead) { $gitHead = "unknown" }
+    $buildInfo = @(
+        "deckard-ffmpeg=$($gitHead.Trim())",
+        "dav1d=12da134",
+        "dav2d=3a55fdf",
+        "zlib-ng=2.3.3",
+        "profile=$CodecProfile",
+        "mode=$PgoMode",
+        "license=LGPL-2.1+"
+    ) -join "`n"
+    [IO.File]::WriteAllText((Join-Path $OutDir "BUILD_INFO.txt"), ($buildInfo + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
     # Generate MSVC import libs cleanly into out/imports
     $binDir = Join-Path $OutDir "bin"
@@ -511,6 +532,11 @@ make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
         if ($LASTEXITCODE -ne 0 -or $verOut -match '--enable-gpl|--enable-nonfree') { throw "LGPL/nonfree verification failed." }
         $decOut = & (Join-Path $binDir "ffmpeg.exe") -v error -decoders 2>&1 | Out-String
         if ($decOut -notmatch '\blibdav2d\b') { throw "Missing expected AV2 decoder: libdav2d" }
+        if ($CodecProfile -eq "VintageLegacy") {
+            foreach ($req in @("vvc", "dvvideo", "mpeg1video", "qtrle", "hap", "dxv", "magicyuv", "bink", "smacker", "theora", "rv40", "indeo5", "cinepak", "wavpack", "ape", "tta", "dsd_lsbf", "amrwb", "speex", "dvbsub", "cc_dec")) {
+                if ($decOut -notmatch "\b$req\b") { throw "Missing expected VintageLegacy decoder: $req" }
+            }
+        }
         if ($EnableNvidiaCuda) {
             $encOut = & (Join-Path $binDir "ffmpeg.exe") -v error -encoders 2>&1 | Out-String
             $fltOut = & (Join-Path $binDir "ffmpeg.exe") -v error -filters 2>&1 | Out-String
