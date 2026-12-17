@@ -4937,20 +4937,148 @@ static int matroska_parse_vint_buf(const uint8_t *p, int len, uint64_t *val)
 }
 
 #define MATROSKA_CLUSTER_PROBE_BUF_SIZE (65536 + 128)
+#define MATROSKA_CLUSTER_PROBE_MAX_SCAN ((int64_t)128 * 1024 * 1024)
+
+/*
+ * Parse a Matroska Cluster header (0x1F43B675) at buffer start hdr[0..avail),
+ * extracting Cluster Timecode (0xE7) in track timebase and (when the Cluster's
+ * EBML size is known) the byte offset immediately following this Cluster.
+ */
+static int matroska_parse_cluster_hdr_buf(const uint8_t *hdr, int avail,
+                                          int64_t cpos,
+                                          const MatroskaTrack *track,
+                                          int64_t *out_ts,
+                                          int64_t *out_next_pos)
+{
+    uint64_t clen = 0;
+    int vn, idx;
+
+    if (avail < 12 ||
+        hdr[0] != 0x1F || hdr[1] != 0x43 || hdr[2] != 0xB6 || hdr[3] != 0x75)
+        return 0;
+
+    vn = matroska_parse_vint_buf(hdr + 4, avail - 4, &clen);
+    if (vn <= 0)
+        return 0;
+
+    idx = 4 + vn;
+    /* Walk up to 4 initial Cluster children to find ClusterTimecode (0xE7) */
+    for (int step = 0; step < 4 && idx + 3 < avail; step++) {
+        uint8_t cid = hdr[idx];
+        if (cid == 0xE7) {
+            uint64_t tlen = 0;
+            int tn = matroska_parse_vint_buf(hdr + idx + 1, avail - idx - 1, &tlen);
+            if (tn == 1 && tlen <= 8 && idx + 1 + tn + (int)tlen < avail) {
+                uint64_t raw_tc = 0;
+                int next_off = idx + 1 + tn + (int)tlen;
+                uint8_t next_id = hdr[next_off];
+                if (next_id == 0xA3 || next_id == 0xA0 || next_id == 0xA7 ||
+                    next_id == 0xAB || next_id == 0xBF || next_id == 0xEC ||
+                    next_id == 0x58) {
+                    uint64_t unknown_val = (1ULL << (7 * vn)) - 1;
+                    for (uint64_t k = 0; k < tlen; k++)
+                        raw_tc = (raw_tc << 8) | hdr[idx + 1 + tn + k];
+                    *out_ts = (int64_t)((double)raw_tc / track->time_scale) -
+                              (int64_t)track->codec_delay_in_track_tb;
+                    if (out_next_pos) {
+                        if (clen != unknown_val && clen > 0 &&
+                            cpos <= INT64_MAX - 4 - vn &&
+                            clen <= (uint64_t)(INT64_MAX - (cpos + 4 + vn)))
+                            *out_next_pos = cpos + 4 + vn + (int64_t)clen;
+                        else
+                            *out_next_pos = -1;
+                    }
+                    return 1;
+                }
+            }
+            break;
+        } else if (cid == 0xBF || cid == 0xEC || cid == 0xA7 || cid == 0xAB) {
+            uint64_t elen = 0;
+            int en = matroska_parse_vint_buf(hdr + idx + 1, avail - idx - 1, &elen);
+            if (en <= 0 || elen > 64)
+                break;
+            idx += 1 + en + (int)elen;
+        } else {
+            break;
+        }
+    }
+
+    return 0;
+}
+
+/* Read a single Cluster header at an exact file offset (128-byte I/O). */
+static int matroska_read_cluster_header_at(MatroskaDemuxContext *matroska,
+                                           const MatroskaTrack *track,
+                                           int64_t pos, int64_t end_pos,
+                                           int64_t *out_ts,
+                                           int64_t *out_next_pos)
+{
+    AVIOContext *pb = matroska->ctx->pb;
+    uint8_t hdr[128];
+    int to_read, got;
+
+    if (pos < 0 || pos + 12 > end_pos)
+        return 0;
+    to_read = (int)FFMIN((int64_t)sizeof(hdr), end_pos - pos);
+    if (avio_seek(pb, pos, SEEK_SET) < 0)
+        return 0;
+    got = avio_read(pb, hdr, to_read);
+    if (got < 12)
+        return 0;
+    return matroska_parse_cluster_hdr_buf(hdr, got, pos, track, out_ts, out_next_pos);
+}
+
+/*
+ * Hop forward Cluster-by-Cluster using known EBML Cluster sizes (128 B/hop).
+ * Returns 1 if a Cluster with timecode > timestamp was reached (exact target
+ * Cluster found at *best_pos), or 0 if max_hops / unknown-size / end_pos hit.
+ */
+static int matroska_hop_clusters(MatroskaDemuxContext *matroska,
+                                 const MatroskaTrack *track,
+                                 int64_t timestamp,
+                                 int64_t start_pos, int64_t end_pos,
+                                 int max_hops,
+                                 int64_t *best_pos, int64_t *best_ts,
+                                 int64_t *next_after_best)
+{
+    int64_t pos = start_pos;
+    for (int hop = 0; hop < max_hops && pos >= 0 && pos < end_pos; hop++) {
+        int64_t cts = AV_NOPTS_VALUE, cnext = -1;
+        if (!matroska_read_cluster_header_at(matroska, track, pos, end_pos, &cts, &cnext))
+            return 0;
+        if (cts > timestamp)
+            return 1;
+        *best_pos = pos;
+        *best_ts  = cts;
+        if (next_after_best)
+            *next_after_best = cnext;
+        if (cnext <= pos || cnext >= end_pos)
+            return 0;
+        pos = cnext;
+    }
+    return 0;
+}
 
 /*
  * Scan [start_pos, end_pos) for the first valid Matroska Cluster (0x1F43B675)
- * and extract its Cluster Timecode (0xE7) in track timebase.
+ * and extract its Cluster Timecode (0xE7) in track timebase and next offset.
+ * Returns: 1 = found Cluster, 0 = scanned all of [start_pos, end_pos) without
+ * finding a Cluster, -1 = hit safety cap before reaching end_pos (or alloc fail).
  */
 static int matroska_probe_cluster_timecode(MatroskaDemuxContext *matroska,
                                            MatroskaTrack *track,
                                            int64_t start_pos, int64_t end_pos,
-                                           int64_t *out_pos, int64_t *out_ts)
+                                           int64_t *out_pos, int64_t *out_ts,
+                                           int64_t *out_next_pos)
 {
     AVIOContext *pb = matroska->ctx->pb;
     uint8_t *buf;
     int64_t pos = start_pos;
-    int64_t limit = FFMIN(end_pos, start_pos + (int64_t)8 * 1024 * 1024);
+    int64_t cap = (start_pos <= INT64_MAX - MATROSKA_CLUSTER_PROBE_MAX_SCAN)
+                  ? (start_pos + MATROSKA_CLUSTER_PROBE_MAX_SCAN)
+                  : INT64_MAX;
+    int64_t limit = FFMIN(end_pos, cap);
+    int capped = (limit < end_pos);
 
     if (pos >= limit)
         return 0;
@@ -4958,7 +5086,7 @@ static int matroska_probe_cluster_timecode(MatroskaDemuxContext *matroska,
     if (!matroska->cluster_probe_buf) {
         matroska->cluster_probe_buf = av_malloc(MATROSKA_CLUSTER_PROBE_BUF_SIZE);
         if (!matroska->cluster_probe_buf)
-            return 0;
+            return -1;
     }
     buf = matroska->cluster_probe_buf;
 
@@ -4968,10 +5096,10 @@ static int matroska_probe_cluster_timecode(MatroskaDemuxContext *matroska,
         if (to_read < 16)
             break;
         if (avio_seek(pb, pos, SEEK_SET) < 0)
-            return 0;
+            return -1;
         got = avio_read(pb, buf, to_read);
         if (got < 16)
-            break;
+            return 0;
 
         const uint8_t *p = buf;
         const uint8_t *scan_end = buf + got - 12;
@@ -4993,54 +5121,22 @@ static int matroska_probe_cluster_timecode(MatroskaDemuxContext *matroska,
                         }
                     }
                 }
-                if (avail >= 12) {
-                    uint64_t clen = 0;
-                    int vn = matroska_parse_vint_buf(hdr + 4, avail - 4, &clen);
-                    if (vn > 0) {
-                        int idx = 4 + vn;
-                        /* Walk up to 4 initial Cluster children to find ClusterTimecode (0xE7) */
-                        for (int step = 0; step < 4 && idx + 3 < avail; step++) {
-                            uint8_t cid = hdr[idx];
-                            if (cid == 0xE7) {
-                                uint64_t tlen = 0;
-                                int tn = matroska_parse_vint_buf(hdr + idx + 1, avail - idx - 1, &tlen);
-                                if (tn == 1 && tlen <= 8 && idx + 1 + tn + (int)tlen < avail) {
-                                    uint64_t raw_tc = 0;
-                                    int next_off = idx + 1 + tn + (int)tlen;
-                                    uint8_t next_id = hdr[next_off];
-                                    if (next_id == 0xA3 || next_id == 0xA0 || next_id == 0xA7 ||
-                                        next_id == 0xAB || next_id == 0xBF || next_id == 0xEC ||
-                                        next_id == 0x58) {
-                                        for (uint64_t k = 0; k < tlen; k++)
-                                            raw_tc = (raw_tc << 8) | hdr[idx + 1 + tn + k];
-                                        *out_pos = pos + off;
-                                        *out_ts  = (int64_t)((double)raw_tc / track->time_scale) -
-                                                   (int64_t)track->codec_delay_in_track_tb;
-                                        return 1;
-                                    }
-                                }
-                                break;
-                            } else if (cid == 0xBF || cid == 0xEC || cid == 0xA7 || cid == 0xAB) {
-                                uint64_t elen = 0;
-                                int en = matroska_parse_vint_buf(hdr + idx + 1, avail - idx - 1, &elen);
-                                if (en <= 0 || elen > 64)
-                                    break;
-                                idx += 1 + en + (int)elen;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
+                if (matroska_parse_cluster_hdr_buf(hdr, avail, pos + off, track,
+                                                   out_ts, out_next_pos)) {
+                    *out_pos = pos + off;
+                    return 1;
                 }
             }
             p = hit + 1;
         }
-        if (got < to_read || got <= 128 || pos + got >= limit)
+        if (got < to_read)
+            return 0;
+        if (got <= 128 || pos + got >= limit)
             break;
         pos += got - 128;
     }
 
-    return 0;
+    return capped ? -1 : 0;
 }
 
 static int matroska_cluster_bsearch(MatroskaDemuxContext *matroska,
@@ -5050,30 +5146,51 @@ static int matroska_cluster_bsearch(MatroskaDemuxContext *matroska,
                                     int64_t *best_pos, int64_t *best_ts)
 {
     int64_t lo = lo_pos, hi = hi_pos;
+    int64_t best_next = -1;
     *best_pos = -1;
     *best_ts  = AV_NOPTS_VALUE;
 
     for (int iter = 0; iter < 24 && hi - lo > 65536; iter++) {
         int64_t mid = lo + (hi - lo) / 2;
-        int64_t cpos = -1, cts = 0;
-        if (!matroska_probe_cluster_timecode(matroska, track, mid, hi, &cpos, &cts)) {
+        int64_t cpos = -1, cts = 0, cnext = -1;
+        int rc = matroska_probe_cluster_timecode(matroska, track, mid, hi,
+                                                 &cpos, &cts, &cnext);
+        if (rc == 0) {
+            /* Entire [mid, hi) was scanned with no Cluster; safe to drop it. */
             hi = mid;
             continue;
         }
+        if (rc < 0)
+            break;
         if (cts <= timestamp) {
+            int64_t cl_sz = (cnext > cpos) ? (cnext - cpos) : 0;
             *best_pos = cpos;
             *best_ts  = cts;
-            lo = cpos + 4;
+            best_next = cnext;
+            lo = (cnext > cpos && cnext <= hi) ? cnext : (cpos + 4);
+            /* Once within ~4 Clusters of hi, stop scanning raw bytes and finish
+             * with 128-byte EBML Cluster-size hops. */
+            if (cl_sz > 0 && cnext < hi && (hi - cnext) <= cl_sz * 4)
+                break;
         } else {
             hi = cpos;
         }
     }
 
+    if (*best_pos >= 0 && best_next > *best_pos && best_next < hi) {
+        matroska_hop_clusters(matroska, track, timestamp, best_next, hi, 32,
+                              best_pos, best_ts, &best_next);
+    }
+
     if (*best_pos < 0) {
-        int64_t cpos = -1, cts = 0;
-        if (matroska_probe_cluster_timecode(matroska, track, lo_pos, hi_pos, &cpos, &cts)) {
+        int64_t cpos = -1, cts = 0, cnext = -1;
+        if (matroska_probe_cluster_timecode(matroska, track, lo_pos, hi_pos,
+                                            &cpos, &cts, &cnext) > 0) {
             *best_pos = cpos;
             *best_ts  = cts;
+            if (cts <= timestamp && cnext > cpos && cnext < hi_pos)
+                matroska_hop_clusters(matroska, track, timestamp, cnext, hi_pos, 32,
+                                      best_pos, best_ts, &cnext);
         }
     }
 
@@ -5104,7 +5221,7 @@ static void matroska_index_backstep(MatroskaDemuxContext *matroska,
         int64_t cpos = -1, cts = AV_NOPTS_VALUE;
         if (matroska_probe_cluster_timecode(matroska, target_track,
                                             probe_lo, prev_start,
-                                            &cpos, &cts) &&
+                                            &cpos, &cts, NULL) > 0 &&
             cpos < prev_start) {
             int bsteps = 0;
             matroska_reset_status(matroska, 0, cpos);
@@ -5212,11 +5329,25 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
                     }
                 }
                 if (target_track) {
-                    int64_t bpos = -1, bts = AV_NOPTS_VALUE;
-                    if (matroska_cluster_bsearch(matroska, target_track, timestamp,
-                                                 scan_start, filesize, &bpos, &bts) &&
-                        bpos > scan_start) {
-                        scan_start = bpos;
+                    int64_t hop_pos = scan_start, hop_ts = AV_NOPTS_VALUE, hop_next = -1;
+                    /* Try up to 16 lightweight 128-byte EBML Cluster-size hops first so
+                     * short forward seeks skip multi-MiB binary search probes completely. */
+                    if (matroska_hop_clusters(matroska, target_track, timestamp,
+                                              scan_start, filesize, 16,
+                                              &hop_pos, &hop_ts, &hop_next)) {
+                        if (hop_pos > scan_start)
+                            scan_start = hop_pos;
+                    } else {
+                        int64_t search_lo = (hop_next > hop_pos && hop_next < filesize)
+                                            ? hop_next : hop_pos;
+                        int64_t bpos = -1, bts = AV_NOPTS_VALUE;
+                        if (hop_pos > scan_start)
+                            scan_start = hop_pos;
+                        if (matroska_cluster_bsearch(matroska, target_track, timestamp,
+                                                     search_lo, filesize, &bpos, &bts) &&
+                            bpos > scan_start && bts <= timestamp) {
+                            scan_start = bpos;
+                        }
                     }
                 }
             }
@@ -5250,31 +5381,73 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
             }
             if (target_track) {
                 int64_t orig_pos = sti->index_entries[index].pos;
-                int64_t bpos = -1, bts = AV_NOPTS_VALUE;
-                if (matroska_cluster_bsearch(matroska, target_track, timestamp,
-                                             orig_pos,
-                                             sti->index_entries[index + 1].pos,
-                                             &bpos, &bts) &&
-                    bpos > orig_pos) {
-                    int clusters_parsed = 0, steps = 0;
-                    matroska_reset_status(matroska, 0, bpos);
-                    matroska->current_cluster.pos = -1;
-                    matroska->done = 0;
-                    while (clusters_parsed < 3 && steps++ < 4096) {
-                        int64_t prev_cpos = matroska->current_cluster.pos;
-                        matroska_clear_queue(matroska);
-                        if (matroska_parse_cluster(matroska) < 0)
-                            break;
-                        if (matroska->current_cluster.pos != prev_cpos)
-                            clusters_parsed++;
+                int64_t next_idx_pos = sti->index_entries[index + 1].pos;
+                int64_t hdr_ts = AV_NOPTS_VALUE, hdr_next = -1;
+                int adjacent = 0;
+                /* If entries[index+1] is the Cluster directly after entries[index],
+                 * there are no intervening Clusters; skip the interior search. */
+                if (matroska_read_cluster_header_at(matroska, target_track,
+                                                    orig_pos, next_idx_pos,
+                                                    &hdr_ts, &hdr_next) &&
+                    hdr_next == next_idx_pos) {
+                    adjacent = 1;
+                }
+                if (!adjacent) {
+                    int64_t bpos = -1, bts = AV_NOPTS_VALUE;
+                    int found = 0;
+                    if (hdr_next > orig_pos && hdr_next < next_idx_pos) {
+                        int64_t hop_pos = orig_pos, hop_ts = hdr_ts, hop_next = hdr_next;
+                        if (matroska_hop_clusters(matroska, target_track, timestamp,
+                                                  hdr_next, next_idx_pos, 16,
+                                                  &hop_pos, &hop_ts, &hop_next)) {
+                            bpos = hop_pos;
+                            bts  = hop_ts;
+                            found = (bpos > orig_pos);
+                        } else {
+                            int64_t search_lo = (hop_next > hop_pos && hop_next < next_idx_pos)
+                                                ? hop_next : hop_pos;
+                            int64_t bs_pos = -1, bs_ts = AV_NOPTS_VALUE;
+                            if (hop_pos > orig_pos) {
+                                bpos = hop_pos;
+                                bts  = hop_ts;
+                                found = 1;
+                            }
+                            if (matroska_cluster_bsearch(matroska, target_track, timestamp,
+                                                         search_lo, next_idx_pos,
+                                                         &bs_pos, &bs_ts) &&
+                                bs_pos > orig_pos && bs_ts <= timestamp) {
+                                bpos = bs_pos;
+                                bts  = bs_ts;
+                                found = 1;
+                            }
+                        }
+                    } else if (matroska_cluster_bsearch(matroska, target_track, timestamp,
+                                                        orig_pos, next_idx_pos,
+                                                        &bpos, &bts) &&
+                               bpos > orig_pos) {
+                        found = 1;
                     }
-                    index = av_index_search_timestamp(st, timestamp, flags);
-                    if ((flags & AVSEEK_FLAG_BACKWARD) &&
-                        (index < 0 || sti->index_entries[index].pos <= orig_pos)) {
-                        matroska_index_backstep(matroska, target_track, st,
-                                                timestamp, flags,
-                                                orig_pos, bpos, orig_pos);
+                    if (found && bpos > orig_pos) {
+                        int clusters_parsed = 0, steps = 0;
+                        matroska_reset_status(matroska, 0, bpos);
+                        matroska->current_cluster.pos = -1;
+                        matroska->done = 0;
+                        while (clusters_parsed < 3 && steps++ < 4096) {
+                            int64_t prev_cpos = matroska->current_cluster.pos;
+                            matroska_clear_queue(matroska);
+                            if (matroska_parse_cluster(matroska) < 0)
+                                break;
+                            if (matroska->current_cluster.pos != prev_cpos)
+                                clusters_parsed++;
+                        }
                         index = av_index_search_timestamp(st, timestamp, flags);
+                        if ((flags & AVSEEK_FLAG_BACKWARD) &&
+                            (index < 0 || sti->index_entries[index].pos <= orig_pos)) {
+                            matroska_index_backstep(matroska, target_track, st,
+                                                    timestamp, flags,
+                                                    orig_pos, bpos, orig_pos);
+                            index = av_index_search_timestamp(st, timestamp, flags);
+                        }
                     }
                 }
             }
