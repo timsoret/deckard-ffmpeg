@@ -97,114 +97,12 @@ jobs:
             make -j$(nproc) ffmpeg tests/checkasm/checkasm
           )
           echo "=== Linux CI CPU: $CPU_MODEL ==="
-          CPU_MODEL="$CPU_MODEL" python3 - << 'PYEOF'
-          import subprocess, re, statistics, os
-          CPU_MODEL = os.environ.get("CPU_MODEL", "")
-
-          UP = "/tmp/upstream-9.1/build/tests/checkasm/checkasm"
-          DK = "./build/tests/checkasm/checkasm"
-
-          suites = [
-              # Phase 7 Same-ISA AVX2-vs-AVX2 suite
-              ("hevc_sao",     None,               r"hevc_sao_(band|edge)_(16|32|48|64)_(8|10|12)_avx2$"),
-              ("vvc_sao",      None,               r"vvc_sao_(band|edge)_(64|128)_(8|10|12)_avx2$"),
-              ("vvc_alf",      "*alf_filter*",     r"vvc_alf_filter_(luma|chroma)_(16x16|32x32|64x64|128x128)_(8|10|12)_avx2$"),
-              ("hevc_pel",     "*32_8",            r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|v|hv)32_8_avx2$"),
-              ("hevc_pel",     "*16_10",           r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|v|hv)16_10_avx2$"),
-              ("vp9dsp",       "*8tap_smooth_32*", r"vp9_(put|avg)_8tap_smooth_32(h|v|hv)_(8|10|12)bpp_avx2$"),
-              ("vp9dsp",       "*8tap_smooth_64*", r"vp9_(put|avg)_8tap_smooth_64(h|v|hv)_(8|10|12)bpp_avx2$"),
-              # Phase 8 "Hall of Fame" Same-ISA AVX2-vs-AVX2 suite (12 commits)
-              ("vp9dsp",       "*tm_32x32*",       r"vp9_tm_32x32_8bpp_avx2$"),
-              ("vp9dsp",       "vp9_inv_dct_dct_*_add_8", r"vp9_inv_dct_dct_(8x8_sub[1248]|16x16_sub(1|2|4|16)|32x32_sub(1|2|32))_add_8_avx2$"),
-              ("h264pred",     "*tm_vp8*",         r"pred16x16_tm_vp8_avx2$"),
-              ("hevc_pel",     "*_bi_v*",          r"put_hevc_(qpel|epel)_bi_v(32|48|64)_8_avx2$|put_hevc_(qpel|epel)_bi_v(16|24|32|48|64)_10_avx2$"),
-              ("apv_dsp",      None,               r"decode_transquant_10_avx2$"),
-              ("bitpackeddec", None,               r"bitpacked_unpack_yuv422p10_avx2$"),
-              ("vc1dsp",       "*inv_trans_8x8*",  r"vc1_inv_trans_8x8_avx2$"),
-              ("sw_ops",       "u8_scale*",        r"u8_scale_xyz_x86_avx2$"),
-              ("vvc_mc",       "sad_*",            r"sad_(16x16|16x8|8x16)_avx2$"),
-              ("vvc_pred",     "*planar*",         r"vvc_pred_planar_(4x4|8x8|16x16|32x32|64x64)_8_avx2$"),
-              ("vvc_alf",      "vvc_alf_classify_*", r"vvc_alf_classify_(32x32|64x64|128x128)_(8|10|12)_avx2$"),
-              ("vf_gblur",     None,               r"(verti|horiz)_slice_avx(2|512)$"),
-              ("vf_blend",     None,               r"^(addition|and|average|darken|difference|extremity|grainextract|grainmerge|hardmix|lighten|multiply|negation|or|phoenix|screen|subtract|xor)(_16)?_avx2$"),
-              # Phase 9 Same-ISA AVX2-vs-AVX2 Flagships (2024-2026 FFmpeg 9.1 assembly)
-              ("vvc_mc",       "dmvr_*",           r"dmvr_(|h_|v_|hv_)(8|10|12)_20x20_avx2$"),
-              ("vvc_mc",       "apply_bdof_*",     r"apply_bdof_(8|10|12)_(8x16|16x8|16x16)_avx2$"),
-              ("sw_ops",       "*read_planar_fh*", r"read_planar_fh_.*_avx2$"),
-              ("v210enc",      None,               r"v210_planar_pack_10_avx2$"),
-          ]
-
-          def run_bench(exe, test, fn_pat):
-              cmd = [exe, f"--test={test}", "--affinity=0", "--bench"]
-              if fn_pat:
-                  cmd.append(f"--function={fn_pat}")
-              out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
-              res = {}
-              for line in out.splitlines():
-                  m = re.match(r"^\s*(\S+):\s+([0-9]+\.[0-9]+)", line)
-                  if m:
-                      res[m.group(1)] = float(m.group(2))
-              return res
-
-          summary_lines = []
-          p9_details = []
-          warnings = []
-          hard_failures = []
-          for test, fn_pat, regex in suites:
-              up_runs, dk_runs = [], []
-              for _ in range(3):
-                  up_runs.append(run_bench(UP, test, fn_pat))
-                  dk_runs.append(run_bench(DK, test, fn_pat))
-              keys = sorted(k for k in up_runs[0] if re.search(regex, k) and k in dk_runs[0])
-              print(f"\n=== Same-ISA AVX2-vs-AVX2: {test} ({fn_pat or 'all'}) ===")
-              print(f"{'Kernel (Exact Same ISA)':<48} {'Upstream':>10} {'Deckard':>10} {'Speedup':>9}")
-              print("-" * 80)
-              best_k, best_sp = "", 0.0
-              med_u, med_d = {}, {}
-              for k in keys:
-                  u = statistics.median(r[k] for r in up_runs)
-                  d = statistics.median(r[k] for r in dk_runs)
-                  sp = u / d if d > 0 else 0.0
-                  note = ""
-                  if sp < 0.97:
-                      # N=7 interleaved confirmation on single kernel to eliminate cloud-runner noise
-                      base = re.sub(r"(_x86)?_(avx512|avx2|avx|sse4|sse2|c)$", "", k)
-                      c_pat = f"{base}*" if base else fn_pat
-                      cu, cd = [], []
-                      for _ in range(7):
-                          ru = run_bench(UP, test, c_pat)
-                          rd = run_bench(DK, test, c_pat)
-                          if k in ru and k in rd:
-                              cu.append(ru[k])
-                              cd.append(rd[k])
-                      if len(cu) >= 5:
-                          u = statistics.median(cu)
-                          d = statistics.median(cd)
-                          sp = u / d if d > 0 else 0.0
-                          note = " [N=7 confirmed]"
-                  med_u[k], med_d[k] = u, d
-                  flag = "  <-- REGRESSION" if sp < 0.94 else ("  <-- CHECK" if sp < 0.98 else "")
-                  print(f"{k:<48} {u:10.1f} {d:10.1f} {sp:8.2f}x{note}{flag}")
-                  if sp < 0.94:
-                      hard_failures.append(f"{test}:{k}={sp:.2f}x")
-                  elif sp < 0.98:
-                      warnings.append(f"{test}:{k}={sp:.2f}x")
-                  if sp > best_sp:
-                      best_sp, best_k = sp, k
-              if best_k:
-                  summary_lines.append(f"{best_k}={best_sp:.2f}x")
-              if (test, fn_pat) in (("vvc_mc", "dmvr_*"), ("vvc_mc", "apply_bdof_*"), ("sw_ops", "*read_planar_fh*"), ("v210enc", None)) and keys:
-                  detail = ", ".join(f"{k}:{med_u[k]:.1f}->{med_d[k]:.1f}({med_u[k]/med_d[k]:.2f}x)" for k in keys)
-                  p9_details.append(f"[{test}/{fn_pat or 'all'}] {detail}")
-          if p9_details:
-              print(f"::notice title=P9 FFmpeg Linux GCC ({CPU_MODEL})::" + " || ".join(p9_details))
-          print("::notice title=Same-ISA AVX2-vs-AVX2 Peak Wins (Linux GCC Zero-PGO)::" + " | ".join(summary_lines))
-          if warnings:
-              print("::warning title=Same-ISA Kernels 0.94x-0.98x::" + " | ".join(warnings))
-          if hard_failures:
-              print("::error title=Hard FFmpeg Same-ISA Regression (<0.94x N=7 confirmed)::" + " | ".join(hard_failures))
-              raise SystemExit(1)
-          PYEOF
+          python3 bench/perf_gate.py \
+            --mode ffmpeg-x86 \
+            --upstream /tmp/upstream-9.1/build/tests/checkasm/checkasm \
+            --deckard ./build/tests/checkasm/checkasm \
+            --highwater bench/highwater.json \
+            --cpu "$CPU_MODEL"
           # Real-footage 4K HEVC 10-bit HDR10 & 8-bit 1T Zero-PGO Upstream-vs-Deckard decode benchmark
           curl -fsSL -o /tmp/jf_4k_hevc_hdr10.mp4 "https://repo.jellyfin.org/test-videos/HDR/HDR10/HEVC/Test%20Jellyfin%204K%20HEVC%20HDR10%2040M.mp4"
           curl -fsSL -o /tmp/jf_4k_hevc_8bit.mp4 "https://repo.jellyfin.org/test-videos/SDR/HEVC%208bit/Test%20Jellyfin%204K%20HEVC%208bit%2040M.mp4"
@@ -266,116 +164,12 @@ jobs:
             tail -n 5 /tmp/dav1d_chk.log
           done
           echo "=== libdav1d 1.5.5 x86-64 CI CPU: $CPU_MODEL ==="
-          CPU_MODEL="$CPU_MODEL" python3 - << 'PYEOF'
-          import subprocess, statistics, os
-          CPU_MODEL = os.environ.get("CPU_MODEL", "")
-
-          UP = "/tmp/dav1d-up/build/tests/checkasm"
-          DK = "/tmp/dav1d-dk/build/tests/checkasm"
-
-          suites = [
-              ("mc_8bpc",        "resize*",                 "avx2"),
-              ("mc_16bpc",       "resize*",                 "avx2"),
-              ("lfmask",         "mask_edges_inter_outer*", "avx2"),
-              ("filmgrain_8bpc", "gen_grain*",              "avx2"),
-              ("filmgrain_16bpc","gen_grain*",              "avx2"),
-              ("cdef_16bpc",     "cdef_filter_*",           "avx2"),
-          ]
-
-          def run_dav1d_csv(exe, test, fn_pat, seed=None):
-              cmd = [exe]
-              if seed is not None:
-                  cmd.append(str(seed))
-              cmd += ["--bench", "--csv", "--affinity=0", f"--test={test}"]
-              if fn_pat:
-                  cmd.append(f"--function={fn_pat}")
-              proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-              if proc.returncode != 0:
-                  print(f"::error title=dav1d bench failed ({test})::{(proc.stderr + ' ' + proc.stdout)[-400:].replace(chr(10), ' ')}")
-                  raise SystemExit(1)
-              res = {}
-              for line in proc.stdout.splitlines():
-                  parts = line.strip().split(",")
-                  if len(parts) >= 5:
-                      try:
-                          val = float(parts[2])
-                          if val > 0:
-                              res[f"{parts[0]}_{parts[1]}"] = val
-                      except ValueError:
-                          pass
-              return res, proc.stdout
-
-          all_details = []
-          warnings = []
-          hard_failures = []
-          for test, fn_pat, suf in suites:
-              u_runs, d_runs = [], []
-              raw_sample = ""
-              for i in range(3):
-                  ru, raw_u = run_dav1d_csv(UP, test, fn_pat)
-                  rd, _ = run_dav1d_csv(DK, test, fn_pat)
-                  u_runs.append(ru); d_runs.append(rd)
-                  if i == 0: raw_sample = raw_u
-              keys = sorted(k for k in u_runs[0] if k.endswith(f"_{suf}") and k in d_runs[0])
-              if not keys:
-                  print(f"::warning title=dav1d empty ({test})::{raw_sample[:300].replace(chr(10), ' ')}")
-                  continue
-              print(f"\n=== libdav1d Same-ISA AVX2-vs-AVX2: {test} ===")
-              print(f"{'Kernel (Exact Same ISA)':<42} {'Upstream':>10} {'Deckard':>10} {'Speedup':>9}")
-              print("-" * 74)
-              parts = []
-              for k in keys:
-                  u = statistics.median(r[k] for r in u_runs)
-                  d = statistics.median(r[k] for r in d_runs)
-                  sp = u / d if d > 0 else 0.0
-                  note = ""
-                  if sp < 0.97:
-                      base = k[:-(len(suf) + 1)]
-                      cu, cd = [], []
-                      for _ in range(7):
-                          ru, _ = run_dav1d_csv(UP, test, base)
-                          rd, _ = run_dav1d_csv(DK, test, base)
-                          if k in ru and k in rd:
-                              cu.append(ru[k])
-                              cd.append(rd[k])
-                      if len(cu) >= 5:
-                          u = statistics.median(cu)
-                          d = statistics.median(cd)
-                          sp = u / d if d > 0 else 0.0
-                          note = " [N=7 confirmed]"
-                  flag = "  <-- REGRESSION" if sp < 0.95 else ("  <-- CHECK" if sp < 0.98 else "")
-                  print(f"{k:<42} {u:10.1f} {d:10.1f} {sp:8.2f}x{note}{flag}")
-                  parts.append(f"{k}:{u:.1f}->{d:.1f}({sp:.2f}x)")
-                  if sp < 0.95:
-                      hard_failures.append(f"{test}:{k}={sp:.2f}x")
-                  elif sp < 0.98:
-                      warnings.append(f"{test}:{k}={sp:.2f}x")
-              all_details.append(f"[{test}] " + ", ".join(parts))
-
-          # New ISA upgrade: load_tmvs_avx2 vs upstream load_tmvs_sse4 & load_tmvs_c (3 seeds)
-          print("\n=== libdav1d New AVX2 vs Upstream SSE4.1: refmvs load_tmvs ===")
-          tmvs_lines = []
-          tmvs_ratios = []
-          for seed in [1, 2, 3]:
-              ru, _ = run_dav1d_csv(UP, "refmvs", "load_tmvs", seed=seed)
-              rd, _ = run_dav1d_csv(DK, "refmvs", "load_tmvs", seed=seed)
-              c_u, sse4_u = ru.get("load_tmvs_c", 0.0), ru.get("load_tmvs_sse4", 0.0)
-              avx2_d = rd.get("load_tmvs_avx2", 0.0)
-              vs_sse4 = sse4_u / avx2_d if avx2_d > 0 else 0.0
-              vs_c = c_u / avx2_d if avx2_d > 0 else 0.0
-              tmvs_ratios.append(vs_sse4)
-              line = f"seed={seed}: C={c_u:.1f} SSE4={sse4_u:.1f} AVX2={avx2_d:.1f} vs_SSE4={vs_sse4:.2f}x vs_C={vs_c:.2f}x"
-              print(line)
-              tmvs_lines.append(line)
-          if statistics.median(tmvs_ratios) < 1.00:
-              hard_failures.append(f"refmvs:load_tmvs_avx2_vs_sse4={statistics.median(tmvs_ratios):.2f}x")
-          print(f"::notice title=dav1d x86-64 ({CPU_MODEL}) AVX2 A/B::" + " || ".join(all_details) + " || [refmvs/load_tmvs] " + " | ".join(tmvs_lines))
-          if warnings:
-              print("::warning title=dav1d x86-64 Kernels 0.95x-0.98x::" + " | ".join(warnings))
-          if hard_failures:
-              print("::error title=Hard dav1d Same-ISA Regression (<0.95x N=7 confirmed)::" + " | ".join(hard_failures))
-              raise SystemExit(1)
-          PYEOF
+          python3 bench/perf_gate.py \
+            --mode dav1d-x86 \
+            --upstream /tmp/dav1d-up/build/tests/checkasm \
+            --deckard /tmp/dav1d-dk/build/tests/checkasm \
+            --highwater bench/highwater.json \
+            --cpu "$CPU_MODEL"
       - name: End-to-end 10-bit swscale C vs SIMD SHA-256 parity & regression suite
         run: |
           export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
@@ -606,65 +400,12 @@ jobs:
               --enable-filter=scale,format,null,nlmeans
             make -j$(sysctl -n hw.ncpu) tests/checkasm/checkasm
           )
-          CPU_BRAND="$CPU_BRAND" python3 - << 'PYEOF'
-          import subprocess, re, statistics, os
-          CPU_BRAND = os.environ.get("CPU_BRAND", "")
-
-          UP = "/tmp/upstream-9.1/build/tests/checkasm/checkasm"
-          DK = "./build/tests/checkasm/checkasm"
-
-          suites = [
-              ("vf_nlmeans", None, r"(ssd_integral_image|compute_weights_line)_neon$"),
-              ("hevc_sao",   None, r"hevc_sao_(band|edge)_(8|16|32|48|64)_(8|10|12)_neon$"),
-              ("vvc_sao",    None, r"vvc_sao_(band|edge)_(8|16|32|64|128)_(8|10|12)_neon$"),
-              ("vvc_alf",    "vvc_alf_filter_chroma_*", r"vvc_alf_filter_chroma_(4x4|8x8|16x16|32x32|64x64|128x128)_(8|10|12)_neon$"),
-              ("vvc_alf",    "vvc_alf_filter_luma_*",   r"vvc_alf_filter_luma_(8x8|16x16|32x32|64x64|128x128)_(8|10|12)_neon$"),
-          ]
-
-          def run_bench(exe, test, fn_pat):
-              cmd = [exe, f"--test={test}", "--bench"]
-              if fn_pat:
-                  cmd.append(f"--function={fn_pat}")
-              out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
-              res = {}
-              for line in out.splitlines():
-                  m = re.match(r"^\s*(\S+):\s+([0-9]+\.[0-9]+)", line)
-                  if m:
-                      res[m.group(1)] = float(m.group(2))
-              return res
-
-          sao_nl_details = []
-          alf_details = []
-          regressions = []
-          for test, fn_pat, regex in suites:
-              u_runs, d_runs = [], []
-              for _ in range(3):
-                  u_runs.append(run_bench(UP, test, fn_pat))
-                  d_runs.append(run_bench(DK, test, fn_pat))
-              keys = sorted(k for k in u_runs[0] if re.search(regex, k) and k in d_runs[0])
-              print(f"\n=== FFmpeg 9.1 ARM64 Same-ISA NEON-vs-NEON: {test} ({fn_pat or 'all'}) ===")
-              print(f"{'Kernel (Exact Same ISA)':<46} {'Upstream':>10} {'Deckard':>10} {'Speedup':>9}")
-              print("-" * 78)
-              parts = []
-              for k in keys:
-                  u = statistics.median(r[k] for r in u_runs)
-                  d = statistics.median(r[k] for r in d_runs)
-                  sp = u / d if d > 0 else 0.0
-                  flag = "  <-- CHECK" if sp < 0.98 else ""
-                  print(f"{k:<46} {u:10.1f} {d:10.1f} {sp:8.2f}x{flag}")
-                  parts.append(f"{k}:{u:.1f}->{d:.1f}({sp:.2f}x)")
-                  if sp < 0.98:
-                      regressions.append(f"{test}:{k}={sp:.2f}x")
-              entry = f"[{test}/{fn_pat or 'all'}] " + ", ".join(parts)
-              if test == "vvc_alf":
-                  alf_details.append(entry)
-              else:
-                  sao_nl_details.append(entry)
-          print(f"::notice title=FFmpeg ARM64 ({CPU_BRAND}) SAO & NLMeans::" + " || ".join(sao_nl_details))
-          print(f"::notice title=FFmpeg ARM64 ({CPU_BRAND}) VVC ALF::" + " || ".join(alf_details))
-          if regressions:
-              print("::warning title=FFmpeg ARM64 Kernels Below 0.98x::" + " | ".join(regressions))
-          PYEOF
+          python3 bench/perf_gate.py \
+            --mode ffmpeg-arm64 \
+            --upstream /tmp/upstream-9.1/build/tests/checkasm/checkasm \
+            --deckard ./build/tests/checkasm/checkasm \
+            --highwater bench/highwater.json \
+            --cpu "$CPU_BRAND"
           git worktree remove --force /tmp/upstream-9.1
       - name: "Final Boss #2b — libdav1d 1.5.5 ARM64 Same-ISA NEON-vs-NEON Controlled A/B Proof (Apple Silicon, Zero PGO)"
         run: |
@@ -694,72 +435,12 @@ jobs:
             fi
             tail -n 5 /tmp/dav1d_chk.log
           done
-          CPU_BRAND="$CPU_BRAND" python3 - << 'PYEOF'
-          import subprocess, statistics, os
-          CPU_BRAND = os.environ.get("CPU_BRAND", "")
-
-          UP = "/tmp/dav1d-up/build/tests/checkasm"
-          DK = "/tmp/dav1d-dk/build/tests/checkasm"
-
-          suites = [
-              ("ipred_8bpc",            "intra_pred_paeth*", "neon"),
-              ("ipred_16bpc",           "intra_pred_paeth*", "neon"),
-              ("looprestoration_16bpc", "wiener_*",          "neon"),
-          ]
-
-          def run_dav1d_csv(exe, test, fn_pat):
-              cmd = [exe, "--bench", "--csv", f"--test={test}"]
-              if fn_pat:
-                  cmd.append(f"--function={fn_pat}")
-              proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-              if proc.returncode != 0:
-                  print(f"::error title=dav1d ARM64 bench failed ({test})::{(proc.stderr + ' ' + proc.stdout)[-400:].replace(chr(10), ' ')}")
-                  raise SystemExit(1)
-              res = {}
-              for line in proc.stdout.splitlines():
-                  parts = line.strip().split(",")
-                  if len(parts) >= 5:
-                      try:
-                          # Use ns column (parts[4]) on Apple Silicon (cycles column is timer ticks)
-                          val = float(parts[4]) if float(parts[4]) > 0 else float(parts[2])
-                          if val > 0:
-                              res[f"{parts[0]}_{parts[1]}"] = val
-                      except ValueError:
-                          pass
-              return res, proc.stdout
-
-          all_details = []
-          regressions = []
-          for test, fn_pat, suf in suites:
-              u_runs, d_runs = [], []
-              raw_sample = ""
-              for i in range(3):
-                  ru, raw_u = run_dav1d_csv(UP, test, fn_pat)
-                  rd, _ = run_dav1d_csv(DK, test, fn_pat)
-                  u_runs.append(ru); d_runs.append(rd)
-                  if i == 0: raw_sample = raw_u
-              keys = sorted(k for k in u_runs[0] if k.endswith(f"_{suf}") and k in d_runs[0])
-              if not keys:
-                  print(f"::warning title=dav1d ARM64 empty ({test})::{raw_sample[:300].replace(chr(10), ' ')}")
-                  continue
-              print(f"\n=== libdav1d ARM64 Same-ISA NEON-vs-NEON: {test} ===")
-              print(f"{'Kernel (Exact Same ISA)':<42} {'Upstream ns':>11} {'Deckard ns':>11} {'Speedup':>9}")
-              print("-" * 76)
-              parts = []
-              for k in keys:
-                  u = statistics.median(r[k] for r in u_runs)
-                  d = statistics.median(r[k] for r in d_runs)
-                  sp = u / d if d > 0 else 0.0
-                  flag = "  <-- CHECK" if sp < 0.98 else ""
-                  print(f"{k:<42} {u:11.2f} {d:11.2f} {sp:8.2f}x{flag}")
-                  parts.append(f"{k}:{u:.2f}->{d:.2f}ns({sp:.2f}x)")
-                  if sp < 0.98:
-                      regressions.append(f"{test}:{k}={sp:.2f}x")
-              all_details.append(f"[{test}] " + ", ".join(parts))
-          print(f"::notice title=dav1d ARM64 ({CPU_BRAND}) Same-ISA NEON-vs-NEON::" + " || ".join(all_details))
-          if regressions:
-              print("::warning title=dav1d ARM64 Kernels Below 0.98x::" + " | ".join(regressions))
-          PYEOF
+          python3 bench/perf_gate.py \
+            --mode dav1d-arm64 \
+            --upstream /tmp/dav1d-up/build/tests/checkasm \
+            --deckard /tmp/dav1d-dk/build/tests/checkasm \
+            --highwater bench/highwater.json \
+            --cpu "$CPU_BRAND"
 
   windows-x64-msvc:
     name: Windows x64 (MSVC LTO + 40-case swscale parity)
