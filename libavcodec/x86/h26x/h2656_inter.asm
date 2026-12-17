@@ -664,6 +664,77 @@ cglobal %1_put_uni_pixels%2_%3, 5, 5, 2, dst, dststride, src, srcstride, height
     packssdw          m0, m1
 %endmacro
 
+; 2-row sliding-window vertical 4-tap AVX2 helpers (1 load & 2 punpcks/row instead of 4 loads & 4 punpcks)
+%macro MC_4TAP_V_ROW_AVX2 6 ; width, bitdepth, p_lo, p_hi, src_off, dst_off
+%if %2 == 8
+    pmaddubsw         m0, %3, m9
+    pmaddubsw         m1, %4, m9
+    movu              m2, [srcq + %5]
+    punpcklbw         %3, m8, m2
+    punpckhbw         %4, m8, m2
+    mova              m8, m2
+    pmaddubsw         m2, %3, m10
+    pmaddubsw         m3, %4, m10
+    paddw             m0, m2
+    paddw             m1, m3
+    vperm2i128       m11, m0, m1, q0301
+    vinserti128       m0, m0, xm1, 1
+    movu     [dstq + %6], m0
+    movu [dstq + %6 + 32], m11
+%else
+    pmaddwd           m0, %3, m9
+    pmaddwd           m1, %4, m9
+    movu              m2, [srcq + %5]
+    punpcklwd         %3, m8, m2
+    punpckhwd         %4, m8, m2
+    mova              m8, m2
+    pmaddwd           m2, %3, m10
+    pmaddwd           m3, %4, m10
+    paddd             m0, m2
+    paddd             m1, m3
+    psrad             m0, %2 - 8
+    psrad             m1, %2 - 8
+    packssdw          m0, m1
+    movu     [dstq + %6], m0
+%endif
+%endmacro
+
+%macro MC_UNI_4TAP_V_ROW_AVX2 6 ; width, bitdepth, p_lo, p_hi, src_off, dst_off
+%if %2 == 8
+    pmaddubsw         m0, %3, m9
+    pmaddubsw         m1, %4, m9
+    movu              m2, [srcq + %5]
+    punpcklbw         %3, m8, m2
+    punpckhbw         %4, m8, m2
+    mova              m8, m2
+    pmaddubsw         m2, %3, m10
+    pmaddubsw         m3, %4, m10
+    paddw             m0, m2
+    paddw             m1, m3
+    pmulhrsw          m0, m11
+    pmulhrsw          m1, m11
+    packuswb          m0, m1
+    movu     [dstq + %6], m0
+%else
+    pmaddwd           m0, %3, m9
+    pmaddwd           m1, %4, m9
+    movu              m2, [srcq + %5]
+    punpcklwd         %3, m8, m2
+    punpckhwd         %4, m8, m2
+    mova              m8, m2
+    pmaddwd           m2, %3, m10
+    pmaddwd           m3, %4, m10
+    paddd             m0, m2
+    paddd             m1, m3
+    psrad             m0, %2 - 8
+    psrad             m1, %2 - 8
+    packssdw          m0, m1
+    pmulhrsw          m0, m11
+    CLIPW             m0, m12, m13
+    movu     [dstq + %6], m0
+%endif
+%endmacro
+
 %macro PUT_4TAP 3
 %if cpuflag(avx2)
 %define XMM_REGS  11
@@ -747,6 +818,43 @@ cglobal %1_put_uni_4tap_h%2_%3, 6, 7, XMM_REGS, dst, dststride, src, srcstride, 
 ; void %1_put_4tap_v(int16_t *dst, ptrdiff_t dststride,
 ;      const uint8_t *_src, ptrdiff_t _srcstride, int height, int8_t *hf, int8_t *vf, int width)
 ; ******************************
+%if cpuflag(avx2)
+cglobal %1_put_4tap_v%2_%3, 7, 7, 12, dst, dststride, src, srcstride, height, r3src, vf
+    sub             srcq, srcstrideq
+    MC_4TAP_FILTER    %3, vf, m9, m10
+    movu              m0, [srcq]
+    movu              m1, [srcq + srcstrideq]
+    movu              m8, [srcq + srcstrideq*2]
+    lea           r3srcq, [srcstrideq*3]
+    add             srcq, r3srcq
+%if %3 == 8
+    punpcklbw         m4, m0, m1
+    punpckhbw         m5, m0, m1
+    punpcklbw         m6, m1, m8
+    punpckhbw         m7, m1, m8
+%else
+    punpcklwd         m4, m0, m1
+    punpckhwd         m5, m0, m1
+    punpcklwd         m6, m1, m8
+    punpckhwd         m7, m1, m8
+%endif
+    sub          heightd, 2
+    jl .tail
+ALIGN 32
+.loop:
+    MC_4TAP_V_ROW_AVX2 %2, %3, m4, m5, 0, 0
+    MC_4TAP_V_ROW_AVX2 %2, %3, m6, m7, srcstrideq, dststrideq
+    lea             dstq, [dstq + dststrideq*2]
+    lea             srcq, [srcq + srcstrideq*2]
+    sub          heightd, 2
+    jge .loop
+.tail:
+    test         heightd, 1
+    jz .done
+    MC_4TAP_V_ROW_AVX2 %2, %3, m4, m5, 0, 0
+.done:
+    RET
+%else
 cglobal %1_put_4tap_v%2_%3, 7, 7, XMM_REGS, dst, dststride, src, srcstride, height, r3src, vf
     sub             srcq, srcstrideq
     MC_4TAP_FILTER    %3, vf, m4, m5
@@ -757,11 +865,52 @@ cglobal %1_put_4tap_v%2_%3, 7, 7, XMM_REGS, dst, dststride, src, srcstride, heig
     PEL_10STORE%2     dstq, m0, m1
     LOOP_END          dst, src, srcstride
     RET
+%endif
 
 ; ******************************
 ; void %1_put_uni_4tap_vX(uint8_t *dst, ptrdiff_t dststride,
 ;      const uint8_t *_src, ptrdiff_t _srcstride, int height, int8_t *hf, int8_t *vf, int width);
 ; ******************************
+%if cpuflag(avx2)
+cglobal %1_put_uni_4tap_v%2_%3, 7, 7, 14, dst, dststride, src, srcstride, height, r3src, vf
+    mova             m11, [scale_%3]
+    sub             srcq, srcstrideq
+    MC_4TAP_FILTER    %3, vf, m9, m10
+    movu              m0, [srcq]
+    movu              m1, [srcq + srcstrideq]
+    movu              m8, [srcq + srcstrideq*2]
+    lea           r3srcq, [srcstrideq*3]
+    add             srcq, r3srcq
+%if %3 == 8
+    punpcklbw         m4, m0, m1
+    punpckhbw         m5, m0, m1
+    punpcklbw         m6, m1, m8
+    punpckhbw         m7, m1, m8
+%else
+    pxor             m12, m12
+    mova             m13, [max_pixels_%3]
+    punpcklwd         m4, m0, m1
+    punpckhwd         m5, m0, m1
+    punpcklwd         m6, m1, m8
+    punpckhwd         m7, m1, m8
+%endif
+    sub          heightd, 2
+    jl .tail
+ALIGN 32
+.loop:
+    MC_UNI_4TAP_V_ROW_AVX2 %2, %3, m4, m5, 0, 0
+    MC_UNI_4TAP_V_ROW_AVX2 %2, %3, m6, m7, srcstrideq, dststrideq
+    lea             dstq, [dstq + dststrideq*2]
+    lea             srcq, [srcq + srcstrideq*2]
+    sub          heightd, 2
+    jge .loop
+.tail:
+    test         heightd, 1
+    jz .done
+    MC_UNI_4TAP_V_ROW_AVX2 %2, %3, m4, m5, 0, 0
+.done:
+    RET
+%else
 cglobal %1_put_uni_4tap_v%2_%3, 7, 7, XMM_REGS, dst, dststride, src, srcstride, height, r3src, vf
     movdqa            m6, [scale_%3]
     sub             srcq, srcstrideq
@@ -777,6 +926,7 @@ cglobal %1_put_uni_4tap_v%2_%3, 7, 7, XMM_REGS, dst, dststride, src, srcstride, 
     dec          heightd                         ; cmp height
     jnz               .loop                      ; height loop
     RET
+%endif
 %endmacro
 
 %macro PUT_4TAP_HV 3
