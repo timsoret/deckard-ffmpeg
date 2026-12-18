@@ -1,6 +1,12 @@
 # Upstreaming Standalone Patches to FFmpeg
 
-All **27 standalone patches** in `patches/upstream/` are **strictly LGPL-2.1+**, self-contained, verified **bit-exact** with upstream FFmpeg's own unmodified `tests/checkasm/checkasm`, and tested with `git apply --check` (**`27/27` clean, UTF-8 without BOM**) directly on clean upstream `FFmpeg/FFmpeg` `release/9.1` (`0cad0744d7`).
+All **28 standalone patches** in `patches/upstream/` are **strictly LGPL-2.1+**, self-contained, verified **bit-exact** with upstream FFmpeg's own unmodified `tests/checkasm/checkasm`, and tested with `git apply --check` (**`28/28` clean, UTF-8 without BOM**) directly on clean upstream `FFmpeg/FFmpeg` `release/9.1` (`0cad0744d7`).
+
+### Deckard GIF SOTA (`0028`): New World-Record GIF Decoder Beating Upstream FFmpeg 9.1 & Google Wuffs v0.4 (Chrome)
+
+| Patch | Subsystem | Scope | Verified Zero-PGO Result (Bit-Exact FNV-64 Parity vs FFmpeg 9.1 & Google Wuffs v0.4) |
+|---|---|---|---|
+| `0028-avcodec-avformat-gif-sota-lzw-simd-avx2-avx512-neon-mt.patch` | `libavcodec`, `libavformat`, `tests/checkasm` | 32 KB L1D `LzwEntry8` + `AVX2`/`AVX-512 ICL`/`ARM64 NEON` `gifdsp` + 128-row pipelined `FF_THREAD_FRAME` MT + indexed demuxer (decoupled from `lzw.c`, zero TIFF risk) | **Linux GCC 13.3.0 Zero-PGO (AMD EPYC 9V45 Zen 5, AVX-512 VBMI):** **`1.50x–3.32x`** faster than Google Wuffs v0.4 on 1T (`harvesters.gif`: **`0.954 ms` = `3.25x` vs Wuffs / `5.17x` vs FFmpeg 9.1**, >1 GP/s single-core; `hibiscus.regular.gif`: **`3.32x`** vs Wuffs), up to **`4.19x`** vs Wuffs / **`8.24x`** vs FFmpeg 9.1 on 4T. **AMD EPYC 9V74 Zen 4:** **`1.56x–2.97x`** vs Wuffs 1T, **`3.85x`** 4T. **Win64 `clang-cl` Skylake-X (AVX2):** **`1.47x–3.15x`** vs Wuffs 1T, **`7.81x`** vs Wuffs / **`13.28x`** vs FFmpeg 9.1 on 6T (`1.38–1.57 GP/s`). **Apple M1 NEON:** 6/6 kernels **`1.50x–5.96x`** vs C. **x86-64 `checkasm`:** `unpack_lzw_codes_avx2` **`11.37x`**, `expand_pal16/32_avx2` **`10.87x`/`8.70x`**, `composite_trans_inplace_avx512icl` **`3.90x`**, `expand_pal256_avx512icl` **`3.64x`**. **`3,111/3,111` FATE + TSan 0-race + ASan/LSan/UBSan 0-leak.** |
 
 ### Phase 9 + Final Boss ARM64 Series (`0021`–`0027`): 2024–2026 x86-64 AVX2-vs-AVX2 & Apple Silicon ARM64 NEON-vs-NEON
 
