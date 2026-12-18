@@ -21,7 +21,7 @@
       "AMD EPYC 9V45": {
         "ffmpeg": {
           "apv_dsp:decode_transquant_10_avx2": 1.27,
-          "bitpackeddec:bitpacked_unpack_yuv422p10_avx2": 1.82,
+          "bitpackeddec:bitpacked_unpack_yuv422p10_avx2": 1.67,
           "h264pred:pred16x16_tm_vp8_avx2": 1.27,
           "hevc_pel:put_hevc_epel_bi_h16_10_avx2": 1.38,
           "hevc_pel:put_hevc_epel_bi_h32_8_avx2": 1.21,
@@ -1842,7 +1842,7 @@
     "universal_x86_64": {
       "ffmpeg": {
         "apv_dsp:decode_transquant_10_avx2": 1.27,
-        "bitpackeddec:bitpacked_unpack_yuv422p10_avx2": 1.82,
+        "bitpackeddec:bitpacked_unpack_yuv422p10_avx2": 1.67,
         "h264pred:pred16x16_tm_vp8_avx2": 1.27,
         "hevc_pel:put_hevc_epel_bi_h16_10_avx2": 1.28,
         "hevc_pel:put_hevc_epel_bi_h32_8_avx2": 1.21,
