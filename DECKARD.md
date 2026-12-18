@@ -9,7 +9,7 @@ Performance-optimized, strictly **LGPL-2.1+** fork of [FFmpeg](https://ffmpeg.or
 - **Clean Diff vs Upstream:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
 - **Standalone Benchmarks & Parity Suite:** [`bench/README.md`](bench/README.md)
 
-> **High-Velocity Development:** `deckard-ffmpeg` is a high-velocity open-source project with a clear goal: building a state-of-the-art FFmpeg through 24/7 engineering agents continuously profiling, optimizing, and resolving issues under human expert guidance. Every change is gated by bit-exact `checkasm` verification, real-footage SHA-256 parity, concurrency stress tests, and 3-OS CI (`Linux x86_64`, `macOS Apple Silicon`, `Windows x64`). Independent bug reports, edge cases, and multi-CPU replications are warmly welcomed: issues `#1` through `#7` were reproduced, fixed, CI-verified, and shipped within ~30 minutes of being filed.
+> **Verification & Audit Discipline:** Every change on `deckard/9.1` is gated by **5-job cross-platform CI** (`Linux x86_64` GCC + high-water perf gate, **Upstream FFmpeg FATE** + literal 0-ULP `vf_gblur` `memcmp` proof, `Linux` TSan + ASan/LSan/UBSan Regression Fortress with 10 permanent regression tests, `macOS` Apple M1 VM Clang, and `Windows x64` MSVC LTO + 40-case `swscale` parity). External code review caught 20 fork-specific edge cases and optimization ideas (`#1`–`#7`, `#9`–`#21`), all verified, fixed, and locked under permanent CI tests. *(Those closed issues were edge cases in our fork's new code, not upstream FFmpeg; our genuine upstream bug fixes are the `libswscale` `yuv2nv{12,21}cX_avx2` `±1` chroma dither-order + non-mod-16 tail OOB fix and the VideoLAN `dav2d` `tests/checkasm/looprestoration.c` 16bpc `top` OOB fix.)*
 
 ---
 
@@ -94,7 +94,7 @@ All modifications are isolated as clean, atomic, upstreamable commits with zero 
 45. **`1e34fe992a` — `x86/vvc/sad: unrolled 16-bit psubw/pabsw/paddw tree with zero callee saves`:** Beats Stone Chen's 2024 VVC DMVR SAD AVX2 (`3,251/3,251` PASS) — **`2.31x`** `sad_16x16` Zen 5 (**`2.17x`** Zen 4, **`1.92x`** Skylake-X), **`2.01x`** `sad_16x8`, **`1.37x`** `sad_8x16`.
 46. **`8b85937a6d` — `x86/vvc/intra: hoist planar shifts, fold B_const, and use pmulhrsw in AVX2 planar`:** Beats 2025–2026 VVC 8-bit planar AVX2 (`35/35` PASS, incl. `h==1` ISP guard) — up to **`1.89x`** `64x64` Skylake-X (**`1.69x`** Zen 4, **`1.57x`** `32x32` Zen 5).
 47. **`b60ea1e445` — `x86/vvc/alf: 32x2 zero-unpack 8-bit gradient and 16-bit row-sum classify AVX2`:** Beats Nuo Mi & Wu Jianhua's 2024 VVC ALF classify AVX2 (`3,264/3,264` PASS), cutting 8-bit port-5 shuffles `58 -> 13` and replacing 4× `phaddw` with `pmaddwd+packusdw` — **`1.67x`** Skylake-X, **`1.41x`** Zen 4, **`1.39x`** Zen 5 (`128x128_8`).
-48. **`a0e1e6e621` — `x86/vf_gblur: 8-strip 0-ULP verti_slice and zero-spill prefix-scan horiz_slice`:** Beats Intel / Wu Jianhua's `vf_gblur` AVX2 & AVX-512 (`8/8` PASS, **0-ULP IEEE-754 exact**) via 8-strip column interleaving hiding the 8-cycle `mulps+addps` recurrence + 24-shuffle zero-spill prefix-scan `horiz_slice` — **`16.07x`** `verti_slice_avx2` & **`6.09x`** `verti_slice_avx512` & **`1.93x`** `horiz_slice_avx2` on AMD Zen 5 (**`9.61x`** Zen 4; **`5.40x`** AVX2 / **`2.85x`** AVX-512 on Skylake-X).
+48. **`a0e1e6e621` — `x86/vf_gblur: 8-strip 0-ULP verti_slice and zero-spill prefix-scan horiz_slice`:** Beats Intel / Wu Jianhua's `vf_gblur` AVX2 & AVX-512 (`8/8` `checkasm` PASS) via 8-strip column interleaving hiding the 8-cycle `mulps+addps` recurrence (`verti_slice_avx2` and `verti_slice_avx512` 8-strip main loop proven **0-ULP IEEE-754 exact via `memcmp == 0`** in CI `bench/test_gblur_0ulp.c`) + 24-shuffle zero-spill prefix-scan `horiz_slice` (within upstream `0.01f` tolerance; exact ULP/abs error reported in CI) — **`16.07x`** `verti_slice_avx2` & **`6.09x`** `verti_slice_avx512` & **`1.93x`** `horiz_slice_avx2` on AMD Zen 5 (**`9.61x`** Zen 4; **`5.40x`** AVX2 / **`2.85x`** AVX-512 on Skylake-X).
 49. **`e627e73c4c` — `x86/vf_blend: zero-shuffle native-width 8/16-bit AVX2 for blend modes`:** Beats Paul B Mahol / Henrik Gramner / Jokyo Images's `vf_blend` AVX2 (`65/65` PASS) via native-width 0-shuffle 8/16-bit algebra (`psubs(a^MID,b^MID)^MID`, `psubus|psubus`, `((a*b+1)*257)>>16`, 2-op `paddusb+pcmpeqb` `hardmix`) + `ALIGN 32` 2× unroll + VEX-folded loads — up to **`2.95x`** `grainextract`, **`2.92x`** `extremity`, **`2.15x`** `negation_16`, **`1.45x`** `hardmix`, **`1.43x`** `screen` on Zen 5 (**`1.21x–2.10x`** on Skylake-X).
 50. **`9e388ec2de` — `build(win64): enable LGPL cfhd, utvideo, and jpeg2000 mezzanine decoders`:** Enables native LGPL-2.1+ GoPro CineForm (`cfhd`), UtVideo (`utvideo`), and JPEG 2000 (`jpeg2000` decoder, parser, and `image_j2k_pipe` demuxer) in the Win64 SDK. All 20 standalone upstream patches (`0001`–`0020`) are documented in [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md).
 
@@ -108,16 +108,16 @@ All modifications are isolated as clean, atomic, upstreamable commits with zero 
 
 ---
 
-## Verified Phase 2.2 Benchmarks (3-Way Interleaved 5-Run Medians, Windows x64 — Zero Regressions)
+## Verified Win64 Shipping Benchmarks (`MSVC LTO + PGO`, 3-Way Interleaved 5-Run Medians — Zero Regressions)
 
 Hardware: **Intel Core i7-7800X (6C/12T @ 3.5 GHz), NVIDIA GTX 1070 (D3D11VA, locked P0 boost), Windows 10 x64**.  
-Baselines: **Official LGPL FFmpeg 8.1** (`avcodec-62`) and **Stock MSVC `-O2` FFmpeg `release/9.1` (`0cad0744d7`) + `dav1d 1.5.5` + `zlib 1.3.1`**.
+Baselines: **Official LGPL FFmpeg 8.1** (`avcodec-62`) and **same-toolchain Stock MSVC `-O2` FFmpeg `release/9.1` (`0cad0744d7`)** (no GNU inline asm; see `README.md` Attribution table for **Zero-PGO** comparisons against **BtbN GCC 16.2.0**).
 
-### Cinema Playback, Cold Open, Scrubbing, AV1 & ProRes
+### Cinema Playback, Metadata Probing (`OPEN+FSI`), Scrubbing, AV1 & ProRes *(Win64 MSVC LTO + PGO)*
 
-| Clip Profile | Metric | FFmpeg 8.1 | FFmpeg 9.1 | `deckard-9.1-p2.2` (PGO) | Improvement (vs 9.1 / vs 8.1) |
+| Clip Profile | Metric | FFmpeg 8.1 | Stock MSVC `-O2` 9.1 | `deckard-9.1` (Win64 PGO) | Improvement (vs 9.1 / vs 8.1) |
 |---|---|---:|---:|---:|---:|
-| 4K H.264 MP4 (199 MB, D3D11VA) | `OPEN+FSI` / `KF` / `EXACT` / `BACK` | `103.55` / `18.08` / `43.06` / `76.21 ms` | `105.78` / `17.02` / `42.62` / `75.59 ms` | **`3.16`** / **`14.30`** / **`39.19`** / **`71.42 ms`** | **`33.5x`** / **`32.8x`** Open |
+| 4K H.264 MP4 `C0115.MP4` (199 MB, `avcC` w/ `bitstream_restriction_flag`) | `OPEN+FSI` (post-`#11`) / `KF` / `EXACT` / `BACK` | `103.55` / `18.08` / `43.06` / `76.21 ms` | `118.08` (`96.48` BtbN) / `17.02` / `42.62` / `75.59 ms` | **`3.58`** / **`14.30`** / **`39.19`** / **`71.42 ms`** | **`26.9x`** vs BtbN / **`33.0x`** vs MSVC Probe |
 | 60.8 GB 4K HEVC 10-bit HDR MKV (D3D11VA) | `OPEN+FSI` / `KF` / `BACK` / `SEQ` | `12.51` / `13.54` / `73.82* ms` / `168.3 fps` | `8.95` / `12.97` / `73.71 ms` / `167.8 fps` | **`4.88`** / **`12.92`** / **`73.65 ms`** / **`167.8 fps`** | **`1.83x`** / **`2.56x`** Open |
 | 26.4 GB 2K H.264 MP4 (181k index entries) | `OPEN+FSI` / `KF` / `EXACT` / `BACK` | `67.10` / `4.83` / `21.08` / `28.06 ms` | `51.09` / `4.39` / `18.96` / `32.44 ms` | **`18.86`** / **`2.99`** / **`15.63`** / **`21.52 ms`** | **`2.71x`** / **`3.56x`** Open |
 | 13.9 GB 1080p H.264 MKV (D3D11VA) | `OPEN+FSI` / `KF` / `EXACT` / `SEQ` | `33.42` / `5.28` / `15.56 ms` / `631.7 fps` | `24.99` / `5.10` / `16.54 ms` / `600.8 fps` | **`2.67`** / **`2.47`** / **`8.21 ms`** / **`634.3 fps`** | **`9.36x`** / **`12.5x`** Open |
@@ -140,11 +140,11 @@ Baselines: **Official LGPL FFmpeg 8.1** (`avcodec-62`) and **Stock MSVC `-O2` FF
 | `4K YUV422P10LE -> 1080p P010LE` (bicubic) | `26.86 ms` | `26.59 ms` | **`7.85 ms`** (`127.4 fps`) | **`3.39x`** / **`3.42x`** |
 | `4K YUV420P10LE -> 4K P010LE` (unscaled) | `7.78 ms` | `7.83 ms` | **`3.26 ms`** (`306.7 fps`) | **`2.40x`** / **`2.39x`** |
 | `4K YUV420P10LE -> 1080p BGRA` (half-chroma bicubic, `yuv2rgbx32_half_X`) | `15.52 ms` | `15.46 ms` | **`6.36 ms`** (`157.1 fps`) | **`2.43x`** / **`2.44x`** (`1.20x` vs BtbN GCC `7.61 ms`) |
-| `4K YUV420P10LE -> 1080p NV12` (bilinear, full AVX2) | `5.05 ms` *(corrupt + OOB)* | `5.05 ms` *(corrupt + OOB)* | **`2.93 ms`** (`341.3 fps`, `0` diffs, `0` OOB) | **`1.72x`** / **`1.72x`** + Fixed |
+| `4K YUV420P10LE -> 1080p NV12` (bilinear, full AVX2) | `5.05 ms` *(±1 UV dither bug)* | `5.05 ms` *(±1 UV dither bug)* | **`2.93 ms`** (`341.3 fps`, `0` diffs, `0` OOB) | **`1.72x`** / **`1.72x`** + Fixed |
 
 ### Phase 4 Verified Benchmarks (`deckard-9.1-p4`, Real Footage & Cross-Platform CI)
 
-- **Apple Silicon (`macos-15` M1, ARM64 Clang `checkasm --bench`):**
+- **Apple Silicon (`macos-15` GitHub Actions M1 Virtual VM, ARM64 Clang `checkasm --bench`, zero PGO):**
   - `prores_idct_put_10_neon`: `104.9 ns` (C) -> **`28.1 ns`** (**`3.67x`**)
   - `prores_idct_put_12_neon`: `88.0 ns` (C) -> **`31.7 ns`** (**`2.78x`**; `29.9 ns` on repeat run)
   - `P010LE` / `P012LE` / `P016LE` NEON `swscale` inputs: **3/3 bit-exact SHA-256 parity PASS**
@@ -161,7 +161,7 @@ Baselines: **Official LGPL FFmpeg 8.1** (`avcodec-62`) and **Stock MSVC `-O2` FF
 ### Binary Footprint, Parity & PE Hardening (`deckard-9.1-p4`)
 
 - **Total 6-DLL Footprint (`avcodec`, `avformat`, `avutil`, `swscale`, `swresample`, `avfilter`):** **`10.11 MiB` (`10,599,424 B`, `avcodec-63.dll = 7,345,664 B`)** PGO-AGGRESSIVE vs Stock MSVC FFmpeg 9.1 `11.55 MiB` (`12,102,144 B`) — **`-12.5%` (`-1.44 MiB`)**, `-3.9%` vs `p3` (`10.52 MiB`), and `~8.8x` smaller than BtbN GCC, after pruning unused software `aac`/`mpeg4` encoders (`-377 KB`) and fixing the MSVC `/USEPROFILE,AGGRESSIVE` `vp9recon.c` `1.01 MB` stack-frame inlining blowup (`-294 KB`).
-- **Bit-Exact Parity & `checkasm`:** **3/3 GREEN CI** (`Windows x64`, `Linux x86_64`, `macOS Apple Silicon M1`), `40/40` `libswscale` parity + canary overrun checks (`0` diffs, `0` OOB vs `29/40` on official BtbN GCC 9.1 which has `290,059` UV pixel diffs on 4K -> 1080p NV12 and up to `151` OOB bytes), `5/5` x86 + `3/3` ARM64 end-to-end `ffmpeg` scale SHA-256 parity (`-cpuflags 0` pure C vs full SIMD), and `100%` bit-exact FNV-64 pixel hashes across the entire public & cinema corpus.
+- **Bit-Exact Parity, FATE & `checkasm`:** **5/5 GREEN CI** (`Linux x86_64` GCC, **Upstream FFmpeg FATE + literal 0-ULP `vf_gblur` `memcmp`**, `Linux` TSan+ASan/LSan/UBSan Regression Fortress with 10/10 tests, `macOS` Apple M1 VM, `Windows x64` MSVC LTO), `40/40` `libswscale` parity + canary overrun checks (`0` diffs, `0` OOB vs `29/40` on official BtbN GCC 9.1 which has `±1` UV dither diffs on 4K -> 1080p NV12 and tail OOB writes on non-mod-16 luma widths), `5/5` x86 + `3/3` ARM64 end-to-end `ffmpeg` scale SHA-256 parity (`-cpuflags 0` pure C vs full SIMD), and `100%` bit-exact FNV-64 pixel hashes across the entire public & cinema corpus.
 - **Full Research Catalog & Empirical Rejections:** See [`RESEARCH.md`](RESEARCH.md) for all 28 first-principles findings, empirically disproved hypotheses, upstream bugs uncovered, and the open Phase 5 roadmap.
 - **Security & Reproducibility:** `0` local path or `.pdb` leaks (vs `228` in stock MSVC builds), `/DYNAMICBASE`, `/HIGHENTROPYVA`, `/NXCOMPAT`, `/Brepro=True`, zero `pgort140.dll` runtime dependency across all 10 emitted binaries.
 

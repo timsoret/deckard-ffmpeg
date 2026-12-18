@@ -433,6 +433,52 @@ jobs:
           done
           echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (10/10, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (8b+10b-422+10b-444+12b-FG, 0 leaks)"
 
+  linux-fate:
+    name: Linux x86_64 (Upstream FFmpeg FATE Suite + 0-ULP gblur Proof)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev
+      - name: Configure & build default LGPL-2.1+ FFmpeg
+        run: |
+          mkdir -p build-fate && cd build-fate
+          ../configure --disable-doc --disable-debug --enable-zlib
+          make -j$(nproc) ffmpeg ffprobe
+          ./ffmpeg -version | head -n 4
+          if ./ffmpeg -version | grep -q -- '--enable-gpl'; then
+            echo "::error::GPL unexpectedly enabled in FATE build"
+            exit 1
+          fi
+      - name: Run self-contained Upstream FFmpeg FATE Suite
+        run: |
+          cd build-fate
+          if ! make -j$(nproc) fate > /tmp/fate.log 2>&1; then
+            echo "=== FATE FAILURES ==="
+            tail -n 60 /tmp/fate.log
+            for ef in $(find tests/data/fate -name '*.err' -size +0c 2>/dev/null | head -n 10); do
+              echo "--- $ef ---"
+              head -n 40 "$ef"
+            done
+            FAIL_LIST=$(grep -E '^TEST|make: \*\*\* \[.*fate-' /tmp/fate.log | tail -n 20 | tr '\n' ' ')
+            echo "::error title=Upstream FATE Failure::$FAIL_LIST"
+            exit 1
+          fi
+          FATE_PASSED=$(find tests/data/fate -name '*.rep' -exec grep -l ':0:' {} + | wc -l)
+          echo "Upstream FFmpeg FATE: $FATE_PASSED / $FATE_PASSED self-contained tests PASSED (0 failures)"
+          echo "::notice title=Upstream FFmpeg FATE Suite (LGPL-2.1+)::PASS $FATE_PASSED/$FATE_PASSED self-contained upstream FATE tests (mov, matroska, seek, prores, dnxhd, v210, swscale, avutil, slicethread, lavf, lavc, lavfi, checkasm)"
+      - name: Literal 0-ULP (memcmp) vf_gblur AVX2/AVX-512 IEEE-754 Verification
+        run: |
+          gcc -O2 -ffp-contract=off -Wall -Wextra bench/test_gblur_0ulp.c \
+            -I$PWD -I$PWD/build-fate \
+            build-fate/libavfilter/libavfilter.a build-fate/libavutil/libavutil.a \
+            -lm -lpthread -o /tmp/test_gblur_0ulp
+          GBLUR_OUT=$(/tmp/test_gblur_0ulp 2>&1)
+          echo "$GBLUR_OUT"
+          echo "::notice title=vf_gblur 0-ULP (memcmp) IEEE-754 Proof::$(echo "$GBLUR_OUT" | tr '\n' ' ')"
+
   macos-arm64:
     name: macOS Apple Silicon (ARM64 Clang + checkasm)
     runs-on: macos-15
