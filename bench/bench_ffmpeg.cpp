@@ -560,6 +560,7 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
                                 double targetSec,
                                 bool keyframeOnly,
                                 bool useRefineDiscard,
+                                bool usePretargetDiscard,
                                 D3D11Holder* gpuSync,
                                 AVPacket* pkt,
                                 AVFrame* frame) {
@@ -637,10 +638,14 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
         }
 
         bool refineDiscard = false;
+        bool pretargetDiscard = false;
         if (pkt->pts != AV_NOPTS_VALUE) {
             const double pktPts = static_cast<double>(pkt->pts - origin) * tb;
             if (pktPts + tol < targetSec) {
                 sawPreTargetPkt = true;
+                if (!keyframeOnly && usePretargetDiscard) {
+                    pretargetDiscard = true;
+                }
             }
             if (useRefineDiscard && !keyframeOnly && (pkt->flags & AV_PKT_FLAG_KEY) == 0 &&
                 pktPts >= 0.0 && pktPts + refineSkipMargin < targetSec) {
@@ -651,6 +656,9 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
             ++res.pktsSkipped;
             av_packet_unref(pkt);
             continue;
+        }
+        if (pretargetDiscard) {
+            pkt->flags |= AV_PKT_FLAG_DISCARD;
         }
         if (!keyframeOnly) {
             dec.ctx->skip_frame = refineDiscard ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
@@ -741,8 +749,9 @@ static void PrintUsage() {
                 "  --dav1d-delay <N>  Override libdav1d max_frame_delay (0 = Deckard auto)\n"
                 "  --trace-io         Count exact I/O read/seek calls during open\n"
                 "  --hash-frames <N>  Hash N decoded SW frames for bit-exact check (default: 24)\n"
-                "  --no-refine-skip   Disable Deckard AVDISCARD_NONREF/DISPOSABLE skip\n"
-                "  --no-gpu-sync      Skip D3D11VA target-frame GPU completion sync (raw async submit)\n");
+                "  --no-refine-skip       Disable Deckard AVDISCARD_NONREF/DISPOSABLE skip\n"
+                "  --no-pretarget-discard Disable AV_PKT_FLAG_DISCARD on pre-target seek packets\n"
+                "  --no-gpu-sync          Skip D3D11VA target-frame GPU completion sync (raw async submit)\n");
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -755,6 +764,7 @@ int wmain(int argc, wchar_t** argv) {
     int hashFrames = 24;
     bool traceIo = false;
     bool useRefineSkip = true;
+    bool usePretargetDiscard = true;
     bool useGpuSync = true;
     HwMode hwMode = HwMode::Auto;
     std::vector<std::wstring> files;
@@ -768,6 +778,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--hash-frames" && i + 1 < argc) hashFrames = std::max(0, _wtoi(argv[++i]));
         else if (a == L"--trace-io") traceIo = true;
         else if (a == L"--no-refine-skip") useRefineSkip = false;
+        else if (a == L"--no-pretarget-discard") usePretargetDiscard = false;
         else if (a == L"--no-gpu-sync") useGpuSync = false;
         else if (a == L"--hw" && i + 1 < argc) {
             std::wstring m = argv[++i];
@@ -886,7 +897,7 @@ int wmain(int argc, wchar_t** argv) {
         for (int r = 0; r < runs; ++r) {
             for (double f : kfFracs) {
                 double t = std::max(0.0, (sessOpen.durationSec - 1.0) * f);
-                SeekSample s = RunSingleSeek(sessOpen, dec, t, true, useRefineSkip, gpuSync, pkt, frame);
+                SeekSample s = RunSingleSeek(sessOpen, dec, t, true, useRefineSkip, usePretargetDiscard, gpuSync, pkt, frame);
                 if (s.ok) {
                     kfTotals.push_back(s.totalMs);
                     kfSeeks.push_back(s.seekMs);
@@ -910,7 +921,7 @@ int wmain(int argc, wchar_t** argv) {
         for (int r = 0; r < runs; ++r) {
             for (double f : exFracs) {
                 double t = std::max(0.0, (sessOpen.durationSec - 1.0) * f);
-                SeekSample s = RunSingleSeek(sessOpen, dec, t, false, useRefineSkip, gpuSync, pkt, frame);
+                SeekSample s = RunSingleSeek(sessOpen, dec, t, false, useRefineSkip, usePretargetDiscard, gpuSync, pkt, frame);
                 if (s.ok) {
                     exTotals.push_back(s.totalMs);
                     exSeeks.push_back(s.seekMs);
@@ -942,7 +953,7 @@ int wmain(int argc, wchar_t** argv) {
         for (int r = 0; r < std::min(runs, 3); ++r) {
             for (double off : bwOffsets) {
                 double t = std::clamp(baseT + off, 0.0, std::max(0.0, sessOpen.durationSec - 0.5));
-                SeekSample s = RunSingleSeek(sessOpen, dec, t, false, useRefineSkip, gpuSync, pkt, frame);
+                SeekSample s = RunSingleSeek(sessOpen, dec, t, false, useRefineSkip, usePretargetDiscard, gpuSync, pkt, frame);
                 bwStaleDropped += s.staleDropped;
                 if (s.ok) {
                     bwTotals.push_back(s.totalMs);

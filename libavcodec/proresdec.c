@@ -54,62 +54,90 @@
 
 static void inline unpack_alpha(GetBitContext *gb, uint16_t *dst, int num_coeffs,
                                 const int num_bits, const int decode_precision) {
-    const int mask = (1 << num_bits) - 1;
+    const int mask      = (1 << num_bits) - 1;
+    const int diff_bits = num_bits == 16 ? 7 : 4;
+    const int peek_bits = num_bits + 2;
     int i, idx, val, alpha_val;
 
     idx       = 0;
     alpha_val = mask;
     do {
-        do {
-            if (get_bits1(gb)) {
-                val = get_bits(gb, num_bits);
+        uint16_t out;
+        for (;;) {
+            if (get_bits_left(gb) >= peek_bits) {
+                unsigned int bits = show_bits(gb, peek_bits);
+                int len, cont;
+                if (bits >> (num_bits + 1)) {
+                    val  = (bits >> 1) & mask;
+                    cont = bits & 1;
+                    len  = num_bits + 1;
+                } else {
+                    int shift = peek_bits - 1 - diff_bits;
+                    int raw   = (bits >> shift) & ((1 << diff_bits) - 1);
+                    int sign  = raw & 1;
+                    val  = (raw + 2) >> 1;
+                    if (sign)
+                        val = -val;
+                    cont = (bits >> (shift - 1)) & 1;
+                    len  = diff_bits + 1;
+                }
+                alpha_val = (alpha_val + val) & mask;
+                if (num_bits == 16)
+                    out = decode_precision == 10 ? ALPHA_SHIFT_16_TO_10(alpha_val)
+                                                 : ALPHA_SHIFT_16_TO_12(alpha_val);
+                else
+                    out = decode_precision == 10 ? ALPHA_SHIFT_8_TO_10(alpha_val)
+                                                 : ALPHA_SHIFT_8_TO_12(alpha_val);
+                dst[idx++] = out;
+                if (idx >= num_coeffs)
+                    return;
+                skip_bits(gb, len + 1);
+                if (!cont)
+                    break;
             } else {
-                int sign;
-                val  = get_bits(gb, num_bits == 16 ? 7 : 4);
-                sign = val & 1;
-                val  = (val + 2) >> 1;
-                if (sign)
-                    val = -val;
-            }
-            alpha_val = (alpha_val + val) & mask;
-            if (num_bits == 16) {
-                if (decode_precision == 10) {
-                    dst[idx++] = ALPHA_SHIFT_16_TO_10(alpha_val);
-                } else { /* 12b */
-                    dst[idx++] = ALPHA_SHIFT_16_TO_12(alpha_val);
+                if (get_bits1(gb)) {
+                    val = get_bits(gb, num_bits);
+                } else {
+                    int sign;
+                    val  = get_bits(gb, diff_bits);
+                    sign = val & 1;
+                    val  = (val + 2) >> 1;
+                    if (sign)
+                        val = -val;
                 }
-            } else {
-                if (decode_precision == 10) {
-                    dst[idx++] = ALPHA_SHIFT_8_TO_10(alpha_val);
-                } else { /* 12b */
-                    dst[idx++] = ALPHA_SHIFT_8_TO_12(alpha_val);
-                }
-            }
-            if (idx >= num_coeffs)
-                break;
-        } while (get_bits_left(gb)>0 && get_bits1(gb));
-        val = get_bits(gb, 4);
-        if (!val)
-            val = get_bits(gb, 11);
-        if (idx + val > num_coeffs)
-            val = num_coeffs - idx;
-        if (num_bits == 16) {
-            for (i = 0; i < val; i++) {
-                if (decode_precision == 10) {
-                    dst[idx++] = ALPHA_SHIFT_16_TO_10(alpha_val);
-                } else { /* 12b */
-                    dst[idx++] = ALPHA_SHIFT_16_TO_12(alpha_val);
-                }
-            }
-        } else {
-            for (i = 0; i < val; i++) {
-                if (decode_precision == 10) {
-                    dst[idx++] = ALPHA_SHIFT_8_TO_10(alpha_val);
-                } else { /* 12b */
-                    dst[idx++] = ALPHA_SHIFT_8_TO_12(alpha_val);
-                }
+                alpha_val = (alpha_val + val) & mask;
+                if (num_bits == 16)
+                    out = decode_precision == 10 ? ALPHA_SHIFT_16_TO_10(alpha_val)
+                                                 : ALPHA_SHIFT_16_TO_12(alpha_val);
+                else
+                    out = decode_precision == 10 ? ALPHA_SHIFT_8_TO_10(alpha_val)
+                                                 : ALPHA_SHIFT_8_TO_12(alpha_val);
+                dst[idx++] = out;
+                if (idx >= num_coeffs)
+                    return;
+                if (!(get_bits_left(gb) > 0 && get_bits1(gb)))
+                    break;
             }
         }
+        if (get_bits_left(gb) >= 15) {
+            unsigned int bits = show_bits(gb, 15);
+            val = bits >> 11;
+            if (val) {
+                skip_bits(gb, 4);
+            } else {
+                val = bits & 0x7FF;
+                skip_bits(gb, 15);
+            }
+        } else {
+            val = get_bits(gb, 4);
+            if (!val)
+                val = get_bits(gb, 11);
+        }
+        if (idx + val > num_coeffs)
+            val = num_coeffs - idx;
+        for (i = 0; i < val; i++)
+            dst[idx + i] = out;
+        idx += val;
     } while (idx < num_coeffs);
 }
 
@@ -1135,8 +1163,6 @@ static void decode_slice_alpha(const ProresContext *ctx,
     int i;
     LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
     int16_t *block;
-
-    memset(blocks, 0, (size_t)blocks_per_slice * 4 * 64 * sizeof(int16_t));
 
     init_get_bits(&gb, buf, buf_size << 3);
 

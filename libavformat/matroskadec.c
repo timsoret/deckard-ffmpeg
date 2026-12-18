@@ -426,6 +426,7 @@ typedef struct MatroskaDemuxContext {
     /* What to skip before effectively reading a packet. */
     int skip_to_keyframe;
     uint64_t skip_to_timecode;
+    int index_only;
 
     /* File has a CUES element, but we defer parsing until it is needed. */
     int cues_parsing_deferred;
@@ -1148,7 +1149,7 @@ static int ebml_read_simpleblock(MatroskaDemuxContext *matroska, AVIOContext *pb
         if (track && track->stream) {
             AVStream *st = track->stream;
             int do_skip = (st->discard >= AVDISCARD_ALL);
-            if (!do_skip && matroska->skip_to_keyframe &&
+            if (!do_skip && (matroska->skip_to_keyframe || matroska->index_only) &&
                 track->type != MATROSKA_TRACK_TYPE_SUBTITLE &&
                 matroska->current_cluster.timecode != (uint64_t)-1) {
                 int16_t block_time = sign_extend(AV_RB16(hdr + 1), 16);
@@ -1161,7 +1162,8 @@ static int ebml_read_simpleblock(MatroskaDemuxContext *matroska, AVIOContext *pb
                         av_add_index_entry(st, matroska->current_cluster.pos, tc,
                                            0, 0, AVINDEX_KEYFRAME);
                     }
-                    if ((int64_t)tc < (int64_t)matroska->skip_to_timecode)
+                    if (matroska->index_only ||
+                        (int64_t)tc < (int64_t)matroska->skip_to_timecode)
                         do_skip = 1;
                 }
             }
@@ -1587,7 +1589,7 @@ static int ebml_parse(MatroskaDemuxContext *matroska,
         break;
     case EBML_BIN:
         if (id == MATROSKA_ID_SIMPLEBLOCK && matroska->num_levels == 2 && length >= 4) {
-            int check_skip = matroska->skip_to_keyframe;
+            int check_skip = matroska->skip_to_keyframe || matroska->index_only;
             if (!check_skip) {
                 MatroskaTrack *tracks = matroska->tracks.elem;
                 for (int i = 0; i < matroska->tracks.nb_elem; i++) {
@@ -5265,6 +5267,8 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
         matroska_parse_cues(matroska);
     }
 
+    matroska->index_only = 1;
+
     if (!sti->nb_index_entries) {
         /* Cue-less MKV/WebM: O(log N) Cluster-synced binary search */
         if ((s->pb->seekable & AVIO_SEEKABLE_NORMAL)) {
@@ -5497,6 +5501,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
         }
     }
 
+    matroska->index_only = 0;
     matroska_clear_queue(matroska);
     if (index < 0 || (matroska->cues_parsing_deferred < 0 &&
                       index == sti->nb_index_entries - 1))
@@ -5529,6 +5534,7 @@ err:
     matroska_reset_status(matroska, 0, -1);
     matroska->resync_pos = -1;
     matroska_clear_queue(matroska);
+    matroska->index_only = 0;
     sti->skip_to_keyframe =
     matroska->skip_to_keyframe = 0;
     matroska->done = 0;

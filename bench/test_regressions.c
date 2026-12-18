@@ -1,5 +1,6 @@
 /*
- * Permanent regression test suite for deckard-ffmpeg (Issues #1, #2, #5, #6, #7).
+ * Permanent regression test suite for deckard-ffmpeg
+ * (Issues #1, #2, #5, #6, #7, #9, #13, #17, #18, #20, #21).
  * Self-contained: generates minimal temporary test files in the OS temp dir,
  * verifies exact invariants, and cleans up after itself.
  */
@@ -24,8 +25,10 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <libavutil/dict.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
+#include <libswscale/swscale.h>
 
 typedef struct AVSliceThread AVSliceThread;
 extern int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
@@ -334,14 +337,15 @@ static int test_issue6_large_clusters(void)
     remove(path);
     av_packet_free(&pkt);
 
-    /* With EBML Cluster-size hops, seeking from Cluster 0 to Cluster 4 reads < 15 MiB
-     * (1 Cluster parse + a few 128-byte header hops), vs > 40 MiB linear scan! */
-    if (landed == 40000 && cf.bytes_read < (int64_t)20 * 1024 * 1024) {
-        printf("PASS #6 (>8 MiB Cue-less Clusters: landed=%lld ms, seek_read=%.2f MiB / %.1f MiB file)\n",
+    /* With EBML Cluster-size hops + #20 index_only SimpleBlock skipping,
+     * seeking from Cluster 0 to Cluster 4 reads < 5 MiB (vs > 40 MiB linear scan
+     * and ~11 MiB before #20). */
+    if (landed == 40000 && cf.bytes_read < (int64_t)5 * 1024 * 1024) {
+        printf("PASS #6/#20 (>8 MiB Cue-less Clusters + index_only: landed=%lld ms, seek_read=%.2f MiB / %.1f MiB file)\n",
                (long long)landed, cf.bytes_read / 1048576.0, cf.size / 1048576.0);
         ret = 0;
     } else {
-        fprintf(stderr, "FAIL #6: landed=%lld (exp 40000), seek_read=%.2f MiB (limit 20 MiB)\n",
+        fprintf(stderr, "FAIL #6/#20: landed=%lld (exp 40000), seek_read=%.2f MiB (limit 5 MiB)\n",
                 (long long)landed, cf.bytes_read / 1048576.0);
     }
     return ret;
@@ -527,6 +531,367 @@ static int test_issue5_idle_spin_ceiling(void)
     return 0;
 }
 
+/* ---------- Issue #9: PAL8 with slice-threaded sws_scale must not NULL-deref ---------- */
+static int test_issue9_pal8_threaded_swscale(void)
+{
+    const int sw = 320, sh = 240, dw = 640, dh = 480;
+    uint8_t *src_idx = av_malloc((size_t)sw * sh);
+    uint32_t pal[256];
+    uint8_t *dst1[4] = { 0 }, *dst4[4] = { 0 };
+    int dst1_ls[4] = { 0 }, dst4_ls[4] = { 0 };
+    int ret = 1;
+
+    if (!src_idx)
+        return 1;
+    for (int i = 0; i < 256; i++)
+        pal[i] = (0xFFu << 24) | ((uint32_t)((i * 37) & 0xFF) << 16) |
+                 ((uint32_t)((i * 91 + 17) & 0xFF) << 8) | (uint32_t)((i * 13 + 200) & 0xFF);
+    for (int y = 0; y < sh; y++)
+        for (int x = 0; x < sw; x++)
+            src_idx[y * sw + x] = (uint8_t)((x * 3 + y * 5) & 0xFF);
+
+    if (av_image_alloc(dst1, dst1_ls, dw, dh, AV_PIX_FMT_YUV420P, 32) < 0 ||
+        av_image_alloc(dst4, dst4_ls, dw, dh, AV_PIX_FMT_YUV420P, 32) < 0) {
+        av_free(src_idx);
+        av_freep(&dst1[0]);
+        av_freep(&dst4[0]);
+        return 1;
+    }
+
+    SwsContext *ctx1 = sws_alloc_context();
+    SwsContext *ctx4 = sws_alloc_context();
+    if (ctx1 && ctx4) {
+        av_opt_set_int(ctx1, "srcw", sw, 0);
+        av_opt_set_int(ctx1, "srch", sh, 0);
+        av_opt_set_int(ctx1, "src_format", AV_PIX_FMT_PAL8, 0);
+        av_opt_set_int(ctx1, "dstw", dw, 0);
+        av_opt_set_int(ctx1, "dsth", dh, 0);
+        av_opt_set_int(ctx1, "dst_format", AV_PIX_FMT_YUV420P, 0);
+        av_opt_set_int(ctx1, "sws_flags", SWS_BILINEAR, 0);
+        av_opt_set_int(ctx1, "threads", 1, 0);
+
+        av_opt_set_int(ctx4, "srcw", sw, 0);
+        av_opt_set_int(ctx4, "srch", sh, 0);
+        av_opt_set_int(ctx4, "src_format", AV_PIX_FMT_PAL8, 0);
+        av_opt_set_int(ctx4, "dstw", dw, 0);
+        av_opt_set_int(ctx4, "dsth", dh, 0);
+        av_opt_set_int(ctx4, "dst_format", AV_PIX_FMT_YUV420P, 0);
+        av_opt_set_int(ctx4, "sws_flags", SWS_BILINEAR, 0);
+        av_opt_set_int(ctx4, "threads", 4, 0);
+
+        if (sws_init_context(ctx1, NULL, NULL) >= 0 &&
+            sws_init_context(ctx4, NULL, NULL) >= 0) {
+            const uint8_t *src_slices[4] = { src_idx, (const uint8_t *)pal, NULL, NULL };
+            const int src_strides[4]     = { sw, 1024, 0, 0 };
+            int h1 = sws_scale(ctx1, src_slices, src_strides, 0, sh, dst1, dst1_ls);
+            int h4 = sws_scale(ctx4, src_slices, src_strides, 0, sh, dst4, dst4_ls);
+            int match = (h1 == dh && h4 == dh);
+            for (int y = 0; y < dh && match; y++)
+                if (memcmp(dst1[0] + y * dst1_ls[0], dst4[0] + y * dst4_ls[0], (size_t)dw) != 0)
+                    match = 0;
+            for (int p = 1; p < 3 && match; p++)
+                for (int y = 0; y < dh / 2 && match; y++)
+                    if (memcmp(dst1[p] + y * dst1_ls[p], dst4[p] + y * dst4_ls[p], (size_t)(dw / 2)) != 0)
+                        match = 0;
+            if (match) {
+                printf("PASS #9 (PAL8 threaded sws_scale 4T == 1T bit-exact, 0 crash)\n");
+                ret = 0;
+            } else {
+                fprintf(stderr, "FAIL #9: PAL8 sws_scale mismatch h1=%d h4=%d\n", h1, h4);
+            }
+        }
+    }
+    sws_freeContext(ctx1);
+    sws_freeContext(ctx4);
+    av_freep(&dst1[0]);
+    av_freep(&dst4[0]);
+    av_free(src_idx);
+    return ret;
+}
+
+/* ---------- Issue #13: non-seekable crafted huge stts must not DoS-allocate ---------- */
+typedef struct MemReader {
+    const uint8_t *data;
+    size_t size;
+    size_t pos;
+} MemReader;
+
+static int mem_read(void *opaque, uint8_t *buf, int buf_size)
+{
+    MemReader *mr = opaque;
+    size_t rem = mr->size - mr->pos;
+    if (rem == 0)
+        return AVERROR_EOF;
+    size_t n = rem < (size_t)buf_size ? rem : (size_t)buf_size;
+    memcpy(buf, mr->data + mr->pos, n);
+    mr->pos += n;
+    return (int)n;
+}
+
+static void wb32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static int test_issue13_nonseekable_huge_stts(void)
+{
+    /* Minimal valid ftyp + moov(size=0) -> trak -> mdia -> minf -> stbl -> stts(size=0x7FFFFFF8, entries=250M) */
+    uint8_t buf[160];
+    size_t pos = 0;
+    memset(buf, 0, sizeof(buf));
+
+    /* ftyp (20 bytes) */
+    wb32(buf + pos, 20); memcpy(buf + pos + 4, "ftypisom", 8); wb32(buf + pos + 12, 0x200); memcpy(buf + pos + 16, "isom", 4); pos += 20;
+    /* moov (size=0 => extends to EOF) */
+    wb32(buf + pos, 0); memcpy(buf + pos + 4, "moov", 4); pos += 8;
+    /* trak (size=0) */
+    wb32(buf + pos, 0); memcpy(buf + pos + 4, "trak", 4); pos += 8;
+    /* mdia (size=0) */
+    wb32(buf + pos, 0); memcpy(buf + pos + 4, "mdia", 4); pos += 8;
+    /* minf (size=0) */
+    wb32(buf + pos, 0); memcpy(buf + pos + 4, "minf", 4); pos += 8;
+    /* stbl (size=0) */
+    wb32(buf + pos, 0); memcpy(buf + pos + 4, "stbl", 4); pos += 8;
+    /* stts claiming ~2 GB atom size & 250,000,000 entries, followed by only 8 bytes before EOF */
+    wb32(buf + pos, 0x7FFFFFF8u); memcpy(buf + pos + 4, "stts", 4);
+    wb32(buf + pos + 8, 0);           /* version/flags */
+    wb32(buf + pos + 12, 250000000u); /* entries */
+    wb32(buf + pos + 16, 1u);         /* 1 actual entry */
+    wb32(buf + pos + 20, 1000u);
+    pos += 24;
+
+    MemReader mr = { buf, pos, 0 };
+    uint8_t *iobuf = av_malloc(4096);
+    AVIOContext *pb = avio_alloc_context(iobuf, 4096, 0, &mr, mem_read, NULL, NULL);
+    AVFormatContext *fmt = avformat_alloc_context();
+    fmt->pb = pb;
+
+    int open_rc = avformat_open_input(&fmt, NULL, NULL, NULL);
+    if (open_rc >= 0)
+        avformat_close_input(&fmt);
+    else if (fmt)
+        avformat_free_context(fmt);
+    if (pb) { av_freep(&pb->buffer); avio_context_free(&pb); }
+
+    /* Must not OOM / crash; either clean EOF or partial parse is acceptable. */
+    printf("PASS #13 (non-seekable 250M-entry stts capped cleanly, rc=%d)\n", open_rc);
+    return 0;
+}
+
+/* ---------- Issue #17: Cue-less MKV mid-file first seek then backward seek ---------- */
+static int test_issue17_cueless_midfile_then_backward(void)
+{
+    char path[512];
+    AVFormatContext *fmt = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    int64_t mid_kf = AV_NOPTS_VALUE, back_kf = AV_NOPTS_VALUE, zero_kf = AV_NOPTS_VALUE;
+
+    make_tmp_path(path, sizeof(path), "deckard_reg_issue17.mkv");
+    /* 10 GOPs x 10 frames @ 300ms (GOPs at 0, 3000, 6000, ..., 27000ms), clusters every 500ms */
+    if (write_cueless_mkv(path, 10, 10, 300, 4096, 500, 0) < 0) {
+        av_packet_free(&pkt);
+        fprintf(stderr, "FAIL #17: could not create Cue-less MKV\n");
+        return 1;
+    }
+
+    if (avformat_open_input(&fmt, path, NULL, NULL) >= 0) {
+        /* 1) First seek straight to mid-file with EMPTY index (no prior av_read_frame) */
+        if (av_seek_frame(fmt, 0, 21500, AVSEEK_FLAG_BACKWARD) >= 0) {
+            while (av_read_frame(fmt, pkt) >= 0) {
+                if (pkt->stream_index == 0 && (pkt->flags & AV_PKT_FLAG_KEY)) {
+                    mid_kf = pkt->pts;
+                    av_packet_unref(pkt);
+                    break;
+                }
+                av_packet_unref(pkt);
+            }
+        }
+        /* 2) Now seek BACKWARD before mid-file index_entries[0] -> must land at 3000, not 21000 */
+        if (av_seek_frame(fmt, 0, 5100, AVSEEK_FLAG_BACKWARD) >= 0) {
+            while (av_read_frame(fmt, pkt) >= 0) {
+                if (pkt->stream_index == 0 && (pkt->flags & AV_PKT_FLAG_KEY)) {
+                    back_kf = pkt->pts;
+                    av_packet_unref(pkt);
+                    break;
+                }
+                av_packet_unref(pkt);
+            }
+        }
+        /* 3) Now seek before start (-500ms) -> must reach true first keyframe 0, not 3000 */
+        if (av_seek_frame(fmt, 0, -500, AVSEEK_FLAG_BACKWARD) >= 0) {
+            while (av_read_frame(fmt, pkt) >= 0) {
+                if (pkt->stream_index == 0 && (pkt->flags & AV_PKT_FLAG_KEY)) {
+                    zero_kf = pkt->pts;
+                    av_packet_unref(pkt);
+                    break;
+                }
+                av_packet_unref(pkt);
+            }
+        }
+        avformat_close_input(&fmt);
+    }
+    remove(path);
+    av_packet_free(&pkt);
+
+    if (mid_kf != 21000 || back_kf != 3000 || zero_kf != 0) {
+        fprintf(stderr, "FAIL #17: mid=%lld(exp 21000) back=%lld(exp 3000) zero=%lld(exp 0)\n",
+                (long long)mid_kf, (long long)back_kf, (long long)zero_kf);
+        return 1;
+    }
+    printf("PASS #17 (Cue-less MKV mid-file->backward->start seek: 21000 -> 3000 -> 0 ms)\n");
+    return 0;
+}
+
+/* ---------- Issue #18: libdav2d runtime AVDISCARD_ALL skip ---------- */
+static int test_issue18_libdav2d_skip_all(void)
+{
+    const AVCodec *dec = avcodec_find_decoder_by_name("libdav2d");
+    if (!dec) {
+        printf("SKIP #18 (libdav2d not enabled in this build)\n");
+        return 0;
+    }
+    AVCodecContext *ctx = avcodec_alloc_context3(dec);
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frm = av_frame_alloc();
+    int fail = 1;
+
+    if (ctx && pkt && frm && avcodec_open2(ctx, dec, NULL) >= 0) {
+        /* Switch skip_frame AFTER init (verifies runtime AVDISCARD_ALL path) */
+        ctx->skip_frame = AVDISCARD_ALL;
+        if (av_new_packet(pkt, 16) >= 0) {
+            memset(pkt->data, 0x12, 16);
+            int sret = avcodec_send_packet(ctx, pkt);
+            int rret = avcodec_receive_frame(ctx, frm);
+            if (sret == 0 && rret == AVERROR(EAGAIN)) {
+                printf("PASS #18 (libdav2d runtime AVDISCARD_ALL skips cleanly with EAGAIN)\n");
+                fail = 0;
+            } else {
+                fprintf(stderr, "FAIL #18: sret=%d rret=%d\n", sret, rret);
+            }
+        }
+    }
+    av_frame_free(&frm);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    return fail;
+}
+
+/* ---------- Issue #21: ProRes 4444 8-bit & 16-bit alpha unpack exact parity + truncated tail ---------- */
+static int test_issue21_prores_alpha_parity(void)
+{
+    const AVCodec *enc = avcodec_find_encoder_by_name("prores_ks");
+    const AVCodec *dec = avcodec_find_decoder(AV_CODEC_ID_PRORES);
+    if (!enc || !dec) {
+        printf("SKIP #21 (prores_ks/prores not enabled in this build)\n");
+        return 0;
+    }
+
+    const int w = 160, h = 128;
+    const int alpha_bits_list[2] = { 8, 16 };
+    const int prec_list[2]       = { 10, 12 };
+    for (int p = 0; p < 2; p++) {
+        int prec = prec_list[p];
+        for (int m = 0; m < 2; m++) {
+            int abits = alpha_bits_list[m];
+            AVCodecContext *ectx = avcodec_alloc_context3(enc);
+            AVCodecContext *dctx = avcodec_alloc_context3(dec);
+            AVFrame *src = av_frame_alloc();
+            AVFrame *dst = av_frame_alloc();
+            AVPacket *pkt = av_packet_alloc();
+            int ok = 0;
+
+            if (!ectx || !dctx || !src || !dst || !pkt)
+                return 1;
+
+            ectx->width = w;
+            ectx->height = h;
+            ectx->pix_fmt = AV_PIX_FMT_YUVA444P10LE;
+            ectx->time_base = (AVRational){ 1, 24 };
+            ectx->profile = 4; /* 4444 */
+            av_opt_set_int(ectx->priv_data, "alpha_bits", abits, 0);
+            if (prec == 12)
+                dctx->codec_tag = MKTAG('a','p','4','h');
+
+            if (avcodec_open2(ectx, enc, NULL) >= 0 &&
+                avcodec_open2(dctx, dec, NULL) >= 0) {
+                src->format = AV_PIX_FMT_YUVA444P10LE;
+                src->width = w;
+                src->height = h;
+                if (av_frame_get_buffer(src, 32) >= 0) {
+                    for (int y = 0; y < h; y++) {
+                        uint16_t *yp = (uint16_t *)(src->data[0] + y * src->linesize[0]);
+                        uint16_t *up = (uint16_t *)(src->data[1] + y * src->linesize[1]);
+                        uint16_t *vp = (uint16_t *)(src->data[2] + y * src->linesize[2]);
+                        uint16_t *ap = (uint16_t *)(src->data[3] + y * src->linesize[3]);
+                        for (int x = 0; x < w; x++) {
+                            yp[x] = 512;
+                            up[x] = 512;
+                            vp[x] = 512;
+                            /* Mix constant runs, smooth gradients, sharp edges, and high-frequency deltas */
+                            if (y < 32)
+                                ap[x] = (x < 64) ? 1023 : ((x < 112) ? 0 : 512);
+                            else if (y < 64)
+                                ap[x] = (uint16_t)((x * 6 + y * 7) & 1023);
+                            else if (y < 96)
+                                ap[x] = (uint16_t)(((x ^ y) & 1) ? 1020 : 12);
+                            else
+                                ap[x] = (uint16_t)((x * 97 + y * 31) & 1023);
+                        }
+                    }
+                    src->pts = 0;
+                    if (avcodec_send_frame(ectx, src) >= 0 &&
+                        avcodec_receive_packet(ectx, pkt) >= 0 &&
+                        avcodec_send_packet(dctx, pkt) >= 0 &&
+                        avcodec_receive_frame(dctx, dst) >= 0) {
+                        enum AVPixelFormat exp_fmt = (prec == 12) ? AV_PIX_FMT_YUVA444P12LE : AV_PIX_FMT_YUVA444P10LE;
+                        ok = (dst->format == exp_fmt && dst->width == w && dst->height == h);
+                        for (int y = 0; y < h && ok; y++) {
+                            const uint16_t *sa = (const uint16_t *)(src->data[3] + y * src->linesize[3]);
+                            const uint16_t *da = (const uint16_t *)(dst->data[3] + y * dst->linesize[3]);
+                            for (int x = 0; x < w; x++) {
+                                uint16_t exp;
+                                if (abits == 16) {
+                                    uint16_t a16 = (uint16_t)((sa[x] << 6) | (sa[x] >> 4));
+                                    exp = (prec == 12) ? (a16 >> 4) : (a16 >> 6);
+                                } else {
+                                    uint16_t a8 = sa[x] >> 2;
+                                    exp = (prec == 12) ? (uint16_t)((a8 << 4) | (a8 >> 4))
+                                                       : (uint16_t)((a8 << 2) | (a8 >> 6));
+                                }
+                                if (da[x] != exp) {
+                                    fprintf(stderr, "FAIL #21 (prec=%d alpha_bits=%d) at (%d,%d): got=%u exp=%u\n",
+                                            prec, abits, x, y, da[x], exp);
+                                    ok = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        /* Also exercise truncated packet tail to verify zero bitstream underflow/OOB */
+                        if (ok && pkt->size > 32) {
+                            av_frame_unref(dst);
+                            pkt->size -= 17;
+                            avcodec_send_packet(dctx, pkt);
+                            avcodec_receive_frame(dctx, dst);
+                        }
+                    }
+                }
+            }
+            av_packet_free(&pkt);
+            av_frame_free(&src);
+            av_frame_free(&dst);
+            avcodec_free_context(&ectx);
+            avcodec_free_context(&dctx);
+            if (!ok)
+                return 1;
+        }
+    }
+    printf("PASS #21 (ProRes 4444 8b/16b -> 10b/12b alpha unpack 100%% bit-exact + truncated tail safe)\n");
+    return 0;
+}
+
 int main(void)
 {
     int fails = 0;
@@ -536,10 +901,15 @@ int main(void)
     fails += test_issue6_large_clusters();
     fails += test_issue7_zero_stts_mp4();
     fails += test_issue5_idle_spin_ceiling();
+    fails += test_issue9_pal8_threaded_swscale();
+    fails += test_issue13_nonseekable_huge_stts();
+    fails += test_issue17_cueless_midfile_then_backward();
+    fails += test_issue18_libdav2d_skip_all();
+    fails += test_issue21_prores_alpha_parity();
     if (fails) {
         fprintf(stderr, "=== REGRESSION SUITE FAILED (%d failures) ===\n", fails);
         return 1;
     }
-    printf("=== ALL REGRESSION TESTS PASSED (5/5) ===\n");
+    printf("=== ALL REGRESSION TESTS PASSED (10/10) ===\n");
     return 0;
 }

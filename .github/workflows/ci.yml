@@ -286,9 +286,9 @@ jobs:
           gcc -O2 bench/test_slicethread_stress.c -L$PWD/build/libavutil -lavutil -Wl,-rpath,$PWD/build/libavutil -o /tmp/test_slicethread_stress
           timeout 60 /tmp/test_slicethread_stress 25000
           gcc -O2 -Wall -Wextra bench/test_regressions.c -I$PWD -I$PWD/build \
-            -L$PWD/build/libavformat -L$PWD/build/libavcodec -L$PWD/build/libavutil -L$PWD/build/libswresample \
-            -lavformat -lavcodec -lavutil \
-            -Wl,-rpath,$PWD/build/libavformat:$PWD/build/libavcodec:$PWD/build/libavutil:$PWD/build/libswresample \
+            -L$PWD/build/libavformat -L$PWD/build/libavcodec -L$PWD/build/libavutil -L$PWD/build/libswscale -L$PWD/build/libswresample \
+            -lavformat -lavcodec -lavutil -lswscale \
+            -Wl,-rpath,$PWD/build/libavformat:$PWD/build/libavcodec:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample \
             -o /tmp/test_regressions
           timeout 60 /tmp/test_regressions
 
@@ -349,7 +349,7 @@ jobs:
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
               --enable-decoder=h264,hevc,vp9,mpeg4,prores,rawvideo,pcm_s16le,libdav2d \
-              --enable-encoder=rawvideo \
+              --enable-encoder=rawvideo,prores_ks \
               --enable-demuxer=mov,matroska,rawvideo,dsf,iff,av2,ivf \
               --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf \
               --enable-filter=scale,format,null,v360,blend \
@@ -360,9 +360,9 @@ jobs:
           if ! gcc -fsanitize=address,undefined -fno-sanitize=alignment,shift-base -fno-sanitize-recover=all \
             -O1 -g -fno-omit-frame-pointer bench/test_regressions.c \
             -I$PWD -I$PWD/build-asan \
-            -L$PWD/build-asan/libavformat -L$PWD/build-asan/libavcodec -L$PWD/build-asan/libavutil -L$PWD/build-asan/libswresample \
-            -lavformat -lavcodec -lavutil \
-            -Wl,-rpath,$PWD/build-asan/libavformat:$PWD/build-asan/libavcodec:$PWD/build-asan/libavutil:$PWD/build-asan/libswresample \
+            -L$PWD/build-asan/libavformat -L$PWD/build-asan/libavcodec -L$PWD/build-asan/libavutil -L$PWD/build-asan/libswscale -L$PWD/build-asan/libswresample \
+            -lavformat -lavcodec -lavutil -lswscale \
+            -Wl,-rpath,$PWD/build-asan/libavformat:$PWD/build-asan/libavcodec:$PWD/build-asan/libavutil:$PWD/build-asan/libswscale:$PWD/build-asan/libswresample \
             -o /tmp/test_regressions_asan > /tmp/asan_cc.log 2>&1; then
             cat /tmp/asan_cc.log
             echo "::error title=ASan test_regressions compile failed::$(tail -n 25 /tmp/asan_cc.log | tr '\n' ' ')"
@@ -431,7 +431,7 @@ jobs:
               exit 1
             fi
           done
-          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (5/5, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (8b+10b-422+10b-444+12b-FG, 0 leaks)"
+          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (10/10, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (8b+10b-422+10b-444+12b-FG, 0 leaks)"
 
   macos-arm64:
     name: macOS Apple Silicon (ARM64 Clang + checkasm)
@@ -508,8 +508,8 @@ jobs:
           clang -O2 bench/test_slicethread_stress.c -L$PWD/build/libavutil -lavutil -o /tmp/test_slicethread_stress
           DYLD_LIBRARY_PATH=$PWD/build/libavutil /tmp/test_slicethread_stress 25000
           clang -O2 -Wall -Wextra bench/test_regressions.c -I$PWD -I$PWD/build \
-            -L$PWD/build/libavformat -L$PWD/build/libavcodec -L$PWD/build/libavutil -L$PWD/build/libswresample \
-            -lavformat -lavcodec -lavutil -o /tmp/test_regressions
+            -L$PWD/build/libavformat -L$PWD/build/libavcodec -L$PWD/build/libavutil -L$PWD/build/libswscale -L$PWD/build/libswresample \
+            -lavformat -lavcodec -lavutil -lswscale -o /tmp/test_regressions
           if ! DYLD_LIBRARY_PATH=$PWD/build/libavformat:$PWD/build/libavcodec:$PWD/build/libavutil:$PWD/build/libswresample:$PWD/build/libswscale:$PWD/build/libavfilter \
                /tmp/test_regressions > /tmp/mac_reg.log 2>&1; then
             cat /tmp/mac_reg.log
