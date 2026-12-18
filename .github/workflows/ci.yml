@@ -459,7 +459,7 @@ jobs:
               fi
             done
           done
-          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (10/10, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (0 leaks) + Deckard GIF 1T/4T (5 real/truncated GIFs, 0 leaks)"
+          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (11/11, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (0 leaks) + Deckard GIF 1T/4T (5 real/truncated GIFs, 0 leaks)"
 
   linux-fate:
     name: Linux x86_64 (Upstream FFmpeg FATE Suite + 0-ULP gblur Proof)
