@@ -22,6 +22,7 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-flacdsp                                   \
                 fate-checkasm-float_dsp                                 \
                 fate-checkasm-g722dsp                                   \
+                fate-checkasm-gifdsp                                    \
                 fate-checkasm-h263dsp                                   \
                 fate-checkasm-h264chroma                                \
                 fate-checkasm-h264dsp                                   \

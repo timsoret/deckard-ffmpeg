@@ -47,11 +47,11 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,aac,mp3,opus,vorbis,flac,pcm_s16le \
-            --enable-encoder=rawvideo,prores_ks,v210,pcm_s16le \
-            --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav,av2,ivf \
-            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf \
-            --enable-parser=h264,hevc,vvc,vp9,av1,aac,opus \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,gif,aac,mp3,opus,vorbis,flac,pcm_s16le \
+            --enable-encoder=rawvideo,prores_ks,v210,gif,pcm_s16le \
+            --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav,av2,ivf,gif \
+            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
+            --enable-parser=h264,hevc,vvc,vp9,av1,gif,aac,opus \
             --enable-filter=scale,format,null,anull,gblur,blend
       - name: Build FFmpeg & checkasm
         run: make -C build -j$(nproc) ffmpeg ffprobe tests/checkasm/checkasm
@@ -74,6 +74,9 @@ jobs:
           DBENCH=$(./build/tests/checkasm/checkasm --test=h264dsp --bench 2>&1)
           echo "$DBENCH"
           echo "::notice title=x86_64 H.264 DSP AVX2 Bench::$(echo "$DBENCH" | grep -E '(idct8_add_10bpp|idct8_dc_add_8bpp|v_loop_filter_luma_10bpp)' | tr '\n' ' ')"
+          GBENCH=$(./build/tests/checkasm/checkasm --test=gifdsp --bench 2>&1)
+          echo "$GBENCH"
+          echo "::notice title=x86_64 Deckard GIF DSP Bench::$(echo "$GBENCH" | grep -E 'gif_' | tr '\n' ' ')"
           # Zero-PGO identical-binary real 4K60 H.264 8-bit benchmark on Linux GCC (interleaved 5-run median)
           curl -fsSL -o /tmp/jf_4k_avc_40m.mp4 "https://repo.jellyfin.org/test-videos/SDR/AVC/Test%20Jellyfin%204K%20AVC%2040M.mp4"
           CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
@@ -301,18 +304,19 @@ jobs:
           fetch-depth: 1
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev meson ninja-build
-      - name: ThreadSanitizer (TSan) — libavutil/slicethread.c concurrency stress
+      - name: ThreadSanitizer (TSan) — slicethread & Multi-Threaded Deckard GIF
         run: |
           mkdir -p build-tsan && (
             cd build-tsan
             ../configure \
               --toolchain=gcc-tsan \
-              --enable-shared --disable-static --disable-doc --disable-programs \
+              --enable-shared --disable-static --disable-doc \
               --disable-everything --disable-x86asm \
-              --disable-avcodec --disable-avformat --disable-swscale \
-              --disable-swresample --disable-avfilter --disable-avdevice \
-              --enable-avutil
-            make -j$(nproc)
+              --disable-swscale --disable-swresample --disable-avfilter --disable-avdevice \
+              --enable-avutil --enable-avcodec --enable-avformat --enable-ffmpeg \
+              --enable-protocol=file,pipe --enable-decoder=gif --enable-demuxer=gif \
+              --enable-parser=gif --enable-encoder=rawvideo --enable-muxer=rawvideo,null
+            make -j$(nproc) ffmpeg
           )
           gcc -fsanitize=thread -O1 -g -fno-omit-frame-pointer bench/test_slicethread_stress.c \
             -L$PWD/build-tsan/libavutil -lavutil -Wl,-rpath,$PWD/build-tsan/libavutil \
@@ -324,7 +328,18 @@ jobs:
             exit 1
           fi
           cat /tmp/tsan.log
-          echo "::notice title=TSan SliceThread Concurrency::$(cat /tmp/tsan.log | tr '\n' ' ')"
+          curl -fsSL -o /tmp/tsan_muybridge.gif "https://raw.githubusercontent.com/google/wuffs/main/test/data/gifplayer-muybridge.gif"
+          curl -fsSL -o /tmp/tsan_redblue.gif "https://raw.githubusercontent.com/google/wuffs/main/test/data/animated-red-blue.gif"
+          export LD_LIBRARY_PATH=$PWD/build-tsan/libavcodec:$PWD/build-tsan/libavformat:$PWD/build-tsan/libavutil
+          for gf in /tmp/tsan_muybridge.gif /tmp/tsan_redblue.gif; do
+            if ! TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" \
+                 setarch $(uname -m) -R timeout 120 ./build-tsan/ffmpeg -v error -threads 4 -i "$gf" -c:v rawvideo -f null - > /tmp/tsan_gif.log 2>&1; then
+              cat /tmp/tsan_gif.log
+              echo "::error title=TSan Failure on MT GIF ($gf)::$(tail -n 30 /tmp/tsan_gif.log | tr '\n' ' ')"
+              exit 1
+            fi
+          done
+          echo "::notice title=TSan SliceThread + MT GIF Concurrency::$(cat /tmp/tsan.log | tr '\n' ' ') | MT-GIF 4T (muybridge 380f + animated-red-blue): 0 races"
       - name: AddressSanitizer + LeakSanitizer + UBSan — Regressions, Demuxers, File I/O & swscale
         run: |
           git clone https://code.videolan.org/videolan/dav2d.git /tmp/dav2d-san
@@ -348,10 +363,11 @@ jobs:
               --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vp9,mpeg4,prores,rawvideo,pcm_s16le,libdav2d \
-              --enable-encoder=rawvideo,prores_ks \
-              --enable-demuxer=mov,matroska,rawvideo,dsf,iff,av2,ivf \
-              --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf \
+              --enable-decoder=h264,hevc,vp9,mpeg4,prores,rawvideo,pcm_s16le,libdav2d,gif \
+              --enable-encoder=rawvideo,prores_ks,gif \
+              --enable-demuxer=mov,matroska,rawvideo,dsf,iff,av2,ivf,gif \
+              --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
+              --enable-parser=gif \
               --enable-filter=scale,format,null,v360,blend \
               --extra-cflags="-fno-sanitize=alignment,shift-base -fno-sanitize-recover=all"
             make -j$(nproc) ffmpeg
@@ -431,7 +447,18 @@ jobs:
               exit 1
             fi
           done
-          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (10/10, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (8b+10b-422+10b-444+12b-FG, 0 leaks)"
+          for gname in harvesters.gif hibiscus.regular.gif gifplayer-muybridge.gif hippopotamus.interlaced.truncated.gif animated-red-blue.gif; do
+            curl -fsSL -o "/tmp/asan_$gname" "https://raw.githubusercontent.com/google/wuffs/main/test/data/$gname"
+            for th in 1 4; do
+              if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+                   ./build-asan/ffmpeg -v error -threads $th -i "/tmp/asan_$gname" -c:v rawvideo -f null - >> /tmp/asan_gif.log 2>&1; then
+                cat /tmp/asan_gif.log
+                echo "::error title=ASan/LSan/UBSan Failure on Deckard GIF ($gname ${th}T)::$(tail -n 30 /tmp/asan_gif.log | tr '\n' ' ')"
+                exit 1
+              fi
+            done
+          done
+          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (10/10, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (0 leaks) + Deckard GIF 1T/4T (5 real/truncated GIFs, 0 leaks)"
 
   linux-fate:
     name: Linux x86_64 (Upstream FFmpeg FATE Suite + 0-ULP gblur Proof)
@@ -522,7 +549,7 @@ jobs:
         run: |
           git fetch --depth=1 origin release/9.1
           git worktree add --detach /tmp/upstream-9.1 FETCH_HEAD
-          CFG_FLAGS="--enable-shared --disable-static --disable-debug --disable-doc --disable-avdevice --disable-network --disable-everything --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample --enable-avfilter --enable-zlib --enable-libdav1d --enable-protocol=file,pipe --enable-decoder=h264,hevc,vp9,libdav1d,prores,dnxhd,rawvideo,aac,opus,vorbis,pcm_s16le,pcm_s24le --enable-encoder=rawvideo,prores_ks,dnxhd,pcm_s16le --enable-demuxer=mov,matroska,rawvideo --enable-muxer=mov,matroska,rawvideo,null --enable-parser=h264,hevc,vp9,av1,aac,opus --enable-filter=scale,format,null,anull"
+          CFG_FLAGS="--enable-shared --disable-static --disable-debug --disable-doc --disable-avdevice --disable-network --disable-everything --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample --enable-avfilter --enable-zlib --enable-libdav1d --enable-protocol=file,pipe --enable-decoder=h264,hevc,vp9,libdav1d,prores,dnxhd,gif,rawvideo,aac,opus,vorbis,pcm_s16le,pcm_s24le --enable-encoder=rawvideo,prores_ks,dnxhd,gif,pcm_s16le --enable-demuxer=mov,matroska,gif,rawvideo --enable-muxer=mov,matroska,gif,rawvideo,null --enable-parser=h264,hevc,vp9,av1,gif,aac,opus --enable-filter=scale,format,null,anull,fps,split,palettegen,paletteuse"
           mkdir -p /tmp/upstream-9.1/build && (
             cd /tmp/upstream-9.1/build
             PKG_CONFIG_PATH=/tmp/dav1d-up-prefix/lib/pkgconfig ../configure $CFG_FLAGS
@@ -655,6 +682,144 @@ jobs:
           print(f"::notice title=Linux GCC Zero-PGO Real-Footage A/B Part 1 ({cpu})::{' | '.join(summary_parts[:mid])}")
           print(f"::notice title=Linux GCC Zero-PGO Real-Footage A/B Part 2 ({cpu})::{' | '.join(summary_parts[mid:])}")
           PYEOF
+          # Same-Compiler Linux GCC Zero-PGO 3-Way SOTA GIF Proof: Upstream FFmpeg 9.1 vs Google Wuffs v0.4 (Chrome) vs Deckard GIF (1T & MT)
+          mkdir -p /tmp/gif-corpus
+          for gname in harvesters.gif hibiscus.regular.gif hibiscus.primitive.gif gifplayer-muybridge.gif bricks-dither.gif; do
+            curl -fsSL --retry 3 -o "/tmp/gif-corpus/$gname" "https://raw.githubusercontent.com/google/wuffs/main/test/data/$gname"
+          done
+          (
+            export LD_LIBRARY_PATH=$PWD/build-e2e/libavcodec:$PWD/build-e2e/libavformat:$PWD/build-e2e/libavutil:$PWD/build-e2e/libswscale:$PWD/build-e2e/libswresample:$PWD/build-e2e/libavfilter
+            ./build-e2e/ffmpeg -y -v error -ss 10 -t 1.2 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 \
+              -vf "fps=20,scale=1920:1080:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=floyd_steinberg:diff_mode=rectangle" \
+              /tmp/gif-corpus/real_1080p_dither256.gif
+            ./build-e2e/ffmpeg -y -v error -ss 10 -t 1.5 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 \
+              -vf "fps=15,scale=1280:720:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle" \
+              /tmp/gif-corpus/real_720p_delta_trans.gif
+          )
+          curl -fsSL --retry 3 -o /tmp/wuffs-v0.4.c "https://raw.githubusercontent.com/google/wuffs/main/release/c/wuffs-v0.4.c"
+          cat > /tmp/bench_wuffs.c << 'WEOF'
+          #define _POSIX_C_SOURCE 200809L
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <time.h>
+          #define WUFFS_IMPLEMENTATION
+          #define WUFFS_CONFIG__MODULES
+          #define WUFFS_CONFIG__MODULE__BASE
+          #define WUFFS_CONFIG__MODULE__GIF
+          #define WUFFS_CONFIG__MODULE__LZW
+          #include "/tmp/wuffs-v0.4.c"
+          static double now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1000.0 + ts.tv_nsec*1e-6; }
+          static uint64_t fnv64(uint64_t h, const uint8_t *p, size_t n){ for(size_t i=0;i<n;i++){ h^=p[i]; h*=1099511628211ULL; } return h; }
+          int main(int argc, char **argv){
+            if(argc<3) return 2;
+            FILE *fp=fopen(argv[1],"rb"); if(!fp) return 1;
+            fseek(fp,0,SEEK_END); long sz=ftell(fp); fseek(fp,0,SEEK_SET);
+            uint8_t *data=malloc((size_t)sz+64); size_t got=fread(data,1,(size_t)sz,fp); fclose(fp);
+            int iters=atoi(argv[2]);
+            uint64_t hash=14695981039346656037ULL, total_px=0; int fcnt=0;
+            uint8_t *canvas=NULL,*prev=NULL,*work=NULL; size_t ccap=0,wcap=0;
+            double t0=0;
+            for(int it=-1;it<iters;it++){
+              if(it==0) t0=now_ms();
+              wuffs_gif__decoder dec;
+              wuffs_gif__decoder__initialize(&dec,sizeof(dec),WUFFS_VERSION,WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED);
+              wuffs_base__io_buffer src=wuffs_base__ptr_u8__reader(data,got,true);
+              wuffs_base__image_config ic;
+              wuffs_base__status st0=wuffs_gif__decoder__decode_image_config(&dec,&ic,&src);
+              if(!wuffs_base__status__is_ok(&st0)) return 1;
+              uint32_t w=wuffs_base__pixel_config__width(&ic.pixcfg), h=wuffs_base__pixel_config__height(&ic.pixcfg);
+              wuffs_base__pixel_config__set(&ic.pixcfg,WUFFS_BASE__PIXEL_FORMAT__BGRA_NONPREMUL,WUFFS_BASE__PIXEL_SUBSAMPLING__NONE,w,h);
+              uint64_t wl=wuffs_gif__decoder__workbuf_len(&dec).max_incl;
+              if(wl>wcap){ free(work); work=malloc(wl?(size_t)wl:1); wcap=(size_t)wl; }
+              size_t cb=(size_t)w*h*4;
+              if(cb>ccap){ free(canvas); free(prev); canvas=malloc(cb); prev=malloc(cb); ccap=cb; }
+              memset(canvas,0,cb);
+              wuffs_base__pixel_buffer pb;
+              wuffs_base__pixel_buffer__set_from_slice(&pb,&ic.pixcfg,wuffs_base__make_slice_u8(canvas,cb));
+              wuffs_base__slice_u8 wb=wuffs_base__make_slice_u8(work,(size_t)wl);
+              wuffs_base__frame_config fc;
+              wuffs_base__animation_disposal pd=WUFFS_BASE__ANIMATION_DISPOSAL__NONE;
+              wuffs_base__rect_ie_u32 pr={0,0,0,0};
+              int nf=0; uint64_t px=0;
+              while(1){
+                wuffs_base__status st=wuffs_gif__decoder__decode_frame_config(&dec,&fc,&src);
+                if(st.repr==wuffs_base__note__end_of_data || !wuffs_base__status__is_ok(&st)) break;
+                if(pd==WUFFS_BASE__ANIMATION_DISPOSAL__RESTORE_BACKGROUND){
+                  uint32_t x0=pr.min_incl_x,x1=pr.max_excl_x>w?w:pr.max_excl_x,y0=pr.min_incl_y,y1=pr.max_excl_y>h?h:pr.max_excl_y;
+                  for(uint32_t y=y0;y<y1;y++) memset(canvas+((size_t)y*w+x0)*4,0,(size_t)(x1-x0)*4);
+                } else if(pd==WUFFS_BASE__ANIMATION_DISPOSAL__RESTORE_PREVIOUS){
+                  uint32_t x0=pr.min_incl_x,x1=pr.max_excl_x>w?w:pr.max_excl_x,y0=pr.min_incl_y,y1=pr.max_excl_y>h?h:pr.max_excl_y;
+                  for(uint32_t y=y0;y<y1;y++) memcpy(canvas+((size_t)y*w+x0)*4,prev+((size_t)y*w+x0)*4,(size_t)(x1-x0)*4);
+                }
+                wuffs_base__animation_disposal d=wuffs_base__frame_config__disposal(&fc);
+                wuffs_base__rect_ie_u32 r=wuffs_base__frame_config__bounds(&fc);
+                if(d==WUFFS_BASE__ANIMATION_DISPOSAL__RESTORE_PREVIOUS){
+                  uint32_t x0=r.min_incl_x,x1=r.max_excl_x>w?w:r.max_excl_x,y0=r.min_incl_y,y1=r.max_excl_y>h?h:r.max_excl_y;
+                  for(uint32_t y=y0;y<y1;y++) memcpy(prev+((size_t)y*w+x0)*4,canvas+((size_t)y*w+x0)*4,(size_t)(x1-x0)*4);
+                }
+                pd=d; pr=r;
+                wuffs_base__pixel_blend bl=wuffs_base__frame_config__overwrite_instead_of_blend(&fc)?WUFFS_BASE__PIXEL_BLEND__SRC:WUFFS_BASE__PIXEL_BLEND__SRC_OVER;
+                st=wuffs_gif__decoder__decode_frame(&dec,&pb,&src,bl,wb,NULL);
+                if(!wuffs_base__status__is_ok(&st) && st.repr!=wuffs_base__suspension__short_read) break;
+                nf++; px+=(uint64_t)w*h;
+                if(it==-1) hash=fnv64(hash,canvas,cb);
+              }
+              if(it==-1){ fcnt=nf; total_px=px; }
+            }
+            double dt=(now_ms()-t0)/(double)iters;
+            printf("RESULT ms=%.3f fps=%.2f hash=%016llx frames=%d\n",dt,((double)total_px/1e6)/(dt/1000.0),(unsigned long long)hash,fcnt);
+            free(canvas); free(prev); free(work); free(data); return 0;
+          }
+          WEOF
+          gcc -O3 -Wno-unused-function /tmp/bench_wuffs.c -o /tmp/bench_wuffs
+          python3 - "$CPU_MODEL" "$GCC_VER" << 'GPY'
+          import os, re, statistics, subprocess, sys
+          cpu, gcc_ver = sys.argv[1], sys.argv[2]
+          ncpu = os.cpu_count() or 4
+          def run_cmd(cmd, bld=None):
+              env = dict(os.environ)
+              if bld:
+                  env["LD_LIBRARY_PATH"] = ":".join(f"{bld}/{d}" for d in ("libavcodec","libavformat","libavutil","libswscale","libswresample","libavfilter"))
+              out = subprocess.check_output(cmd, text=True, env=env).strip()
+              m = re.search(r"ms=([0-9.]+)\s+fps=([0-9.]+)\s+hash=([0-9a-f]+)", out)
+              return float(m.group(1)), float(m.group(2)), m.group(3)
+          gifs = [
+              ("real_1080p_dither256.gif", 3, True),
+              ("real_720p_delta_trans.gif", 4, True),
+              ("harvesters.gif", 15, False),
+              ("hibiscus.regular.gif", 40, False),
+              ("hibiscus.primitive.gif", 60, False),
+              ("gifplayer-muybridge.gif", 20, False),
+              ("bricks-dither.gif", 150, False),
+          ]
+          print(f"\n=== 3-Way Same-Compiler Linux GCC Zero-PGO GIF SOTA ({cpu} | {gcc_ver}) ===")
+          print(f"{'GIF':<28} {'Stock FF9.1':>12} {'Wuffs v0.4':>12} {'Deckard 1T':>12} {'vs Wuffs':>9} {'vs FF9.1':>9} {'Deckard MT':>12} {'Hash'}")
+          print("-" * 112)
+          notes = []
+          for name, iters, do_mt in gifs:
+              p = f"/tmp/gif-corpus/{name}"
+              u_ms, w_ms, d1_ms, dm_ms = [], [], [], []
+              hu = hw = hd = ""
+              for _ in range(5):
+                  ms, _, hu = run_cmd(["/tmp/bench_up", "gif-mem", p, "1", "0", str(iters)], "/tmp/upstream-9.1/build")
+                  u_ms.append(ms)
+                  ms, _, hw = run_cmd(["/tmp/bench_wuffs", p, str(iters)])
+                  w_ms.append(ms)
+                  ms, _, hd = run_cmd(["/tmp/bench_dk", "gif-mem", p, "1", "0", str(iters)], os.path.abspath("build-e2e"))
+                  d1_ms.append(ms)
+                  if do_mt:
+                      ms, _, hmt = run_cmd(["/tmp/bench_dk", "gif-mem", p, str(ncpu), "0", str(iters)], os.path.abspath("build-e2e"))
+                      assert hmt == hd, f"MT hash mismatch on {name}: {hmt} != {hd}"
+                      dm_ms.append(ms)
+              assert hu == hd == hw, f"BIT-EXACT MISMATCH on {name}: up={hu} wuffs={hw} dk={hd}"
+              mu, mw, md1 = statistics.median(u_ms), statistics.median(w_ms), statistics.median(d1_ms)
+              mt_s = f"{statistics.median(dm_ms):.2f} ms ({mw/statistics.median(dm_ms):.2f}x W)" if do_mt else "-"
+              print(f"{name:<28} {mu:>9.3f} ms {mw:>9.3f} ms {md1:>9.3f} ms {mw/md1:>8.2f}x {mu/md1:>8.2f}x {mt_s:>12} EXACT({hd[:8]})")
+              notes.append(f"{name}: FF={mu:.2f}ms Wuffs={mw:.2f}ms Dk1T={md1:.2f}ms({mw/md1:.2f}x W/{mu/md1:.2f}x FF)" + (f" Dk{ncpu}T={statistics.median(dm_ms):.2f}ms({mw/statistics.median(dm_ms):.2f}x W)" if do_mt else ""))
+          print(f"::notice title=Linux GCC Zero-PGO 3-Way GIF SOTA vs Wuffs ({cpu})::{' | '.join(notes)}")
+          GPY
           git worktree remove --force /tmp/upstream-9.1
 
   macos-arm64:
@@ -689,11 +854,11 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,rawvideo,aac,opus,flac,pcm_s16le \
-            --enable-encoder=rawvideo,prores_ks \
-            --enable-demuxer=mov,matroska,rawvideo,av2,ivf \
-            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf \
-            --enable-parser=h264,hevc,vvc,vp9,av1,aac \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,rawvideo,aac,opus,flac,pcm_s16le \
+            --enable-encoder=rawvideo,prores_ks,gif \
+            --enable-demuxer=mov,matroska,rawvideo,av2,ivf,gif \
+            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
+            --enable-parser=h264,hevc,vvc,vp9,av1,gif,aac \
             --enable-filter=scale,format,null,nlmeans
       - name: Build FFmpeg & checkasm on ARM64
         run: |
@@ -713,6 +878,9 @@ jobs:
           BENCH=$(./build/tests/checkasm/checkasm --test=proresdsp --bench 2>&1)
           echo "$BENCH"
           echo "::notice title=Apple Silicon ProRes NEON Bench::$(echo "$BENCH" | tr '\n' ' ')"
+          GBENCH=$(./build/tests/checkasm/checkasm --test=gifdsp --bench 2>&1)
+          echo "$GBENCH"
+          echo "::notice title=Apple Silicon Deckard GIF NEON Bench::$(echo "$GBENCH" | grep -E 'gif_' | tr '\n' ' ')"
           DYLD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
           python3 -c '
           import subprocess, hashlib

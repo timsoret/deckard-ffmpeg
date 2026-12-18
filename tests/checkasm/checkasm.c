@@ -81,6 +81,9 @@ static const CheckasmTest tests[] = {
     #if CONFIG_BITPACKED_DECODER
         { "bitpackeddec", checkasm_check_bitpackeddec },
     #endif
+    #if CONFIG_GIF_DECODER
+        { "gifdsp", checkasm_check_gifdsp },
+    #endif
     #if CONFIG_BLOCKDSP
         { "blockdsp", checkasm_check_blockdsp },
     #endif

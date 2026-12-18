@@ -101,6 +101,15 @@ static int gif_find_frame_end(GIFParseContext *g, const uint8_t *buf,
                 g->gct_size = 0;
                 continue;
             }
+            if (g->index > 10) {
+                int rem = 12 + g->gct_flag * g->gct_size - g->index;
+                int avail = buf_size - 1 - index;
+                int skip = FFMIN(rem - 1, avail);
+                if (skip > 0) {
+                    index    += skip;
+                    g->index += skip;
+                }
+            }
             g->index++;
         } else if (g->state == GIF_EXTENSION) {
             if (g->found_start && g->found_end && g->found_sig) {
@@ -134,6 +143,13 @@ static int gif_find_frame_end(GIFParseContext *g, const uint8_t *buf,
                 }
                 continue;
             }
+            {
+                int skip = FFMIN(g->block_size - g->index - 1, buf_size - 1 - index);
+                if (skip > 0) {
+                    index    += skip;
+                    g->index += skip;
+                }
+            }
             g->index++;
         } else if (g->state == GIF_EXTENSION_BLOCK) {
             if (g->etype == GIF_GCE_EXT_LABEL) {
@@ -150,6 +166,13 @@ static int gif_find_frame_end(GIFParseContext *g, const uint8_t *buf,
                     g->state = 0;
                 continue;
             }
+            if (g->etype != GIF_GCE_EXT_LABEL || g->index >= 3) {
+                int skip = FFMIN(g->block_size - g->index - 1, buf_size - 1 - index);
+                if (skip > 0) {
+                    index    += skip;
+                    g->index += skip;
+                }
+            }
             g->index++;
         } else if (g->state == GIF_IMAGE) {
             if (g->index == 9) {
@@ -162,6 +185,15 @@ static int gif_find_frame_end(GIFParseContext *g, const uint8_t *buf,
                 g->gct_flag = 0;
                 g->gct_size = 0;
                 continue;
+            }
+            if (g->index > 9) {
+                int rem = 10 + g->gct_flag * g->gct_size - g->index;
+                int avail = buf_size - 1 - index;
+                int skip = FFMIN(rem - 1, avail);
+                if (skip > 0) {
+                    index    += skip;
+                    g->index += skip;
+                }
             }
             g->index++;
         }

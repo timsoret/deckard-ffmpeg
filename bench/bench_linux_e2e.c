@@ -32,6 +32,7 @@
 #include <libavutil/cpu.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mem.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
@@ -410,11 +411,210 @@ static int cmd_swscale(const char *raw_path, const char *mode, int iters)
     return 0;
 }
 
+typedef struct GifMemBuf {
+    const uint8_t *data;
+    size_t size;
+    size_t pos;
+} GifMemBuf;
+
+static int gif_mem_read(void *opaque, uint8_t *buf, int buf_size)
+{
+    GifMemBuf *m = (GifMemBuf *)opaque;
+    size_t rem = m->size - m->pos;
+    if (rem == 0)
+        return AVERROR_EOF;
+    size_t n = (size_t)buf_size < rem ? (size_t)buf_size : rem;
+    memcpy(buf, m->data + m->pos, n);
+    m->pos += n;
+    return (int)n;
+}
+
+static int64_t gif_mem_seek(void *opaque, int64_t offset, int whence)
+{
+    GifMemBuf *m = (GifMemBuf *)opaque;
+    if (whence == AVSEEK_SIZE)
+        return (int64_t)m->size;
+    int64_t np = 0;
+    if (whence == SEEK_SET)
+        np = offset;
+    else if (whence == SEEK_CUR)
+        np = (int64_t)m->pos + offset;
+    else if (whence == SEEK_END)
+        np = (int64_t)m->size + offset;
+    else
+        return AVERROR(EINVAL);
+    if (np < 0 || (size_t)np > m->size)
+        return AVERROR(EINVAL);
+    m->pos = (size_t)np;
+    return np;
+}
+
+static int cmd_gif_mem(const char *path, int threads, int e2e, int iters)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return 1;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0) {
+        fclose(fp);
+        return 1;
+    }
+    uint8_t *raw = malloc((size_t)sz + 64);
+    if (!raw) {
+        fclose(fp);
+        return 1;
+    }
+    size_t got = fread(raw, 1, (size_t)sz, fp);
+    fclose(fp);
+    memset(raw + got, 0, 64);
+
+    const AVInputFormat *ifmt = av_find_input_format("gif");
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_GIF);
+    if (!ifmt || !codec) {
+        free(raw);
+        return 1;
+    }
+
+    AVPacket **pkts = NULL;
+    int npkts = 0, cap = 64;
+    if (!e2e) {
+        GifMemBuf mb = { raw, got, 0 };
+        uint8_t *iobuf = av_malloc(65536);
+        AVIOContext *avio = avio_alloc_context(iobuf, 65536, 0, &mb, gif_mem_read, NULL, gif_mem_seek);
+        AVFormatContext *fmt = avformat_alloc_context();
+        fmt->pb = avio;
+        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+        if (avformat_open_input(&fmt, "mem.gif", ifmt, NULL) < 0) {
+            av_freep(&avio->buffer);
+            avio_context_free(&avio);
+            free(raw);
+            return 1;
+        }
+        pkts = malloc(sizeof(AVPacket *) * (size_t)cap);
+        for (;;) {
+            AVPacket *p = av_packet_alloc();
+            if (av_read_frame(fmt, p) < 0) {
+                av_packet_free(&p);
+                break;
+            }
+            if (npkts == cap) {
+                cap *= 2;
+                pkts = realloc(pkts, sizeof(AVPacket *) * (size_t)cap);
+            }
+            pkts[npkts++] = p;
+        }
+        avformat_close_input(&fmt);
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+    }
+
+    uint64_t hash = 14695981039346656037ULL;
+    uint64_t total_px = 0;
+    int frames_once = 0;
+    double t0 = 0.0;
+
+    for (int it = -1; it < iters; it++) {
+        if (it == 0)
+            t0 = now_ms();
+        AVCodecContext *ctx = avcodec_alloc_context3(codec);
+        ctx->thread_count = threads;
+        if (threads > 1)
+            ctx->thread_type = FF_THREAD_FRAME;
+        av_opt_set_int(ctx->priv_data, "trans_color", 0, 0);
+        if (avcodec_open2(ctx, codec, NULL) < 0) {
+            avcodec_free_context(&ctx);
+            break;
+        }
+        AVFrame *f = av_frame_alloc();
+        int fcnt = 0;
+        uint64_t px = 0;
+
+        if (!e2e) {
+            for (int i = 0; i <= npkts; i++) {
+                if (avcodec_send_packet(ctx, i < npkts ? pkts[i] : NULL) < 0 && i < npkts)
+                    continue;
+                while (avcodec_receive_frame(ctx, f) == 0) {
+                    fcnt++;
+                    px += (uint64_t)f->width * (uint64_t)f->height;
+                    if (it == -1) {
+                        for (int y = 0; y < f->height; y++)
+                            hash = fnv1a_update(hash, f->data[0] + (size_t)y * (size_t)f->linesize[0],
+                                                (size_t)f->width * 4u);
+                    }
+                    av_frame_unref(f);
+                }
+            }
+        } else {
+            GifMemBuf mb = { raw, got, 0 };
+            uint8_t *iobuf = av_malloc(65536);
+            AVIOContext *avio = avio_alloc_context(iobuf, 65536, 0, &mb, gif_mem_read, NULL, gif_mem_seek);
+            AVFormatContext *fmt = avformat_alloc_context();
+            fmt->pb = avio;
+            fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+            if (avformat_open_input(&fmt, "mem.gif", ifmt, NULL) >= 0) {
+                AVPacket *pkt = av_packet_alloc();
+                while (av_read_frame(fmt, pkt) >= 0) {
+                    if (avcodec_send_packet(ctx, pkt) >= 0) {
+                        while (avcodec_receive_frame(ctx, f) == 0) {
+                            fcnt++;
+                            px += (uint64_t)f->width * (uint64_t)f->height;
+                            if (it == -1) {
+                                for (int y = 0; y < f->height; y++)
+                                    hash = fnv1a_update(hash, f->data[0] + (size_t)y * (size_t)f->linesize[0],
+                                                        (size_t)f->width * 4u);
+                            }
+                            av_frame_unref(f);
+                        }
+                    }
+                    av_packet_unref(pkt);
+                }
+                avcodec_send_packet(ctx, NULL);
+                while (avcodec_receive_frame(ctx, f) == 0) {
+                    fcnt++;
+                    px += (uint64_t)f->width * (uint64_t)f->height;
+                    if (it == -1) {
+                        for (int y = 0; y < f->height; y++)
+                            hash = fnv1a_update(hash, f->data[0] + (size_t)y * (size_t)f->linesize[0],
+                                                (size_t)f->width * 4u);
+                    }
+                    av_frame_unref(f);
+                }
+                av_packet_free(&pkt);
+                avformat_close_input(&fmt);
+            }
+            av_freep(&avio->buffer);
+            avio_context_free(&avio);
+        }
+
+        if (it == -1) {
+            frames_once = fcnt;
+            total_px = px;
+        }
+        av_frame_free(&f);
+        avcodec_free_context(&ctx);
+    }
+
+    double dt = (now_ms() - t0) / (double)(iters > 0 ? iters : 1);
+    double mpix_s = dt > 0.0 ? ((double)total_px / 1e6) / (dt / 1000.0) : 0.0;
+    printf("RESULT ms=%.3f fps=%.2f hash=%016llx frames=%d mpix_s=%.1f\n",
+           dt, mpix_s, (unsigned long long)hash, frames_once, mpix_s);
+
+    if (pkts) {
+        for (int i = 0; i < npkts; i++)
+            av_packet_free(&pkts[i]);
+        free(pkts);
+    }
+    free(raw);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     av_log_set_level(AV_LOG_ERROR);
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <probe|decode|seek-exact|seek-mkv|swscale> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s <probe|decode|seek-exact|seek-mkv|swscale|gif-mem> ...\n", argv[0]);
         return 2;
     }
     if (strcmp(argv[1], "probe") == 0)
@@ -427,6 +627,8 @@ int main(int argc, char **argv)
         return cmd_seek_mkv(argv[2], atof(argv[3]));
     if (strcmp(argv[1], "swscale") == 0 && argc >= 5)
         return cmd_swscale(argv[2], argv[3], atoi(argv[4]));
+    if (strcmp(argv[1], "gif-mem") == 0 && argc >= 6)
+        return cmd_gif_mem(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
     fprintf(stderr, "Invalid arguments\n");
     return 2;
 }

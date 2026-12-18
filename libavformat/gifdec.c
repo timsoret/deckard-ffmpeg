@@ -28,12 +28,20 @@
 #include "demux.h"
 #include "libavutil/bprint.h"
 #include "libavutil/intreadwrite.h"
+#include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "avio_internal.h"
 #include "internal.h"
 #include "libavcodec/gif.h"
 
-#define GIF_PACKET_SIZE 1024
+#define GIF_PACKET_SIZE 32768
+
+typedef struct GifFrameIndex {
+    int64_t pos;
+    int64_t pts;
+    int size;
+    int duration;
+} GifFrameIndex;
 
 typedef struct GIFDemuxContext {
     const AVClass *class;
@@ -57,6 +65,13 @@ typedef struct GIFDemuxContext {
     int total_iter;
     int iter_count;
     int ignore_loop;
+
+    /* Single-pass frame index built during gif_read_header() on seekable inputs */
+    GifFrameIndex *frames;
+    int nb_indexed_frames;
+    int frames_cap;
+    int cur_frame_idx;
+    int use_index;
 } GIFDemuxContext;
 
 /**
@@ -103,12 +118,54 @@ static int gif_skip_subblocks(AVIOContext *pb)
 {
     int sb_size, ret = 0;
 
-    while (0x00 != (sb_size = avio_r8(pb))) {
-        if ((ret = avio_skip(pb, sb_size)) < 0)
-            return ret;
+    for (;;) {
+        /* Fast inline AVIO buffer walk avoids per-subblock avio_r8/avio_skip calls */
+        while (pb->buf_ptr < pb->buf_end) {
+            sb_size = *pb->buf_ptr++;
+            if (sb_size == 0)
+                return 0;
+            if (sb_size <= pb->buf_end - pb->buf_ptr) {
+                pb->buf_ptr += sb_size;
+            } else {
+                ptrdiff_t avail = pb->buf_end - pb->buf_ptr;
+                pb->buf_ptr = pb->buf_end;
+                if ((ret = avio_skip(pb, sb_size - avail)) < 0)
+                    return ret;
+                break;
+            }
+        }
+        if (pb->buf_ptr >= pb->buf_end) {
+            sb_size = avio_r8(pb);
+            if (sb_size == 0)
+                return 0;
+            if (avio_feof(pb))
+                return 0;
+            if ((ret = avio_skip(pb, sb_size)) < 0)
+                return ret;
+        }
     }
+}
 
-    return ret;
+static int gif_index_add_frame(GIFDemuxContext *gdc, int64_t pos, int64_t size,
+                               int64_t pts, int duration)
+{
+    if (size <= 0 || size > INT_MAX)
+        return -1;
+    if (gdc->nb_indexed_frames >= gdc->frames_cap) {
+        int new_cap = gdc->frames_cap ? gdc->frames_cap * 2 : 64;
+        GifFrameIndex *nf = av_realloc_array(gdc->frames, new_cap, sizeof(*nf));
+        if (!nf)
+            return AVERROR(ENOMEM);
+        gdc->frames     = nf;
+        gdc->frames_cap = new_cap;
+    }
+    gdc->frames[gdc->nb_indexed_frames++] = (GifFrameIndex) {
+        .pos      = pos,
+        .pts      = pts,
+        .size     = (int)size,
+        .duration = duration,
+    };
+    return 0;
 }
 
 static int gif_read_header(AVFormatContext *s)
@@ -119,6 +176,11 @@ static int gif_read_header(AVFormatContext *s)
     int type, width, height, ret, n, flags;
     int64_t nb_frames = 0, duration = 0, pos;
     int64_t ret64;
+    int64_t cur_pkt_start = 0;
+    int64_t cur_pts = 0;
+    int seen_image_in_pkt = 0;
+    int pkt_delay = 0;
+    int index_ok = 1;
 
     if ((ret = resync(pb)) < 0)
         return ret;
@@ -141,6 +203,8 @@ static int gif_read_header(AVFormatContext *s)
     if (!(pb->seekable & AVIO_SEEKABLE_NORMAL))
         goto skip;
 
+    cur_pkt_start = pos - 6;
+
     if (flags & 0x80)
         avio_skip(pb, 3 * (1 << ((flags & 0x07) + 1)));
 
@@ -148,6 +212,16 @@ static int gif_read_header(AVFormatContext *s)
         if (avio_feof(pb))
             break;
         if (type == GIF_EXTENSION_INTRODUCER) {
+            if (seen_image_in_pkt && index_ok) {
+                int64_t boundary = avio_tell(pb) - 1;
+                int fdur = pkt_delay ? pkt_delay : GIF_DEFAULT_DELAY;
+                if (gif_index_add_frame(gdc, cur_pkt_start, boundary - cur_pkt_start,
+                                        cur_pts, fdur) < 0)
+                    index_ok = 0;
+                cur_pts += fdur;
+                cur_pkt_start = boundary;
+                seen_image_in_pkt = 0;
+            }
             int subtype = avio_r8(pb);
             if (subtype == GIF_COM_EXT_LABEL) {
                 AVBPrint bp;
@@ -167,6 +241,7 @@ static int gif_read_header(AVFormatContext *s)
 
                     avio_skip(pb, 1);
                     delay = avio_rl16(pb);
+                    pkt_delay = delay;
                     delay = delay ? delay : gdc->default_delay;
                     duration += delay;
                     avio_skip(pb, 1);
@@ -202,6 +277,16 @@ static int gif_read_header(AVFormatContext *s)
                 gif_skip_subblocks(pb);
             }
         } else if (type == GIF_IMAGE_SEPARATOR) {
+            if (seen_image_in_pkt && index_ok) {
+                int64_t boundary = avio_tell(pb) - 1;
+                int fdur = pkt_delay ? pkt_delay : GIF_DEFAULT_DELAY;
+                if (gif_index_add_frame(gdc, cur_pkt_start, boundary - cur_pkt_start,
+                                        cur_pts, fdur) < 0)
+                    index_ok = 0;
+                cur_pts += fdur;
+                cur_pkt_start = boundary;
+                seen_image_in_pkt = 0;
+            }
             avio_skip(pb, 8);
             flags = avio_r8(pb);
             if (flags & 0x80)
@@ -209,8 +294,25 @@ static int gif_read_header(AVFormatContext *s)
             avio_skip(pb, 1);
             gif_skip_subblocks(pb);
             nb_frames++;
+            seen_image_in_pkt = 1;
         } else {
+            index_ok = 0;
             break;
+        }
+    }
+
+    if (index_ok && seen_image_in_pkt && nb_frames > 0) {
+        int64_t end_pos = avio_tell(pb);
+        int64_t file_size = avio_size(pb);
+        /* Only bypass parser if clean single-GIF stream ending at trailer/EOF */
+        if (file_size > 0 && end_pos == file_size) {
+            int fdur = pkt_delay ? pkt_delay : GIF_DEFAULT_DELAY;
+            if (gif_index_add_frame(gdc, cur_pkt_start, end_pos - cur_pkt_start,
+                                    cur_pts, fdur) == 0 &&
+                gdc->nb_indexed_frames == nb_frames) {
+                gdc->use_index = 1;
+                gdc->cur_frame_idx = 0;
+            }
         }
     }
 
@@ -223,7 +325,7 @@ skip:
     /* GIF format operates with time in "hundredths of second",
      * therefore timebase is 1/100 */
     avpriv_set_pts_info(st, 64, 1, 100);
-    ffstream(st)->need_parsing = AVSTREAM_PARSE_FULL_RAW;
+    ffstream(st)->need_parsing = gdc->use_index ? AVSTREAM_PARSE_NONE : AVSTREAM_PARSE_FULL_RAW;
     st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
     st->codecpar->codec_id   = AV_CODEC_ID_GIF;
     st->codecpar->width      = width;
@@ -249,6 +351,52 @@ static int gif_read_packet(AVFormatContext *s, AVPacket *pkt)
     AVIOContext *pb = s->pb;
     int ret;
 
+    if (gdc->use_index) {
+        int64_t cur_io = avio_tell(pb);
+        if (gdc->cur_frame_idx >= gdc->nb_indexed_frames ||
+            cur_io != gdc->frames[gdc->cur_frame_idx].pos) {
+            if (cur_io == gdc->frames[0].pos) {
+                gdc->cur_frame_idx = 0;
+            } else {
+                int lo = 0, hi = gdc->nb_indexed_frames;
+                while (lo < hi) {
+                    int mid = lo + ((hi - lo) >> 1);
+                    if (gdc->frames[mid].pos < cur_io)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                gdc->cur_frame_idx = lo;
+            }
+        }
+        if (gdc->cur_frame_idx >= gdc->nb_indexed_frames) {
+            if (!gdc->ignore_loop &&
+                (gdc->total_iter < 0 || (++gdc->iter_count < gdc->total_iter))) {
+                if (avio_seek(pb, gdc->frames[0].pos, SEEK_SET) < 0)
+                    return AVERROR_EOF;
+                gdc->cur_frame_idx = 0;
+            } else {
+                return AVERROR_EOF;
+            }
+        }
+        const GifFrameIndex *fi = &gdc->frames[gdc->cur_frame_idx];
+        if (avio_tell(pb) != fi->pos) {
+            if (avio_seek(pb, fi->pos, SEEK_SET) < 0)
+                return AVERROR_EOF;
+        }
+        ret = av_get_packet(pb, pkt, fi->size);
+        if (ret < 0)
+            return ret;
+        pkt->pos          = fi->pos;
+        pkt->pts          = pkt->dts = fi->pts;
+        pkt->duration     = fi->duration;
+        pkt->stream_index = 0;
+        if (gdc->cur_frame_idx == 0)
+            pkt->flags |= AV_PKT_FLAG_KEY;
+        gdc->cur_frame_idx++;
+        return ret;
+    }
+
     if ((pb->seekable & AVIO_SEEKABLE_NORMAL) &&
         !gdc->ignore_loop && avio_feof(pb) &&
         (gdc->total_iter < 0 || (++gdc->iter_count < gdc->total_iter))) {
@@ -266,6 +414,13 @@ static int gif_read_packet(AVFormatContext *s, AVPacket *pkt)
     }
     av_shrink_packet(pkt, ret);
     return ret;
+}
+
+static int gif_read_close(AVFormatContext *s)
+{
+    GIFDemuxContext *gdc = s->priv_data;
+    av_freep(&gdc->frames);
+    return 0;
 }
 
 static const AVOption options[] = {
@@ -294,4 +449,5 @@ const FFInputFormat ff_gif_demuxer = {
     .read_probe     = gif_probe,
     .read_header    = gif_read_header,
     .read_packet    = gif_read_packet,
+    .read_close     = gif_read_close,
 };
