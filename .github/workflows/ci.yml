@@ -561,12 +561,18 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/fate_dnxhr_12bit.mov     "https://fate-suite.ffmpeg.org/dnxhd/dnxhr_cid1271_12bit.mov"
           curl -fsSL --retry 2 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/bbb_1080p_vp9.webm       "https://upload.wikimedia.org/wikipedia/commons/transcoded/c/c0/Big_Buck_Bunny_4K.webm/Big_Buck_Bunny_4K.webm.1080p.vp9.webm" || rm -f /tmp/corpus/bbb_1080p_vp9.webm
 
-          export LD_LIBRARY_PATH=$PWD/build-e2e/libavcodec:$PWD/build-e2e/libavformat:$PWD/build-e2e/libavutil:$PWD/build-e2e/libswscale:$PWD/build-e2e/libswresample:$PWD/build-e2e/libavfilter
-          ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 1 -pix_fmt yuv420p10le -f rawvideo /tmp/corpus/real_4k_hdr10_1frame.raw
-          ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an /tmp/corpus/real_4k_prores_422hq.mov
-          ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 36 -c:v prores_ks -profile:v 4 -qscale:v 2 -pix_fmt yuv444p12le -an /tmp/corpus/real_4k_prores_4444.mov
-          ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v dnxhd -profile:v dnxhr_hqx -pix_fmt yuv422p10le -an /tmp/corpus/real_4k_dnxhr_hqx10.mov
-          ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -c copy -f matroska pipe:1 > /tmp/corpus/cueless_4k_hevc.mkv
+          (
+            export LD_LIBRARY_PATH=$PWD/build-e2e/libavcodec:$PWD/build-e2e/libavformat:$PWD/build-e2e/libavutil:$PWD/build-e2e/libswscale:$PWD/build-e2e/libswresample:$PWD/build-e2e/libavfilter
+            ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 1 -pix_fmt yuv420p10le -f rawvideo /tmp/corpus/real_4k_hdr10_1frame.raw
+            ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an /tmp/corpus/real_4k_prores_422hq.mov
+            ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 36 -c:v prores_ks -profile:v 4 -qscale:v 2 -pix_fmt yuv444p12le -an /tmp/corpus/real_4k_prores_4444.mov
+            ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v dnxhd -profile:v dnxhr_hqx -pix_fmt yuv422p10le -an /tmp/corpus/real_4k_dnxhr_hqx10.mov
+            ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -c copy -f matroska pipe:1 > /tmp/corpus/cueless_4k_hevc.mkv
+          )
+          unset LD_LIBRARY_PATH
+          ldd /tmp/bench_up | grep -q '/tmp/upstream-9.1/build/libavcodec'
+          ldd /tmp/bench_dk | grep -q '/build-e2e/libavcodec'
+          echo "Verified dynamic library isolation: bench_up -> /tmp/upstream-9.1/build, bench_dk -> build-e2e"
 
           python3 - "$CPU_MODEL" "$GCC_VER" << 'PYEOF'
           import os, re, statistics, subprocess, sys
