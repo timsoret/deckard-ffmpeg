@@ -910,6 +910,200 @@ static int test_issue21_prores_alpha_parity(void)
     return 0;
 }
 
+/* ---------- Issue #22: Deckard GIF battle-test regressions (LZW DoS, MT no-GCE/err, BG backfill, loop PTS) ---------- */
+static uint64_t gif_reg_fnv64(uint64_t h, const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int gif_reg_decode_file(const char *path, int threads, int ignore_loop,
+                               int max_frames, uint64_t *out_px, int *out_nonmono)
+{
+    AVFormatContext *fmt = NULL;
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "ignore_loop", ignore_loop ? "1" : "0", 0);
+    int ret = avformat_open_input(&fmt, path, av_find_input_format("gif"), &opts);
+    av_dict_free(&opts);
+    if (ret < 0)
+        return -1;
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_GIF);
+    if (!codec || fmt->nb_streams < 1) {
+        avformat_close_input(&fmt);
+        return -1;
+    }
+    AVCodecContext *dec = avcodec_alloc_context3(codec);
+    avcodec_parameters_to_context(dec, fmt->streams[0]->codecpar);
+    dec->thread_count = threads;
+    dec->thread_type  = (threads > 1) ? FF_THREAD_FRAME : 0;
+    if (avcodec_open2(dec, codec, NULL) < 0) {
+        avcodec_free_context(&dec);
+        avformat_close_input(&fmt);
+        return -1;
+    }
+
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame  *frm = av_frame_alloc();
+    uint64_t h = 14695981039346656037ULL;
+    int frames = 0, nonmono = 0;
+    int64_t prev_pts = INT64_MIN;
+
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->pts != AV_NOPTS_VALUE) {
+            if (prev_pts != INT64_MIN && pkt->pts < prev_pts)
+                nonmono++;
+            prev_pts = pkt->pts;
+        }
+        ret = avcodec_send_packet(dec, pkt);
+        av_packet_unref(pkt);
+        if (ret < 0 && ret != AVERROR_INVALIDDATA)
+            break;
+        while (avcodec_receive_frame(dec, frm) == 0) {
+            for (int y = 0; y < frm->height; y++)
+                h = gif_reg_fnv64(h, frm->data[0] + (ptrdiff_t)y * frm->linesize[0],
+                                  (size_t)frm->width * 4);
+            frames++;
+            av_frame_unref(frm);
+            if (max_frames > 0 && frames >= max_frames)
+                goto done;
+        }
+    }
+    avcodec_send_packet(dec, NULL);
+    while (avcodec_receive_frame(dec, frm) == 0) {
+        for (int y = 0; y < frm->height; y++)
+            h = gif_reg_fnv64(h, frm->data[0] + (ptrdiff_t)y * frm->linesize[0],
+                              (size_t)frm->width * 4);
+        frames++;
+        av_frame_unref(frm);
+        if (max_frames > 0 && frames >= max_frames)
+            break;
+    }
+
+done:
+    av_frame_free(&frm);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dec);
+    avformat_close_input(&fmt);
+    if (out_px)      *out_px = h;
+    if (out_nonmono) *out_nonmono = nonmono;
+    return frames;
+}
+
+static int write_raw_file(const char *path, const uint8_t *buf, size_t len)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    size_t w = fwrite(buf, 1, len, fp);
+    fclose(fp);
+    return (w == len) ? 0 : -1;
+}
+
+static int test_issue22_gif_battle_regressions(void)
+{
+    char path[512];
+
+    /* 1. Invalid LZW code (c > slot) followed by CLEAR/EOI must never infinite-loop */
+    static const uint8_t gif_inv_lzw[] = {
+        'G','I','F','8','9','a', 4,0, 4,0, 0x81,0,0,
+        0xff,0,0, 0,0xff,0, 0,0,0xff, 0xff,0xff,0,
+        0x2c, 0,0, 0,0, 4,0, 4,0, 0x00,
+        0x02, 0x05, 0x84, 0x7f, 0xff, 0x44, 0x05, 0x00, 0x3b
+    };
+    make_tmp_path(path, sizeof(path), "deckard_reg_gif_inv_lzw.gif");
+    if (write_raw_file(path, gif_inv_lzw, sizeof(gif_inv_lzw)) < 0) return 1;
+    int f_inv = gif_reg_decode_file(path, 1, 1, 8, NULL, NULL);
+    remove(path);
+    if (f_inv < 0) { fprintf(stderr, "FAIL #22a: inv_lzw failed\n"); return 1; }
+
+    /* 2. 4-frame looping GIF where Frame 2 omits GCE (fresh MT worker trans_idx must be -1)
+     *    + NETSCAPE2.0 loop=2 verifies monotonic PTS across loop wrap! */
+    static const uint8_t gif_mt_nogce_loop[] = {
+        'G','I','F','8','9','a', 2,0, 2,0, 0x81,0,0,
+        0x11,0x22,0x33, 0x44,0x55,0x66, 0x77,0x88,0x99, 0xaa,0xbb,0xcc,
+        /* NETSCAPE2.0 loop=2 */
+        0x21,0xff,0x0b,'N','E','T','S','C','A','P','E','2','.','0',0x03,0x01,0x02,0x00,0x00,
+        /* Frame 0: GCE disp=0 opaque, 4 pixels [0,1,2,3] -> 3-bit codes: 4,0,1,2,3,5 = 0x5c,0xa1,0x02 */
+        0x21,0xf9,0x04,0x00,0x05,0x00,0x00,0x00,
+        0x2c, 0,0, 0,0, 2,0, 2,0, 0x00, 0x02, 0x03, 0x04,0x8a,0x16, 0x00,
+        /* Frame 1: GCE disp=1 trans=1, 4 pixels [0,1,2,3] */
+        0x21,0xf9,0x04,0x05,0x05,0x00,0x01,0x00,
+        0x2c, 0,0, 0,0, 2,0, 2,0, 0x00, 0x02, 0x03, 0x04,0x8a,0x16, 0x00,
+        /* Frame 2: NO GCE! Pixel 0 MUST be opaque (not transparent index 0!) */
+        0x2c, 0,0, 0,0, 2,0, 2,0, 0x00, 0x02, 0x03, 0x04,0x8a,0x16, 0x00,
+        /* Frame 3: GCE disp=2 trans=2 */
+        0x21,0xf9,0x04,0x09,0x05,0x00,0x02,0x00,
+        0x2c, 0,0, 0,0, 2,0, 2,0, 0x00, 0x02, 0x03, 0x04,0x8a,0x16, 0x00,
+        0x3b
+    };
+    make_tmp_path(path, sizeof(path), "deckard_reg_gif_mt_nogce.gif");
+    if (write_raw_file(path, gif_mt_nogce_loop, sizeof(gif_mt_nogce_loop)) < 0) return 1;
+    uint64_t h1 = 0, h4 = 0, hloop = 0;
+    int nonmono = 0;
+    int f1 = gif_reg_decode_file(path, 1, 1, 0, &h1, NULL);
+    int f4 = gif_reg_decode_file(path, 4, 1, 0, &h4, NULL);
+    int fl = gif_reg_decode_file(path, 1, 0, 12, &hloop, &nonmono);
+    remove(path);
+    if (f1 != 4 || f4 != 4 || h1 != h4 || fl != 8 || nonmono != 0) {
+        fprintf(stderr, "FAIL #22b: f1=%d f4=%d h1=%llx h4=%llx fl=%d nonmono=%d\n",
+                f1, f4, (unsigned long long)h1, (unsigned long long)h4, fl, nonmono);
+        return 1;
+    }
+
+    /* 3. Corrupt mid-stream frame on fresh 4T worker (left >= screen_width) followed by valid frame */
+    static const uint8_t gif_mt_corrupt_mid[] = {
+        'G','I','F','8','9','a', 2,0, 2,0, 0x81,0,0,
+        0x10,0x20,0x30, 0x40,0x50,0x60, 0x70,0x80,0x90, 0xa0,0xb0,0xc0,
+        0x21,0xf9,0x04,0x00,0x05,0x00,0x00,0x00,
+        0x2c, 0,0, 0,0, 2,0, 2,0, 0x00, 0x02, 0x03, 0x04,0x8a,0x16, 0x00,
+        /* Frame 1: invalid left=99 >= 2 -> gif_parse_to_image returns AVERROR_INVALIDDATA */
+        0x21,0xf9,0x04,0x04,0x05,0x00,0x00,0x00,
+        0x2c, 99,0, 0,0, 2,0, 2,0, 0x00, 0x02, 0x03, 0x04,0x8a,0x16, 0x00,
+        /* Frame 2: valid transparent delta after failed Frame 1 on fresh worker */
+        0x21,0xf9,0x04,0x05,0x05,0x00,0x01,0x00,
+        0x2c, 0,0, 0,0, 2,0, 2,0, 0x00, 0x02, 0x03, 0x04,0x8a,0x16, 0x00,
+        0x3b
+    };
+    make_tmp_path(path, sizeof(path), "deckard_reg_gif_mt_err.gif");
+    if (write_raw_file(path, gif_mt_corrupt_mid, sizeof(gif_mt_corrupt_mid)) < 0) return 1;
+    int fm1 = gif_reg_decode_file(path, 1, 1, 0, NULL, NULL);
+    int fm4 = gif_reg_decode_file(path, 4, 1, 0, NULL, NULL);
+    remove(path);
+    if (fm1 < 1 || fm4 < 1) {
+        fprintf(stderr, "FAIL #22c: mt_corrupt_mid fm1=%d fm4=%d\n", fm1, fm4);
+        return 1;
+    }
+
+    /* 4. Truncated full-opaque frame after partial DISPOSAL_BACKGROUND: 1T must match 4T */
+    static const uint8_t gif_trunc_bg[] = {
+        'G','I','F','8','9','a', 4,0, 4,0, 0x81,0x03,0x00,
+        0x10,0x20,0x30, 0x40,0x50,0x60, 0x70,0x80,0x90, 0xff,0x00,0xff,
+        /* Frame 0: partial rect (0,0,2,4) with DISPOSAL_BACKGROUND (bg_idx=3 -> magenta) */
+        0x21,0xf9,0x04,0x08,0x05,0x00,0x00,0x00,
+        0x2c, 0,0, 0,0, 2,0, 4,0, 0x00, 0x02, 0x04, 0x04,0x8a,0x10,0x05, 0x00,
+        /* Frame 1: full opaque (0,0,4,4) covering Frame 0, but LZW truncated after 1 row (4px)! */
+        0x21,0xf9,0x04,0x00,0x05,0x00,0x00,0x00,
+        0x2c, 0,0, 0,0, 4,0, 4,0, 0x00, 0x02, 0x03, 0x04,0x8a,0x16, 0x00,
+        0x3b
+    };
+    make_tmp_path(path, sizeof(path), "deckard_reg_gif_trunc_bg.gif");
+    if (write_raw_file(path, gif_trunc_bg, sizeof(gif_trunc_bg)) < 0) return 1;
+    uint64_t hb1 = 0, hb4 = 0;
+    int fb1 = gif_reg_decode_file(path, 1, 1, 0, &hb1, NULL);
+    int fb4 = gif_reg_decode_file(path, 4, 1, 0, &hb4, NULL);
+    remove(path);
+    if (fb1 != 2 || fb4 != 2 || hb1 != hb4) {
+        fprintf(stderr, "FAIL #22d: trunc_bg fb1=%d fb4=%d hb1=%llx hb4=%llx\n",
+                fb1, fb4, (unsigned long long)hb1, (unsigned long long)hb4);
+        return 1;
+    }
+
+    printf("PASS #22 (Deckard GIF battle regressions: inv-LZW no-hang, 4T no-GCE exact, loop monotonic PTS, 4T corrupt-mid safe, trunc-BG backfill exact)\n");
+    return 0;
+}
+
 int main(void)
 {
     int fails = 0;
@@ -924,10 +1118,11 @@ int main(void)
     fails += test_issue17_cueless_midfile_then_backward();
     fails += test_issue18_libdav2d_skip_all();
     fails += test_issue21_prores_alpha_parity();
+    fails += test_issue22_gif_battle_regressions();
     if (fails) {
         fprintf(stderr, "=== REGRESSION SUITE FAILED (%d failures) ===\n", fails);
         return 1;
     }
-    printf("=== ALL REGRESSION TESTS PASSED (10/10) ===\n");
+    printf("=== ALL REGRESSION TESTS PASSED (11/11) ===\n");
     return 0;
 }

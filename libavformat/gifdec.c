@@ -72,6 +72,8 @@ typedef struct GIFDemuxContext {
     int frames_cap;
     int cur_frame_idx;
     int use_index;
+    int64_t total_pts_dur;
+    int64_t loop_pts_offset;
 } GIFDemuxContext;
 
 /**
@@ -312,6 +314,8 @@ static int gif_read_header(AVFormatContext *s)
                 gdc->nb_indexed_frames == nb_frames) {
                 gdc->use_index = 1;
                 gdc->cur_frame_idx = 0;
+                gdc->total_pts_dur = cur_pts + fdur;
+                gdc->loop_pts_offset = 0;
             }
         }
     }
@@ -353,8 +357,11 @@ static int gif_read_packet(AVFormatContext *s, AVPacket *pkt)
 
     if (gdc->use_index) {
         int64_t cur_io = avio_tell(pb);
-        if (gdc->cur_frame_idx >= gdc->nb_indexed_frames ||
-            cur_io != gdc->frames[gdc->cur_frame_idx].pos) {
+        const GifFrameIndex *last_fi = &gdc->frames[gdc->nb_indexed_frames - 1];
+        int64_t expected_io = (gdc->cur_frame_idx < gdc->nb_indexed_frames)
+                                  ? gdc->frames[gdc->cur_frame_idx].pos
+                                  : (last_fi->pos + last_fi->size);
+        if (cur_io != expected_io) {
             if (cur_io == gdc->frames[0].pos) {
                 gdc->cur_frame_idx = 0;
             } else {
@@ -368,6 +375,8 @@ static int gif_read_packet(AVFormatContext *s, AVPacket *pkt)
                 }
                 gdc->cur_frame_idx = lo;
             }
+            gdc->loop_pts_offset = 0;
+            gdc->iter_count = 0;
         }
         if (gdc->cur_frame_idx >= gdc->nb_indexed_frames) {
             if (!gdc->ignore_loop &&
@@ -375,6 +384,7 @@ static int gif_read_packet(AVFormatContext *s, AVPacket *pkt)
                 if (avio_seek(pb, gdc->frames[0].pos, SEEK_SET) < 0)
                     return AVERROR_EOF;
                 gdc->cur_frame_idx = 0;
+                gdc->loop_pts_offset += gdc->total_pts_dur;
             } else {
                 return AVERROR_EOF;
             }
@@ -388,7 +398,7 @@ static int gif_read_packet(AVFormatContext *s, AVPacket *pkt)
         if (ret < 0)
             return ret;
         pkt->pos          = fi->pos;
-        pkt->pts          = pkt->dts = fi->pts;
+        pkt->pts          = pkt->dts = fi->pts + gdc->loop_pts_offset;
         pkt->duration     = fi->duration;
         pkt->stream_index = 0;
         if (gdc->cur_frame_idx == 0)

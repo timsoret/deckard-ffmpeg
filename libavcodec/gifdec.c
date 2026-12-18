@@ -414,6 +414,10 @@ static size_t gif_lzw_decode_chunk(GifLzwState *st, const GifDSPContext *dsp,
             if (batch > until_full)
                 batch = until_full;
         }
+        if (GIF_UNLIKELY(batch <= 0)) {
+            st->stopped = 1;
+            break;
+        }
 
         /* 3. Decoupled SIMD batch unpack (guaranteed CLEAR-free & EOI-free!) */
         int n;
@@ -694,7 +698,9 @@ finish_batch_rw:
             top_slot <<= 1;
             cursize++;
         }
-        if (st->stopped || i < n || dst >= dst_lim)
+        if (st->stopped)
+            break;
+        if (i < n || dst >= dst_lim)
             continue;
         if (n < batch) {
             st->cursize = cursize;
@@ -1184,6 +1190,8 @@ static av_cold int gif_decode_init(AVCodecContext *avctx)
     GifState *s = avctx->priv_data;
 
     s->avctx = avctx;
+    s->transparent_color_index = -1;
+    s->gce_disposal = GCE_DISPOSAL_NONE;
     avctx->pix_fmt = AV_PIX_FMT_RGB32;
     ff_gifdsp_init(&s->dsp);
 
@@ -1217,6 +1225,8 @@ static int gif_update_thread_context(AVCodecContext *dst, const AVCodecContext *
     pdst->background_color_index = psrc->background_color_index;
     pdst->color_resolution       = psrc->color_resolution;
     pdst->keyframe_ok            = psrc->keyframe_ok;
+    pdst->transparent_color_index = -1;
+    pdst->gce_disposal           = GCE_DISPOSAL_NONE;
 
     if (psrc->has_global_palette) {
         memcpy(pdst->global_palette, psrc->global_palette, sizeof(pdst->global_palette));
@@ -1257,26 +1267,29 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
 
     /* Prepare output buffer & next-frame post-disposal canvas before finish_setup */
     ff_progress_frame_unref(&s->cur_frame);
-    s->cur_is_solid_bg = 0;
+    int next_solid_bg = 0;
+    uint32_t next_solid_col = 0;
 
     if (disposal == GCE_DISPOSAL_NONE || disposal == GCE_DISPOSAL_INPLACE) {
         ret = ff_progress_frame_get_buffer(avctx, &s->cur_frame, AV_GET_BUFFER_FLAG_REF);
         if (ret < 0)
             return ret;
         ret = av_frame_ref(rframe, s->cur_frame.f);
-        if (ret < 0)
+        if (ret < 0) {
+            ff_progress_frame_unref(&s->cur_frame);
             return ret;
+        }
     } else if (disposal == GCE_DISPOSAL_RESTORE) {
         ret = ff_thread_get_buffer(avctx, rframe, 0);
         if (ret < 0)
             return ret;
         if (s->keyframe) {
             /* Frame 0 RESTORE restores back to the post-keyframe-fill canvas */
-            s->cur_is_solid_bg = 1;
-            s->cur_solid_color = kf_fill_color;
+            next_solid_bg  = 1;
+            next_solid_col = kf_fill_color;
         } else if (s->prev_is_solid_bg) {
-            s->cur_is_solid_bg = 1;
-            s->cur_solid_color = s->prev_solid_color;
+            next_solid_bg  = 1;
+            next_solid_col = s->prev_solid_color;
         }
     } else { /* GCE_DISPOSAL_BACKGROUND */
         ret = ff_thread_get_buffer(avctx, rframe, 0);
@@ -1284,8 +1297,8 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
             return ret;
         if (desc->left == 0 && desc->top == 0 &&
             desc->pw == s->screen_width && desc->height == s->screen_height) {
-            s->cur_is_solid_bg = 1;
-            s->cur_solid_color = bg_disp_color;
+            next_solid_bg  = 1;
+            next_solid_col = bg_disp_color;
         } else {
             ret = ff_progress_frame_get_buffer(avctx, &s->cur_frame, AV_GET_BUFFER_FLAG_REF);
             if (ret < 0)
@@ -1296,7 +1309,9 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
     rframe->pict_type = s->keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_P;
     rframe->flags     = AV_FRAME_FLAG_KEY * s->keyframe;
     s->keyframe_ok   |= !!s->keyframe;
-    s->cur_is_restore = (disposal == GCE_DISPOSAL_RESTORE && !s->keyframe);
+    s->cur_is_solid_bg = next_solid_bg;
+    s->cur_solid_color = next_solid_col;
+    s->cur_is_restore  = (disposal == GCE_DISPOSAL_RESTORE && !s->keyframe);
     s->transparent_color_index = -1;
     s->gce_disposal   = GCE_DISPOSAL_NONE;
 
@@ -1330,9 +1345,6 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
             av_log(s->avctx, AV_LOG_ERROR, "LZW decode failed\n");
     }
 
-    int lzwed_len = gif_lzw_skip_tail(s->lzw);
-    bytestream2_skipu(&s->gb, lzwed_len);
-
     /* STAGE 2: Row-band pipelined compositing!
      * Reporting progress in 128-row bands allows Frame k+1 to start compositing
      * rows 0..127 immediately while Frame k is still compositing rows 128..1079! */
@@ -1347,6 +1359,8 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
 
     if (pipe_linear) {
         const AVFrame *prev_f = s->last_frame.f;
+        if (prev_f->width != rframe->width || prev_f->height != rframe->height)
+            goto non_pipe_path;
         const AVFrame *oop_src = (trans_idx >= 0) ? prev_f : NULL;
         for (int y0 = 0; y0 < sh; y0 += 128) {
             int y1 = FFMIN(sh, y0 + 128);
@@ -1359,10 +1373,14 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
                 ff_progress_frame_report(&s->cur_frame, y1);
         }
     } else {
+non_pipe_path: ;
         const AVFrame *prev_f = NULL;
-        if (!s->keyframe && !s->prev_is_solid_bg && (!full_opaque || truncated)) {
+        if (!s->keyframe && !s->prev_is_solid_bg && (!full_opaque || truncated) &&
+            s->last_frame.f != NULL) {
             ff_progress_frame_await(&s->last_frame, sh);
-            prev_f = s->last_frame.f;
+            if (s->last_frame.f->width == rframe->width &&
+                s->last_frame.f->height == rframe->height)
+                prev_f = s->last_frame.f;
         }
 
         if (s->keyframe) {
@@ -1420,6 +1438,8 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
                         gif_copy_outside_rect(prev_f, rframe, desc->left, desc->top,
                                               desc->pw, desc->height);
                 }
+            } else if (!full_opaque || truncated) {
+                gif_fill(&s->dsp, rframe, kf_fill_color);
             }
             if (use_fast) {
                 const AVFrame *oop_src = (trans_idx >= 0 && !truncated) ? prev_f : NULL;
@@ -1471,6 +1491,9 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
         }
     }
 
+    int lzwed_len = gif_lzw_skip_tail(s->lzw);
+    bytestream2_skipu(&s->gb, lzwed_len);
+
     /* Produce post-disposal canvas for partial-rect DISPOSAL_BACKGROUND */
     if (disposal == GCE_DISPOSAL_BACKGROUND && !s->cur_is_solid_bg && s->cur_frame.f) {
         av_frame_copy(s->cur_frame.f, rframe);
@@ -1515,6 +1538,11 @@ static int gif_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
     } else if (!s->keyframe_ok) {
         av_log(avctx, AV_LOG_ERROR, "cannot decode frame without keyframe\n");
         return AVERROR_INVALIDDATA;
+    } else if (avctx->active_thread_type & FF_THREAD_FRAME) {
+        /* Default MT pass-through if this packet fails before producing a frame */
+        s->cur_is_solid_bg = s->prev_is_solid_bg;
+        s->cur_solid_color = s->prev_solid_color;
+        s->cur_is_restore  = 1;
     }
 
     ret = gif_parse_to_image(s, &desc);
@@ -1546,8 +1574,11 @@ static int gif_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
                                   s->gce_h == s->screen_height);
 
     AVFrame *prev_ref = NULL;   /* non-NULL when doing fused 1-pass OOP composite */
-    int skip_kf_fill  = 0;
-    int skip_bg_fill  = 0;
+    int skip_kf_fill    = 0;
+    int elided_bg_clear = 0;
+    const int prev_gce_l = s->gce_l, prev_gce_t = s->gce_t;
+    const int prev_gce_w = s->gce_w, prev_gce_h = s->gce_h;
+    const uint32_t prev_stored_bg = s->stored_bg_color;
 
     if (s->keyframe) {
         av_frame_unref(s->frame);
@@ -1559,7 +1590,9 @@ static int gif_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
         } else {
             gif_fill(&s->dsp, s->frame, kf_fill_col);
         }
-    } else if (full_opaque && s->gce_disposal != GCE_DISPOSAL_RESTORE) {
+    } else if (full_opaque && s->gce_disposal != GCE_DISPOSAL_RESTORE &&
+               (s->gce_prev_disposal == GCE_DISPOSAL_NONE ||
+                s->gce_prev_disposal == GCE_DISPOSAL_INPLACE)) {
         /* Entire canvas overwritten by opaque frame -> zero copy even if prev held! */
         if (!av_frame_is_writable(s->frame)) {
             AVFrame *new_f = av_frame_alloc();
@@ -1573,7 +1606,6 @@ static int gif_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
             prev_ref = s->frame;
             s->frame = new_f;
         }
-        skip_bg_fill = 1;
     } else if (prev_full_bg) {
         /* Previous disposal cleared entire canvas -> zero copy even if prev held! */
         if (!av_frame_is_writable(s->frame)) {
@@ -1583,18 +1615,20 @@ static int gif_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
                 return ret;
         }
         gif_fill(&s->dsp, s->frame, s->stored_bg_color);
-        skip_bg_fill = 1;
     } else if (av_frame_is_writable(s->frame)) {
         /* Single-ref caller: modify canvas strictly in-place (zero copy!) */
         if (s->gce_prev_disposal == GCE_DISPOSAL_BACKGROUND) {
-            /* Elide dead clear if current opaque frame completely covers gce rect */
-            int covered = (trans_idx < 0 && s->gce_disposal != GCE_DISPOSAL_RESTORE &&
+            /* Elide dead clear if current opaque non-interlaced frame covers gce rect */
+            int covered = (!desc.is_interleaved &&
+                           trans_idx < 0 && s->gce_disposal != GCE_DISPOSAL_RESTORE &&
                            desc.left <= s->gce_l && desc.top <= s->gce_t &&
                            desc.left + desc.pw >= s->gce_l + s->gce_w &&
                            desc.top + desc.height >= s->gce_t + s->gce_h);
             if (!covered)
                 gif_fill_rect(&s->dsp, s->frame, s->stored_bg_color,
                               s->gce_l, s->gce_t, s->gce_w, s->gce_h);
+            else
+                elided_bg_clear = 1;
         } else if (s->gce_prev_disposal == GCE_DISPOSAL_RESTORE) {
             gif_restore_rect_packed(s->stored_img, s->frame->data[0],
                                     s->frame->linesize[0],
@@ -1629,7 +1663,6 @@ static int gif_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
                                     s->gce_l, s->gce_t, s->gce_w, s->gce_h);
         }
     }
-    (void)skip_bg_fill;
 
     /* Save disposal state for the NEXT frame (tightly packed sub-rect for RESTORE!) */
     s->gce_prev_disposal = s->gce_disposal;
@@ -1717,6 +1750,12 @@ static int gif_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
             if (skip_kf_fill) {
                 gif_fill_missing_rows(&s->dsp, s->frame, kf_fill_col, desc.height,
                                       rows_done, desc.is_interleaved);
+            } else if (elided_bg_clear) {
+                int y0 = FFMAX(prev_gce_t, desc.top + rows_done);
+                int y1 = prev_gce_t + prev_gce_h;
+                if (y0 < y1)
+                    gif_fill_rect(&s->dsp, s->frame, prev_stored_bg,
+                                  prev_gce_l, y0, prev_gce_w, y1 - y0);
             } else if (prev_ref) {
                 if (!desc.is_interleaved) {
                     for (int y = rows_done; y < desc.height; y++)
@@ -1795,9 +1834,10 @@ static av_cold void gif_decode_flush(AVCodecContext *avctx)
 {
     GifState *s = avctx->priv_data;
 
-    s->gce_prev_disposal = GCE_DISPOSAL_NONE;
-    s->gce_disposal      = GCE_DISPOSAL_NONE;
-    s->prev_is_solid_bg  = 0;
+    s->gce_prev_disposal       = GCE_DISPOSAL_NONE;
+    s->gce_disposal            = GCE_DISPOSAL_NONE;
+    s->transparent_color_index = -1;
+    s->prev_is_solid_bg        = 0;
     s->cur_is_solid_bg   = 0;
     s->cur_is_restore    = 0;
     av_frame_unref(s->frame);
