@@ -865,12 +865,15 @@ IF W,   addps mw2, m11
 ; Instantiate above macros to generate all uop kernels
 
 %macro decl_filter_ops 1 ; type
-    decl_suffix _8x4,   DECL_%1_READ_PLANAR_FH (READ_PLANAR_FH_8X4)
     decl_suffix _4x4,   DECL_%1_READ_PLANAR_FH (READ_PLANAR_FH_4X4)
 
     DECL_%1_READ_PLANAR_FH      (READ_PLANAR_FH)
     DECL_%1_READ_PLANAR_FV      (READ_PLANAR_FV)
     DECL_%1_READ_PLANAR_FV_FMA  (READ_PLANAR_FV_FMA)
+%endmacro
+
+%macro decl_filter_ops_8x4 1 ; type
+    decl_suffix _8x4,   DECL_%1_READ_PLANAR_FH (READ_PLANAR_FH_8X4)
 %endmacro
 
 %macro decl_float_ops 1 ; type
@@ -890,3 +893,7 @@ decl_filter_ops U8
 decl_filter_ops U16
 decl_filter_ops F32
 decl_float_ops  F32
+
+decl_filter_ops_8x4 U8
+decl_filter_ops_8x4 U16
+decl_filter_ops_8x4 F32

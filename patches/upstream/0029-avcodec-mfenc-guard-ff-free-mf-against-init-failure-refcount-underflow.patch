@@ -1,0 +1,50 @@
+diff --git a/libavcodec/mfenc.c b/libavcodec/mfenc.c
+index 27476bda6b..e7f0ae5807 100644
+--- a/libavcodec/mfenc.c
++++ b/libavcodec/mfenc.c
+@@ -51,6 +51,7 @@ typedef struct MFContext {
+     int is_video, is_audio;
+     GUID main_subtype;
+     IMFTransform *mft;
++    int mf_initialized;
+     IMFMediaEventGenerator *async_events;
+     DWORD in_stream_id, out_stream_id;
+     MFT_INPUT_STREAM_INFO in_info;
+@@ -1298,6 +1299,7 @@ static int mf_init_encoder(AVCodecContext *avctx)
+ 
+     if ((ret = mf_create(avctx, &c->functions, &c->mft, avctx->codec, use_hw)) < 0)
+         return ret;
++    c->mf_initialized = 1;
+ 
+     if ((ret = mf_unlock_async(avctx)) < 0)
+         return ret;
+@@ -1418,17 +1420,22 @@ static int mf_close(AVCodecContext *avctx)
+         IMFDXGIDeviceManager_Release(c->dxgiManager);
+ #endif
+ 
+-#if !HAVE_UWP
+-    if (c->library)
++    if (c->mf_initialized) {
+         ff_free_mf(&c->functions, &c->mft);
++        c->mf_initialized = 0;
++    }
+ 
+-    dlclose(c->library);
++#if !HAVE_UWP
++    if (c->library) {
++        dlclose(c->library);
++        c->library = NULL;
++    }
+ #if CONFIG_D3D11VA
+-    dlclose(c->d3d_dll);
++    if (c->d3d_dll) {
++        dlclose(c->d3d_dll);
++        c->d3d_dll = NULL;
++    }
+ #endif
+-    c->library = NULL;
+-#else
+-    ff_free_mf(&c->functions, &c->mft);
+ #endif
+ 
+     av_frame_free(&c->frame);
