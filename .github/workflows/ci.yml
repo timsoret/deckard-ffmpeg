@@ -544,8 +544,8 @@ jobs:
             fi
             gcc -O2 -Wall -Wextra bench/bench_linux_e2e.c -I$SRC -I$BLD \
               -L$BLD/libavformat -L$BLD/libavcodec -L$BLD/libavutil -L$BLD/libswscale -L$BLD/libswresample \
-              -lavformat -lavcodec -lavutil -lswscale \
-              -Wl,-rpath,$BLD/libavformat:$BLD/libavcodec:$BLD/libavutil:$BLD/libswscale:$BLD/libswresample \
+              -lavformat -lavcodec -lavutil -lswscale -lswresample \
+              -Wl,--disable-new-dtags -Wl,-rpath,$BLD/libavformat:$BLD/libavcodec:$BLD/libavutil:$BLD/libswscale:$BLD/libswresample \
               -o /tmp/bench_$side
           done
       - name: Run 5-Round Interleaved Same-Compiler GCC Zero-PGO Real-Footage Suite (Bit-Exact SHA/FNV-64)
@@ -582,7 +582,10 @@ jobs:
           C = "/tmp/corpus"
 
           def run_one(bin_path, args):
-              out = subprocess.check_output([bin_path] + args, text=True).strip()
+              bld = "/tmp/upstream-9.1/build" if "bench_up" in bin_path else os.path.abspath("build-e2e")
+              env = dict(os.environ)
+              env["LD_LIBRARY_PATH"] = ":".join(f"{bld}/{d}" for d in ("libavcodec", "libavformat", "libavutil", "libswscale", "libswresample", "libavfilter"))
+              out = subprocess.check_output([bin_path] + args, text=True, env=env).strip()
               m = re.search(r"ms=([0-9.]+)\s+fps=([0-9.]+)\s+hash=(\S+)(.*)", out)
               if not m:
                   raise RuntimeError(f"Unparseable output from {bin_path} {args}: {out}")
