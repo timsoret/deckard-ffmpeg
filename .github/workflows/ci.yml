@@ -924,6 +924,7 @@ jobs:
             ../configure \
               --enable-shared --disable-static --disable-debug --disable-doc \
               --disable-avdevice --disable-network --disable-everything \
+              --enable-ffmpeg \
               --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
@@ -932,7 +933,7 @@ jobs:
               --enable-muxer=mov,rawvideo,null \
               --enable-parser=gif \
               --enable-filter=scale,format,null,nlmeans
-            make -j$(sysctl -n hw.ncpu) libs tests/checkasm/checkasm
+            make -j$(sysctl -n hw.ncpu) ffmpeg tests/checkasm/checkasm
           )
           python3 bench/perf_gate.py \
             --mode ffmpeg-arm64 \
