@@ -331,54 +331,6 @@ function ff_gif_read_palette_neon, export=1
         ret
 endfunc
 
-// void ff_gif_expand_pal256_neon(uint32_t *dst, const uint8_t *idx,
-//                                const uint32_t *pal, const uint8_t *pal_planar,
-//                                int width, int all_opaque_alpha)
-// Apple Silicon / AArch64 Firestorm-tuned 8-pixel/iter LUT expansion:
-// 1x 64-bit index load + 8 independent ubfx (6 ALU pipes) + 8 scaled [pal, idx, lsl #2]
-// loads (3 load pipes) + 4x stp w,w stores (zero shift/OR combine dependency chain).
-function ff_gif_expand_pal256_neon, export=1
-        cmp             w4, #8
-        b.lt            52f
-51:
-        ldr             x6,  [x1], #8
-        and             x7,  x6, #0xff
-        ubfx            x8,  x6, #8,  #8
-        ubfx            x9,  x6, #16, #8
-        ubfx            x10, x6, #24, #8
-        ubfx            x11, x6, #32, #8
-        ubfx            x12, x6, #40, #8
-        ubfx            x13, x6, #48, #8
-        lsr             x14, x6, #56
-        ldr             w7,  [x2, x7,  lsl #2]
-        ldr             w8,  [x2, x8,  lsl #2]
-        ldr             w9,  [x2, x9,  lsl #2]
-        ldr             w10, [x2, x10, lsl #2]
-        stp             w7,  w8,  [x0, #0]
-        stp             w9,  w10, [x0, #8]
-        ldr             w11, [x2, x11, lsl #2]
-        ldr             w12, [x2, x12, lsl #2]
-        ldr             w13, [x2, x13, lsl #2]
-        ldr             w14, [x2, x14, lsl #2]
-        stp             w11, w12, [x0, #16]
-        stp             w13, w14, [x0, #24]
-        add             x0,  x0, #32
-        sub             w4,  w4, #8
-        cmp             w4,  #8
-        b.ge            51b
-52:
-        cmp             w4, #0
-        b.le            54f
-53:
-        ldrb            w6, [x1], #1
-        ldr             w6, [x2, x6, lsl #2]
-        str             w6, [x0], #4
-        subs            w4, w4, #1
-        b.gt            53b
-54:
-        ret
-endfunc
-
 // Helper macro: emit 8 all-opaque pixels from packed 64-bit idx reg \ireq into [x0]
 .macro GIF_EMIT8_OPAQUE ireg, palreg
         and             x8,  \ireg, #0xff
@@ -637,47 +589,5 @@ function ff_gif_composite_trans_oop_neon, export=1
         subs            w5, w5, #1
         b.gt            21b
 22:
-        ret
-endfunc
-
-// void ff_gif_fill_u32_neon(uint32_t *dst, uint32_t color, int count)
-// 128B/iter (32 pixels) fixed-offset stp q0,q0 to saturate dual store pipes
-function ff_gif_fill_u32_neon, export=1
-        cmp             w2, #0
-        b.le            4f
-        dup             v0.4s, w1
-        cmp             w2, #32
-        b.lt            15f
-1:
-        stp             q0, q0, [x0, #0]
-        stp             q0, q0, [x0, #32]
-        stp             q0, q0, [x0, #64]
-        stp             q0, q0, [x0, #96]
-        add             x0, x0, #128
-        sub             w2, w2, #32
-        cmp             w2, #32
-        b.ge            1b
-15:
-        cmp             w2, #16
-        b.lt            2f
-        stp             q0, q0, [x0], #32
-        stp             q0, q0, [x0], #32
-        sub             w2, w2, #16
-2:
-        cmp             w2, #4
-        b.lt            3f
-20:
-        str             q0, [x0], #16
-        sub             w2, w2, #4
-        cmp             w2, #4
-        b.ge            20b
-3:
-        cmp             w2, #0
-        b.le            4f
-30:
-        str             w1, [x0], #4
-        subs            w2, w2, #1
-        b.gt            30b
-4:
         ret
 endfunc

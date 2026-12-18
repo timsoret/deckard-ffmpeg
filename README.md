@@ -8,7 +8,7 @@
 - **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p9.2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p9.2) (latest `deckard/9.1` branch includes **20/21 external-review issues (`#1`–`#7`, `#9`–`#21`) resolved** with 10/10 ASan/LSan/UBSan regression tests + upstream FFmpeg FATE CI + native LGPL NVENC / CUVID / CUDA-LLVM + `libdav2d` AV2 SIMD Wave 2 + all `p9` Same-ISA wins).
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
 - **Complete Research Catalog (28 Findings, 9 Rejected/Fixed Experiments & Roadmap):** [`RESEARCH.md`](RESEARCH.md)
-- **Standalone Upstream-Ready Patch Series (29 FFmpeg + 9 `libdav1d` + 7 `dav2d`; Wave-1 14-patch kit verified clean on live upstream `master`/`main`, pending submission):** [`patches/upstream/WAVE1_SUBMISSION_KIT.md`](patches/upstream/WAVE1_SUBMISSION_KIT.md) · [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) · [`patches/dav1d/README.md`](patches/dav1d/README.md) · [`patches/dav2d/UPSTREAMING.md`](patches/dav2d/UPSTREAMING.md)
+- **Standalone Upstream-Ready Patch Series (31 FFmpeg + 9 `libdav1d` + 7 `dav2d`; Wave-1 14-patch kit verified clean on live upstream `master`/`main`, pending submission):** [`patches/upstream/WAVE1_SUBMISSION_KIT.md`](patches/upstream/WAVE1_SUBMISSION_KIT.md) · [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) · [`patches/dav1d/README.md`](patches/dav1d/README.md) · [`patches/dav2d/UPSTREAMING.md`](patches/dav2d/UPSTREAMING.md)
 - **Independent Multi-CPU Replication:** [Submit Your Intel / AMD / Apple Silicon Benchmark](https://github.com/timsoret/deckard-ffmpeg/issues/new?template=benchmark-replication.yml)
 - **Real-Footage Public Repro Suite (zero synthetic files, zero private media):** [`bench/run_public_bench.ps1`](bench/run_public_bench.ps1) (Win64) · [`bench/run_public_bench.sh`](bench/run_public_bench.sh) (Linux/macOS) · [`bench/README.md`](bench/README.md)
 - **Full Diff vs Upstream FFmpeg 9.1:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
@@ -109,8 +109,23 @@ Measured in public CI with **identical Ubuntu 24.04 `gcc 13.3.0`, Zero PGO, Zero
   - **Intel Xeon 6975P-C (Granite Rapids, Linux GCC 13.3.0 CI):** **`1.66x–2.79x`** vs Wuffs 1T (`harvesters.gif`: `3.675 -> 1.412 ms` = **`2.60x`**; `hibiscus.regular.gif`: **`2.79x`**), up to **`3.43x`** vs Wuffs / **`7.21x`** vs FFmpeg 9.1 on 4T.
   - **Intel Core i7-7800X (Skylake-X, Win64 `clang-cl 23.1.7 -O3`, AVX2-only):** **`1.47x–3.15x`** vs Wuffs 1T (`10/10` bit-exact FNV-64 across Wuffs corpus + Wikimedia `Newtons_cradle` + 1080p cinema GIFs), up to **`7.81x`** vs Wuffs / **`13.28x`** vs Stock FFmpeg 9.1 on 6T (`cinema_1080p_dither256.gif`: `598.6 -> 352.3 Wuffs -> 128.4 1T -> 45.1 ms 6T`, **`1.38 GP/s`**; `cinema_1080p_pal16.gif`: **`1.57 GP/s`** E2E 6T).
   - **Battle-Tested Hardening:** Verified across **125 real-world/Wuffs/FATE/Skia/libgd/image-rs & spec-torture GIFs** (`125/125` 1T SIMD == C, `125/125` 1T == 6T MT including `4200x4200` 17.64 MPix fallback, `125/125` held-ref OOP, `125/125` 17-byte non-seekable pipe, `125/125` custom `trans_color`, monotonic `-ignore_loop 0` looping), **1,000/1,000** random seeks (1T & 6T), **6,000/6,000** mutated fuzz decodes (`0` crashes, `0` hangs), and permanent ASan/LSan/UBSan Test `#22` (`11/11` regression fortress).
-  - **Apple Silicon M1 (`macos-15` CI, ARM64 NEON `checkasm`):** **6/6 NEON wins, zero regressions** (`gif_unpack_lzw_codes` **`5.96x`**, `expand_pal16/32/64` **`5.86x`/`4.21x`/`5.14x`**, `composite_trans_pal16_inplace` **`5.14x`**, `read_palette` **`1.50x`**).
+  - **Apple Silicon M1 (`macos-15` CI, Apple Clang Zero-PGO, 7/7 exact FNV-64):** Beats both Upstream FFmpeg 9.1 and Google Wuffs v0.4 on every single GIF: **`1.25x–1.97x`** vs Wuffs 1T (`harvesters.gif`: `2.11 ms` = **`1.79x`** W / **`3.16x`** FF; `hibiscus.regular.gif`: `0.24 ms` = **`1.97x`** W / **`3.88x`** FF; `gifplayer-muybridge.gif`: `3.60 ms` = **`1.32x`** W / **`4.07x`** FF), **`2.54x`** vs Wuffs / **`5.32x`** vs FF9.1 on 3T (`real_1080p_dither256.gif`: `249.06 -> 46.79 ms`), with **8/8 ARM64 NEON `checkasm` wins (`1.06x–11.32x`, zero regressions)**.
   - **x86-64 `checkasm --test=gifdsp --bench` (Linux GCC CI):** `unpack_lzw_codes_avx2` **`11.37x`**, `expand_pal16_avx2` **`10.87x`**, `expand_pal32_avx2` **`8.70x`**, `composite_trans_pal16_inplace_avx2` **`4.76x`**, `read_palette_avx2` **`4.18x`**, `composite_trans_inplace_avx512icl` **`3.90x`** (`1.48x` AVX2), `expand_pal256_avx512icl` **`3.64x`** (`1.32x` AVX2), `composite_trans_oop_avx512icl` **`2.45x`** (`1.64x` AVX2), `fill_u32_avx2` **`1.98x`**.
+
+### 1c. Apple Silicon ARM64 Same-Compiler Clang Zero-PGO Real-Footage A/B (`macos-15` Apple M1 VM, 3 Cores)
+
+Measured in public CI with identical Apple Clang, Zero PGO, 5 interleaved rounds, 100% public real footage, and bit-exact `c_diffs=0` / FNV-64 parity against clean Upstream FFmpeg 9.1 (`0cad0744d7`):
+
+| Public Real Workload (`Apple M1 (Virtual)` 3C · Apple Clang · Zero PGO) | Upstream FFmpeg 9.1 | Deckard FFmpeg 9.1 | Speedup | Parity |
+|---|---:|---:|---:|---|
+| `swscale` 4K10 -> 1080p BGRA (Lanczos3 full-chroma, 1T / 3T) | `37.30` / `32.98 ms` | **`7.17`** / **`3.71 ms`** | **`5.20x`** / **`8.90x`** | **`c_diffs=0`** |
+| `swscale` 4K10 -> 1080p BGRA (bicubic full / half, 1T) | `24.54` / `18.06 ms` | **`5.52`** / **`5.84 ms`** | **`4.45x`** / **`3.09x`** | **`c_diffs=0`** |
+| `swscale` 4K10 -> 1080p P010LE (bicubic, 1T / 3T) | `18.89` / `18.26 ms` | **`4.83`** / **`2.83 ms`** | **`3.91x`** / **`6.45x`** | **`c_diffs=0`** |
+| 4K DNxHR HQX 10-bit: Decode 1T / 3T (NEON `simple_idct10` **`5.23x`**) | `15.90` / `35.08 fps` | **`21.89`** / **`41.26 fps`** | **`1.38x`** / **`1.18x`** | EXACT FNV-64 |
+| 1080p DNxHR 12-bit: Decode 1T (NEON `simple_idct12` **`3.82x–4.06x`**) | `51.36 fps` | **`55.95 fps`** | **`1.09x`** | EXACT FNV-64 |
+| 4K ProRes 422 HQ 10-bit: Decode 1T / 3T (NEON ProRes IDCT **`3.23x–3.67x`**) | `21.80` / `39.37 fps` | **`26.71`** / **`46.06 fps`** | **`1.23x`** / **`1.17x`** | EXACT FNV-64 |
+| 4K ProRes 4444 12-bit: Decode 1T (NEON ProRes IDCT **`2.42x–6.30x`**) | `13.91 fps` | **`16.62 fps`** | **`1.19x`** | EXACT FNV-64 |
+| Real GIFs (7-GIF 3-Way SOTA vs Google Wuffs v0.4, 1T / 3T) | `0.14–249.06 ms` | **`0.04–91.94 ms`** (`46.79 ms` 3T) | **`2.71x–5.32x`** vs FF / **`1.25x–2.54x`** vs Wuffs | **7/7 EXACT** |
 
 ---
 
