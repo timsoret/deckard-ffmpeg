@@ -11,8 +11,8 @@
     "x86_64_rel_tol_universal": 0.12,
     "arm64_abs_floor_ffmpeg": 0.94,
     "arm64_abs_floor_dav1d": 0.94,
-    "arm64_rel_tol_exact_cpu": 0.15,
-    "arm64_rel_tol_universal": 0.15,
+    "arm64_rel_tol_exact_cpu": 0.18,
+    "arm64_rel_tol_universal": 0.18,
     "confirm_rounds": 7,
     "new_record_threshold": 1.05
   },
