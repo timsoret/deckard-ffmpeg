@@ -102,22 +102,22 @@ SECTION .text
     lea                 ds3q, [dsq*3]
 %endmacro
 
-; DMVR_4xW16(dst, dst_stride, dst_stride3, src, src_stride, src_stride3, doff, soff)
-%macro DMVR_4xW16 8
-    LOAD_W16               m0, [%4 + %8]
-    LOAD_W16               m1, [%4 + %5 + %8]
-    LOAD_W16               m2, [%4 + 2 * %5 + %8]
-    LOAD_W16               m3, [%4 + %6 + %8]
+; DMVR_4xW16(dst, dst_stride, dst_stride3, src, src_stride, src_stride3)
+%macro DMVR_4xW16 6
+    LOAD_W16               m0, [%4]
+    LOAD_W16               m1, [%4 + %5]
+    LOAD_W16               m2, [%4 + 2 * %5]
+    LOAD_W16               m3, [%4 + %6]
 
     SHIFT_W16              m0, m4
     SHIFT_W16              m1, m4
     SHIFT_W16              m2, m4
     SHIFT_W16              m3, m4
 
-    SAVE_W16    [%1 + %7]         , m0
-    SAVE_W16    [%1 + %2 + %7]    , m1
-    SAVE_W16    [%1 + 2 * %2 + %7], m2
-    SAVE_W16    [%1 + %3 + %7]    , m3
+    SAVE_W16    [%1]         , m0
+    SAVE_W16    [%1 + %2]    , m1
+    SAVE_W16    [%1 + 2 * %2], m2
+    SAVE_W16    [%1 + %3]    , m3
 %endmacro
 
 ; buf += -stride * h + off
@@ -137,7 +137,7 @@ SECTION .text
 ; void ff_vvc_dmvr_%1_avx2(int16_t *dst, const uint8_t *src, ptrdiff_t src_stride,
 ;     int height, intptr_t mx, intptr_t my, int width);
 %macro DMVR_AVX2 1
-cglobal vvc_dmvr_%1, 4, 8, 5, dst, src, ss, h, ds, ds3, w, ss3
+cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
 %define bd %1
 
     LOAD_STRIDES
@@ -147,25 +147,29 @@ cglobal vvc_dmvr_%1, 4, 8, 5, dst, src, ss, h, ds, ds3, w, ss3
 %endif
 
     mov                   wd, wm
-    cmp                   wd, 16
-    jg                  .w20
+    mov                   id, hd
 ALIGN 16
 .w16:
-    sub                   hd, 4
-    jl                  .end
-    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q, 0, 0
+    sub                   id, 4
+    jl              .w16_end
+    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
     NEXT_4_LINES           0
     jmp                 .w16
+.w16_end:
 
+    sub                   wd, 16
+    jl               .w4_end
+
+    OFFSET_TO_W4
 ALIGN 16
-.w20:
+.w4:
     sub                   hd, 4
-    jl                  .end
-    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q, 0, 0
-    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q, 32, 16 * pstride
+    jl               .w4_end
+    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
     NEXT_4_LINES           0
-    jmp                 .w20
-.end:
+    jmp                 .w4
+.w4_end:
+
     RET
 %endmacro
 
@@ -271,7 +275,6 @@ cglobal vvc_dmvr_h_%1, 4, 10, 9 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds,
 
     mov                   wd, wm
     mov                   id, hd
-ALIGN 16
 .w16:
     sub                   id, 4
     jl              .w16_end
@@ -285,7 +288,6 @@ ALIGN 16
 
     OFFSET_TO_W4
     lea                src1q, [srcq + pstride]
-ALIGN 16
 .w4:
     sub                   hd, 4
     jl               .w4_end
@@ -374,7 +376,6 @@ cglobal vvc_dmvr_v_%1, 4, 9, 10 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds,
 %else
     movu                  m0, [srcq]
 %endif
-ALIGN 16
 .w16:
     sub                   id, 4
     jl              .w16_end
@@ -389,7 +390,6 @@ ALIGN 16
     OFFSET_TO_W4
 %if bd == 8
     pinsrd               xm0, [srcq], 3          ; xm0[12..15] = r0
-ALIGN 16
 .w4:
     sub                   hd, 4
     jl               .w4_end
@@ -409,7 +409,6 @@ ALIGN 16
     jmp                 .w4
 %else
     movq                 xm0, [srcq]
-ALIGN 16
 .w4:
     sub                   hd, 4
     jl               .w4_end
@@ -483,7 +482,6 @@ cglobal vvc_dmvr_hv_%1, 7, 10, 11 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, d
 
     mov                   id, hd
     DMVR_HV_H_1xW16        0, srcq, src1q, 0, 5, 6
-ALIGN 16
 .w16:
     sub                   id, 4
     jl              .w16_end
@@ -506,7 +504,6 @@ ALIGN 16
     pmulhrsw             xm0, xm11
     add                 srcq, ssq
     lea                src1q, [srcq + pstride]
-ALIGN 16
 .w4:
     sub                   hd, 4
     jl               .w4_end
@@ -532,7 +529,6 @@ ALIGN 16
     BILINEAR_16          xm0, xm5, xm10, xm11, xm12, xm5
     add                 srcq, ssq
     lea                src1q, [srcq + pstride]
-ALIGN 16
 .w4:
     sub                   hd, 4
     jl               .w4_end
