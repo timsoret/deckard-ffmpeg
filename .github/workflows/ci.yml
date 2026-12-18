@@ -478,13 +478,20 @@ jobs:
           echo "::notice title=Upstream FFmpeg FATE Suite (LGPL-2.1+)::PASS $FATE_PASSED/$FATE_PASSED self-contained upstream FATE tests (mov, matroska, seek, prores, dnxhd, v210, swscale, avutil, slicethread, lavf, lavc, lavfi, checkasm)"
       - name: Literal 0-ULP (memcmp) vf_gblur AVX2/AVX-512 IEEE-754 Verification
         run: |
-          gcc -O2 -ffp-contract=off -Wall -Wextra bench/test_gblur_0ulp.c \
+          gcc -O2 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter bench/test_gblur_0ulp.c \
             -I$PWD -I$PWD/build-fate \
             build-fate/libavfilter/libavfilter.a build-fate/libavutil/libavutil.a \
             -lm -lpthread -o /tmp/test_gblur_0ulp
-          GBLUR_OUT=$(/tmp/test_gblur_0ulp 2>&1)
-          echo "$GBLUR_OUT"
-          echo "::notice title=vf_gblur 0-ULP (memcmp) IEEE-754 Proof::$(echo "$GBLUR_OUT" | tr '\n' ' ')"
+          set +e
+          /tmp/test_gblur_0ulp > /tmp/gblur_0ulp.log 2>&1
+          RC=$?
+          set -e
+          cat /tmp/gblur_0ulp.log
+          if [ "$RC" -ne 0 ]; then
+            echo "::error title=vf_gblur 0-ULP Verification Failed::$(tr '\n' ' ' < /tmp/gblur_0ulp.log)"
+            exit "$RC"
+          fi
+          echo "::notice title=vf_gblur 0-ULP (memcmp) IEEE-754 Proof::$(tr '\n' ' ' < /tmp/gblur_0ulp.log)"
 
   macos-arm64:
     name: macOS Apple Silicon (ARM64 Clang + checkasm)
