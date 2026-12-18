@@ -28,14 +28,9 @@ int  ff_gif_unpack_lzw_codes_neon(const uint8_t *src, int bitpos, int code_bits,
                                   uint16_t *dst, int count, int clear_code);
 void ff_gif_expand_pal64_neon(uint32_t *dst, const uint8_t *idx,
                               const uint8_t *pal_planar, int width);
-void ff_gif_composite_trans_inplace_neon(uint32_t *dst, const uint8_t *idx,
-                                         const uint32_t *pal, const uint8_t *pal_planar,
-                                         int width, int trans_idx);
-void ff_gif_composite_trans_oop_neon(uint32_t *dst, const uint32_t *src_prev,
-                                     const uint8_t *idx, const uint32_t *pal,
-                                     const uint8_t *pal_planar, int width,
-                                     int trans_idx);
-void ff_gif_fill_u32_neon(uint32_t *dst, uint32_t color, int count);
+void ff_gif_composite_trans_pal16_inplace_neon(uint32_t *dst, const uint8_t *idx,
+                                               const uint8_t *pal_planar, int width,
+                                               int trans_idx);
 void ff_gif_read_palette_neon(uint32_t *pal, uint8_t *pal_planar,
                               const uint8_t *src, int count);
 
@@ -44,13 +39,11 @@ av_cold void ff_gifdsp_init_aarch64(GifDSPContext *dsp)
     int cpu_flags = av_get_cpu_flags();
 
     if (!HAVE_BIGENDIAN && have_neon(cpu_flags)) {
-        dsp->unpack_lzw_codes        = ff_gif_unpack_lzw_codes_neon;
-        dsp->expand_pal16            = ff_gif_expand_pal64_neon;
-        dsp->expand_pal32            = ff_gif_expand_pal64_neon;
-        dsp->expand_pal64            = ff_gif_expand_pal64_neon;
-        dsp->composite_trans_inplace = ff_gif_composite_trans_inplace_neon;
-        dsp->composite_trans_oop     = ff_gif_composite_trans_oop_neon;
-        dsp->fill_u32                = ff_gif_fill_u32_neon;
-        dsp->read_palette            = ff_gif_read_palette_neon;
+        dsp->unpack_lzw_codes              = ff_gif_unpack_lzw_codes_neon;
+        dsp->expand_pal16                  = ff_gif_expand_pal64_neon;
+        dsp->expand_pal32                  = ff_gif_expand_pal64_neon;
+        dsp->expand_pal64                  = ff_gif_expand_pal64_neon;
+        dsp->composite_trans_pal16_inplace = ff_gif_composite_trans_pal16_inplace_neon;
+        dsp->read_palette                  = ff_gif_read_palette_neon;
     }
 }

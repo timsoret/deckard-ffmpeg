@@ -311,11 +311,12 @@ jobs:
             ../configure \
               --toolchain=gcc-tsan \
               --enable-shared --disable-static --disable-doc \
-              --disable-everything --disable-x86asm \
-              --disable-swscale --disable-swresample --disable-avfilter --disable-avdevice \
-              --enable-avutil --enable-avcodec --enable-avformat --enable-ffmpeg \
+              --disable-everything --disable-x86asm --disable-avdevice \
+              --enable-avutil --enable-avcodec --enable-avformat --enable-swscale \
+              --enable-swresample --enable-avfilter --enable-ffmpeg \
               --enable-protocol=file,pipe --enable-decoder=gif --enable-demuxer=gif \
-              --enable-parser=gif --enable-encoder=rawvideo --enable-muxer=rawvideo,null
+              --enable-parser=gif --enable-encoder=rawvideo --enable-muxer=rawvideo,null \
+              --enable-filter=null,format,scale
             make -j$(nproc) ffmpeg
           )
           gcc -fsanitize=thread -O1 -g -fno-omit-frame-pointer bench/test_slicethread_stress.c \
@@ -330,7 +331,7 @@ jobs:
           cat /tmp/tsan.log
           curl -fsSL -o /tmp/tsan_muybridge.gif "https://raw.githubusercontent.com/google/wuffs/main/test/data/gifplayer-muybridge.gif"
           curl -fsSL -o /tmp/tsan_redblue.gif "https://raw.githubusercontent.com/google/wuffs/main/test/data/animated-red-blue.gif"
-          export LD_LIBRARY_PATH=$PWD/build-tsan/libavcodec:$PWD/build-tsan/libavformat:$PWD/build-tsan/libavutil
+          export LD_LIBRARY_PATH=$PWD/build-tsan/libavcodec:$PWD/build-tsan/libavformat:$PWD/build-tsan/libavutil:$PWD/build-tsan/libswscale:$PWD/build-tsan/libswresample:$PWD/build-tsan/libavfilter
           for gf in /tmp/tsan_muybridge.gif /tmp/tsan_redblue.gif; do
             if ! TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" \
                  setarch $(uname -m) -R timeout 120 ./build-tsan/ffmpeg -v error -threads 4 -i "$gf" -c:v rawvideo -f null - > /tmp/tsan_gif.log 2>&1; then

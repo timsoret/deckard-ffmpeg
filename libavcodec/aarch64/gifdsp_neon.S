@@ -167,190 +167,60 @@ function ff_gif_expand_pal64_neon, export=1
         ret
 endfunc
 
-// void ff_gif_composite_trans_inplace_neon(uint32_t *dst, const uint8_t *idx,
-//                                          const uint32_t *pal, const uint8_t *pal_planar,
-//                                          int width, int trans_idx)
-// Note: x3=pal_planar (unused on NEON), w4=width, w5=trans_idx
-function ff_gif_composite_trans_inplace_neon, export=1
-        mov             w3, w4
-        mov             w4, w5
+// void ff_gif_composite_trans_pal16_inplace_neon(uint32_t *dst, const uint8_t *idx,
+//                                                const uint8_t *pal_planar, int width,
+//                                                int trans_idx)
+// Zero-gather <= 16-color transparent composite: 3x tbl + cmeq + ld4 + 4x bit + st4
+// Pure vector (zero uminv/fmov cross-domain stalls, caller-saved registers only).
+function ff_gif_composite_trans_pal16_inplace_neon, export=1
         cmp             w3, #16
-        b.lt            4f
-        dup             v2.16b, w4
+        b.lt            2f
+
+        ldr             q16, [x2]
+        add             x5, x2, #256
+        ldr             q17, [x5]
+        add             x5, x2, #512
+        ldr             q18, [x5]
+        movi            v19.16b, #0xff
+        dup             v20.16b, w4
 
 1:
-        ldr             q0, [x1]
-        cmeq            v1.16b, v0.16b, v2.16b
-        uminv           b3, v1.16b
-        fmov            w5, s3
-        cmp             w5, #0xff
-        b.eq            3f                      // All 16 transparent -> skip 64B!
-
-        umaxv           b3, v1.16b
-        fmov            w5, s3
-        cbz             w5, 2f                  // All 16 opaque -> branchless LUT!
-
-        // Mixed 16 pixels
-        mov             w6, #0
-10:
-        ldrb            w7, [x1, w6, uxtw]
-        cmp             w7, w4
-        b.eq            11f
-        ldr             w8, [x2, w7, uxtw #2]
-        str             w8, [x0, w6, uxtw #2]
-11:
-        add             w6, w6, #1
-        cmp             w6, #16
-        b.lt            10b
-        b               3f
-
-2:
-        // All 16 opaque: 4x unrolled scalar LUT
-        mov             x12, x1
-        mov             x13, x0
-        mov             w6, #4
-22:
-        ldrb            w7,  [x12], #1
-        ldrb            w8,  [x12], #1
-        ldrb            w9,  [x12], #1
-        ldrb            w10, [x12], #1
-        ldr             w7,  [x2, w7, uxtw #2]
-        ldr             w8,  [x2, w8, uxtw #2]
-        ldr             w9,  [x2, w9, uxtw #2]
-        ldr             w10, [x2, w10, uxtw #2]
-        stp             w7, w8, [x13], #8
-        stp             w9, w10, [x13], #8
-        subs            w6, w6, #1
-        b.gt            22b
-
-3:
-        add             x1, x1, #16
-        add             x0, x0, #64
+        ldr             q21, [x1], #16
+        cmeq            v22.16b, v21.16b, v20.16b
+        tbl             v4.16b, {v16.16b}, v21.16b
+        tbl             v5.16b, {v17.16b}, v21.16b
+        tbl             v6.16b, {v18.16b}, v21.16b
+        mov             v7.16b, v19.16b
+        ld4             {v0.16b, v1.16b, v2.16b, v3.16b}, [x0]
+        bit             v4.16b, v0.16b, v22.16b
+        bit             v5.16b, v1.16b, v22.16b
+        bit             v6.16b, v2.16b, v22.16b
+        bit             v7.16b, v3.16b, v22.16b
+        st4             {v4.16b, v5.16b, v6.16b, v7.16b}, [x0], #64
         sub             w3, w3, #16
         cmp             w3, #16
         b.ge            1b
 
-4:
+2:
         cmp             w3, #0
-        b.le            5f
-40:
+        b.le            3f
+        add             x5, x2, #256
+        add             x6, x2, #512
+        mov             w9, #0xff000000
+20:
         ldrb            w7, [x1], #1
         cmp             w7, w4
-        b.eq            41f
-        ldr             w8, [x2, w7, uxtw #2]
+        b.eq            21f
+        ldrb            w8,  [x2, x7]
+        ldrb            w10, [x5, x7]
+        ldrb            w11, [x6, x7]
+        orr             w8, w8, w9
+        orr             w8, w8, w10, lsl #8
+        orr             w8, w8, w11, lsl #16
         str             w8, [x0]
-41:
+21:
         add             x0, x0, #4
         subs            w3, w3, #1
-        b.gt            40b
-5:
-        ret
-endfunc
-
-// void ff_gif_composite_trans_oop_neon(uint32_t *dst, const uint32_t *src_prev,
-//                                      const uint8_t *idx, const uint32_t *pal,
-//                                      const uint8_t *pal_planar, int width,
-//                                      int trans_idx)
-// Note: x4=pal_planar (unused on NEON), w5=width, w6=trans_idx
-function ff_gif_composite_trans_oop_neon, export=1
-        mov             w4, w5
-        mov             w5, w6
-        cmp             w4, #16
-        b.lt            4f
-        dup             v2.16b, w5
-
-1:
-        ldr             q0, [x2]
-        cmeq            v1.16b, v0.16b, v2.16b
-        umaxv           b3, v1.16b
-        fmov            w6, s3
-        cbz             w6, 2f                  // All 16 opaque -> zero src_prev reads!
-
-        // Copy 64B src_prev -> dst
-        ldp             q4, q5, [x1]
-        ldp             q6, q7, [x1, #32]
-        stp             q4, q5, [x0]
-        stp             q6, q7, [x0, #32]
-
-        uminv           b3, v1.16b
-        fmov            w6, s3
-        cmp             w6, #0xff
-        b.eq            3f                      // All 16 transparent -> done!
-
-        // Mixed 16 pixels: patch opaque pixels over copied prev
-        mov             w6, #0
-10:
-        ldrb            w7, [x2, w6, uxtw]
-        cmp             w7, w5
-        b.eq            11f
-        ldr             w8, [x3, w7, uxtw #2]
-        str             w8, [x0, w6, uxtw #2]
-11:
-        add             w6, w6, #1
-        cmp             w6, #16
-        b.lt            10b
-        b               3f
-
-2:
-        mov             x12, x2
-        mov             x13, x0
-        mov             w6, #4
-22:
-        ldrb            w7,  [x12], #1
-        ldrb            w8,  [x12], #1
-        ldrb            w9,  [x12], #1
-        ldrb            w10, [x12], #1
-        ldr             w7,  [x3, w7, uxtw #2]
-        ldr             w8,  [x3, w8, uxtw #2]
-        ldr             w9,  [x3, w9, uxtw #2]
-        ldr             w10, [x3, w10, uxtw #2]
-        stp             w7, w8, [x13], #8
-        stp             w9, w10, [x13], #8
-        subs            w6, w6, #1
-        b.gt            22b
-
-3:
-        add             x2, x2, #16
-        add             x1, x1, #64
-        add             x0, x0, #64
-        sub             w4, w4, #16
-        cmp             w4, #16
-        b.ge            1b
-
-4:
-        cmp             w4, #0
-        b.le            5f
-40:
-        ldrb            w7, [x2], #1
-        ldr             w8, [x1], #4
-        cmp             w7, w5
-        b.eq            41f
-        ldr             w8, [x3, w7, uxtw #2]
-41:
-        str             w8, [x0], #4
-        subs            w4, w4, #1
-        b.gt            40b
-5:
-        ret
-endfunc
-
-// void ff_gif_fill_u32_neon(uint32_t *dst, uint32_t color, int count)
-function ff_gif_fill_u32_neon, export=1
-        dup             v0.4s, w1
-        cmp             w2, #16
-        b.lt            2f
-1:
-        stp             q0, q0, [x0], #32
-        stp             q0, q0, [x0], #32
-        sub             w2, w2, #16
-        cmp             w2, #16
-        b.ge            1b
-2:
-        cmp             w2, #0
-        b.le            3f
-20:
-        str             w1, [x0], #4
-        subs            w2, w2, #1
         b.gt            20b
 3:
         ret

@@ -843,7 +843,7 @@
           "vvc_mc:apply_bdof_8_16x8_avx2": 1.33,
           "vvc_mc:apply_bdof_8_8x16_avx2": 1.28,
           "vvc_mc:dmvr_10_20x20_avx2": 1.11,
-          "vvc_mc:dmvr_12_20x20_avx2": 1.15,
+          "vvc_mc:dmvr_12_20x20_avx2": 1.04,
           "vvc_mc:dmvr_8_20x20_avx2": 1.0,
           "vvc_mc:dmvr_h_10_20x20_avx2": 1.16,
           "vvc_mc:dmvr_h_12_20x20_avx2": 1.07,
