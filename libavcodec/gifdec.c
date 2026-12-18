@@ -121,6 +121,7 @@ typedef struct GifState {
     uint32_t prev_solid_color;
     int cur_is_solid_bg;
     uint32_t cur_solid_color;
+    int cur_is_restore;
 
     int screen_width;
     int screen_height;
@@ -1228,7 +1229,7 @@ static int gif_update_thread_context(AVCodecContext *dst, const AVCodecContext *
         ff_progress_frame_unref(&pdst->last_frame);
     } else {
         const ProgressFrame *next_ref =
-            (psrc->gce_disposal == GCE_DISPOSAL_RESTORE && !psrc->keyframe)
+            psrc->cur_is_restore
                 ? &psrc->last_frame
                 : &psrc->cur_frame;
         ff_progress_frame_replace(&pdst->last_frame, next_ref);
@@ -1295,6 +1296,9 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
     rframe->pict_type = s->keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_P;
     rframe->flags     = AV_FRAME_FLAG_KEY * s->keyframe;
     s->keyframe_ok   |= !!s->keyframe;
+    s->cur_is_restore = (disposal == GCE_DISPOSAL_RESTORE && !s->keyframe);
+    s->transparent_color_index = -1;
+    s->gce_disposal   = GCE_DISPOSAL_NONE;
 
     /* Release next worker thread immediately so LZW runs 100% in parallel! */
     ff_thread_finish_setup(avctx);
@@ -1477,8 +1481,6 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
     if (s->cur_frame.f)
         ff_progress_frame_report(&s->cur_frame, INT_MAX);
 
-    s->transparent_color_index = -1;
-    s->gce_disposal = GCE_DISPOSAL_NONE;
     *got_frame = 1;
     return bytestream2_tell(&s->gb);
 }
@@ -1797,6 +1799,7 @@ static av_cold void gif_decode_flush(AVCodecContext *avctx)
     s->gce_disposal      = GCE_DISPOSAL_NONE;
     s->prev_is_solid_bg  = 0;
     s->cur_is_solid_bg   = 0;
+    s->cur_is_restore    = 0;
     av_frame_unref(s->frame);
     ff_progress_frame_unref(&s->last_frame);
     ff_progress_frame_unref(&s->cur_frame);
