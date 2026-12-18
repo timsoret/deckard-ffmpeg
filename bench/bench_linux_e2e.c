@@ -1,0 +1,432 @@
+/*
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+/*
+ * Portable POSIX library-level benchmark & bit-exact parity harness for
+ * same-compiler, zero-PGO Upstream vs Deckard real-footage A/B testing.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/cpu.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/mem.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static uint64_t fnv1a_update(uint64_t h, const uint8_t *data, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t hash_frame(uint64_t h, const AVFrame *f)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((enum AVPixelFormat)f->format);
+    if (!desc)
+        return h;
+    int planes = av_pix_fmt_count_planes((enum AVPixelFormat)f->format);
+    for (int p = 0; p < planes; p++) {
+        int line_bytes = av_image_get_linesize((enum AVPixelFormat)f->format, f->width, p);
+        int rows = (p == 1 || p == 2) ? AV_CEIL_RSHIFT(f->height, desc->log2_chroma_h) : f->height;
+        if (line_bytes <= 0 || !f->data[p])
+            continue;
+        for (int y = 0; y < rows; y++)
+            h = fnv1a_update(h, f->data[p] + (size_t)y * (size_t)f->linesize[p], (size_t)line_bytes);
+    }
+    return h;
+}
+
+static int find_video_stream(AVFormatContext *fmt)
+{
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+            return (int)i;
+    }
+    return -1;
+}
+
+static int cmd_probe(const char *path)
+{
+    AVFormatContext *fmt = NULL;
+    double t0 = now_ms();
+    int ret = avformat_open_input(&fmt, path, NULL, NULL);
+    if (ret < 0) {
+        fprintf(stderr, "avformat_open_input failed: %d\n", ret);
+        return 1;
+    }
+    ret = avformat_find_stream_info(fmt, NULL);
+    double dt = now_ms() - t0;
+    if (ret < 0) {
+        fprintf(stderr, "avformat_find_stream_info failed: %d\n", ret);
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    int vs = find_video_stream(fmt);
+    int w = vs >= 0 ? fmt->streams[vs]->codecpar->width : 0;
+    int h = vs >= 0 ? fmt->streams[vs]->codecpar->height : 0;
+    int pfmt = vs >= 0 ? fmt->streams[vs]->codecpar->format : -1;
+    avformat_close_input(&fmt);
+    printf("RESULT ms=%.3f fps=0.00 hash=%dx%d:%d\n", dt, w, h, pfmt);
+    return 0;
+}
+
+static int cmd_decode(const char *path, int threads, int max_frames, const char *decoder_name)
+{
+    AVFormatContext *fmt = NULL;
+    AVCodecContext *ctx = NULL;
+    AVPacket *pkt = NULL;
+    AVFrame *frm = NULL;
+    int ret = 0, vs = -1, decoded = 0;
+    uint64_t h = 14695981039346656037ULL;
+
+    if (avformat_open_input(&fmt, path, NULL, NULL) < 0)
+        return 1;
+    if (avformat_find_stream_info(fmt, NULL) < 0) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    vs = find_video_stream(fmt);
+    if (vs < 0) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    const AVCodec *dec = (decoder_name && decoder_name[0] && strcmp(decoder_name, "auto") != 0)
+                         ? avcodec_find_decoder_by_name(decoder_name)
+                         : avcodec_find_decoder(fmt->streams[vs]->codecpar->codec_id);
+    if (!dec) {
+        fprintf(stderr, "decoder not found\n");
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    ctx = avcodec_alloc_context3(dec);
+    if (!ctx || avcodec_parameters_to_context(ctx, fmt->streams[vs]->codecpar) < 0)
+        goto fail;
+    ctx->thread_count = threads;
+    if (avcodec_open2(ctx, dec, NULL) < 0)
+        goto fail;
+    pkt = av_packet_alloc();
+    frm = av_frame_alloc();
+    if (!pkt || !frm)
+        goto fail;
+
+    double t0 = now_ms();
+    while (decoded < max_frames && av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vs) {
+            if (avcodec_send_packet(ctx, pkt) >= 0) {
+                while (decoded < max_frames && (ret = avcodec_receive_frame(ctx, frm)) == 0) {
+                    if (decoded < 16)
+                        h = hash_frame(h, frm);
+                    decoded++;
+                    av_frame_unref(frm);
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    if (decoded < max_frames) {
+        avcodec_send_packet(ctx, NULL);
+        while (decoded < max_frames && avcodec_receive_frame(ctx, frm) == 0) {
+            if (decoded < 16)
+                h = hash_frame(h, frm);
+            decoded++;
+            av_frame_unref(frm);
+        }
+    }
+    double dt = now_ms() - t0;
+    double fps = dt > 0.0 ? ((double)decoded * 1000.0 / dt) : 0.0;
+    printf("RESULT ms=%.3f fps=%.2f hash=%016llx frames=%d\n",
+           dt, fps, (unsigned long long)h, decoded);
+
+    av_frame_free(&frm);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
+    return decoded > 0 ? 0 : 1;
+
+fail:
+    av_frame_free(&frm);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
+    return 1;
+}
+
+static int cmd_seek_exact(const char *path, double target_sec, int threads, const char *decoder_name)
+{
+    AVFormatContext *fmt = NULL;
+    AVCodecContext *ctx = NULL;
+    AVPacket *pkt = NULL;
+    AVFrame *frm = NULL;
+    int vs = -1, found = 0;
+    uint64_t h = 14695981039346656037ULL;
+    int64_t landed_pts = AV_NOPTS_VALUE;
+
+    if (avformat_open_input(&fmt, path, NULL, NULL) < 0)
+        return 1;
+    if (avformat_find_stream_info(fmt, NULL) < 0) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    vs = find_video_stream(fmt);
+    if (vs < 0) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    AVStream *st = fmt->streams[vs];
+    const AVCodec *dec = (decoder_name && decoder_name[0] && strcmp(decoder_name, "auto") != 0)
+                         ? avcodec_find_decoder_by_name(decoder_name)
+                         : avcodec_find_decoder(st->codecpar->codec_id);
+    if (!dec) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    ctx = avcodec_alloc_context3(dec);
+    if (!ctx || avcodec_parameters_to_context(ctx, st->codecpar) < 0)
+        goto fail;
+    ctx->thread_count = threads;
+    if (avcodec_open2(ctx, dec, NULL) < 0)
+        goto fail;
+    pkt = av_packet_alloc();
+    frm = av_frame_alloc();
+    if (!pkt || !frm)
+        goto fail;
+
+    int64_t target_ts = (int64_t)(target_sec / av_q2d(st->time_base));
+    double t0 = now_ms();
+    if (av_seek_frame(fmt, vs, target_ts, AVSEEK_FLAG_BACKWARD) < 0)
+        goto fail;
+    avcodec_flush_buffers(ctx);
+
+    while (!found && av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vs) {
+            int64_t pts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
+            ctx->skip_frame = (pts != AV_NOPTS_VALUE && pts < target_ts)
+                              ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+            if (avcodec_send_packet(ctx, pkt) >= 0) {
+                while (avcodec_receive_frame(ctx, frm) == 0) {
+                    int64_t fpts = frm->best_effort_timestamp;
+                    if (fpts != AV_NOPTS_VALUE && fpts >= target_ts) {
+                        h = hash_frame(h, frm);
+                        landed_pts = fpts;
+                        found = 1;
+                        av_frame_unref(frm);
+                        break;
+                    }
+                    av_frame_unref(frm);
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    if (!found) {
+        ctx->skip_frame = AVDISCARD_DEFAULT;
+        avcodec_send_packet(ctx, NULL);
+        while (avcodec_receive_frame(ctx, frm) == 0) {
+            int64_t fpts = frm->best_effort_timestamp;
+            if (fpts != AV_NOPTS_VALUE && fpts >= target_ts) {
+                h = hash_frame(h, frm);
+                landed_pts = fpts;
+                found = 1;
+                av_frame_unref(frm);
+                break;
+            }
+            av_frame_unref(frm);
+        }
+    }
+    double dt = now_ms() - t0;
+    printf("RESULT ms=%.3f fps=0.00 hash=%016llx pts=%lld\n",
+           dt, (unsigned long long)h, (long long)landed_pts);
+
+    av_frame_free(&frm);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
+    return found ? 0 : 1;
+
+fail:
+    av_frame_free(&frm);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
+    return 1;
+}
+
+static int cmd_seek_mkv(const char *path, double target_sec)
+{
+    AVFormatContext *fmt = NULL;
+    AVPacket *pkt = NULL;
+    int vs = -1;
+    int64_t landed_pts = AV_NOPTS_VALUE;
+
+    if (avformat_open_input(&fmt, path, NULL, NULL) < 0)
+        return 1;
+    if (avformat_find_stream_info(fmt, NULL) < 0) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    vs = find_video_stream(fmt);
+    if (vs < 0) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    AVStream *st = fmt->streams[vs];
+    pkt = av_packet_alloc();
+    if (!pkt) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    int64_t target_ts = (int64_t)(target_sec / av_q2d(st->time_base));
+    double t0 = now_ms();
+    int ret = av_seek_frame(fmt, vs, target_ts, AVSEEK_FLAG_BACKWARD);
+    if (ret >= 0) {
+        while (av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == vs) {
+                landed_pts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
+                av_packet_unref(pkt);
+                break;
+            }
+            av_packet_unref(pkt);
+        }
+    }
+    double dt = now_ms() - t0;
+    av_packet_free(&pkt);
+    avformat_close_input(&fmt);
+    if (ret < 0 || landed_pts == AV_NOPTS_VALUE)
+        return 1;
+    printf("RESULT ms=%.3f fps=0.00 hash=%lld\n", dt, (long long)landed_pts);
+    return 0;
+}
+
+static int cmd_swscale(const char *raw_path, const char *mode, int iters)
+{
+    const int sw = 3840, sh = 2160;
+    const enum AVPixelFormat sfmt = AV_PIX_FMT_YUV420P10LE;
+    int dw = 1920, dh = 1080;
+    enum AVPixelFormat dfmt = AV_PIX_FMT_BGRA;
+    int flags = SWS_BICUBIC | SWS_FULL_CHR_H_INT;
+
+    if (strcmp(mode, "bgra_lanczos") == 0) {
+        dfmt = AV_PIX_FMT_BGRA; flags = SWS_LANCZOS | SWS_FULL_CHR_H_INT;
+    } else if (strcmp(mode, "bgra_bicubic_full") == 0) {
+        dfmt = AV_PIX_FMT_BGRA; flags = SWS_BICUBIC | SWS_FULL_CHR_H_INT;
+    } else if (strcmp(mode, "bgra_bicubic_half") == 0) {
+        dfmt = AV_PIX_FMT_BGRA; flags = SWS_BICUBIC;
+    } else if (strcmp(mode, "p010_bicubic") == 0) {
+        dfmt = AV_PIX_FMT_P010LE; flags = SWS_BICUBIC;
+    } else if (strcmp(mode, "nv12_bilinear") == 0) {
+        dfmt = AV_PIX_FMT_NV12; flags = SWS_BILINEAR;
+    } else {
+        fprintf(stderr, "unknown swscale mode: %s\n", mode);
+        return 1;
+    }
+
+    int src_buf_sz = av_image_get_buffer_size(sfmt, sw, sh, 1);
+    uint8_t *src_buf = av_malloc((size_t)src_buf_sz);
+    FILE *fp = fopen(raw_path, "rb");
+    if (!src_buf || !fp || (int)fread(src_buf, 1, (size_t)src_buf_sz, fp) != src_buf_sz) {
+        fprintf(stderr, "failed reading raw 4K frame %s\n", raw_path);
+        if (fp) fclose(fp);
+        av_free(src_buf);
+        return 1;
+    }
+    fclose(fp);
+
+    uint8_t *src_data[4] = {0};
+    int src_ls[4] = {0};
+    av_image_fill_arrays(src_data, src_ls, src_buf, sfmt, sw, sh, 1);
+
+    uint8_t *dst_simd[4] = {0}, *dst_c[4] = {0};
+    int dst_ls_s[4] = {0}, dst_ls_c[4] = {0};
+    int dst_sz = av_image_alloc(dst_simd, dst_ls_s, dw, dh, dfmt, 64);
+    int dst_sz_c = av_image_alloc(dst_c, dst_ls_c, dw, dh, dfmt, 64);
+    if (dst_sz <= 0 || dst_sz_c <= 0)
+        return 1;
+    memset(dst_simd[0], 0, (size_t)dst_sz);
+    memset(dst_c[0], 0, (size_t)dst_sz_c);
+
+    /* Pure C reference via av_force_cpu_flags(0) */
+    int orig_flags = av_get_cpu_flags();
+    av_force_cpu_flags(0);
+    struct SwsContext *sws_c = sws_getContext(sw, sh, sfmt, dw, dh, dfmt, flags, NULL, NULL, NULL);
+    sws_scale(sws_c, (const uint8_t *const *)src_data, src_ls, 0, sh, dst_c, dst_ls_c);
+    sws_freeContext(sws_c);
+
+    /* Full SIMD run & timing */
+    av_force_cpu_flags(orig_flags);
+    struct SwsContext *sws = sws_getContext(sw, sh, sfmt, dw, dh, dfmt, flags, NULL, NULL, NULL);
+    sws_scale(sws, (const uint8_t *const *)src_data, src_ls, 0, sh, dst_simd, dst_ls_s);
+
+    size_t diffs = 0;
+    for (int i = 0; i < dst_sz; i++) {
+        if (dst_simd[0][i] != dst_c[0][i])
+            diffs++;
+    }
+    uint64_t h = fnv1a_update(14695981039346656037ULL, dst_simd[0], (size_t)dst_sz);
+
+    double t0 = now_ms();
+    for (int i = 0; i < iters; i++)
+        sws_scale(sws, (const uint8_t *const *)src_data, src_ls, 0, sh, dst_simd, dst_ls_s);
+    double dt = (now_ms() - t0) / (double)iters;
+
+    printf("RESULT ms=%.3f fps=%.2f hash=%016llx c_diffs=%zu\n",
+           dt, 1000.0 / dt, (unsigned long long)h, diffs);
+
+    sws_freeContext(sws);
+    av_freep(&dst_simd[0]);
+    av_freep(&dst_c[0]);
+    av_free(src_buf);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    av_log_set_level(AV_LOG_ERROR);
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s <probe|decode|seek-exact|seek-mkv|swscale> ...\n", argv[0]);
+        return 2;
+    }
+    if (strcmp(argv[1], "probe") == 0)
+        return cmd_probe(argv[2]);
+    if (strcmp(argv[1], "decode") == 0 && argc >= 5)
+        return cmd_decode(argv[2], atoi(argv[3]), atoi(argv[4]), argc >= 6 ? argv[5] : "auto");
+    if (strcmp(argv[1], "seek-exact") == 0 && argc >= 5)
+        return cmd_seek_exact(argv[2], atof(argv[3]), atoi(argv[4]), argc >= 6 ? argv[5] : "auto");
+    if (strcmp(argv[1], "seek-mkv") == 0 && argc >= 4)
+        return cmd_seek_mkv(argv[2], atof(argv[3]));
+    if (strcmp(argv[1], "swscale") == 0 && argc >= 5)
+        return cmd_swscale(argv[2], argv[3], atoi(argv[4]));
+    fprintf(stderr, "Invalid arguments\n");
+    return 2;
+}

@@ -493,6 +493,161 @@ jobs:
           fi
           echo "::notice title=vf_gblur 0-ULP (memcmp) IEEE-754 Proof::$(tr '\n' ' ' < /tmp/gblur_0ulp.log)"
 
+  linux-e2e-zeropgo:
+    name: Linux x86_64 (Same-Compiler GCC Zero-PGO Real-Footage A/B)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev meson ninja-build
+      - name: Build identical-toolchain Stock vs Deckard libdav1d 1.5.5 (Zero PGO, Zero LTO)
+        run: |
+          git clone https://github.com/videolan/dav1d.git /tmp/dav1d-up || git clone https://code.videolan.org/videolan/dav1d.git /tmp/dav1d-up
+          git -C /tmp/dav1d-up checkout 12da134
+          cp -a /tmp/dav1d-up /tmp/dav1d-dk
+          for pf in patches/dav1d/*.patch; do
+            git -C /tmp/dav1d-dk apply "$PWD/$pf"
+          done
+          for side in up dk; do
+            meson setup /tmp/dav1d-$side/build-lib /tmp/dav1d-$side \
+              --prefix=/tmp/dav1d-$side-prefix --libdir=lib --buildtype=release \
+              -Ddefault_library=static -Db_staticpic=true \
+              -Denable_tools=false -Denable_tests=false -Denable_examples=false
+            ninja -C /tmp/dav1d-$side/build-lib
+            meson install -C /tmp/dav1d-$side/build-lib
+          done
+      - name: Build identical-toolchain Upstream FFmpeg 9.1 vs Deckard 9.1 (GCC 13, inline asm ON, Zero PGO)
+        run: |
+          git fetch --depth=1 origin release/9.1
+          git worktree add --detach /tmp/upstream-9.1 FETCH_HEAD
+          CFG_FLAGS="--enable-shared --disable-static --disable-debug --disable-doc --disable-avdevice --disable-network --disable-everything --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample --enable-avfilter --enable-zlib --enable-libdav1d --enable-protocol=file,pipe --enable-decoder=h264,hevc,vp9,libdav1d,prores,dnxhd,rawvideo,aac,opus,vorbis,pcm_s16le,pcm_s24le --enable-encoder=rawvideo,prores_ks,dnxhd,pcm_s16le --enable-demuxer=mov,matroska,rawvideo --enable-muxer=mov,matroska,rawvideo,null --enable-parser=h264,hevc,vp9,av1,aac,opus --enable-filter=scale,format,null,anull"
+          mkdir -p /tmp/upstream-9.1/build && (
+            cd /tmp/upstream-9.1/build
+            PKG_CONFIG_PATH=/tmp/dav1d-up-prefix/lib/pkgconfig ../configure $CFG_FLAGS
+            make -j$(nproc) ffmpeg
+          )
+          mkdir -p build-e2e && (
+            cd build-e2e
+            PKG_CONFIG_PATH=/tmp/dav1d-dk-prefix/lib/pkgconfig ../configure $CFG_FLAGS
+            make -j$(nproc) ffmpeg
+          )
+          grep -q '#define HAVE_INLINE_ASM 1' /tmp/upstream-9.1/build/config.h
+          grep -q '#define HAVE_INLINE_ASM 1' build-e2e/config.h
+          echo "Verified HAVE_INLINE_ASM=1 on BOTH Upstream and Deckard Linux GCC builds!"
+          for side in up dk; do
+            if [ "$side" = "up" ]; then
+              SRC=/tmp/upstream-9.1; BLD=/tmp/upstream-9.1/build
+            else
+              SRC=$PWD; BLD=$PWD/build-e2e
+            fi
+            gcc -O2 -Wall -Wextra bench/bench_linux_e2e.c -I$SRC -I$BLD \
+              -L$BLD/libavformat -L$BLD/libavcodec -L$BLD/libavutil -L$BLD/libswscale -L$BLD/libswresample \
+              -lavformat -lavcodec -lavutil -lswscale \
+              -Wl,-rpath,$BLD/libavformat:$BLD/libavcodec:$BLD/libavutil:$BLD/libswscale:$BLD/libswresample \
+              -o /tmp/bench_$side
+          done
+      - name: Run 5-Round Interleaved Same-Compiler GCC Zero-PGO Real-Footage Suite (Bit-Exact SHA/FNV-64)
+        run: |
+          CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
+          GCC_VER=$(gcc --version | head -n 1)
+          mkdir -p /tmp/corpus
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/jf_1080p_avc_10m.mp4     "https://repo.jellyfin.org/test-videos/SDR/AVC/Test%20Jellyfin%201080p%20AVC%2010M.mp4"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/jf_4k_avc_40m.mp4        "https://repo.jellyfin.org/test-videos/SDR/AVC/Test%20Jellyfin%204K%20AVC%2040M.mp4"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 "https://repo.jellyfin.org/test-videos/HDR/HDR10/HEVC/Test%20Jellyfin%204K%20HEVC%20HDR10%2040M.mp4"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/jf_4k_hevc_8bit_40m.mp4  "https://repo.jellyfin.org/test-videos/SDR/HEVC%208bit/Test%20Jellyfin%204K%20HEVC%208bit%2040M.mp4"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/jf_4k_av1_hdr10_40m.mp4  "https://repo.jellyfin.org/test-videos/HDR/HDR10/AV1/Test%20Jellyfin%204K%20AV1%20HDR10%2040M.mp4"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/fate_dnxhr_12bit.mov     "https://fate-suite.ffmpeg.org/dnxhd/dnxhr_cid1271_12bit.mov"
+          curl -fsSL --retry 2 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/bbb_1080p_vp9.webm       "https://upload.wikimedia.org/wikipedia/commons/transcoded/c/c0/Big_Buck_Bunny_4K.webm/Big_Buck_Bunny_4K.webm.1080p.vp9.webm" || rm -f /tmp/corpus/bbb_1080p_vp9.webm
+
+          export LD_LIBRARY_PATH=$PWD/build-e2e/libavcodec:$PWD/build-e2e/libavformat:$PWD/build-e2e/libavutil:$PWD/build-e2e/libswscale:$PWD/build-e2e/libswresample:$PWD/build-e2e/libavfilter
+          ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 1 -pix_fmt yuv420p10le -f rawvideo /tmp/corpus/real_4k_hdr10_1frame.raw
+          ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an /tmp/corpus/real_4k_prores_422hq.mov
+          ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 36 -c:v prores_ks -profile:v 4 -qscale:v 2 -pix_fmt yuv444p12le -an /tmp/corpus/real_4k_prores_4444.mov
+          ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v dnxhd -profile:v dnxhr_hqx -pix_fmt yuv422p10le -an /tmp/corpus/real_4k_dnxhr_hqx10.mov
+          ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -c copy -f matroska pipe:1 > /tmp/corpus/cueless_4k_hevc.mkv
+
+          python3 - "$CPU_MODEL" "$GCC_VER" << 'PYEOF'
+          import os, re, statistics, subprocess, sys
+
+          cpu, gcc_ver = sys.argv[1], sys.argv[2]
+          ncpu = os.cpu_count() or 4
+          C = "/tmp/corpus"
+
+          def run_one(bin_path, args):
+              out = subprocess.check_output([bin_path] + args, text=True).strip()
+              m = re.search(r"ms=([0-9.]+)\s+fps=([0-9.]+)\s+hash=(\S+)(.*)", out)
+              if not m:
+                  raise RuntimeError(f"Unparseable output from {bin_path} {args}: {out}")
+              return float(m.group(1)), float(m.group(2)), m.group(3), m.group(4).strip()
+
+          cases = [
+              ("1080p60 H.264 MP4: Metadata Probe (OPEN+FSI)",         ["probe", f"{C}/jf_1080p_avc_10m.mp4"], "ms", True),
+              ("4K60 H.264 MP4: Metadata Probe (OPEN+FSI)",            ["probe", f"{C}/jf_4k_avc_40m.mp4"], "ms", True),
+              ("1080p DNxHR 12b MOV: Metadata Probe (OPEN+FSI)",       ["probe", f"{C}/fate_dnxhr_12bit.mov"], "ms", True),
+              ("Cue-less 4K60 HEVC MKV: av_seek_frame (20s)",          ["seek-mkv", f"{C}/cueless_4k_hevc.mkv", "20.0"], "ms", True),
+              ("4K60 AV1 10b HDR10: Exact Seek (13.7s, 4T)",           ["seek-exact", f"{C}/jf_4k_av1_hdr10_40m.mp4", "13.7", "4", "libdav1d"], "ms", True),
+              ("4K60 H.264 MP4: Decode 1T (180f)",                     ["decode", f"{C}/jf_4k_avc_40m.mp4", "1", "180"], "fps", True),
+              ("4K60 HEVC 10b HDR10: Decode 1T (180f)",                ["decode", f"{C}/jf_4k_hevc_hdr10_40m.mp4", "1", "180"], "fps", True),
+              ("4K60 HEVC 8b SDR: Decode 1T (180f)",                   ["decode", f"{C}/jf_4k_hevc_8bit_40m.mp4", "1", "180"], "fps", True),
+              ("4K60 AV1 10b HDR10: Decode 1T (120f, libdav1d)",       ["decode", f"{C}/jf_4k_av1_hdr10_40m.mp4", "1", "120", "libdav1d"], "fps", True),
+              ("4K60 AV1 10b HDR10: Decode 4T (180f, libdav1d)",       ["decode", f"{C}/jf_4k_av1_hdr10_40m.mp4", "4", "180", "libdav1d"], "fps", True),
+              ("4K ProRes 422 HQ 10b: Decode 1T (48f)",                ["decode", f"{C}/real_4k_prores_422hq.mov", "1", "48"], "fps", True),
+              ("4K ProRes 422 HQ 10b: Decode MT (48f)",                ["decode", f"{C}/real_4k_prores_422hq.mov", str(ncpu), "48"], "fps", True),
+              ("4K ProRes 4444 12b: Decode 1T (36f)",                  ["decode", f"{C}/real_4k_prores_4444.mov", "1", "36"], "fps", True),
+              ("4K ProRes 4444 12b: Decode MT (36f)",                  ["decode", f"{C}/real_4k_prores_4444.mov", str(ncpu), "36"], "fps", True),
+              ("4K DNxHR HQX 10b: Decode 1T (48f)",                    ["decode", f"{C}/real_4k_dnxhr_hqx10.mov", "1", "48"], "fps", True),
+              ("4K DNxHR HQX 10b: Decode MT (48f)",                    ["decode", f"{C}/real_4k_dnxhr_hqx10.mov", str(ncpu), "48"], "fps", True),
+              ("swscale 4K10->1080p BGRA (Lanczos full, 1T)",          ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_lanczos", "20"], "ms", True),
+              ("swscale 4K10->1080p BGRA (bicubic full, 1T)",          ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_bicubic_full", "20"], "ms", True),
+              ("swscale 4K10->1080p BGRA (bicubic half, 1T)",          ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_bicubic_half", "20"], "ms", False),
+              ("swscale 4K10->1080p P010LE (bicubic, 1T)",             ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "p010_bicubic", "20"], "ms", True),
+              ("swscale 4K10->1080p NV12 (bilinear, 1T)",              ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "nv12_bilinear", "30"], "ms", False),
+          ]
+          if os.path.exists(f"{C}/bbb_1080p_vp9.webm") and os.path.getsize(f"{C}/bbb_1080p_vp9.webm") > 100000:
+              cases.insert(3, ("1080p60 VP9 WebM (BBB): Metadata Probe", ["probe", f"{C}/bbb_1080p_vp9.webm"], "ms", True))
+              cases.insert(11, ("1080p60 VP9 WebM (BBB): Decode 1T (180f)", ["decode", f"{C}/bbb_1080p_vp9.webm", "1", "180"], "fps", True))
+
+          print(f"\n=== Same-Compiler Linux GCC Zero-PGO Real-Footage A/B ({cpu} | {gcc_ver} | HAVE_INLINE_ASM=1) ===")
+          print(f"{'Workload':<52} {'Upstream 9.1':>14} {'Deckard 9.1':>14} {'Speedup':>10} {'Parity'}")
+          print("-" * 104)
+          summary_parts = []
+          for label, args, unit, strict_hash in cases:
+              # 1 warmup each + 5 interleaved rounds
+              run_one("/tmp/bench_up", args)
+              run_one("/tmp/bench_dk", args)
+              up_vals, dk_vals = [], []
+              h_up = h_dk = ex_up = ex_dk = ""
+              for _ in range(5):
+                  ms_u, fps_u, hu, eu = run_one("/tmp/bench_up", args)
+                  ms_d, fps_d, hd, ed = run_one("/tmp/bench_dk", args)
+                  up_vals.append(ms_u if unit == "ms" else fps_u)
+                  dk_vals.append(ms_d if unit == "ms" else fps_d)
+                  h_up, h_dk, ex_up, ex_dk = hu, hd, eu, ed
+              mu, md = statistics.median(up_vals), statistics.median(dk_vals)
+              ratio = (mu / md) if unit == "ms" else (md / mu)
+              if strict_hash and h_up != h_dk:
+                  raise RuntimeError(f"HASH MISMATCH on {label}: up={h_up} dk={h_dk}")
+              if args[0] == "swscale":
+                  # Deckard must always have c_diffs=0!
+                  assert "c_diffs=0" in ex_dk, f"Deckard swscale C-parity diff on {label}: {ex_dk}"
+                  parity = f"dk={ex_dk} (up={ex_up})"
+              else:
+                  parity = f"EXACT ({h_dk[:10]})"
+              u_str = f"{mu:.2f} ms" if unit == "ms" else f"{mu:.2f} fps"
+              d_str = f"{md:.2f} ms" if unit == "ms" else f"{md:.2f} fps"
+              r_str = f"{ratio:.2f}x" if ratio >= 1.50 else f"{(ratio - 1.0) * 100:+.2f}%"
+              print(f"{label:<52} {u_str:>14} {d_str:>14} {r_str:>10} {parity}")
+              summary_parts.append(f"{label}: {u_str}->{d_str} ({r_str})")
+
+          # Emit compact notices (split in 2 so GitHub annotation size limit never truncates)
+          mid = len(summary_parts) // 2
+          print(f"::notice title=Linux GCC Zero-PGO Real-Footage A/B Part 1 ({cpu})::{' | '.join(summary_parts[:mid])}")
+          print(f"::notice title=Linux GCC Zero-PGO Real-Footage A/B Part 2 ({cpu})::{' | '.join(summary_parts[mid:])}")
+          PYEOF
+          git worktree remove --force /tmp/upstream-9.1
+
   macos-arm64:
     name: macOS Apple Silicon (ARM64 Clang + checkasm)
     runs-on: macos-15
