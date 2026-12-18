@@ -1,0 +1,645 @@
+From c175b0a69987053f37c08a479abd861ec856021e Mon Sep 17 00:00:00 2001
+From: Deckard FFmpeg Contributors <dev@deckardplayer.com>
+Date: Fri, 18 Dec 2026 00:01:30 +0000
+Subject: [PATCH] arm64: add NEON 8-bit and 10/12-bit secondary transforms
+ (stx4, stx8)
+
+Adds AArch64 NEON implementations for all 4 AV2 secondary transforms
+(stx4_8bpc_neon, stx8_8bpc_neon, stx4_16bpc_neon, stx8_16bpc_neon),
+replacing the scalar C fallback on Apple Silicon and ARM64 CPUs.
+
+Uses branchless symmetric rounding ((s + 63 + (s >= 0)) >> 7), 12
+caller-saved 32-bit vector accumulators for stx8 (zero callee-saved
+register spills), in-register 4x4 transposes for stx4, and unrolled
+coeff8x8_mapping scatter for stx8.
+---
+ src/arm/64/stx.S   | 245 +++++++++++++++++++++++++++++++++++++++++
+ src/arm/64/stx16.S | 266 +++++++++++++++++++++++++++++++++++++++++++++
+ src/arm/stx.h      |  42 +++++++
+ src/meson.build    |   2 +
+ src/stx_tmpl.c     |   8 +-
+ 5 files changed, 561 insertions(+), 2 deletions(-)
+ create mode 100644 src/arm/64/stx.S
+ create mode 100644 src/arm/64/stx16.S
+ create mode 100644 src/arm/stx.h
+
+diff --git a/src/arm/64/stx.S b/src/arm/64/stx.S
+new file mode 100644
+index 0000000..af77061
+--- /dev/null
++++ b/src/arm/64/stx.S
+@@ -0,0 +1,245 @@
++/*
++ * Copyright © 2026, VideoLAN and dav2d authors
++ * Copyright © 2026, Deckard FFmpeg contributors
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright notice, this
++ *    list of conditions and the following disclaimer.
++ *
++ * 2. Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "src/arm/asm.S"
++#include "util.S"
++
++// Exact symmetric round-half-away-from-zero >> 7:
++// apply_sign((abs(s) + 64) >> 7, s) == (s + 63 + (s >= 0 ? 1 : 0)) >> 7
++// Uses v30.4s = 63, clobbers v26.
++.macro STX_ROUND_4S vreg
++        cmge            v26.4s, \vreg\().4s, #0
++        sub             \vreg\().4s, \vreg\().4s, v26.4s
++        add             \vreg\().4s, \vreg\().4s, v30.4s
++        sshr            \vreg\().4s, \vreg\().4s, #7
++.endm
++
++// void dav2d_stx4_8bpc_neon(int16_t *cf, ptrdiff_t stride, int transpose,
++//                           const int8_t *kernel, int eob)
++function stx4_8bpc_neon, export=1
++        movi            v0.4s, #0
++        movi            v1.4s, #0
++        movi            v2.4s, #0
++        movi            v3.4s, #0
++        mov             x9, x0
++        add             w4, w4, #1
++1:
++        ldr             q4, [x3], #16
++        ld1r            {v16.8h}, [x9], #2
++        sxtl            v5.8h, v4.8b
++        sxtl2           v6.8h, v4.16b
++        smlal           v0.4s, v5.4h, v16.4h
++        smlal2          v1.4s, v5.8h, v16.8h
++        smlal           v2.4s, v6.4h, v16.4h
++        smlal2          v3.4s, v6.8h, v16.8h
++        subs            w4, w4, #1
++        b.gt            1b
++
++        movi            v30.4s, #63
++        STX_ROUND_4S    v0
++        STX_ROUND_4S    v1
++        STX_ROUND_4S    v2
++        STX_ROUND_4S    v3
++
++        sqxtn           v0.4h, v0.4s
++        sqxtn2          v0.8h, v1.4s
++        sqxtn           v2.4h, v2.4s
++        sqxtn2          v2.8h, v3.4s
++
++        ext             v1.16b, v0.16b, v0.16b, #8
++        ext             v3.16b, v2.16b, v2.16b, #8
++
++        // Zero cf[4..7] before writing the 4x4 block (needed when stride > 4)
++        str             xzr, [x0, #8]
++        lsl             x1, x1, #1
++
++        cbnz            w2, 2f
++        // 4x4 transpose of 16-bit elements in d0..d3
++        trn1            v4.4h, v0.4h, v1.4h
++        trn2            v5.4h, v0.4h, v1.4h
++        trn1            v6.4h, v2.4h, v3.4h
++        trn2            v7.4h, v2.4h, v3.4h
++        trn1            v0.2s, v4.2s, v6.2s
++        trn2            v2.2s, v4.2s, v6.2s
++        trn1            v1.2s, v5.2s, v7.2s
++        trn2            v3.2s, v5.2s, v7.2s
++2:
++        str             d0, [x0]
++        add             x0, x0, x1
++        str             d1, [x0]
++        add             x0, x0, x1
++        str             d2, [x0]
++        add             x0, x0, x1
++        str             d3, [x0]
++        ret
++endfunc
++
++// void dav2d_stx8_8bpc_neon(int16_t *cf, ptrdiff_t stride, int transpose,
++//                           int map_idx, const int8_t *kernel, int eob)
++function stx8_8bpc_neon, export=1
++        movi            v0.4s,  #0
++        movi            v1.4s,  #0
++        movi            v2.4s,  #0
++        movi            v3.4s,  #0
++        movi            v4.4s,  #0
++        movi            v5.4s,  #0
++        movi            v6.4s,  #0
++        movi            v7.4s,  #0
++        movi            v16.4s, #0
++        movi            v17.4s, #0
++        movi            v18.4s, #0
++        movi            v19.4s, #0
++        mov             x9, x0
++        add             w5, w5, #1
++1:
++        ld1             {v20.16b, v21.16b, v22.16b}, [x4], #48
++        ld1r            {v25.8h}, [x9], #2
++        sxtl            v23.8h, v20.8b
++        sxtl2           v24.8h, v20.16b
++        smlal           v0.4s,  v23.4h, v25.4h
++        smlal2          v1.4s,  v23.8h, v25.8h
++        smlal           v2.4s,  v24.4h, v25.4h
++        smlal2          v3.4s,  v24.8h, v25.8h
++        sxtl            v23.8h, v21.8b
++        sxtl2           v24.8h, v21.16b
++        smlal           v4.4s,  v23.4h, v25.4h
++        smlal2          v5.4s,  v23.8h, v25.8h
++        smlal           v6.4s,  v24.4h, v25.4h
++        smlal2          v7.4s,  v24.8h, v25.8h
++        sxtl            v23.8h, v22.8b
++        sxtl2           v24.8h, v22.16b
++        smlal           v16.4s, v23.4h, v25.4h
++        smlal2          v17.4s, v23.8h, v25.8h
++        smlal           v18.4s, v24.4h, v25.4h
++        smlal2          v19.4s, v24.8h, v25.8h
++        subs            w5, w5, #1
++        b.gt            1b
++
++        movi            v30.4s, #63
++        STX_ROUND_4S    v0
++        STX_ROUND_4S    v1
++        STX_ROUND_4S    v2
++        STX_ROUND_4S    v3
++        STX_ROUND_4S    v4
++        STX_ROUND_4S    v5
++        STX_ROUND_4S    v6
++        STX_ROUND_4S    v7
++        STX_ROUND_4S    v16
++        STX_ROUND_4S    v17
++        STX_ROUND_4S    v18
++        STX_ROUND_4S    v19
++
++        sqxtn           v0.4h,  v0.4s
++        sqxtn2          v0.8h,  v1.4s
++        sqxtn           v2.4h,  v2.4s
++        sqxtn2          v2.8h,  v3.4s
++        sqxtn           v4.4h,  v4.4s
++        sqxtn2          v4.8h,  v5.4s
++        sqxtn           v6.4h,  v6.4s
++        sqxtn2          v6.8h,  v7.4s
++        sqxtn           v16.4h, v16.4s
++        sqxtn2          v16.8h, v17.4s
++        sqxtn           v18.4h, v18.4s
++        sqxtn2          v18.8h, v19.4s
++
++        sub             sp, sp, #96
++        stp             q0,  q2,  [sp]
++        stp             q4,  q6,  [sp, #32]
++        stp             q16, q18, [sp, #64]
++
++        // Zero cf[0..31] (64 bytes)
++        movi            v0.16b, #0
++        stp             q0, q0, [x0]
++        stp             q0, q0, [x0, #32]
++
++        movrel          x9, X(coeff8x8_mapping)
++        add             w10, w3, w3, lsl #1
++        add             x9, x9, x10, lsl #4
++        mov             x11, sp
++        mov             w12, #48
++
++        cbz             w2, 2f
++        cmp             x1, #8
++        b.gt            3f
++
++        // transpose != 0 && stride == 8: cf[rc] = sums[n]
++4:
++        ldrb            w13, [x9], #1
++        ldrh            w14, [x11], #2
++        strh            w14, [x0, x13, lsl #1]
++        ldrb            w13, [x9], #1
++        ldrh            w14, [x11], #2
++        strh            w14, [x0, x13, lsl #1]
++        ldrb            w13, [x9], #1
++        ldrh            w14, [x11], #2
++        strh            w14, [x0, x13, lsl #1]
++        ldrb            w13, [x9], #1
++        ldrh            w14, [x11], #2
++        strh            w14, [x0, x13, lsl #1]
++        subs            w12, w12, #4
++        b.gt            4b
++        add             sp, sp, #96
++        ret
++
++        // !transpose: cf[x * stride + y] = sums[n]
++2:
++        ldrb            w13, [x9], #1
++        ldrh            w14, [x11], #2
++        and             x15, x13, #7
++        lsr             x16, x13, #3
++        madd            x15, x15, x1, x16
++        strh            w14, [x0, x15, lsl #1]
++        ldrb            w13, [x9], #1
++        ldrh            w14, [x11], #2
++        and             x15, x13, #7
++        lsr             x16, x13, #3
++        madd            x15, x15, x1, x16
++        strh            w14, [x0, x15, lsl #1]
++        subs            w12, w12, #2
++        b.gt            2b
++        add             sp, sp, #96
++        ret
++
++        // transpose != 0 && stride > 8: cf[y * stride + x] = sums[n]
++3:
++        ldrb            w13, [x9], #1
++        ldrh            w14, [x11], #2
++        and             x15, x13, #7
++        lsr             x16, x13, #3
++        madd            x15, x16, x1, x15
++        strh            w14, [x0, x15, lsl #1]
++        ldrb            w13, [x9], #1
++        ldrh            w14, [x11], #2
++        and             x15, x13, #7
++        lsr             x16, x13, #3
++        madd            x15, x16, x1, x15
++        strh            w14, [x0, x15, lsl #1]
++        subs            w12, w12, #2
++        b.gt            3b
++        add             sp, sp, #96
++        ret
++endfunc
+diff --git a/src/arm/64/stx16.S b/src/arm/64/stx16.S
+new file mode 100644
+index 0000000..754f689
+--- /dev/null
++++ b/src/arm/64/stx16.S
+@@ -0,0 +1,266 @@
++/*
++ * Copyright © 2026, VideoLAN and dav2d authors
++ * Copyright © 2026, Deckard FFmpeg contributors
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright notice, this
++ *    list of conditions and the following disclaimer.
++ *
++ * 2. Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "src/arm/asm.S"
++#include "util.S"
++
++// Exact symmetric round-half-away-from-zero >> 7 and clamp [v28, v29].
++// Uses v30.4s = 63, v28.4s = min, v29.4s = max; clobbers v26.
++.macro STX16_ROUND_CLIP_4S vreg
++        cmge            v26.4s, \vreg\().4s, #0
++        sub             \vreg\().4s, \vreg\().4s, v26.4s
++        add             \vreg\().4s, \vreg\().4s, v30.4s
++        sshr            \vreg\().4s, \vreg\().4s, #7
++        smax            \vreg\().4s, \vreg\().4s, v28.4s
++        smin            \vreg\().4s, \vreg\().4s, v29.4s
++.endm
++
++// void dav2d_stx4_16bpc_neon(int32_t *cf, ptrdiff_t stride, int transpose,
++//                            const int8_t *kernel, int eob, int bitdepth_max)
++function stx4_16bpc_neon, export=1
++        movi            v0.4s, #0
++        movi            v1.4s, #0
++        movi            v2.4s, #0
++        movi            v3.4s, #0
++        mov             x9, x0
++        add             w4, w4, #1
++1:
++        ldr             q4, [x3], #16
++        ld1r            {v16.4s}, [x9], #4
++        sxtl            v5.8h,  v4.8b
++        sxtl2           v6.8h,  v4.16b
++        sxtl            v20.4s, v5.4h
++        sxtl2           v21.4s, v5.8h
++        sxtl            v22.4s, v6.4h
++        sxtl2           v23.4s, v6.8h
++        mla             v0.4s,  v20.4s, v16.4s
++        mla             v1.4s,  v21.4s, v16.4s
++        mla             v2.4s,  v22.4s, v16.4s
++        mla             v3.4s,  v23.4s, v16.4s
++        subs            w4, w4, #1
++        b.gt            1b
++
++        add             w9, w5, #1
++        lsl             w9, w9, #7              // 128 * (1 + bitdepth_max)
++        neg             w10, w9                 // min
++        sub             w9, w9, #1              // max
++        dup             v28.4s, w10
++        dup             v29.4s, w9
++        movi            v30.4s, #63
++
++        STX16_ROUND_CLIP_4S v0
++        STX16_ROUND_CLIP_4S v1
++        STX16_ROUND_CLIP_4S v2
++        STX16_ROUND_CLIP_4S v3
++
++        // Zero cf[4..7] (16 bytes) before writing the 4x4 block
++        movi            v27.16b, #0
++        str             q27, [x0, #16]
++        lsl             x1, x1, #2
++
++        cbnz            w2, 2f
++        // 4x4 transpose of 32-bit elements in v0..v3
++        trn1            v4.4s, v0.4s, v1.4s
++        trn2            v5.4s, v0.4s, v1.4s
++        trn1            v6.4s, v2.4s, v3.4s
++        trn2            v7.4s, v2.4s, v3.4s
++        trn1            v0.2d, v4.2d, v6.2d
++        trn2            v2.2d, v4.2d, v6.2d
++        trn1            v1.2d, v5.2d, v7.2d
++        trn2            v3.2d, v5.2d, v7.2d
++2:
++        str             q0, [x0]
++        add             x0, x0, x1
++        str             q1, [x0]
++        add             x0, x0, x1
++        str             q2, [x0]
++        add             x0, x0, x1
++        str             q3, [x0]
++        ret
++endfunc
++
++// void dav2d_stx8_16bpc_neon(int32_t *cf, ptrdiff_t stride, int transpose,
++//                            int map_idx, const int8_t *kernel, int eob,
++//                            int bitdepth_max)
++function stx8_16bpc_neon, export=1
++        movi            v0.4s,  #0
++        movi            v1.4s,  #0
++        movi            v2.4s,  #0
++        movi            v3.4s,  #0
++        movi            v4.4s,  #0
++        movi            v5.4s,  #0
++        movi            v6.4s,  #0
++        movi            v7.4s,  #0
++        movi            v16.4s, #0
++        movi            v17.4s, #0
++        movi            v18.4s, #0
++        movi            v19.4s, #0
++        mov             x9, x0
++        add             w5, w5, #1
++1:
++        ld1             {v20.16b, v21.16b, v22.16b}, [x4], #48
++        ld1r            {v25.4s}, [x9], #4
++
++        sxtl            v23.8h, v20.8b
++        sxtl2           v24.8h, v20.16b
++        sxtl            v26.4s, v23.4h
++        sxtl2           v27.4s, v23.8h
++        sxtl            v28.4s, v24.4h
++        sxtl2           v29.4s, v24.8h
++        mla             v0.4s,  v26.4s, v25.4s
++        mla             v1.4s,  v27.4s, v25.4s
++        mla             v2.4s,  v28.4s, v25.4s
++        mla             v3.4s,  v29.4s, v25.4s
++
++        sxtl            v23.8h, v21.8b
++        sxtl2           v24.8h, v21.16b
++        sxtl            v26.4s, v23.4h
++        sxtl2           v27.4s, v23.8h
++        sxtl            v28.4s, v24.4h
++        sxtl2           v29.4s, v24.8h
++        mla             v4.4s,  v26.4s, v25.4s
++        mla             v5.4s,  v27.4s, v25.4s
++        mla             v6.4s,  v28.4s, v25.4s
++        mla             v7.4s,  v29.4s, v25.4s
++
++        sxtl            v23.8h, v22.8b
++        sxtl2           v24.8h, v22.16b
++        sxtl            v26.4s, v23.4h
++        sxtl2           v27.4s, v23.8h
++        sxtl            v28.4s, v24.4h
++        sxtl2           v29.4s, v24.8h
++        mla             v16.4s, v26.4s, v25.4s
++        mla             v17.4s, v27.4s, v25.4s
++        mla             v18.4s, v28.4s, v25.4s
++        mla             v19.4s, v29.4s, v25.4s
++
++        subs            w5, w5, #1
++        b.gt            1b
++
++        add             w9, w6, #1
++        lsl             w9, w9, #7              // 128 * (1 + bitdepth_max)
++        neg             w10, w9                 // min
++        sub             w9, w9, #1              // max
++        dup             v28.4s, w10
++        dup             v29.4s, w9
++        movi            v30.4s, #63
++
++        STX16_ROUND_CLIP_4S v0
++        STX16_ROUND_CLIP_4S v1
++        STX16_ROUND_CLIP_4S v2
++        STX16_ROUND_CLIP_4S v3
++        STX16_ROUND_CLIP_4S v4
++        STX16_ROUND_CLIP_4S v5
++        STX16_ROUND_CLIP_4S v6
++        STX16_ROUND_CLIP_4S v7
++        STX16_ROUND_CLIP_4S v16
++        STX16_ROUND_CLIP_4S v17
++        STX16_ROUND_CLIP_4S v18
++        STX16_ROUND_CLIP_4S v19
++
++        sub             sp, sp, #192
++        stp             q0,  q1,  [sp, #0]
++        stp             q2,  q3,  [sp, #32]
++        stp             q4,  q5,  [sp, #64]
++        stp             q6,  q7,  [sp, #96]
++        stp             q16, q17, [sp, #128]
++        stp             q18, q19, [sp, #160]
++
++        // Zero cf[0..31] (128 bytes)
++        movi            v0.16b, #0
++        stp             q0, q0, [x0, #0]
++        stp             q0, q0, [x0, #32]
++        stp             q0, q0, [x0, #64]
++        stp             q0, q0, [x0, #96]
++
++        movrel          x9, X(coeff8x8_mapping)
++        add             w10, w3, w3, lsl #1
++        add             x9, x9, x10, lsl #4
++        mov             x11, sp
++        mov             w12, #48
++
++        cbz             w2, 2f
++        cmp             x1, #8
++        b.gt            3f
++
++        // transpose != 0 && stride == 8: cf[rc] = sums[n]
++4:
++        ldrb            w13, [x9], #1
++        ldr             w14, [x11], #4
++        str             w14, [x0, x13, lsl #2]
++        ldrb            w13, [x9], #1
++        ldr             w14, [x11], #4
++        str             w14, [x0, x13, lsl #2]
++        ldrb            w13, [x9], #1
++        ldr             w14, [x11], #4
++        str             w14, [x0, x13, lsl #2]
++        ldrb            w13, [x9], #1
++        ldr             w14, [x11], #4
++        str             w14, [x0, x13, lsl #2]
++        subs            w12, w12, #4
++        b.gt            4b
++        add             sp, sp, #192
++        ret
++
++        // !transpose: cf[x * stride + y] = sums[n]
++2:
++        ldrb            w13, [x9], #1
++        ldr             w14, [x11], #4
++        and             x15, x13, #7
++        lsr             x16, x13, #3
++        madd            x15, x15, x1, x16
++        str             w14, [x0, x15, lsl #2]
++        ldrb            w13, [x9], #1
++        ldr             w14, [x11], #4
++        and             x15, x13, #7
++        lsr             x16, x13, #3
++        madd            x15, x15, x1, x16
++        str             w14, [x0, x15, lsl #2]
++        subs            w12, w12, #2
++        b.gt            2b
++        add             sp, sp, #192
++        ret
++
++        // transpose != 0 && stride > 8: cf[y * stride + x] = sums[n]
++3:
++        ldrb            w13, [x9], #1
++        ldr             w14, [x11], #4
++        and             x15, x13, #7
++        lsr             x16, x13, #3
++        madd            x15, x16, x1, x15
++        str             w14, [x0, x15, lsl #2]
++        ldrb            w13, [x9], #1
++        ldr             w14, [x11], #4
++        and             x15, x13, #7
++        lsr             x16, x13, #3
++        madd            x15, x16, x1, x15
++        str             w14, [x0, x15, lsl #2]
++        subs            w12, w12, #2
++        b.gt            3b
++        add             sp, sp, #192
++        ret
++endfunc
+diff --git a/src/arm/stx.h b/src/arm/stx.h
+new file mode 100644
+index 0000000..92af692
+--- /dev/null
++++ b/src/arm/stx.h
+@@ -0,0 +1,42 @@
++/*
++ * Copyright © 2026, VideoLAN and dav2d authors
++ * Copyright © 2026, Deckard FFmpeg contributors
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright notice, this
++ *    list of conditions and the following disclaimer.
++ *
++ * 2. Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "src/cpu.h"
++
++decl_stx4_fn(BF(dav2d_stx4, neon));
++decl_stx8_fn(BF(dav2d_stx8, neon));
++
++static ALWAYS_INLINE void stx_dsp_init_arm(Dav2dStxDSPContext *const c) {
++    const unsigned flags = dav2d_get_cpu_flags();
++
++    if (!(flags & DAV2D_ARM_CPU_FLAG_NEON)) return;
++
++#if ARCH_AARCH64
++    c->stxfm4 = BF(dav2d_stx4, neon);
++    c->stxfm8 = BF(dav2d_stx8, neon);
++#endif
++}
+diff --git a/src/meson.build b/src/meson.build
+index 46c0b41..2815ca8 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -113,6 +113,7 @@ if is_asm_enabled
+                     'arm/64/mc.S',
+                     'arm/64/mc_dotprod.S',
+                     'arm/64/mc_sve.S',
++                    'arm/64/stx.S',
+                 )
+             endif
+ 
+@@ -127,6 +128,7 @@ if is_asm_enabled
+                     'arm/64/looprestoration16.S',
+                     'arm/64/mc16.S',
+                     'arm/64/mc16_sve.S',
++                    'arm/64/stx16.S',
+                 )
+             endif
+ 
+diff --git a/src/stx_tmpl.c b/src/stx_tmpl.c
+index 5db58b9..23e2f57 100644
+--- a/src/stx_tmpl.c
++++ b/src/stx_tmpl.c
+@@ -109,7 +109,9 @@ static void stxfm8_c(coef *const cf, const ptrdiff_t stride,
+ }
+ 
+ #if HAVE_ASM
+-#if ARCH_X86
++#if ARCH_AARCH64 || ARCH_ARM
++#include "src/arm/stx.h"
++#elif ARCH_X86
+ #include "src/x86/stx.h"
+ #endif
+ #endif
+@@ -119,7 +121,9 @@ COLD void bitfn(dav2d_stx_dsp_init)(Dav2dStxDSPContext *const c) {
+     c->stxfm8 = stxfm8_c;
+ 
+ #if HAVE_ASM
+-#if ARCH_X86
++#if ARCH_AARCH64 || ARCH_ARM
++    stx_dsp_init_arm(c);
++#elif ARCH_X86
+     stx_dsp_init_x86(c);
+ #endif
+ #endif
+-- 
+2.49.0.windows.1
+

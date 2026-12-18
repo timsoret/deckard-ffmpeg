@@ -1,0 +1,78 @@
+From 2bc0c85927ff05be62148fa32ff1ecb8e819177e Mon Sep 17 00:00:00 2001
+From: Deckard FFmpeg Contributors <dev@deckardplayer.com>
+Date: Thu, 17 Dec 2026 23:59:30 +0000
+Subject: [PATCH] checkasm/looprestoration: fix 16bpc top buffer initialization
+ and size
+
+In check_wiener_uv_luma, check_wiener_single, and check_wiener_multi,
+init_tmp() offset the top pointer by byte stride (top_stride) instead of
+pixel stride and skipped the first 2 rows (or all rows for 422/444),
+leaving LR_HAVE_TOP rows uninitialized and writing past the 6-row top
+buffer on 16bpc. Also enlarge check_wiener_pretrained's top buffer from
+4 to 6 rows to match LR_HAVE_TOP_INTEGRATED (which reads rows 2..5).
+---
+ tests/checkasm/looprestoration.c | 13 ++++++-------
+ 1 file changed, 6 insertions(+), 7 deletions(-)
+
+diff --git a/tests/checkasm/looprestoration.c b/tests/checkasm/looprestoration.c
+index f1839fb..1a86d1a 100644
+--- a/tests/checkasm/looprestoration.c
++++ b/tests/checkasm/looprestoration.c
+@@ -133,8 +133,7 @@ static void check_wiener_uv_luma(Dav2dLoopRestorationDSPContext *const c,
+             init_filter(filter, 1);
+ 
+             init_tmp(luma - 4, luma_stride, 128 + 8, 64 + 4, bitdepth_max);
+-            init_tmp(top + (6 - (2 << ss_ver)) * top_stride - 4, top_stride,
+-                     128 + 8, (2 * ss_ver), bitdepth_max);
++            init_tmp(top - 4, top_stride, 128 + 8, 6, bitdepth_max);
+             init_tmp(bottom - 4, bottom_stride, 128 + 8, 4, bitdepth_max);
+             init_tmp((pixel *) left, 8 * sizeof(pixel), 8, 64, bitdepth_max);
+ 
+@@ -194,7 +193,7 @@ static void check_wiener_uv_chroma(Dav2dLoopRestorationDSPContext *const c) {
+ 
+         CLEAR_PIXEL_RECT(c_dst);
+         init_tmp(c_dst - 4, c_dst_stride, 64 + 8, 64 + 4, bitdepth_max);
+-        init_tmp(top - 4, top_stride, 64 + 8, 4, bitdepth_max);
++        init_tmp(top - 4, top_stride, 64 + 8, 6, bitdepth_max);
+         init_tmp(bottom - 4, bottom_stride, 64 + 8, 4, bitdepth_max);
+         init_tmp((pixel *) left, 2 * sizeof(pixel), 2, 64, bitdepth_max);
+         for (int i = 0; i < 64 * 64; i++)
+@@ -265,7 +264,7 @@ static void check_wiener_single(Dav2dLoopRestorationDSPContext *const c) {
+ 
+         CLEAR_PIXEL_RECT(c_dst);
+         init_tmp(c_dst - 4, c_dst_stride, 64 + 8, 64 + 4, bitdepth_max);
+-        init_tmp(top + 2 * top_stride - 4, top_stride, 64 + 8, 4, bitdepth_max);
++        init_tmp(top - 4, top_stride, 64 + 8, 6, bitdepth_max);
+         init_tmp(bottom - 4, bottom_stride, 64 + 8, 4, bitdepth_max);
+         init_tmp((pixel *) left, 8 * sizeof(pixel), 8, 64, bitdepth_max);
+ 
+@@ -340,7 +339,7 @@ static void check_wiener_multi(Dav2dLoopRestorationDSPContext *const c) {
+ 
+         CLEAR_PIXEL_RECT(c_dst);
+         init_tmp(c_dst - 4, c_dst_stride, 64 + 8, 64 + 4, bitdepth_max);
+-        init_tmp(top + 2 * top_stride - 4, top_stride, 64 + 8, 4, bitdepth_max);
++        init_tmp(top - 4, top_stride, 64 + 8, 6, bitdepth_max);
+         init_tmp(bottom - 4, bottom_stride, 64 + 8, 4, bitdepth_max);
+         init_tmp((pixel *) left, 8 * sizeof(pixel), 8, 64, bitdepth_max);
+ 
+@@ -408,7 +407,7 @@ static void check_wiener_multi(Dav2dLoopRestorationDSPContext *const c) {
+ static void check_wiener_pretrained(Dav2dLoopRestorationDSPContext *const c) {
+     PIXEL_RECT(c_dst, 64, 64);
+     PIXEL_RECT(a_dst, 64, 64);
+-    PIXEL_RECT(top, 64, 4);
++    PIXEL_RECT(top, 64, 6);
+     PIXEL_RECT(bottom, 64, 4);
+     uint16_t ll_mask[64][4];
+     uint16_t noskip_mask[64];
+@@ -434,7 +433,7 @@ static void check_wiener_pretrained(Dav2dLoopRestorationDSPContext *const c) {
+ 
+         CLEAR_PIXEL_RECT(c_dst);
+         init_tmp(c_dst - 4, c_dst_stride, 64 + 8, 64 + 4, bitdepth_max);
+-        init_tmp(top - 4, top_stride, 64 + 8, 4, bitdepth_max);
++        init_tmp(top - 4, top_stride, 64 + 8, 6, bitdepth_max);
+         init_tmp(bottom - 4, bottom_stride, 64 + 8, 4, bitdepth_max);
+         init_tmp((pixel *) left, 8 * sizeof(pixel), 8, 64, bitdepth_max);
+ 
+-- 
+2.49.0.windows.1
+

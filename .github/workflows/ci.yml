@@ -209,20 +209,24 @@ jobs:
           done
           echo "=== dav2d x86-64 Controlled A/B Benchmark ($CPU_MODEL) ==="
           CCSO_B=$(/tmp/dav2d-dk/build/tests/checkasm --test=ccso_16bpc --bench --duration=50000 1 2>&1)
-          GDF_B=$(/tmp/dav2d-dk/build/tests/checkasm --test=looprestoration_16bpc --function="gdf_add*" --bench --duration=50000 1 2>&1)
+          LR_B=$(/tmp/dav2d-dk/build/tests/checkasm --test=looprestoration_16bpc --bench --duration=50000 1 2>&1)
           echo "$CCSO_B"
-          echo "$GDF_B"
-          SUMMARY=$(printf "%s\n%s\n" "$CCSO_B" "$GDF_B" | grep -E 'avx2:' | tr '\n' ' ')
-          echo "::notice title=AV2 dav2d 10/12-bit HDR AVX2 Bench ($CPU_MODEL)::$SUMMARY"
+          echo "$LR_B"
+          SUMMARY_CCSO=$(echo "$CCSO_B" | grep -E 'avx2:' | tr '\n' ' ')
+          SUMMARY_LR=$(echo "$LR_B" | grep -E 'avx2:' | tr '\n' ' ')
+          echo "::notice title=AV2 dav2d 10/12-bit CCSO AVX2 Bench ($CPU_MODEL)::$SUMMARY_CCSO"
+          echo "::notice title=AV2 dav2d 10/12-bit GDF+Wiener AVX2 Bench ($CPU_MODEL)::$SUMMARY_LR"
           git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-td
           git -C /tmp/dav2d-td sparse-checkout set --no-cone \
             /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
             /avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu \
+            /avm-10bit/avm.flower.352x288.l3.444.10bit.tools.obu \
             /avm-10bit/avm.mandel.200x112.l10.12bit.fg13.obu
           export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
           for sample in \
             avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
             avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu \
+            avm-10bit/avm.flower.352x288.l3.444.10bit.tools.obu \
             avm-10bit/avm.mandel.200x112.l10.12bit.fg13.obu; do
             /tmp/dav2d-up/build/tools/dav2d -i "/tmp/dav2d-td/$sample" -o /tmp/gt.yuv --muxer yuv -q
             ./build/ffmpeg -v error -y -i "/tmp/dav2d-td/$sample" -fps_mode passthrough -f rawvideo /tmp/ff.yuv
@@ -231,6 +235,18 @@ jobs:
             echo "AV2 parity $sample: gt=$H_GT ff=$H_FF"
             test "$H_GT" = "$H_FF"
           done
+          E2E_RES=$(python3 -c '
+          import subprocess, time, statistics
+          for lbl, p in [("10b-422-tools", "/tmp/dav2d-td/avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu"), ("10b-444-tools", "/tmp/dav2d-td/avm-10bit/avm.flower.352x288.l3.444.10bit.tools.obu")]:
+              tu, td = [], []
+              for _ in range(9):
+                  t0 = time.perf_counter(); subprocess.check_call(["/tmp/dav2d-up/build/tools/dav2d", "-i", p, "--muxer", "null", "--threads", "1", "-q"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); tu.append((time.perf_counter()-t0)*1000)
+                  t0 = time.perf_counter(); subprocess.check_call(["/tmp/dav2d-dk/build/tools/dav2d", "-i", p, "--muxer", "null", "--threads", "1", "-q"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); td.append((time.perf_counter()-t0)*1000)
+              mu, md = statistics.median(tu), statistics.median(td)
+              print(f"{lbl}: stock={mu:.1f}ms deckard={md:.1f}ms ({mu/md:.2f}x)", end=" | ")
+          ')
+          echo "AV2 E2E Linux ($CPU_MODEL): $E2E_RES"
+          echo "::notice title=AV2 End-to-End HDR Decode ($CPU_MODEL)::$E2E_RES"
           ./build/ffmpeg -v error -y -i /tmp/dav2d-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -c:v copy /tmp/av2_rt.ivf
           ./build/ffmpeg -v error -y -i /tmp/dav2d-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -c:v copy /tmp/av2_rt.mkv
           /tmp/dav2d-up/build/tools/dav2d -i /tmp/dav2d-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -o /tmp/gt0.yuv --muxer yuv -q
@@ -400,16 +416,22 @@ jobs:
           git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-san-td
           git -C /tmp/dav2d-san-td sparse-checkout set --no-cone \
             /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
-            /avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu
-          if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-               ./build-asan/ffmpeg -v error -y -i /tmp/dav2d-san-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu -fps_mode passthrough -c:v rawvideo -f rawvideo /dev/null > /tmp/asan_av2.log 2>&1 || \
-             ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-               ./build-asan/ffmpeg -v error -y -i /tmp/dav2d-san-td/avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu -fps_mode passthrough -c:v rawvideo -f rawvideo /dev/null >> /tmp/asan_av2.log 2>&1; then
-            cat /tmp/asan_av2.log
-            echo "::error title=ASan/LSan/UBSan Failure on libdav2d+av2dec::$(tail -n 30 /tmp/asan_av2.log | tr '\n' ' ')"
-            exit 1
-          fi
-          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (5/5, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (8b+10b, 0 leaks)"
+            /avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu \
+            /avm-10bit/avm.flower.352x288.l3.444.10bit.tools.obu \
+            /avm-10bit/avm.mandel.200x112.l10.12bit.fg13.obu
+          for s in \
+            avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
+            avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu \
+            avm-10bit/avm.flower.352x288.l3.444.10bit.tools.obu \
+            avm-10bit/avm.mandel.200x112.l10.12bit.fg13.obu; do
+            if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+                 ./build-asan/ffmpeg -v error -y -i "/tmp/dav2d-san-td/$s" -fps_mode passthrough -c:v rawvideo -f rawvideo /dev/null >> /tmp/asan_av2.log 2>&1; then
+              cat /tmp/asan_av2.log
+              echo "::error title=ASan/LSan/UBSan Failure on libdav2d+av2dec ($s)::$(tail -n 30 /tmp/asan_av2.log | tr '\n' ' ')"
+              exit 1
+            fi
+          done
+          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (5/5, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (8b+10b-422+10b-444+12b-FG, 0 leaks)"
 
   macos-arm64:
     name: macOS Apple Silicon (ARM64 Clang + checkasm)
@@ -573,13 +595,19 @@ jobs:
             fi
             tail -n 5 /tmp/dav2d_arm_chk.log
           done
-          echo "=== dav2d Apple Silicon CCSO NEON Benchmark ($CPU_BRAND) ==="
+          echo "=== dav2d Apple Silicon CCSO & STX NEON Benchmark ($CPU_BRAND) ==="
           CCSO8=$(/tmp/dav2d-dk/build/tests/checkasm --test=ccso_8bpc --bench --duration=50000 1 2>&1)
           CCSO16=$(/tmp/dav2d-dk/build/tests/checkasm --test=ccso_16bpc --bench --duration=50000 1 2>&1)
+          STX8=$(/tmp/dav2d-dk/build/tests/checkasm --test=stx_8bpc --bench --duration=50000 1 2>&1)
+          STX16=$(/tmp/dav2d-dk/build/tests/checkasm --test=stx_16bpc --bench --duration=50000 1 2>&1)
           echo "$CCSO8"
           echo "$CCSO16"
-          SUMMARY=$(printf "%s\n%s\n" "$CCSO8" "$CCSO16" | grep -E 'neon:' | tr '\n' ' ')
-          echo "::notice title=Apple Silicon AV2 dav2d CCSO NEON Bench ($CPU_BRAND)::$SUMMARY"
+          echo "$STX8"
+          echo "$STX16"
+          SUMMARY_CCSO=$(printf "%s\n%s\n" "$CCSO8" "$CCSO16" | grep -E 'neon:' | tr '\n' ' ')
+          SUMMARY_STX=$(printf "%s\n%s\n" "$STX8" "$STX16" | grep -E 'neon:' | tr '\n' ' ')
+          echo "::notice title=Apple Silicon AV2 dav2d CCSO NEON Bench ($CPU_BRAND)::$SUMMARY_CCSO"
+          echo "::notice title=Apple Silicon AV2 dav2d STX NEON Bench ($CPU_BRAND)::$SUMMARY_STX"
           git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-td
           git -C /tmp/dav2d-td sparse-checkout set --no-cone \
             /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \

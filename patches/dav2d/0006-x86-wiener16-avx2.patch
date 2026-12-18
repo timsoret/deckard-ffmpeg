@@ -1,0 +1,1523 @@
+From 57dcbb6ba19ecf02ef3205ebad6882f03179f0b1 Mon Sep 17 00:00:00 2001
+From: Deckard FFmpeg Contributors <dev@deckardplayer.com>
+Date: Thu, 17 Dec 2026 23:59:31 +0000
+Subject: [PATCH] x86: add AVX2 10/12-bit Wiener loop restoration filters
+
+Adds x86-64 AVX2 implementations for all 7 10/12-bit Wiener loop
+restoration functions: ns_wiener_single, ns_wiener_multi, pc_wiener,
+wiener_uv_chroma, and wiener_uv_luma_{420,422,444}, including AVX2 2x2
+directional feature extraction and 2:1 luma downsampling.
+
+checkasm --bench (Intel Core i7-7800X, Skylake-X, 16bpc):
+  wiener_single_16bpc_avx2:           21.91x (352,482 -> 15,885 cycles)
+  wiener_multi_user_16bpc_avx2:       14.49x (466,498 -> 31,001 cycles)
+  wiener_uv_luma_444_16bpc_avx2:       9.41x (101,762 ->  9,439 cycles)
+  wiener_uv_luma_422_16bpc_avx2:       7.76x ( 50,515 ->  6,121 cycles)
+  wiener_uv_luma_420_16bpc_avx2:       7.37x ( 28,035 ->  3,755 cycles)
+  wiener_uv_chroma_16bpc_avx2:         7.37x ( 27,886 ->  3,505 cycles)
+  wiener_multi_pretrained_16bpc_avx2:  6.98x (249,565 -> 35,623 cycles)
+---
+ src/meson.build           |   1 +
+ src/x86/looprestoration.h | 574 ++++++++++++++++++++++++
+ src/x86/wiener16_avx2.asm | 885 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 1460 insertions(+)
+ create mode 100644 src/x86/wiener16_avx2.asm
+
+diff --git a/src/meson.build b/src/meson.build
+index 41774f5..46c0b41 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -224,6 +224,7 @@ if is_asm_enabled
+                 'x86/ipred16_avx2.asm',
+                 'x86/itx16_avx2.asm',
+                 'x86/looprestoration16_avx2.asm',
++                'x86/wiener16_avx2.asm',
+                 'x86/mc16_avx2.asm',
+                 'x86/stx16_avx2.asm',
+                 'x86/cdef16_sse.asm',
+diff --git a/src/x86/looprestoration.h b/src/x86/looprestoration.h
+index 1585ca7..c2f6ead 100644
+--- a/src/x86/looprestoration.h
++++ b/src/x86/looprestoration.h
+@@ -64,6 +64,571 @@ static void BF(wiener_single, avx2)(pixel *p, const ptrdiff_t stride,
+     BF(dav2d_wiener_multi, avx2)(p, stride, left, lpf, lpf_bottom, &params,
+                                  ll_mask, w, h, edges HIGHBD_TAIL_SUFFIX);
+ }
++#elif BITDEPTH == 16 && ARCH_X86_64
++void dav2d_wiener16_ds_luma_row_avx2(uint16_t *dst, const uint16_t *src,
++                                     const uint16_t *src2, int w, int mode);
++void dav2d_wiener16_uv_luma_row_avx2(int32_t *dst,
++                                     const uint16_t *const ptrs[5],
++                                     const int8_t *filter, int w);
++void dav2d_wiener16_uv_chroma_row_avx2(uint16_t *p,
++                                       const uint16_t *const ptrs[5],
++                                       const int32_t *luma,
++                                       const int8_t *filter,
++                                       int w, int ll_mask, int bdmax);
++void dav2d_wiener16_ns_single_row_avx2(uint16_t *p,
++                                       const uint16_t *const ptrs[9],
++                                       const int8_t *filter,
++                                       int w, int ll_mask, int bdmax);
++void dav2d_wiener16_calc_features_row_avx2(uint16_t *f_v, uint16_t *f_ad,
++                                           uint16_t *f_d,
++                                           const uint16_t *const ptrs_y[4],
++                                           int n2);
++void dav2d_wiener16_multi_strip4_avx2(uint16_t *p, ptrdiff_t stride,
++                                      const uint16_t *const ptrs[12],
++                                      const int8_t (*filters)[16],
++                                      const uint8_t *classes,
++                                      int w, int ll_mask, int bdmax);
++void dav2d_wiener16_pc_strip4_avx2(uint16_t *p, ptrdiff_t stride,
++                                   const uint16_t *const ptrs[12],
++                                   const int8_t (*filters)[13],
++                                   const uint8_t *classes,
++                                   int w, int ll_mask, int bdmax);
++
++static ALWAYS_INLINE void
++backup_row_16(pixel *restrict dst, const pixel *restrict src,
++              const pixel *restrict left, const int w, const int edge_len,
++              const int left_w, const enum LrEdgeFlags edges)
++{
++    if (edges & LR_HAVE_LEFT) {
++        memcpy(dst - edge_len, left + left_w - edge_len,
++               (size_t) edge_len * sizeof(pixel));
++    } else {
++        const pixel v = src[0];
++        for (int x = -edge_len; x < 0; x++)
++            dst[x] = v;
++    }
++
++    memcpy(dst, src, (size_t) w * sizeof(pixel));
++
++    if (edges & LR_HAVE_RIGHT) {
++        memcpy(dst + w, src + w, (size_t) edge_len * sizeof(pixel));
++    } else {
++        const pixel v = src[w - 1];
++        for (int x = w; x < w + edge_len; x++)
++            dst[x] = v;
++    }
++}
++
++static ALWAYS_INLINE void
++backup_row_lpf_16(pixel *restrict dst, const pixel *restrict src,
++                  const int w, const int edge_len, const enum LrEdgeFlags edges)
++{
++    if (edges & LR_HAVE_LEFT) {
++        memcpy(dst - edge_len, src - edge_len,
++               (size_t) (w + edge_len) * sizeof(pixel));
++    } else {
++        const pixel v = src[0];
++        for (int x = -edge_len; x < 0; x++)
++            dst[x] = v;
++        memcpy(dst, src, (size_t) w * sizeof(pixel));
++    }
++
++    if (edges & LR_HAVE_RIGHT) {
++        memcpy(dst + w, src + w, (size_t) edge_len * sizeof(pixel));
++    } else {
++        const pixel v = src[w - 1];
++        for (int x = w; x < w + edge_len; x++)
++            dst[x] = v;
++    }
++}
++
++static ALWAYS_INLINE void
++backup_row_luma_16(pixel *restrict dst, const pixel *restrict src,
++                   const ptrdiff_t src_stride, const pixel (*left)[8],
++                   const int w, const enum LrEdgeFlags edges,
++                   const int ss_hor, const int ss_ver, const int cfl_ds_flt)
++{
++    if (!ss_ver) {
++        if (!ss_hor) {
++            if (edges & LR_HAVE_LEFT) {
++                const pixel *const left1 = left ? left[0] + 8 : src;
++                memcpy(dst - 4, left1 - 4, 4 * sizeof(pixel));
++            } else {
++                const pixel v = src[0];
++                dst[-4] = dst[-3] = dst[-2] = dst[-1] = v;
++            }
++            memcpy(dst, src, (size_t) w * sizeof(pixel));
++            if (edges & LR_HAVE_RIGHT) {
++                memcpy(dst + w, src + w, 4 * sizeof(pixel));
++            } else {
++                const pixel v = dst[w - 1];
++                dst[w] = dst[w + 1] = dst[w + 2] = dst[w + 3] = v;
++            }
++            return;
++        }
++        if (edges & LR_HAVE_LEFT) {
++            const pixel *const left1 = left ? left[0] + 8 : src;
++            dst[-2] = left1[-4];
++            dst[-1] = left1[-2];
++        } else {
++            dst[-2] = dst[-1] = src[0];
++        }
++        dav2d_wiener16_ds_luma_row_avx2(dst, src, src, w, 2);
++        if (edges & LR_HAVE_RIGHT) {
++            dst[w]     = src[w << 1];
++            dst[w + 1] = src[(w << 1) + 2];
++        } else {
++            dst[w] = dst[w + 1] = dst[w - 1];
++        }
++        return;
++    }
++
++    const pixel *const src2 = &src[PXSTRIDE(src_stride)];
++    dav2d_wiener16_ds_luma_row_avx2(dst, src, src2, w, cfl_ds_flt);
++
++    const pixel *const left1 = left ? left[0] + 8 : src;
++    const pixel *const left2 = left ? left[1] + 8 : src2;
++    if (edges & LR_HAVE_LEFT) {
++        if (cfl_ds_flt == 0) {
++            dst[-2] = (left1[-4] + left2[-4] + left1[-3] + left2[-3]) >> 2;
++            dst[-1] = (left1[-2] + left2[-2] + left1[-1] + left2[-1]) >> 2;
++        } else if (cfl_ds_flt == 1) {
++            dst[-2] = (left1[-4] + left2[-4]) >> 1;
++            dst[-1] = (left1[-2] + left2[-2]) >> 1;
++        } else {
++            dst[-2] = left1[-4];
++            dst[-1] = left1[-2];
++        }
++    } else {
++        dst[-2] = dst[-1] = dst[0];
++    }
++
++    if (edges & LR_HAVE_RIGHT) {
++        const int x2 = w << 1;
++        if (cfl_ds_flt == 0) {
++            dst[w]     = (src[x2]     + src2[x2]     + src[x2 + 1] + src2[x2 + 1]) >> 2;
++            dst[w + 1] = (src[x2 + 2] + src2[x2 + 2] + src[x2 + 3] + src2[x2 + 3]) >> 2;
++        } else if (cfl_ds_flt == 1) {
++            dst[w]     = (src[x2]     + src2[x2])     >> 1;
++            dst[w + 1] = (src[x2 + 2] + src2[x2 + 2]) >> 1;
++        } else {
++            dst[w]     = src[x2];
++            dst[w + 1] = src[x2 + 2];
++        }
++    } else {
++        dst[w] = dst[w + 1] = dst[w - 1];
++    }
++}
++
++static ALWAYS_INLINE void
++wiener_uv_luma_16bpc_avx2_common(coef *dst, const pixel *luma,
++                                 const ptrdiff_t stride,
++                                 const pixel (*left)[8],
++                                 const pixel *top, const pixel *bottom,
++                                 const int8_t *filter, const int w, const int h,
++                                 const int ss_hor, const int ss_ver,
++                                 const int ds_flt, const enum LrEdgeFlags edges)
++{
++    pixel row_buffers[5][144];
++    pixel *bak_rows[5];
++    const pixel *ptrs[5];
++
++    for (int i = 0; i < 5; i++)
++        bak_rows[i] = row_buffers[i] + 8;
++
++    const ptrdiff_t row_step = 1 + ss_ver;
++
++    backup_row_luma_16(bak_rows[2], luma, stride, left, w, edges,
++                       ss_hor, ss_ver, ds_flt);
++    luma += row_step * PXSTRIDE(stride);
++    left += row_step;
++    ptrs[2] = bak_rows[2];
++    if (edges & LR_HAVE_TOP_INTEGRATED) {
++        top += (6 - 2 * row_step) * PXSTRIDE(stride);
++        backup_row_luma_16(bak_rows[0], top,
++                           stride, NULL, w, edges, ss_hor, ss_ver, ds_flt);
++        ptrs[0] = bak_rows[0];
++        backup_row_luma_16(bak_rows[1], top + row_step * PXSTRIDE(stride),
++                           stride, NULL, w, edges, ss_hor, ss_ver, ds_flt);
++        ptrs[1] = bak_rows[1];
++    } else if (edges & LR_HAVE_TOP) {
++        backup_row_luma_16(bak_rows[0], top, 0, NULL, w, edges, ss_hor, ss_ver,
++                           ds_flt);
++        ptrs[0] = bak_rows[0];
++        backup_row_luma_16(bak_rows[1], top + !ss_ver * PXSTRIDE(stride), stride,
++                           NULL, w, edges, ss_hor, ss_ver, ds_flt);
++        ptrs[1] = bak_rows[1];
++    } else {
++        ptrs[0] = ptrs[1] = ptrs[2];
++    }
++    backup_row_luma_16(bak_rows[3], luma, stride, left, w, edges, ss_hor, ss_ver,
++                       ds_flt);
++    luma += row_step * PXSTRIDE(stride);
++    left += row_step;
++    ptrs[3] = bak_rows[3];
++    int bak_idx = 4;
++
++    for (int y = 0; y < h; y++) {
++        if (y + 2 < h) {
++            backup_row_luma_16(bak_rows[bak_idx], luma, stride, left, w,
++                               edges, ss_hor, ss_ver, ds_flt);
++            left += row_step;
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (edges & LR_HAVE_BOTTOM_INTEGRATED) {
++            backup_row_luma_16(bak_rows[bak_idx], luma, stride, NULL, w, edges,
++                               ss_hor, ss_ver, ds_flt);
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (!(edges & LR_HAVE_BOTTOM)) {
++            ptrs[4] = ptrs[3];
++        } else if (y + 2 == h) {
++            backup_row_luma_16(bak_rows[bak_idx], bottom, stride, NULL, w, edges,
++                               ss_hor, ss_ver, ds_flt);
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (y + 1 == h) {
++            backup_row_luma_16(bak_rows[bak_idx], bottom + PXSTRIDE(stride), 0,
++                               NULL, w, edges, ss_hor, ss_ver, ds_flt);
++            ptrs[4] = bak_rows[bak_idx];
++        }
++        if (++bak_idx == 5) bak_idx = 0;
++
++        dav2d_wiener16_uv_luma_row_avx2(dst, ptrs, filter, w);
++
++        for (int r = 0; r < 4; r++) ptrs[r] = ptrs[r + 1];
++        dst += 64;
++        luma += row_step * PXSTRIDE(stride);
++    }
++}
++
++#define wiener_uv_luma_16bpc_avx2_fn(ss_hor, ss_ver, name) \
++static void \
++wiener_uv_luma_##name##_16bpc_avx2(coef *dst, \
++                                   const pixel *luma, const ptrdiff_t stride, \
++                                   const pixel (*left)[8], \
++                                   const pixel *top, const pixel *bottom, \
++                                   const int8_t *filter, const int w, const int h, \
++                                   const int ds_flt, const enum LrEdgeFlags edges) \
++{ \
++    wiener_uv_luma_16bpc_avx2_common(dst, luma, stride, left, top, bottom, \
++                                     filter, w, h, ss_hor, ss_ver, ds_flt, edges); \
++}
++
++wiener_uv_luma_16bpc_avx2_fn(1, 1, 420);
++wiener_uv_luma_16bpc_avx2_fn(1, 0, 422);
++wiener_uv_luma_16bpc_avx2_fn(0, 0, 444);
++
++static void wiener_uv_chroma_16bpc_avx2(pixel *p, const ptrdiff_t stride,
++                                        const pixel (*left)[2],
++                                        const pixel *lpf_top,
++                                        const pixel *lpf_bottom,
++                                        const coef *luma, const int8_t *filter,
++                                        const uint16_t (*ll_mask)[4],
++                                        const int w, const int h,
++                                        const enum LrEdgeFlags edges
++                                        HIGHBD_DECL_SUFFIX)
++{
++    pixel row_buffers[5][96];
++    pixel *bak_rows[5];
++    const pixel *ptrs[5];
++
++    for (int i = 0; i < 5; i++)
++        bak_rows[i] = row_buffers[i] + 8;
++
++    backup_row_16(bak_rows[2], p, *left, w, 2, 2, edges);
++    left++;
++    ptrs[2] = bak_rows[2];
++    if (edges & (LR_HAVE_TOP_INTEGRATED | LR_HAVE_TOP)) {
++        for (int i = 0; i < 2; i++) {
++            backup_row_lpf_16(bak_rows[i], lpf_top, w, 2, edges);
++            ptrs[i] = bak_rows[i];
++            lpf_top += PXSTRIDE(stride);
++        }
++    } else {
++        ptrs[0] = ptrs[1] = ptrs[2];
++    }
++
++    backup_row_16(bak_rows[3], p + PXSTRIDE(stride), *left, w, 2, 2, edges);
++    left++;
++    ptrs[3] = bak_rows[3];
++    int bak_idx = 4;
++
++    for (int y = 0; y < h; y++) {
++        if (y + 2 < h) {
++            backup_row_16(bak_rows[bak_idx], p + 2 * PXSTRIDE(stride), *left, w,
++                          2, 2, edges);
++            left++;
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (edges & LR_HAVE_BOTTOM_INTEGRATED) {
++            backup_row_lpf_16(bak_rows[bak_idx], p + 2 * PXSTRIDE(stride), w, 2,
++                              edges);
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (edges & LR_HAVE_BOTTOM) {
++            const int offset_y = y + 2 - h;
++            backup_row_lpf_16(bak_rows[bak_idx],
++                              lpf_bottom + offset_y * PXSTRIDE(stride), w, 2, edges);
++            ptrs[4] = bak_rows[bak_idx];
++        } else {
++            ptrs[4] = ptrs[3];
++        }
++        if (++bak_idx == 5) bak_idx = 0;
++
++        dav2d_wiener16_uv_chroma_row_avx2(p, ptrs, luma, filter, w,
++                                          ll_mask[y >> 2][0], BITDEPTH_MAX);
++
++        for (int r = 0; r < 4; r++) ptrs[r] = ptrs[r + 1];
++        p += PXSTRIDE(stride);
++        luma += 64;
++    }
++}
++
++static void ns_wiener_single_16bpc_avx2(pixel *p, const ptrdiff_t stride,
++                                        const pixel (*left)[8],
++                                        const pixel *lpf,
++                                        const pixel *lpf_bottom,
++                                        const WienerParams *params,
++                                        const uint16_t (*ll_mask)[4],
++                                        const int w, const int h,
++                                        const enum LrEdgeFlags edges
++                                        HIGHBD_DECL_SUFFIX)
++{
++    pixel row_buffers[9][96];
++    pixel *bak_rows[9];
++    const pixel *ptrs[9];
++
++    for (int i = 0; i < 9; i++)
++        bak_rows[i] = row_buffers[i] + 8;
++
++    backup_row_16(bak_rows[4], p, left[0], w, 4, 8, edges);
++    ptrs[4] = bak_rows[4];
++    if (edges & LR_HAVE_TOP_INTEGRATED) {
++        lpf += 2 * PXSTRIDE(stride);
++        for (int i = 0; i < 4; i++) {
++            backup_row_lpf_16(bak_rows[i], lpf, w, 4, edges);
++            lpf += PXSTRIDE(stride);
++            ptrs[i] = bak_rows[i];
++        }
++    } else if (edges & LR_HAVE_TOP) {
++        backup_row_lpf_16(bak_rows[2], lpf, w, 4, edges);
++        ptrs[2] = bak_rows[2];
++        backup_row_lpf_16(bak_rows[3], lpf + PXSTRIDE(stride), w, 4, edges);
++        ptrs[3] = bak_rows[3];
++        ptrs[0] = ptrs[1] = ptrs[2];
++    } else {
++        ptrs[0] = ptrs[1] = ptrs[2] = ptrs[3] = ptrs[4];
++    }
++
++    backup_row_16(bak_rows[5], p + PXSTRIDE(stride), left[1], w, 4, 8, edges);
++    ptrs[5] = bak_rows[5];
++    backup_row_16(bak_rows[6], p + 2 * PXSTRIDE(stride), left[2], w, 4, 8, edges);
++    ptrs[6] = bak_rows[6];
++    backup_row_16(bak_rows[7], p + 3 * PXSTRIDE(stride), left[3], w, 4, 8, edges);
++    ptrs[7] = bak_rows[7];
++    int bak_idx = 8;
++
++    for (int y = 0; y < h; y++) {
++        if (y + 4 < h) {
++            backup_row_16(bak_rows[bak_idx], p + 4 * PXSTRIDE(stride), left[y + 4],
++                          w, 4, 8, edges);
++            ptrs[8] = bak_rows[bak_idx];
++        } else if (edges & LR_HAVE_BOTTOM_INTEGRATED) {
++            backup_row_lpf_16(bak_rows[bak_idx], p + 4 * PXSTRIDE(stride),
++                              w, 4, edges);
++            ptrs[8] = bak_rows[bak_idx];
++        } else if (y + 2 < h && (edges & LR_HAVE_BOTTOM)) {
++            const int offset_y = y + 4 - h;
++            backup_row_lpf_16(bak_rows[bak_idx],
++                              lpf_bottom + offset_y * PXSTRIDE(stride),
++                              w, 4, edges);
++            ptrs[8] = bak_rows[bak_idx];
++        } else {
++            ptrs[8] = ptrs[7];
++        }
++        if (++bak_idx == 9) bak_idx = 0;
++
++        dav2d_wiener16_ns_single_row_avx2(p, ptrs, params->single.filter, w,
++                                          ll_mask[y >> 2][0], BITDEPTH_MAX);
++
++        for (int r = 0; r < 8; r++) ptrs[r] = ptrs[r + 1];
++        p += PXSTRIDE(stride);
++    }
++}
++
++static void wiener_multi_16bpc_avx2_common(pixel *p, const ptrdiff_t stride,
++                                           const pixel (*left)[8],
++                                           const pixel *lpf,
++                                           const pixel *lpf_bottom,
++                                           const int w, const int h,
++                                           const int8_t (*filters_user)[16],
++                                           const int8_t (*filters_pretrained)[13],
++                                           const uint8_t *class_lut,
++                                           const uint16_t *noskip_mask,
++                                           const WienerQValApproxData *qval_approx,
++                                           const enum LrEdgeFlags edges,
++                                           const uint16_t (*ll_mask)[4]
++                                           HIGHBD_DECL_SUFFIX)
++{
++    const int bitdepth_min_8 = bitdepth_from_max(BITDEPTH_MAX) - 8;
++    const int rnd = 1 << bitdepth_min_8 >> 1;
++    const int bh = h >> 2;
++    const int bw = w >> 2;
++    const int n2 = 1 + (w >> 1);
++
++    pixel row_buffers[12][96];
++    pixel *bak_rows[12];
++    const pixel *ptrs[12];
++
++    uint8_t classes[16];
++    uint8_t s_rows[3][16];
++    uint16_t f_a_v[40], f_a_ad[40], f_a_d[40];
++    uint16_t f_c_v[40], f_c_ad[40], f_c_d[40];
++    uint16_t f_b_v[40], f_b_ad[40], f_b_d[40];
++    uint32_t col_v[36], col_ad[36], col_d[36];
++
++    for (int i = 0; i < 12; i++)
++        bak_rows[i] = row_buffers[i] + 8;
++
++    for (int y = 0; y < 8; y++)
++        ptrs[y] = bak_rows[y];
++    for (int y = 0; y < 4; y++)
++        backup_row_16(bak_rows[4 + y], p + y * PXSTRIDE(stride), left[y],
++                      w, 4, 8, edges);
++    if (edges & LR_HAVE_TOP_INTEGRATED) {
++        lpf += 2 * PXSTRIDE(stride);
++        for (int i = 0; i < 4; i++) {
++            backup_row_lpf_16(bak_rows[i], lpf, w, 4, edges);
++            lpf += PXSTRIDE(stride);
++        }
++    } else if (edges & LR_HAVE_TOP) {
++        backup_row_lpf_16(bak_rows[2], lpf + 0 * PXSTRIDE(stride), w, 4, edges);
++        backup_row_lpf_16(bak_rows[3], lpf + 1 * PXSTRIDE(stride), w, 4, edges);
++        ptrs[0] = ptrs[1] = ptrs[2];
++    } else {
++        ptrs[0] = ptrs[1] = ptrs[2] = ptrs[3] = ptrs[4];
++    }
++    int bak_idx = 8;
++
++    cache_skip_count_row(s_rows[0], *noskip_mask, bw);
++    memcpy(s_rows[1], s_rows[0], sizeof(s_rows[0]));
++
++    dav2d_wiener16_calc_features_row_avx2(f_a_v, f_a_ad, f_a_d, &ptrs[2], n2);
++
++    for (int by = 0; by < bh; by++) {
++        for (int y = 0; y < 4; y++)
++            ptrs[8 + y] = bak_rows[bak_idx + y];
++        const int cur_bak = bak_idx;
++        bak_idx += 4;
++        if (bak_idx == 12) bak_idx = 0;
++        if (by + 1 < bh) {
++            for (int y = 0; y < 4; y++)
++                backup_row_16(bak_rows[cur_bak + y],
++                              p + (4 + y) * PXSTRIDE(stride),
++                              left[(by << 2) + 4 + y], w, 4, 8, edges);
++        } else if (edges & LR_HAVE_BOTTOM_INTEGRATED) {
++            for (int y = 0; y < 4; y++)
++                backup_row_lpf_16(bak_rows[cur_bak + y],
++                                  p + (4 + y) * PXSTRIDE(stride), w, 4, edges);
++        } else if (edges & LR_HAVE_BOTTOM) {
++            backup_row_lpf_16(bak_rows[cur_bak + 0],
++                              lpf_bottom + 0 * PXSTRIDE(stride), w, 4, edges);
++            backup_row_lpf_16(bak_rows[cur_bak + 1],
++                              lpf_bottom + 1 * PXSTRIDE(stride), w, 4, edges);
++            ptrs[10] = ptrs[11] = ptrs[9];
++        } else {
++            for (int y = 0; y < 4; y++)
++                ptrs[8 + y] = ptrs[7];
++        }
++
++        if (by + 1 < bh)
++            cache_skip_count_row(s_rows[2], noskip_mask[by + 1], bw);
++        else
++            memcpy(s_rows[2], s_rows[1], sizeof(s_rows[1]));
++
++        dav2d_wiener16_calc_features_row_avx2(f_c_v, f_c_ad, f_c_d, &ptrs[4], n2);
++        dav2d_wiener16_calc_features_row_avx2(f_b_v, f_b_ad, f_b_d, &ptrs[6], n2);
++
++        for (int c = 0; c < n2; c++) {
++            col_v[c]  = (uint32_t) f_a_v[c]  + f_c_v[c]  + f_b_v[c];
++            col_ad[c] = (uint32_t) f_a_ad[c] + f_c_ad[c] + f_b_ad[c];
++            col_d[c]  = (uint32_t) f_a_d[c]  + f_c_d[c]  + f_b_d[c];
++            f_a_v[c]  = f_b_v[c];
++            f_a_ad[c] = f_b_ad[c];
++            f_a_d[c]  = f_b_d[c];
++        }
++
++        for (int bx = 0; bx < bw; bx++) {
++            const int c = bx << 1;
++            uint32_t f[3] = {
++                col_v[c]  + col_v[c + 1]  + col_v[c + 2],
++                col_ad[c] + col_ad[c + 1] + col_ad[c + 2],
++                col_d[c]  + col_d[c + 1]  + col_d[c + 2],
++            };
++            const int s = s_rows[0][bx] + 4 * s_rows[1][bx] + s_rows[2][bx];
++            for (int i = 0; i < 3; i++)
++                f[i] = (f[i] * pc_wiener_normalizer[i] + rnd) >> bitdepth_min_8;
++
++            int lut_idx = (s < qval_approx->idx0_changeover) << 9;
++            for (int i = 0; i < 3; i++) {
++                const int qval = qval_approx->slopes[i] * s +
++                                 qval_approx->error_lut[i * 64 + s] +
++                                 qval_approx->offsets[i];
++                int sub_idx = (imax(0, (int) f[i] + 255 * qval) + 8192) >> 14;
++                sub_idx = imin(sub_idx, 255) >> 5;
++                lut_idx |= sub_idx << (3 * (2 - i));
++            }
++            classes[bx] = class_lut[lut_idx];
++        }
++
++        memcpy(s_rows[0], s_rows[1], sizeof(s_rows[1]));
++        memcpy(s_rows[1], s_rows[2], sizeof(s_rows[2]));
++
++        if (filters_user) {
++            dav2d_wiener16_multi_strip4_avx2(p, stride, ptrs, filters_user,
++                                             classes, w, ll_mask[by][0],
++                                             BITDEPTH_MAX);
++        } else {
++            dav2d_wiener16_pc_strip4_avx2(p, stride, ptrs, filters_pretrained,
++                                          classes, w, ll_mask[by][0],
++                                          BITDEPTH_MAX);
++        }
++
++        for (int r = 0; r < 8; r++) ptrs[r] = ptrs[r + 4];
++        p += 4 * PXSTRIDE(stride);
++    }
++}
++
++static void ns_wiener_multi_16bpc_avx2(pixel *p, const ptrdiff_t stride,
++                                       const pixel (*left)[8],
++                                       const pixel *lpf,
++                                       const pixel *lpf_bottom,
++                                       const WienerParams *params,
++                                       const uint16_t (*ll_mask)[4],
++                                       const int w, const int h,
++                                       const enum LrEdgeFlags edges
++                                       HIGHBD_DECL_SUFFIX)
++{
++    wiener_multi_16bpc_avx2_common(p, stride, left, lpf, lpf_bottom, w, h,
++                                   params->multi.filters.user, NULL,
++                                   params->multi.class_lut,
++                                   params->multi.noskip_mask,
++                                   params->multi.qval_approx,
++                                   edges, ll_mask HIGHBD_TAIL_SUFFIX);
++}
++
++static void pc_wiener_16bpc_avx2(pixel *p, const ptrdiff_t stride,
++                                 const pixel (*left)[8],
++                                 const pixel *lpf, const pixel *lpf_bottom,
++                                 const WienerParams *params,
++                                 const uint16_t (*ll_mask)[4],
++                                 const int w, const int h,
++                                 const enum LrEdgeFlags edges
++                                 HIGHBD_DECL_SUFFIX)
++{
++    wiener_multi_16bpc_avx2_common(p, stride, left, lpf, lpf_bottom, w, h,
++                                   NULL, params->multi.filters.pretrained,
++                                   params->multi.class_lut,
++                                   params->multi.noskip_mask,
++                                   params->multi.qval_approx,
++                                   edges, ll_mask HIGHBD_TAIL_SUFFIX);
++}
+ #endif
+ 
+ static ALWAYS_INLINE void loop_restoration_dsp_init_x86(Dav2dLoopRestorationDSPContext *const c) {
+@@ -82,6 +647,15 @@ static ALWAYS_INLINE void loop_restoration_dsp_init_x86(Dav2dLoopRestorationDSPC
+ #elif BITDEPTH == 16
+     c->gdf_prep = BF(dav2d_gdf_prep, avx2);
+     c->gdf_add = BF(dav2d_gdf_add, avx2);
++#if ARCH_X86_64
++    c->pc_wiener = pc_wiener_16bpc_avx2;
++    c->ns_wiener_multi = ns_wiener_multi_16bpc_avx2;
++    c->ns_wiener_single = ns_wiener_single_16bpc_avx2;
++    c->wiener_uv_chroma = wiener_uv_chroma_16bpc_avx2;
++    c->wiener_uv_luma[0] = wiener_uv_luma_444_16bpc_avx2;
++    c->wiener_uv_luma[1] = wiener_uv_luma_422_16bpc_avx2;
++    c->wiener_uv_luma[2] = wiener_uv_luma_420_16bpc_avx2;
++#endif
+ #endif
+ 
+ }
+diff --git a/src/x86/wiener16_avx2.asm b/src/x86/wiener16_avx2.asm
+new file mode 100644
+index 0000000..852878d
+--- /dev/null
++++ b/src/x86/wiener16_avx2.asm
+@@ -0,0 +1,885 @@
++; Copyright © 2026, VideoLAN and dav2d authors
++; Copyright © 2026, Deckard FFmpeg contributors
++; All rights reserved.
++;
++; Redistribution and use in source and binary forms, with or without
++; modification, are permitted provided that the following conditions are met:
++;
++; 1. Redistributions of source code must retain the above copyright notice, this
++;    list of conditions and the following disclaimer.
++;
++; 2. Redistributions in binary form must reproduce the above copyright notice,
++;    this list of conditions and the following disclaimer in the documentation
++;    and/or other materials provided with the distribution.
++;
++; THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++; ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++; WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++; DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++; ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++; (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++; ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++; (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++; SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++%include "config.asm"
++%include "ext/x86/x86inc.asm"
++
++SECTION_RODATA 32
++
++pq_ll_shl: dq 63, 62, 61, 60
++pw_1:      times 2 dw 1
++pd_64:     dd 64
++pd_0xffff: dd 0x0000ffff
++
++SECTION .text
++
++%if ARCH_X86_64
++
++; ============================================================================
++; void dav2d_wiener16_ds_luma_row_avx2(uint16_t *dst, const uint16_t *src,
++;                                      const uint16_t *src2, int w, int mode)
++; mode 0: (src[2x] + src2[2x] + src[2x+1] + src2[2x+1]) >> 2
++; mode 1: (src[2x] + src2[2x]) >> 1
++; mode 2: src[2x]
++; Exact read/write bounds (no over-read for any multiple-of-4 w).
++; ============================================================================
++INIT_YMM avx2
++cglobal wiener16_ds_luma_row, 5, 6, 4, dst, src, src2, w, mode, x
++    xor               xd, xd
++    cmp            moded, 1
++    jg .mode2
++    je .mode1
++    ; mode 0: 2x2 box average >> 2
++    vpbroadcastd      m3, [pw_1]
++.m0_loop16:
++    cmp               wd, 16
++    jl .m0_tail4
++    movu              m0, [srcq+xq*2+ 0]
++    paddw             m0, [src2q+xq*2+ 0]
++    movu              m1, [srcq+xq*2+32]
++    paddw             m1, [src2q+xq*2+32]
++    pmaddwd           m0, m3
++    pmaddwd           m1, m3
++    psrld             m0, 2
++    psrld             m1, 2
++    packusdw          m0, m1
++    vpermq            m0, m0, q3120
++    movu       [dstq+xq], m0
++    add               xq, 32
++    sub               wd, 16
++    jg .m0_loop16
++    RET
++.m0_tail4:
++    test              wd, wd
++    jle .done
++.m0_loop4:
++    movu             xm0, [srcq+xq*2]
++    paddw            xm0, [src2q+xq*2]
++    pmaddwd          xm0, xm3
++    psrld            xm0, 2
++    packusdw         xm0, xm0
++    movq       [dstq+xq], xm0
++    add               xq, 8
++    sub               wd, 4
++    jg .m0_loop4
++    RET
++
++.mode1:
++    ; mode 1: vertical 2-tap average (src[2x] + src2[2x]) >> 1
++    vpbroadcastd      m3, [pd_0xffff]
++.m1_loop16:
++    cmp               wd, 16
++    jl .m1_tail4
++    movu              m0, [srcq+xq*2+ 0]
++    paddw             m0, [src2q+xq*2+ 0]
++    psrlw             m0, 1
++    movu              m1, [srcq+xq*2+32]
++    paddw             m1, [src2q+xq*2+32]
++    psrlw             m1, 1
++    pand              m0, m3
++    pand              m1, m3
++    packusdw          m0, m1
++    vpermq            m0, m0, q3120
++    movu       [dstq+xq], m0
++    add               xq, 32
++    sub               wd, 16
++    jg .m1_loop16
++    RET
++.m1_tail4:
++    test              wd, wd
++    jle .done
++.m1_loop4:
++    movu             xm0, [srcq+xq*2]
++    paddw            xm0, [src2q+xq*2]
++    psrlw            xm0, 1
++    pand             xm0, xm3
++    packusdw         xm0, xm0
++    movq       [dstq+xq], xm0
++    add               xq, 8
++    sub               wd, 4
++    jg .m1_loop4
++    RET
++
++.mode2:
++    ; mode 2: horizontal 2x decimation src[2x]
++    vpbroadcastd      m3, [pd_0xffff]
++.m2_loop16:
++    cmp               wd, 16
++    jl .m2_tail4
++    movu              m0, [srcq+xq*2+ 0]
++    movu              m1, [srcq+xq*2+32]
++    pand              m0, m3
++    pand              m1, m3
++    packusdw          m0, m1
++    vpermq            m0, m0, q3120
++    movu       [dstq+xq], m0
++    add               xq, 32
++    sub               wd, 16
++    jg .m2_loop16
++    RET
++.m2_tail4:
++    test              wd, wd
++    jle .done
++.m2_loop4:
++    movu             xm0, [srcq+xq*2]
++    pand             xm0, xm3
++    packusdw         xm0, xm0
++    movq       [dstq+xq], xm0
++    add               xq, 8
++    sub               wd, 4
++    jg .m2_loop4
++.done:
++    RET
++
++; ============================================================================
++; void dav2d_wiener16_uv_luma_row_avx2(int32_t *dst,
++;                                      const uint16_t *const ptrs[5],
++;                                      const int8_t *filter, int w)
++; ============================================================================
++%macro UV_LUMA_TAP_PAIR 7 ; rA, offA, rB, offB, wreg, first, xreg
++    movu              m0, [%1+%7+(%2)]
++    movu              m1, [%3+%7+(%4)]
++    psubw             m0, m9
++    psubw             m1, m9
++%if %6
++    punpcklwd         m6, m0, m1
++    punpckhwd         m7, m0, m1
++    pmaddwd           m6, %5
++    pmaddwd           m7, %5
++%else
++    punpcklwd         m2, m0, m1
++    punpckhwd         m3, m0, m1
++    pmaddwd           m2, %5
++    pmaddwd           m3, %5
++    paddd             m6, m2
++    paddd             m7, m3
++%endif
++%endmacro
++
++INIT_YMM avx2
++cglobal wiener16_uv_luma_row, 4, 10, 16, dst, ptrs, filter, w, rm2, rm1, row0, rp1, rp2, x
++    mov             rm2q, [ptrsq+0*8]
++    mov             rm1q, [ptrsq+1*8]
++    mov            row0q, [ptrsq+2*8]
++    mov             rp1q, [ptrsq+3*8]
++    mov             rp2q, [ptrsq+4*8]
++
++    ; Load filter[6..17] (exact 12 bytes, no over-read)
++    movq             xm0, [filterq+6]
++    pinsrd           xm0, [filterq+14], 2
++    vpmovsxbw         m0, xm0
++    vpbroadcastd     m10, xm0
++    pshufd           xm1, xm0, q1111
++    vpbroadcastd     m11, xm1
++    pshufd           xm1, xm0, q2222
++    vpbroadcastd     m12, xm1
++    pshufd           xm1, xm0, q3333
++    vpbroadcastd     m13, xm1
++    vextracti128     xm0, m0, 1
++    vpbroadcastd     m14, xm0
++    pshufd           xm1, xm0, q1111
++    vpbroadcastd     m15, xm1
++
++    xor               xd, xd
++.loop:
++    movu              m9, [row0q+xq]
++    UV_LUMA_TAP_PAIR  rp1q,  0,  rm1q,  0, m10, 1, xq ; ( 1, 0), (-1, 0)
++    UV_LUMA_TAP_PAIR row0q,  2, row0q, -2, m11, 0, xq ; ( 0, 1), ( 0,-1)
++    UV_LUMA_TAP_PAIR  rp1q,  2,  rm1q, -2, m12, 0, xq ; ( 1, 1), (-1,-1)
++    UV_LUMA_TAP_PAIR  rm1q,  2,  rp1q, -2, m13, 0, xq ; (-1, 1), ( 1,-1)
++    UV_LUMA_TAP_PAIR  rp2q,  0,  rm2q,  0, m14, 0, xq ; ( 2, 0), (-2, 0)
++    UV_LUMA_TAP_PAIR row0q,  4, row0q, -4, m15, 0, xq ; ( 0, 2), ( 0,-2)
++
++    cmp               wd, 16
++    jl .tail
++    vperm2i128        m0, m6, m7, 0x20
++    vperm2i128        m1, m6, m7, 0x31
++    movu    [dstq+xq*2+ 0], m0
++    movu    [dstq+xq*2+32], m1
++    add               xq, 32
++    sub               wd, 16
++    jg .loop
++    RET
++.tail:
++    movu    [dstq+xq*2+ 0], xm6
++    cmp               wd, 8
++    jl .done
++    movu    [dstq+xq*2+16], xm7
++    cmp               wd, 12
++    jl .done
++    vextracti128 [dstq+xq*2+32], m6, 1
++.done:
++    RET
++
++; ============================================================================
++; void dav2d_wiener16_uv_chroma_row_avx2(uint16_t *p,
++;                                        const uint16_t *const ptrs[5],
++;                                        const int32_t *luma,
++;                                        const int8_t *filter,
++;                                        int w, int ll_mask, int bdmax)
++; ============================================================================
++%macro SYM_TAP_PAIR 10 ; rA1, offA1, rA2, offA2, rB1, offB1, rB2, offB2, wop, xreg
++    movu              m0, [%1+%10+(%2)]
++    movu              m1, [%3+%10+(%4)]
++    paddw             m0, m1
++    psubw             m0, m9
++    movu              m2, [%5+%10+(%6)]
++    movu              m3, [%7+%10+(%8)]
++    paddw             m2, m3
++    psubw             m2, m9
++    punpcklwd         m4, m0, m2
++    punpckhwd         m5, m0, m2
++    pmaddwd           m4, %9
++    pmaddwd           m5, %9
++    paddd             m6, m4
++    paddd             m7, m5
++%endmacro
++
++INIT_YMM avx2
++cglobal wiener16_uv_chroma_row, 6, 11, 16, p, ptrs, luma, filter, w, llm, rm2, rm1, row0, rp1, rp2
++    mov             rm2q, [ptrsq+0*8]
++    mov             rm1q, [ptrsq+1*8]
++    mov            row0q, [ptrsq+2*8]
++    mov             rp1q, [ptrsq+3*8]
++    mov             rp2q, [ptrsq+4*8]
++
++    ; Load filter[0..5] (exact 6 bytes, no over-read)
++    movd             xm0, [filterq]
++    pinsrw           xm0, [filterq+4], 2
++    vpmovsxbw         m0, xm0
++    vpbroadcastd     m10, xm0
++    pshufd           xm1, xm0, q1111
++    vpbroadcastd     m11, xm1
++    pshufd           xm1, xm0, q2222
++    vpbroadcastd     m12, xm1
++
++    vpbroadcastd     m13, [pd_64]
++    mov          filterd, r6m          ; bdmax
++    vmovd           xm14, filterd
++    vpbroadcastw     m14, xm14
++    pxor            xm15, xm15
++
++    xor            ptrsd, ptrsd        ; reuse ptrsq as byte offset x
++.loop:
++    movu              m8, [row0q+ptrsq]
++    paddw             m9, m8, m8       ; 2 * m
++    punpcklwd         m6, m8, m15
++    punpckhwd         m7, m8, m15
++    pslld             m6, 7
++    pslld             m7, 7
++    movu              m0, [lumaq+ptrsq*2+ 0]
++    movu              m1, [lumaq+ptrsq*2+32]
++    vperm2i128        m2, m0, m1, 0x20
++    vperm2i128        m3, m0, m1, 0x31
++    paddd             m6, m13
++    paddd             m7, m13
++    paddd             m6, m2
++    paddd             m7, m3
++
++    SYM_TAP_PAIR rp1q,  0, rm1q,  0, row0q,  2, row0q, -2, m10, ptrsq ; ( 1,0),( 0,1)
++    SYM_TAP_PAIR rp1q,  2, rm1q, -2,  rm1q,  2,  rp1q, -2, m11, ptrsq ; ( 1,1),(-1,1)
++    SYM_TAP_PAIR rp2q,  0, rm2q,  0, row0q,  4, row0q, -4, m12, ptrsq ; ( 2,0),( 0,2)
++
++    psrad             m6, 7
++    psrad             m7, 7
++    packssdw          m6, m7
++    pmaxsw            m6, m15
++    pminsw            m6, m14
++    vmovd            xm0, llmd
++    vpbroadcastq      m0, xm0
++    vpsllvq           m0, m0, [pq_ll_shl]
++    vblendvpd         m6, m6, m8, m0
++
++    cmp               wd, 16
++    jl .tail
++    movu      [pq+ptrsq], m6
++    shr             llmd, 4
++    add            ptrsq, 32
++    sub               wd, 16
++    jg .loop
++    RET
++.tail:
++    cmp               wd, 8
++    jl .tail4
++    movu      [pq+ptrsq], xm6
++    cmp               wd, 12
++    jl .done
++    vextracti128     xm6, m6, 1
++    movq   [pq+ptrsq+16], xm6
++    RET
++.tail4:
++    movq      [pq+ptrsq], xm6
++.done:
++    RET
++
++; ============================================================================
++; void dav2d_wiener16_ns_single_row_avx2(uint16_t *p,
++;                                        const uint16_t *const ptrs[9],
++;                                        const int8_t *filter,
++;                                        int w, int ll_mask, int bdmax)
++; ============================================================================
++INIT_YMM avx2
++cglobal wiener16_ns_single_row, 6, 14, 16, 32, p, ptrs, filter, w, llm, rm4, rm3, rm2, rm1, row0, rp1, rp2, rp3, rp4
++    vmovd           xm14, rm4d         ; r5 = bdmax before reuse as rm4
++    vpbroadcastw     m14, xm14
++    vpbroadcastd     m13, [pd_64]
++    pxor            xm15, xm15
++
++    vpmovsxbw         m0, [filterq]    ; 16 int8_t filter weights -> 16 int16_t
++    mova           [rsp], m0
++
++    mov             rm4q, [ptrsq+0*8]
++    mov             rm3q, [ptrsq+1*8]
++    mov             rm2q, [ptrsq+2*8]
++    mov             rm1q, [ptrsq+3*8]
++    mov            row0q, [ptrsq+4*8]
++    mov             rp1q, [ptrsq+5*8]
++    mov             rp2q, [ptrsq+6*8]
++    mov             rp3q, [ptrsq+7*8]
++    mov             rp4q, [ptrsq+8*8]
++
++    xor            ptrsd, ptrsd        ; reuse ptrsq as byte offset x
++.loop:
++    movu              m8, [row0q+ptrsq]
++    paddw             m9, m8, m8       ; 2 * m
++    punpcklwd         m6, m8, m15
++    punpckhwd         m7, m8, m15
++    pslld             m6, 7
++    pslld             m7, 7
++    paddd             m6, m13
++    paddd             m7, m13
++
++    vpbroadcastd     m10, [rsp+0*4]
++    SYM_TAP_PAIR rp1q,  0, rm1q,  0, row0q,  2, row0q, -2, m10, ptrsq ; ( 1,0),( 0,1)
++    vpbroadcastd     m10, [rsp+1*4]
++    SYM_TAP_PAIR rp2q,  0, rm2q,  0, row0q,  4, row0q, -4, m10, ptrsq ; ( 2,0),( 0,2)
++    vpbroadcastd     m10, [rsp+2*4]
++    SYM_TAP_PAIR rp1q,  2, rm1q, -2,  rm1q,  2,  rp1q, -2, m10, ptrsq ; ( 1,1),(-1,1)
++    vpbroadcastd     m10, [rsp+3*4]
++    SYM_TAP_PAIR rp2q,  2, rm2q, -2,  rp2q, -2,  rm2q,  2, m10, ptrsq ; ( 2,1),( 2,-1)
++    vpbroadcastd     m10, [rsp+4*4]
++    SYM_TAP_PAIR rp1q,  4, rm1q, -4,  rp1q, -4,  rm1q,  4, m10, ptrsq ; ( 1,2),( 1,-2)
++    vpbroadcastd     m10, [rsp+5*4]
++    SYM_TAP_PAIR rp3q,  0, rm3q,  0, row0q,  6, row0q, -6, m10, ptrsq ; ( 3,0),( 0,3)
++    vpbroadcastd     m10, [rsp+6*4]
++    SYM_TAP_PAIR rp4q,  0, rm4q,  0, row0q,  8, row0q, -8, m10, ptrsq ; ( 4,0),( 0,4)
++    vpbroadcastd     m10, [rsp+7*4]
++    SYM_TAP_PAIR rp3q,  6, rm3q, -6,  rp3q, -6,  rm3q,  6, m10, ptrsq ; ( 3,3),( 3,-3)
++
++    psrad             m6, 7
++    psrad             m7, 7
++    packssdw          m6, m7
++    pmaxsw            m6, m15
++    pminsw            m6, m14
++    vmovd            xm0, llmd
++    vpbroadcastq      m0, xm0
++    vpsllvq           m0, m0, [pq_ll_shl]
++    vblendvpd         m6, m6, m8, m0
++
++    cmp               wd, 16
++    jl .tail8
++    movu      [pq+ptrsq], m6
++    shr             llmd, 4
++    add            ptrsq, 32
++    sub               wd, 16
++    jg .loop
++    RET
++.tail8:
++    movu      [pq+ptrsq], xm6
++    RET
++
++; ============================================================================
++; void dav2d_wiener16_calc_features_row_avx2(uint16_t *f_v, uint16_t *f_ad,
++;                                            uint16_t *f_d,
++;                                            const uint16_t *const ptrs_y[4],
++;                                            int n2)
++; Computes n2 consecutive 2x2 feature blocks starting at x = -1 (stride 2 px).
++; Output buffers must have space rounded up to a multiple of 8 uint16_t (>=40).
++; ============================================================================
++INIT_YMM avx2
++cglobal wiener16_calc_features_row, 5, 10, 8, fv, fad, fd, ptrs, n2, row0, row1, row2, row3, x
++    mov            row0q, [ptrsq+0*8]
++    mov            row1q, [ptrsq+1*8]
++    mov            row2q, [ptrsq+2*8]
++    mov            row3q, [ptrsq+3*8]
++    sub            row0q, 2            ; start at x = -1
++    sub            row1q, 2
++    sub            row2q, 2
++    sub            row3q, 2
++    xor               xd, xd
++.loop:
++    ; Row 0: center = row1, above = row0, below = row2
++    movu              m0, [row1q+xq]
++    paddw             m0, m0
++    movu              m1, [row0q+xq]
++    paddw             m1, [row2q+xq]
++    psubw             m1, m0
++    pabsw             m1, m1           ; vert0
++    movu              m2, [row0q+xq+2]
++    paddw             m2, [row2q+xq-2]
++    psubw             m2, m0
++    pabsw             m2, m2           ; anti_diag0
++    movu              m3, [row0q+xq-2]
++    paddw             m3, [row2q+xq+2]
++    psubw             m3, m0
++    pabsw             m3, m3           ; diag0
++
++    ; Row 1: center = row2, above = row1, below = row3
++    movu              m0, [row2q+xq]
++    paddw             m0, m0
++    movu              m4, [row1q+xq]
++    paddw             m4, [row3q+xq]
++    psubw             m4, m0
++    pabsw             m4, m4           ; vert1
++    movu              m5, [row1q+xq+2]
++    paddw             m5, [row3q+xq-2]
++    psubw             m5, m0
++    pabsw             m5, m5           ; anti_diag1
++    movu              m6, [row1q+xq-2]
++    paddw             m6, [row3q+xq+2]
++    psubw             m6, m0
++    pabsw             m6, m6           ; diag1
++
++    paddw             m1, m4
++    paddw             m2, m5
++    paddw             m3, m6
++    phaddw            m1, m1
++    phaddw            m2, m2
++    phaddw            m3, m3
++    vpermq            m1, m1, q3120
++    vpermq            m2, m2, q3120
++    vpermq            m3, m3, q3120
++    movu           [fvq], xm1
++    movu          [fadq], xm2
++    movu           [fdq], xm3
++
++    add              fvq, 16
++    add             fadq, 16
++    add              fdq, 16
++    add               xq, 32
++    sub              n2d, 8
++    jg .loop
++    RET
++
++; ============================================================================
++; void dav2d_wiener16_multi_strip4_avx2(uint16_t *p, ptrdiff_t stride,
++;                                       const uint16_t *const ptrs[12],
++;                                       const int8_t (*filters)[16],
++;                                       const uint8_t *classes,
++;                                       int w, int ll_mask, int bdmax)
++; Processes 4 rows (by strip) of 10/12-bit ns_wiener_multi (16 symmetric taps).
++; ============================================================================
++struc MultiStk
++    .w:       resb 8*64        ; 8 pairs x (32B lo [b0|b2] + 32B hi [b1|b3])
++    .ftmp:    resb 4*32        ; 4 x 16 int16_t unpacked filters
++    .p_base:  resq 1
++    .ptrs:    resq 1
++    .filters: resq 1
++    .classes: resq 1
++    .stride:  resq 1
++    .x_bytes: resq 1
++    .w_rem:   resd 1
++    .ll_mask: resd 1
++    .bx:      resd 1
++    .pad:     resd 1
++endstruc
++
++%macro MULTI_TAP_PAIR 10 ; rA1, offA1, rA2, offA2, rB1, offB1, rB2, offB2, pair_idx, xreg
++    movu              m0, [%1+%10+(%2)]
++    movu              m1, [%3+%10+(%4)]
++    paddw             m0, m1
++    psubw             m0, m9
++    movu              m2, [%5+%10+(%6)]
++    movu              m3, [%7+%10+(%8)]
++    paddw             m2, m3
++    psubw             m2, m9
++    punpcklwd         m4, m0, m2
++    punpckhwd         m5, m0, m2
++    pmaddwd           m4, [rsp+MultiStk.w+(%9)*64+ 0]
++    pmaddwd           m5, [rsp+MultiStk.w+(%9)*64+32]
++    paddd             m6, m4
++    paddd             m7, m5
++%endmacro
++
++INIT_YMM avx2
++cglobal wiener16_multi_strip4, 6, 15, 16, 0-MultiStk_size, p, stride, ptrs, filters, classes, w
++    mov [rsp+MultiStk.p_base], pq
++    mov [rsp+MultiStk.stride], strideq
++    mov [rsp+MultiStk.ptrs], ptrsq
++    mov [rsp+MultiStk.filters], filtersq
++    mov [rsp+MultiStk.classes], classesq
++    mov [rsp+MultiStk.w_rem], wd
++    mov              r6d, r6m          ; ll_mask
++    mov [rsp+MultiStk.ll_mask], r6d
++    mov              r7d, r7m          ; bdmax
++    vmovd           xm14, r7d
++    vpbroadcastw     m14, xm14
++    vpbroadcastd     m13, [pd_64]
++    pxor            xm15, xm15
++    mov qword [rsp+MultiStk.x_bytes], 0
++    mov dword [rsp+MultiStk.bx], 0
++
++.group_loop:
++    mov              r6d, [rsp+MultiStk.ll_mask]
++    mov             r14d, [rsp+MultiStk.w_rem]
++    mov              r7d, r6d
++    cmp             r14d, 16
++    jl .check_skip8
++    and              r7d, 0xf
++    cmp              r7d, 0xf
++    je .next_group
++    jmp .pack_filters
++.check_skip8:
++    and              r7d, 0x3
++    cmp              r7d, 0x3
++    je .next_group
++
++.pack_filters:
++    vmovd           xm12, r6d
++    vpbroadcastq     m12, xm12
++    vpsllvq          m12, m12, [pq_ll_shl]
++
++    mov              r8q, [rsp+MultiStk.classes]
++    mov              r9d, [rsp+MultiStk.bx]
++    mov             r10q, [rsp+MultiStk.filters]
++
++    movzx            r6d, byte [r8q+r9q+0]
++    shl              r6d, 4
++    vpmovsxbw         m0, [r10q+r6q]
++    mova [rsp+MultiStk.ftmp+ 0], m0
++
++    movzx            r7d, byte [r8q+r9q+1]
++    shl              r7d, 4
++    vpmovsxbw         m1, [r10q+r7q]
++    mova [rsp+MultiStk.ftmp+32], m1
++
++    cmp             r14d, 16
++    jl .pack_half
++    movzx            r6d, byte [r8q+r9q+2]
++    shl              r6d, 4
++    vpmovsxbw         m2, [r10q+r6q]
++    mova [rsp+MultiStk.ftmp+64], m2
++
++    movzx            r7d, byte [r8q+r9q+3]
++    shl              r7d, 4
++    vpmovsxbw         m3, [r10q+r7q]
++    mova [rsp+MultiStk.ftmp+96], m3
++    jmp .pack_pairs
++.pack_half:
++    mova [rsp+MultiStk.ftmp+64], m0
++    mova [rsp+MultiStk.ftmp+96], m1
++
++.pack_pairs:
++%assign k 0
++%rep 8
++    vpbroadcastd     xm0, [rsp+MultiStk.ftmp+ 0+k*4]
++    vpbroadcastd     xm1, [rsp+MultiStk.ftmp+64+k*4]
++    vinserti128       m0, m0, xm1, 1
++    mova [rsp+MultiStk.w+k*64+ 0], m0
++    vpbroadcastd     xm0, [rsp+MultiStk.ftmp+32+k*4]
++    vpbroadcastd     xm1, [rsp+MultiStk.ftmp+96+k*4]
++    vinserti128       m0, m0, xm1, 1
++    mova [rsp+MultiStk.w+k*64+32], m0
++%assign k k+1
++%endrep
++
++    ; Inner 4-row loop: r0=p_cur, r1=x_bytes, r2=ptrs_cur, r3=row_cnt, r4=stride, r5..r13=ptrs[0..8], r14=w_rem
++    mov              r1q, [rsp+MultiStk.x_bytes]
++    mov              r0q, [rsp+MultiStk.p_base]
++    add              r0q, r1q
++    mov              r2q, [rsp+MultiStk.ptrs]
++    mov              r4q, [rsp+MultiStk.stride]
++    mov              r5q, [r2q+0*8]
++    mov              r6q, [r2q+1*8]
++    mov              r7q, [r2q+2*8]
++    mov              r8q, [r2q+3*8]
++    mov              r9q, [r2q+4*8]
++    mov             r10q, [r2q+5*8]
++    mov             r11q, [r2q+6*8]
++    mov             r12q, [r2q+7*8]
++    mov             r13q, [r2q+8*8]
++    mov              r3d, 4
++
++.row_loop:
++    movu              m8, [r9q+r1q]
++    paddw             m9, m8, m8
++    punpcklwd         m6, m8, m15
++    punpckhwd         m7, m8, m15
++    pslld             m6, 7
++    pslld             m7, 7
++    paddd             m6, m13
++    paddd             m7, m13
++
++    MULTI_TAP_PAIR r10q,  0, r8q,  0, r9q,  2, r9q, -2, 0, r1q
++    MULTI_TAP_PAIR r11q,  0, r7q,  0, r9q,  4, r9q, -4, 1, r1q
++    MULTI_TAP_PAIR r10q,  2, r8q, -2, r8q,  2,r10q, -2, 2, r1q
++    MULTI_TAP_PAIR r11q,  2, r7q, -2,r11q, -2, r7q,  2, 3, r1q
++    MULTI_TAP_PAIR r10q,  4, r8q, -4,r10q, -4, r8q,  4, 4, r1q
++    MULTI_TAP_PAIR r12q,  0, r6q,  0, r9q,  6, r9q, -6, 5, r1q
++    MULTI_TAP_PAIR r13q,  0, r5q,  0, r9q,  8, r9q, -8, 6, r1q
++    MULTI_TAP_PAIR r12q,  6, r6q, -6,r12q, -6, r6q,  6, 7, r1q
++
++    psrad             m6, 7
++    psrad             m7, 7
++    packssdw          m6, m7
++    pmaxsw            m6, m15
++    pminsw            m6, m14
++    vblendvpd         m6, m6, m8, m12
++
++    cmp             r14d, 16
++    jl .store8
++    movu            [r0q], m6
++    jmp .row_next
++.store8:
++    movu            [r0q], xm6
++.row_next:
++    dec              r3d
++    jz .next_group
++    add              r0q, r4q
++    add              r2q, 8
++    mov              r5q, r6q
++    mov              r6q, r7q
++    mov              r7q, r8q
++    mov              r8q, r9q
++    mov              r9q, r10q
++    mov             r10q, r11q
++    mov             r11q, r12q
++    mov             r12q, r13q
++    mov             r13q, [r2q+8*8]
++    jmp .row_loop
++
++.next_group:
++    shr dword [rsp+MultiStk.ll_mask], 4
++    add dword [rsp+MultiStk.bx], 4
++    add qword [rsp+MultiStk.x_bytes], 32
++    sub dword [rsp+MultiStk.w_rem], 16
++    jg .group_loop
++    RET
++
++; ============================================================================
++; void dav2d_wiener16_pc_strip4_avx2(uint16_t *p, ptrdiff_t stride,
++;                                    const uint16_t *const ptrs[12],
++;                                    const int8_t (*filters)[13],
++;                                    const uint8_t *classes,
++;                                    int w, int ll_mask, int bdmax)
++; Processes 4 rows (by strip) of 10/12-bit pc_wiener (12 symmetric taps + f12).
++; ============================================================================
++struc PcStk
++    .w:       resb 6*64        ; 6 pairs x (32B lo [b0|b2] + 32B hi [b1|b3])
++    .f12_lo:  resb 32          ; (int16_t f[12], int16_t 64) for [b0|b2]
++    .f12_hi:  resb 32          ; (int16_t f[12], int16_t 64) for [b1|b3]
++    .ftmp:    resb 4*32        ; 4 x 12 int16_t unpacked filters (padded to 32B)
++    .f12tmp:  resd 4           ; 4 x packed (f[12], 64) dwords
++    .p_base:  resq 1
++    .ptrs:    resq 1
++    .filters: resq 1
++    .classes: resq 1
++    .stride:  resq 1
++    .x_bytes: resq 1
++    .w_rem:   resd 1
++    .ll_mask: resd 1
++    .bx:      resd 1
++    .pad:     resd 5
++endstruc
++
++%macro PC_LOAD_FILTER13 4 ; cls_reg, filters_reg, ftmp_off, f12_idx
++    ; Exact 13-byte load: 8B + 4B + 1B (zero over-read)
++    lea              r5d, [%1q+%1q*2]  ; 3*c
++    lea              r5d, [%1q+r5q*4]  ; 13*c
++    movq             xm0, [%2+r5q]
++    pinsrd           xm0, [%2+r5q+8], 2
++    vpmovsxbw         m0, xm0
++    mova [rsp+PcStk.ftmp+(%3)], m0
++    movsx            r5d, byte [%2+r5q+12]
++    and              r5d, 0xffff
++    or               r5d, (64 << 16)
++    mov [rsp+PcStk.f12tmp+(%4)*4], r5d
++%endmacro
++
++%macro PC_TAP_PAIR 10 ; rA1, offA1, rA2, offA2, rB1, offB1, rB2, offB2, pair_idx, xreg
++    movu              m0, [%1+%10+(%2)]
++    paddw             m0, [%3+%10+(%4)]
++    movu              m2, [%5+%10+(%6)]
++    paddw             m2, [%7+%10+(%8)]
++    punpcklwd         m4, m0, m2
++    punpckhwd         m5, m0, m2
++    pmaddwd           m4, [rsp+PcStk.w+(%9)*64+ 0]
++    pmaddwd           m5, [rsp+PcStk.w+(%9)*64+32]
++    paddd             m6, m4
++    paddd             m7, m5
++%endmacro
++
++INIT_YMM avx2
++cglobal wiener16_pc_strip4, 6, 15, 16, 0-PcStk_size, p, stride, ptrs, filters, classes, w
++    mov [rsp+PcStk.p_base], pq
++    mov [rsp+PcStk.stride], strideq
++    mov [rsp+PcStk.ptrs], ptrsq
++    mov [rsp+PcStk.filters], filtersq
++    mov [rsp+PcStk.classes], classesq
++    mov [rsp+PcStk.w_rem], wd
++    mov              r6d, r6m          ; ll_mask
++    mov [rsp+PcStk.ll_mask], r6d
++    mov              r7d, r7m          ; bdmax
++    vmovd           xm14, r7d
++    vpbroadcastw     m14, xm14
++    vpbroadcastd     m13, [pw_1]
++    pxor            xm15, xm15
++    mov qword [rsp+PcStk.x_bytes], 0
++    mov dword [rsp+PcStk.bx], 0
++
++.group_loop:
++    mov              r6d, [rsp+PcStk.ll_mask]
++    mov             r14d, [rsp+PcStk.w_rem]
++    mov              r7d, r6d
++    cmp             r14d, 16
++    jl .check_skip8
++    and              r7d, 0xf
++    cmp              r7d, 0xf
++    je .next_group
++    jmp .pack_filters
++.check_skip8:
++    and              r7d, 0x3
++    cmp              r7d, 0x3
++    je .next_group
++
++.pack_filters:
++    vmovd           xm12, r6d
++    vpbroadcastq     m12, xm12
++    vpsllvq          m12, m12, [pq_ll_shl]
++
++    mov              r8q, [rsp+PcStk.classes]
++    mov              r9d, [rsp+PcStk.bx]
++    mov             r10q, [rsp+PcStk.filters]
++
++    movzx            r6d, byte [r8q+r9q+0]
++    PC_LOAD_FILTER13 r6, r10q, 0, 0
++    movzx            r6d, byte [r8q+r9q+1]
++    PC_LOAD_FILTER13 r6, r10q, 32, 1
++
++    cmp             r14d, 16
++    jl .pack_half
++    movzx            r6d, byte [r8q+r9q+2]
++    PC_LOAD_FILTER13 r6, r10q, 64, 2
++    movzx            r6d, byte [r8q+r9q+3]
++    PC_LOAD_FILTER13 r6, r10q, 96, 3
++    jmp .pack_pairs
++.pack_half:
++    mova              m0, [rsp+PcStk.ftmp+ 0]
++    mova              m1, [rsp+PcStk.ftmp+32]
++    mova [rsp+PcStk.ftmp+64], m0
++    mova [rsp+PcStk.ftmp+96], m1
++    mov              r5d, [rsp+PcStk.f12tmp+0]
++    mov              r6d, [rsp+PcStk.f12tmp+4]
++    mov [rsp+PcStk.f12tmp+ 8], r5d
++    mov [rsp+PcStk.f12tmp+12], r6d
++
++.pack_pairs:
++%assign k 0
++%rep 6
++    vpbroadcastd     xm0, [rsp+PcStk.ftmp+ 0+k*4]
++    vpbroadcastd     xm1, [rsp+PcStk.ftmp+64+k*4]
++    vinserti128       m0, m0, xm1, 1
++    mova [rsp+PcStk.w+k*64+ 0], m0
++    vpbroadcastd     xm0, [rsp+PcStk.ftmp+32+k*4]
++    vpbroadcastd     xm1, [rsp+PcStk.ftmp+96+k*4]
++    vinserti128       m0, m0, xm1, 1
++    mova [rsp+PcStk.w+k*64+32], m0
++%assign k k+1
++%endrep
++    vpbroadcastd     xm0, [rsp+PcStk.f12tmp+0]
++    vpbroadcastd     xm1, [rsp+PcStk.f12tmp+8]
++    vinserti128       m0, m0, xm1, 1
++    mova [rsp+PcStk.f12_lo], m0
++    vpbroadcastd     xm0, [rsp+PcStk.f12tmp+4]
++    vpbroadcastd     xm1, [rsp+PcStk.f12tmp+12]
++    vinserti128       m0, m0, xm1, 1
++    mova [rsp+PcStk.f12_hi], m0
++
++    ; Inner 4-row loop: r6..r12 = ptrs[1..7] (dy = -3..+3), center = r9 = ptrs[4]
++    mov              r1q, [rsp+PcStk.x_bytes]
++    mov              r0q, [rsp+PcStk.p_base]
++    add              r0q, r1q
++    mov              r2q, [rsp+PcStk.ptrs]
++    mov              r4q, [rsp+PcStk.stride]
++    mov              r6q, [r2q+1*8]
++    mov              r7q, [r2q+2*8]
++    mov              r8q, [r2q+3*8]
++    mov              r9q, [r2q+4*8]
++    mov             r10q, [r2q+5*8]
++    mov             r11q, [r2q+6*8]
++    mov             r12q, [r2q+7*8]
++    mov              r3d, 4
++
++.row_loop:
++    movu              m8, [r9q+r1q]
++    paddw             m9, m8, m8       ; 2 * m
++    punpcklwd         m6, m9, m13      ; (2*m, 1)
++    punpckhwd         m7, m9, m13
++    pmaddwd           m6, [rsp+PcStk.f12_lo] ; 2*m*f[12] + 64
++    pmaddwd           m7, [rsp+PcStk.f12_hi]
++
++    PC_TAP_PAIR r10q,  0, r8q,  0, r9q,  2, r9q, -2, 0, r1q
++    PC_TAP_PAIR r11q,  0, r7q,  0, r9q,  4, r9q, -4, 1, r1q
++    PC_TAP_PAIR r10q,  2, r8q, -2, r8q,  2,r10q, -2, 2, r1q
++    PC_TAP_PAIR r11q,  2, r7q, -2,r11q, -2, r7q,  2, 3, r1q
++    PC_TAP_PAIR r10q,  4, r8q, -4,r10q, -4, r8q,  4, 4, r1q
++    PC_TAP_PAIR r12q,  0, r6q,  0, r9q,  6, r9q, -6, 5, r1q
++
++    psrad             m6, 7
++    psrad             m7, 7
++    packssdw          m6, m7
++    pmaxsw            m6, m15
++    pminsw            m6, m14
++    vblendvpd         m6, m6, m8, m12
++
++    cmp             r14d, 16
++    jl .store8
++    movu            [r0q], m6
++    jmp .row_next
++.store8:
++    movu            [r0q], xm6
++.row_next:
++    dec              r3d
++    jz .next_group
++    add              r0q, r4q
++    add              r2q, 8
++    mov              r6q, r7q
++    mov              r7q, r8q
++    mov              r8q, r9q
++    mov              r9q, r10q
++    mov             r10q, r11q
++    mov             r11q, r12q
++    mov             r12q, [r2q+7*8]
++    jmp .row_loop
++
++.next_group:
++    shr dword [rsp+PcStk.ll_mask], 4
++    add dword [rsp+PcStk.bx], 4
++    add qword [rsp+PcStk.x_bytes], 32
++    sub dword [rsp+PcStk.w_rem], 16
++    jg .group_loop
++    RET
++
++%endif
+-- 
+2.49.0.windows.1
+
