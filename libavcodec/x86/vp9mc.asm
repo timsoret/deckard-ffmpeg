@@ -686,92 +686,96 @@ filter_v_fn avg
 
 %if ARCH_X86_64
 
+; Full-32-pixel-wide 1-row step of 8-row rotating sliding-window vertical 8-tap filter:
+; Reads only 1 new 32-byte row (m%8) per 32 output pixels (8x fewer loads than upstream),
+; zero vinserti128/vextracti128, zero mova register shifts, single 32-byte pavgb & store.
+%macro FILTER_VX2_ROW_AVX2 11 ; op, r0, r1, r2, r3, r4, r5, r6, r7, src_mem, dst_mem
+    movu        m%9, %10
+    punpcklbw   m12, m%2, m%3
+    punpckhbw   m13, m%2, m%3
+    pmaddubsw   m12, m8
+    pmaddubsw   m13, m8
+    punpcklbw   m14, m%6, m%7
+    punpckhbw   m15, m%6, m%7
+    pmaddubsw   m14, m10
+    pmaddubsw   m15, m10
+    paddw       m12, m14
+    paddw       m13, m15
+    punpcklbw   m14, m%4, m%5
+    punpcklbw   m15, m%8, m%9
+    pmaddubsw   m14, m9
+    pmaddubsw   m15, m11
+    paddw       m14, m15
+    paddsw      m12, m14
+    punpckhbw   m14, m%4, m%5
+    punpckhbw   m15, m%8, m%9
+    pmaddubsw   m14, m9
+    pmaddubsw   m15, m11
+    paddw       m14, m15
+    paddsw      m13, m14
+    pmulhrsw    m12, [pw_256]
+    pmulhrsw    m13, [pw_256]
+    packuswb    m12, m13
+%ifidn %1, avg
+    pavgb       m12, %11
+%endif
+    mova        %11, m12
+%endmacro
+
 %macro filter_vx2_fn 1
 %assign %%px mmsize
 %if cpuflag(avx2)
-cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _8, 6, 9, 16, dst, dstride, src, sstride, h, filtery, sstride3, dst0, h0
-    mova       m13, [pw_256]
+cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _8, 6, 8, 16, dst, dstride, src, sstride, h, filtery, sstride3, dstride3
     mova        m8, [filteryq+ 0]
     mova        m9, [filteryq+32]
     mova       m10, [filteryq+64]
     mova       m11, [filteryq+96]
     lea  sstride3q, [sstrideq*3]
+    lea  dstride3q, [dstrideq*3]
     sub       srcq, sstride3q
-    lea   filteryq, [srcq+16]
-    lea      dst0q, [dstq+16]
-    mov        h0d, hd
-.strip:
-    movu       xm0, [srcq]
-    movu       xm1, [srcq+sstrideq]
-    movu       xm2, [srcq+sstrideq*2]
-    movu       xm3, [srcq+sstride3q]
+    movu        m0, [srcq]
+    movu        m1, [srcq+sstrideq]
+    movu        m2, [srcq+sstrideq*2]
+    movu        m3, [srcq+sstride3q]
     lea       srcq, [srcq+sstrideq*4]
-    movu       xm4, [srcq]
-    movu       xm5, [srcq+sstrideq]
-    movu      xm12, [srcq+sstrideq*2]
+    movu        m4, [srcq]
+    movu        m5, [srcq+sstrideq]
+    movu        m6, [srcq+sstrideq*2]
     add       srcq, sstride3q
-    vinserti128 m6, m0, xm1, 1
-    vinserti128 m7, m1, xm2, 1
-    punpcklbw   m0, m6, m7
-    punpckhbw   m1, m6, m7
-    vinserti128 m6, m2, xm3, 1
-    vinserti128 m7, m3, xm4, 1
-    punpcklbw   m2, m6, m7
-    punpckhbw   m3, m6, m7
-    vinserti128 m6, m4, xm5, 1
-    vinserti128 m7, m5, xm12, 1
-    punpcklbw   m4, m6, m7
-    punpckhbw   m5, m6, m7
+    sub         hd, 8
+    jl .tail_enter
 align 16
-.loop:
-    movu       xm6, [srcq]
-    movu       xm7, [srcq+sstrideq]
-    lea       srcq, [srcq+sstrideq*2]
-    vinserti128 m14, m12, xm6, 1
-    mova       xm12, xm7
-    vinserti128  m6,  m6, xm7, 1
-    punpckhbw    m7, m14, m6
-    punpcklbw    m6, m14, m6
-    pmaddubsw    m0, m8
-    pmaddubsw    m1, m8
-    pmaddubsw   m14, m4, m10
-    pmaddubsw   m15, m5, m10
-    paddw        m0, m14
-    paddw        m1, m15
-    pmaddubsw   m14, m2, m9
-    pmaddubsw   m15, m6, m11
-    paddw       m14, m15
-    paddsw       m0, m14
-    pmaddubsw   m14, m3, m9
-    pmaddubsw   m15, m7, m11
-    paddw       m14, m15
-    paddsw       m1, m14
-    pmulhrsw     m0, m13
-    pmulhrsw     m1, m13
-    packuswb     m0, m1
-%ifidn %1, avg
-    mova       xm14, [dstq]
-    vinserti128 m14, m14, [dstq+dstrideq], 1
-    pavgb        m0, m14
-%endif
-    mova        [dstq], xm0
-    vextracti128 [dstq+dstrideq], m0, 1
-    mova         m0, m2
-    mova         m1, m3
-    mova         m2, m4
-    mova         m3, m5
-    mova         m4, m6
-    mova         m5, m7
-    lea        dstq, [dstq+dstrideq*2]
-    sub          hd, 2
-    jg .loop
-    test      dst0q, dst0q
+.loop8:
+    FILTER_VX2_ROW_AVX2 %1, 0, 1, 2, 3, 4, 5, 6, 7, [srcq],           [dstq]
+    FILTER_VX2_ROW_AVX2 %1, 1, 2, 3, 4, 5, 6, 7, 0, [srcq+sstrideq],  [dstq+dstrideq]
+    FILTER_VX2_ROW_AVX2 %1, 2, 3, 4, 5, 6, 7, 0, 1, [srcq+sstrideq*2],[dstq+dstrideq*2]
+    FILTER_VX2_ROW_AVX2 %1, 3, 4, 5, 6, 7, 0, 1, 2, [srcq+sstride3q], [dstq+dstride3q]
+    lea       srcq, [srcq+sstrideq*4]
+    lea       dstq, [dstq+dstrideq*4]
+    FILTER_VX2_ROW_AVX2 %1, 4, 5, 6, 7, 0, 1, 2, 3, [srcq],           [dstq]
+    FILTER_VX2_ROW_AVX2 %1, 5, 6, 7, 0, 1, 2, 3, 4, [srcq+sstrideq],  [dstq+dstrideq]
+    FILTER_VX2_ROW_AVX2 %1, 6, 7, 0, 1, 2, 3, 4, 5, [srcq+sstrideq*2],[dstq+dstrideq*2]
+    FILTER_VX2_ROW_AVX2 %1, 7, 0, 1, 2, 3, 4, 5, 6, [srcq+sstride3q], [dstq+dstride3q]
+    lea       srcq, [srcq+sstrideq*4]
+    lea       dstq, [dstq+dstrideq*4]
+    sub         hd, 8
+    jge .loop8
+.tail_enter:
+    add         hd, 8
     jz .done
-    mov        srcq, filteryq
-    mov        dstq, dst0q
-    mov          hd, h0d
-    xor       dst0d, dst0d
-    jmp .strip
+.tail:
+    FILTER_VX2_ROW_AVX2 %1, 0, 1, 2, 3, 4, 5, 6, 7, [srcq], [dstq]
+    add       srcq, sstrideq
+    add       dstq, dstrideq
+    mova        m0, m1
+    mova        m1, m2
+    mova        m2, m3
+    mova        m3, m4
+    mova        m4, m5
+    mova        m5, m6
+    mova        m6, m7
+    dec         hd
+    jg .tail
 .done:
     RET
 %else

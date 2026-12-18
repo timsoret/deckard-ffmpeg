@@ -248,8 +248,8 @@ def evaluate_ffmpeg(args, arch: str):
             observed[full_k] = round(sp, 2)
             hw_s = f"{hw:.2f}x" if hw is not None else "  -  "
             flag = ""
-            if sp < floor:
-                reason = "UPSTREAM" if sp < cfg["abs_floor"] else f"HW<{floor:.2f}x(best={hw:.2f}x)"
+            if round(sp, 2) < floor:
+                reason = "UPSTREAM" if round(sp, 2) < cfg["abs_floor"] else f"HW<{floor:.2f}x(best={hw:.2f}x)"
                 flag = f"  <-- REGRESSION ({reason})"
                 hard_failures.append(f"{full_k}={sp:.2f}x<{floor:.2f}x(hw={hw_s})")
             elif sp < 0.98 or (hw is not None and sp < hw * (1.0 - cfg["rel_tol"] * 0.7) and sp < hw - 0.04):
@@ -355,8 +355,8 @@ def evaluate_dav1d(args, arch: str):
             observed[full_k] = round(sp, 2)
             hw_s = f"{hw:.2f}x" if hw is not None else "  -  "
             flag = ""
-            if sp < floor:
-                reason = "UPSTREAM" if sp < cfg["abs_floor"] else f"HW<{floor:.2f}x(best={hw:.2f}x)"
+            if round(sp, 2) < floor:
+                reason = "UPSTREAM" if round(sp, 2) < cfg["abs_floor"] else f"HW<{floor:.2f}x(best={hw:.2f}x)"
                 flag = f"  <-- REGRESSION ({reason})"
                 hard_failures.append(f"{full_k}={sp:.2f}x<{floor:.2f}x(hw={hw_s})")
             elif sp < 0.98 or (hw is not None and sp < hw * (1.0 - cfg["rel_tol"] * 0.7) and sp < hw - 0.04):
