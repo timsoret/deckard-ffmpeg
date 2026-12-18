@@ -677,7 +677,7 @@ jobs:
           if errorlevel 1 exit /b 1
           cl /nologo /O2 /MD bench\test_slicethread_stress.c /Fe:"C:\b\ff\test_slicethread_stress.exe" /link /LIBPATH:"C:\b\ff\ci-out\imports" avutil.lib
           if errorlevel 1 exit /b 1
-          cl /nologo /O2 /MD /I"C:\b\ff\ci-out\include" bench\test_regressions.c /Fe:"C:\b\ff\test_regressions.exe" /link /LIBPATH:"C:\b\ff\ci-out\imports" avformat.lib avcodec.lib avutil.lib
+          cl /nologo /O2 /MD /I"C:\b\ff\ci-out\include" bench\test_regressions.c /Fe:"C:\b\ff\test_regressions.exe" /link /LIBPATH:"C:\b\ff\ci-out\imports" avformat.lib avcodec.lib avutil.lib swscale.lib
           if errorlevel 1 exit /b 1
           "@
           Set-Content -Path build_ci_bench.bat -Value $bat -Encoding ASCII
