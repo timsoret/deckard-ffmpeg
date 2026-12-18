@@ -17,6 +17,7 @@
  */
 
 #include "config.h"
+#include <string.h>
 #include "libavutil/attributes.h"
 #include "libswscale/swscale.h"
 #include "libswscale/swscale_internal.h"
@@ -69,6 +70,222 @@ void ff_hscale16to19_X8_neon_asm(int shift, int16_t *_dst, int dstW,
 void ff_hscale16to19_X4_neon_asm(int shift, int16_t *_dst, int dstW,
                       const uint8_t *_src, const int16_t *filter,
                       const int32_t *filterPos, int filterSize);
+
+void ff_hscale10to15_1_id_neon_asm(int shift_left, int16_t *dst, int dstW,
+                                   const uint8_t *src);
+void ff_hscale10to15_8_half_neon_asm(int sh, int16_t *dst, int n8,
+                                     const uint16_t *src, const int16_t *filter);
+void ff_hscale10to15_12_half_neon_asm(int sh, int16_t *dst, int n8,
+                                      const uint16_t *src, const int16_t *filter);
+
+static int is_hscale_identity_filter_aarch64(const int16_t *filter,
+                                             const int32_t *filterPos,
+                                             int filterSize, int dstW, int srcW)
+{
+    if (!filter || !filterPos || filterSize <= 0 || dstW <= 0 || dstW > srcW)
+        return 0;
+    for (int x = 0; x < dstW; x++) {
+        int k = x - filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        if (k < 0 || k >= filterSize || f[k] != 16384)
+            return 0;
+        for (int j = 0; j < filterSize; j++) {
+            if (j != k && f[j] != 0)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_hscale_half_const_filter_aarch64(const int16_t *filter,
+                                               const int32_t *filterPos,
+                                               int filterSize, int dstW, int srcW)
+{
+    int left = filterSize / 2;
+    int right = dstW - left;
+    int base_off;
+    const int16_t *ref_f;
+    if (!filter || !filterPos || dstW < filterSize + 16 || srcW < 2 * dstW)
+        return 0;
+    base_off = filterPos[left] - 2 * left;
+    ref_f = filter + (size_t)left * filterSize;
+    for (int x = left; x < right; x++) {
+        if (filterPos[x] != 2 * x + base_off)
+            return 0;
+        if (filterPos[x] < 0 || filterPos[x] + filterSize > srcW)
+            return 0;
+        if (memcmp(filter + (size_t)x * filterSize, ref_f, (size_t)filterSize * sizeof(int16_t)) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+static void ff_hscale10to15_1_id_neon(SwsInternal *c, int16_t *dst, int dstW,
+                                      const uint8_t *src, const int16_t *filter,
+                                      const int32_t *filterPos, int filterSize)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
+    int sh = desc->comp[0].depth - 1;
+    ff_hscale10to15_1_id_neon_asm(14 - sh, dst, dstW, src);
+}
+
+static void hscale10to15_half_const_neon_common(SwsInternal *c, int16_t *dst, int dstW,
+                                                const uint8_t *_src, const int16_t *filter,
+                                                const int32_t *filterPos, int filterSize)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
+    const uint16_t *src = (const uint16_t *)_src;
+    const int sh    = desc->comp[0].depth - 1;
+    const int left  = filterSize / 2;
+    const int right = dstW - left;
+    const int start = filterPos[left];
+    const int safe_end = filterPos[right - 1] + filterSize;
+    const int max_n8_dst = (right - left) / 8;
+    const int max_n8_src = (safe_end - start) / 16 - 1;
+    const int n8 = FFMAX(0, FFMIN(max_n8_dst, max_n8_src));
+    const int vec_end = left + n8 * 8;
+
+    for (int x = 0; x < left; x++) {
+        int val = 0;
+        const int pos = filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        for (int j = 0; j < filterSize; j++)
+            val += src[pos + j] * f[j];
+        dst[x] = FFMIN(val >> sh, 32767);
+    }
+
+    if (n8 > 0) {
+        if (filterSize == 8)
+            ff_hscale10to15_8_half_neon_asm(sh, dst + left, n8,
+                                            src + start, filter + (size_t)left * 8);
+        else
+            ff_hscale10to15_12_half_neon_asm(sh, dst + left, n8,
+                                             src + start, filter + (size_t)left * 12);
+    }
+
+    for (int x = vec_end; x < dstW; x++) {
+        int val = 0;
+        const int pos = filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        for (int j = 0; j < filterSize; j++)
+            val += src[pos + j] * f[j];
+        dst[x] = FFMIN(val >> sh, 32767);
+    }
+}
+
+typedef struct SwsNeonFullXArgs {
+    const int16_t  *lumFilter;
+    const int16_t **lumSrc;
+    const int16_t  *chrFilter;
+    const int16_t **chrUSrc;
+    const int16_t **chrVSrc;
+    const int      *coeffs;
+} SwsNeonFullXArgs;
+
+static_assert(offsetof(SwsNeonFullXArgs, lumFilter) == 0,  "SwsNeonFullXArgs offset mismatch");
+static_assert(offsetof(SwsNeonFullXArgs, lumSrc)    == 8,  "SwsNeonFullXArgs offset mismatch");
+static_assert(offsetof(SwsNeonFullXArgs, chrFilter) == 16, "SwsNeonFullXArgs offset mismatch");
+static_assert(offsetof(SwsNeonFullXArgs, chrUSrc)   == 24, "SwsNeonFullXArgs offset mismatch");
+static_assert(offsetof(SwsNeonFullXArgs, chrVSrc)   == 32, "SwsNeonFullXArgs offset mismatch");
+static_assert(offsetof(SwsNeonFullXArgs, coeffs)    == 40, "SwsNeonFullXArgs offset mismatch");
+static_assert(offsetof(SwsInternal, yuv2rgb_y_coeff)   - offsetof(SwsInternal, yuv2rgb_y_offset) == 1 * sizeof(int), "yuv2rgb coeff layout mismatch");
+static_assert(offsetof(SwsInternal, yuv2rgb_v2r_coeff) - offsetof(SwsInternal, yuv2rgb_y_offset) == 2 * sizeof(int), "yuv2rgb coeff layout mismatch");
+static_assert(offsetof(SwsInternal, yuv2rgb_v2g_coeff) - offsetof(SwsInternal, yuv2rgb_y_offset) == 3 * sizeof(int), "yuv2rgb coeff layout mismatch");
+static_assert(offsetof(SwsInternal, yuv2rgb_u2g_coeff) - offsetof(SwsInternal, yuv2rgb_y_offset) == 4 * sizeof(int), "yuv2rgb coeff layout mismatch");
+static_assert(offsetof(SwsInternal, yuv2rgb_u2b_coeff) - offsetof(SwsInternal, yuv2rgb_y_offset) == 5 * sizeof(int), "yuv2rgb coeff layout mismatch");
+
+void ff_yuv2p010l1_le_neon(const int16_t *src, uint8_t *dest, int dstW,
+                           const uint8_t *dither, int offset);
+void ff_yuv2p010lX_le_neon(const int16_t *filter, int filterSize,
+                           const int16_t **src, uint8_t *dest, int dstW,
+                           const uint8_t *dither, int offset);
+void ff_yuv2p010cX_le_neon(enum AVPixelFormat dstFormat, const uint8_t *chrDither,
+                           const int16_t *chrFilter, int chrFilterSize,
+                           const int16_t **chrUSrc, const int16_t **chrVSrc,
+                           uint8_t *dest, int chrDstW);
+
+#define DECL_PACKED32_NEON(fmt) \
+void ff_yuv2##fmt##32_full_X_neon_asm(const SwsNeonFullXArgs *args, \
+                                      int lumFilterSize, int chrFilterSize, \
+                                      uint8_t *dest, int dstW); \
+void ff_yuv2##fmt##32_half_X_neon_asm(const SwsNeonFullXArgs *args, \
+                                      int lumFilterSize, int chrFilterSize, \
+                                      uint8_t *dest, int pairs4); \
+static void yuv2##fmt##32_full_X_neon(SwsInternal *c, const int16_t *lumFilter, \
+                                      const int16_t **lumSrc, int lumFilterSize, \
+                                      const int16_t *chrFilter, const int16_t **chrUSrc, \
+                                      const int16_t **chrVSrc, int chrFilterSize, \
+                                      const int16_t **alpSrc, uint8_t *dest, int dstW, int y) \
+{ \
+    const SwsNeonFullXArgs args = { \
+        lumFilter, lumSrc, chrFilter, chrUSrc, chrVSrc, &c->yuv2rgb_y_offset \
+    }; \
+    ff_yuv2##fmt##32_full_X_neon_asm(&args, lumFilterSize, chrFilterSize, dest, dstW); \
+}
+
+DECL_PACKED32_NEON(bgrx)
+DECL_PACKED32_NEON(rgbx)
+DECL_PACKED32_NEON(xbgr)
+DECL_PACKED32_NEON(xrgb)
+
+static void yuv2rgbx32_X_neon(SwsInternal *c, const int16_t *lumFilter,
+                              const int16_t **lumSrc, int lumFilterSize,
+                              const int16_t *chrFilter, const int16_t **chrUSrc,
+                              const int16_t **chrVSrc, int chrFilterSize,
+                              const int16_t **alpSrc, uint8_t *_dest, int dstW, int y)
+{
+    uint32_t *dest = (uint32_t *)_dest;
+    const int pairs = (dstW + 1) >> 1;
+    const int pairs4 = (dstW >> 1) & ~3;
+    int i = 0;
+
+    if (pairs4 > 0 && c->yuv2rgb_half_params[0]) {
+        const SwsNeonFullXArgs args = {
+            lumFilter, lumSrc, chrFilter, chrUSrc, chrVSrc, c->yuv2rgb_half_params
+        };
+        switch (c->opts.dst_format) {
+        case AV_PIX_FMT_BGRA:
+            ff_yuv2bgrx32_half_X_neon_asm(&args, lumFilterSize, chrFilterSize, _dest, pairs4);
+            i = pairs4;
+            break;
+        case AV_PIX_FMT_RGBA:
+            ff_yuv2rgbx32_half_X_neon_asm(&args, lumFilterSize, chrFilterSize, _dest, pairs4);
+            i = pairs4;
+            break;
+        case AV_PIX_FMT_ABGR:
+            ff_yuv2xbgr32_half_X_neon_asm(&args, lumFilterSize, chrFilterSize, _dest, pairs4);
+            i = pairs4;
+            break;
+        case AV_PIX_FMT_ARGB:
+            ff_yuv2xrgb32_half_X_neon_asm(&args, lumFilterSize, chrFilterSize, _dest, pairs4);
+            i = pairs4;
+            break;
+        default:
+            break;
+        }
+    }
+
+    for (; i < pairs; i++) {
+        int Y1 = 1 << 18, Y2 = 1 << 18, U = 1 << 18, V = 1 << 18;
+        const uint32_t *r, *g, *b;
+        for (int j = 0; j < lumFilterSize; j++) {
+            Y1 += lumSrc[j][i * 2 + 0] * (unsigned)lumFilter[j];
+            Y2 += lumSrc[j][i * 2 + 1] * (unsigned)lumFilter[j];
+        }
+        for (int j = 0; j < chrFilterSize; j++) {
+            U += chrUSrc[j][i] * (unsigned)chrFilter[j];
+            V += chrVSrc[j][i] * (unsigned)chrFilter[j];
+        }
+        Y1 >>= 19; Y2 >>= 19; U >>= 19; V >>= 19;
+        r = (const uint32_t *)c->table_rV[V + YUVRGB_TABLE_HEADROOM];
+        g = (const uint32_t *)(c->table_gU[U + YUVRGB_TABLE_HEADROOM] +
+                               c->table_gV[V + YUVRGB_TABLE_HEADROOM]);
+        b = (const uint32_t *)c->table_bU[U + YUVRGB_TABLE_HEADROOM];
+        dest[i * 2 + 0] = r[Y1] + g[Y1] + b[Y1];
+        if (i * 2 + 1 < dstW)
+            dest[i * 2 + 1] = r[Y2] + g[Y2] + b[Y2];
+    }
+}
 
 static void ff_hscale16to15_4_neon(SwsInternal *c, int16_t *_dst, int dstW,
                       const uint8_t *_src, const int16_t *filter,
@@ -370,11 +587,58 @@ av_cold void ff_sws_init_swscale_aarch64(SwsInternal *c)
     if (have_neon(cpu_flags)) {
         ASSIGN_SCALE_FUNC(c->hyScale, c->hLumFilterSize, neon);
         ASSIGN_SCALE_FUNC(c->hcScale, c->hChrFilterSize, neon);
+        if (!HAVE_BIGENDIAN && c->dstBpc <= 14 && (c->srcBpc == 10 || c->srcBpc == 12) &&
+            !isAnyRGB(c->opts.src_format) && c->opts.src_format != AV_PIX_FMT_PAL8) {
+            if (is_hscale_identity_filter_aarch64(c->hLumFilter, c->hLumFilterPos,
+                                                  c->hLumFilterSize, c->opts.dst_w, c->opts.src_w))
+                c->hyScale = ff_hscale10to15_1_id_neon;
+            else if ((c->hLumFilterSize == 8 || c->hLumFilterSize == 12) &&
+                     is_hscale_half_const_filter_aarch64(c->hLumFilter, c->hLumFilterPos,
+                                                         c->hLumFilterSize, c->opts.dst_w, c->opts.src_w))
+                c->hyScale = hscale10to15_half_const_neon_common;
+
+            if (is_hscale_identity_filter_aarch64(c->hChrFilter, c->hChrFilterPos,
+                                                  c->hChrFilterSize, c->chrDstW, c->chrSrcW))
+                c->hcScale = ff_hscale10to15_1_id_neon;
+            else if ((c->hChrFilterSize == 8 || c->hChrFilterSize == 12) &&
+                     is_hscale_half_const_filter_aarch64(c->hChrFilter, c->hChrFilterPos,
+                                                         c->hChrFilterSize, c->chrDstW, c->chrSrcW))
+                c->hcScale = hscale10to15_half_const_neon_common;
+        }
         ASSIGN_VSCALE_FUNC(c->yuv2plane1, neon);
         if (c->dstBpc == 8) {
             c->yuv2planeX = ff_yuv2planeX_8_neon;
             if (isSemiPlanarYUV(dstFormat) && !isDataInHighBits(dstFormat))
                 c->yuv2nv12cX = ff_yuv2nv12cX_neon;
+        }
+
+        if (!HAVE_BIGENDIAN && dstFormat == AV_PIX_FMT_P010LE) {
+            c->yuv2plane1 = ff_yuv2p010l1_le_neon;
+            c->yuv2planeX = ff_yuv2p010lX_le_neon;
+            c->yuv2nv12cX = ff_yuv2p010cX_le_neon;
+        }
+
+        if (!HAVE_BIGENDIAN && !c->needAlpha) {
+            if (c->opts.flags & SWS_FULL_CHR_H_INT) {
+                switch (dstFormat) {
+                case AV_PIX_FMT_BGRA: c->yuv2packedX = yuv2bgrx32_full_X_neon; break;
+                case AV_PIX_FMT_RGBA: c->yuv2packedX = yuv2rgbx32_full_X_neon; break;
+                case AV_PIX_FMT_ABGR: c->yuv2packedX = yuv2xbgr32_full_X_neon; break;
+                case AV_PIX_FMT_ARGB: c->yuv2packedX = yuv2xrgb32_full_X_neon; break;
+                default: break;
+                }
+            } else {
+                switch (dstFormat) {
+                case AV_PIX_FMT_BGRA:
+                case AV_PIX_FMT_RGBA:
+                case AV_PIX_FMT_ABGR:
+                case AV_PIX_FMT_ARGB:
+                    c->yuv2packedX = yuv2rgbx32_X_neon;
+                    break;
+                default:
+                    break;
+                }
+            }
         }
 
         if (isNBPS(dstFormat) && !isSemiPlanarYUV(dstFormat) && !isDataInHighBits(dstFormat)) {

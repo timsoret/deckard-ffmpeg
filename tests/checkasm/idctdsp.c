@@ -24,6 +24,7 @@
 
 #include "libavcodec/avcodec.h"
 #include "libavcodec/idctdsp.h"
+#include "libavcodec/simple_idct.h"
 
 #include "libavutil/common.h"
 #include "libavutil/internal.h"
@@ -92,8 +93,60 @@ static void check_add_put_clamped(void)
     }
 }
 
+static void check_simple_idct_highbd(void)
+{
+    LOCAL_ALIGNED_16(int16_t, blk0, [64]);
+    LOCAL_ALIGNED_16(int16_t, blk1, [64]);
+    LOCAL_ALIGNED_16(uint16_t, dst0, [8 * 16]);
+    LOCAL_ALIGNED_16(uint16_t, dst1, [8 * 16]);
+    static const int bitdepths[] = {
+        10,
+#if ARCH_AARCH64
+        12,
+#endif
+    };
+
+    for (size_t bi = 0; bi < FF_ARRAY_ELEMS(bitdepths); bi++) {
+        AVCodecContext avctx = { 0 };
+        IDCTDSPContext h = { 0 };
+        avctx.bits_per_raw_sample = bitdepths[bi];
+        avctx.idct_algo = FF_IDCT_AUTO;
+        ff_idctdsp_init(&h, &avctx);
+
+        if (check_func(h.idct_put, "idctdsp.simple_idct%d_put", bitdepths[bi])) {
+            declare_func(void, uint8_t *, ptrdiff_t, int16_t *);
+            for (int mode = 0; mode < 2; mode++) {
+                memset(blk0, 0, 64 * sizeof(int16_t));
+                memset(blk1, 0, 64 * sizeof(int16_t));
+                for (int i = 0; i < 64; i++) {
+                    int16_t v = (mode == 0)
+                        ? (int16_t)((rnd() % 1025) - 512)
+                        : ((i & 7) == 0 ? (int16_t)((rnd() % 8193) - 4096) : 0);
+                    blk0[i] = v;
+                    blk1[h.idct_permutation[i]] = v;
+                }
+                memset(dst0, 0x55, 8 * 16 * sizeof(uint16_t));
+                memset(dst1, 0x55, 8 * 16 * sizeof(uint16_t));
+                if (bitdepths[bi] == 10)
+                    ff_simple_idct_put_int16_10bit((uint8_t *)dst0, 16 * sizeof(uint16_t), blk0);
+                else
+                    ff_simple_idct_put_int16_12bit((uint8_t *)dst0, 16 * sizeof(uint16_t), blk0);
+                call_new((uint8_t *)dst1, 16 * sizeof(uint16_t), blk1);
+                if (memcmp(dst0, dst1, 8 * 16 * sizeof(uint16_t))) {
+                    fail();
+                    break;
+                }
+            }
+            for (int i = 0; i < 64; i++)
+                blk1[h.idct_permutation[i]] = (int16_t)((rnd() % 4097) - 2048);
+            bench_new((uint8_t *)dst1, 16 * sizeof(uint16_t), blk1);
+        }
+    }
+}
+
 void checkasm_check_idctdsp(void)
 {
     check_add_put_clamped();
+    check_simple_idct_highbd();
     report("idctdsp");
 }

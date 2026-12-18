@@ -856,11 +856,11 @@ jobs:
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
             --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,rawvideo,aac,opus,flac,pcm_s16le \
-            --enable-encoder=rawvideo,prores_ks,gif \
+            --enable-encoder=rawvideo,prores_ks,dnxhd,gif \
             --enable-demuxer=mov,matroska,rawvideo,av2,ivf,gif \
             --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
             --enable-parser=h264,hevc,vvc,vp9,av1,gif,aac \
-            --enable-filter=scale,format,null,nlmeans
+            --enable-filter=scale,format,null,nlmeans,fps,split,palettegen,paletteuse
       - name: Build FFmpeg & checkasm on ARM64
         run: |
           if ! make -C build -j$(sysctl -n hw.ncpu) ffmpeg ffprobe tests/checkasm/checkasm > build.log 2>&1; then
@@ -879,6 +879,9 @@ jobs:
           BENCH=$(./build/tests/checkasm/checkasm --test=proresdsp --bench 2>&1)
           echo "$BENCH"
           echo "::notice title=Apple Silicon ProRes NEON Bench::$(echo "$BENCH" | tr '\n' ' ')"
+          IBENCH=$(./build/tests/checkasm/checkasm --test=idctdsp --bench 2>&1)
+          echo "$IBENCH"
+          echo "::notice title=Apple Silicon DNxHR Simple IDCT NEON Bench::$(echo "$IBENCH" | grep -E 'simple_idct' | tr '\n' ' ')"
           GBENCH=$(./build/tests/checkasm/checkasm --test=gifdsp --bench 2>&1)
           echo "$GBENCH"
           echo "::notice title=Apple Silicon Deckard GIF NEON Bench::$(echo "$GBENCH" | grep -E 'gif_' | tr '\n' ' ')"
@@ -924,9 +927,12 @@ jobs:
               --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vvc,prores,rawvideo \
+              --enable-decoder=h264,hevc,vvc,prores,dnxhd,gif,rawvideo \
+              --enable-demuxer=mov,matroska,gif,rawvideo \
+              --enable-muxer=mov,rawvideo,null \
+              --enable-parser=gif \
               --enable-filter=scale,format,null,nlmeans
-            make -j$(sysctl -n hw.ncpu) tests/checkasm/checkasm
+            make -j$(sysctl -n hw.ncpu) libs tests/checkasm/checkasm
           )
           python3 bench/perf_gate.py \
             --mode ffmpeg-arm64 \
@@ -934,6 +940,199 @@ jobs:
             --deckard ./build/tests/checkasm/checkasm \
             --highwater bench/highwater.json \
             --cpu "$CPU_BRAND"
+          # Same-Compiler Apple Clang Zero-PGO Real-Footage A/B (swscale 10-bit BGRA/P010, DNxHR, ProRes, GIF vs Wuffs)
+          for side in up dk; do
+            if [ "$side" = "up" ]; then
+              SRC=/tmp/upstream-9.1; BLD=/tmp/upstream-9.1/build
+            else
+              SRC=$PWD; BLD=$PWD/build
+            fi
+            clang -O2 -Wall -Wextra bench/bench_linux_e2e.c -I$SRC -I$BLD \
+              -L$BLD/libavformat -L$BLD/libavcodec -L$BLD/libavutil -L$BLD/libswscale -L$BLD/libswresample \
+              -lavformat -lavcodec -lavutil -lswscale -lswresample \
+              -Wl,-rpath,$BLD/libavformat -Wl,-rpath,$BLD/libavcodec -Wl,-rpath,$BLD/libavutil -Wl,-rpath,$BLD/libswscale -Wl,-rpath,$BLD/libswresample \
+              -o /tmp/bench_mac_$side
+          done
+          mkdir -p /tmp/mac-corpus /tmp/mac-gif
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 "https://repo.jellyfin.org/test-videos/HDR/HDR10/HEVC/Test%20Jellyfin%204K%20HEVC%20HDR10%2040M.mp4"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/mac-corpus/fate_dnxhr_12bit.mov "https://fate-suite.ffmpeg.org/dnxhd/dnxhr_cid1271_12bit.mov"
+          for gname in harvesters.gif hibiscus.regular.gif hibiscus.primitive.gif gifplayer-muybridge.gif bricks-dither.gif; do
+            curl -fsSL --retry 3 -o "/tmp/mac-gif/$gname" "https://raw.githubusercontent.com/google/wuffs/main/test/data/$gname"
+          done
+          curl -fsSL --retry 3 -o /tmp/wuffs-v0.4.c "https://raw.githubusercontent.com/google/wuffs/main/release/c/wuffs-v0.4.c"
+          (
+            export DYLD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
+            ./build/ffmpeg -y -v error -ss 10 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 1 -pix_fmt yuv420p10le -f rawvideo /tmp/mac-corpus/real_4k_hdr10_1frame.raw
+            ./build/ffmpeg -y -v error -ss 10 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v dnxhd -profile:v dnxhr_hqx -pix_fmt yuv422p10le -an /tmp/mac-corpus/real_4k_dnxhr_hqx10.mov
+            ./build/ffmpeg -y -v error -ss 10 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an /tmp/mac-corpus/real_4k_prores_422hq.mov
+            ./build/ffmpeg -y -v error -ss 10 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 36 -c:v prores_ks -profile:v 4 -qscale:v 2 -pix_fmt yuv444p12le -an /tmp/mac-corpus/real_4k_prores_4444.mov
+            ./build/ffmpeg -y -v error -ss 10 -t 1.2 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 \
+              -vf "fps=20,scale=1920:1080:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=floyd_steinberg:diff_mode=rectangle" \
+              /tmp/mac-gif/real_1080p_dither256.gif
+            ./build/ffmpeg -y -v error -ss 10 -t 1.5 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 \
+              -vf "fps=15,scale=1280:720:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle" \
+              /tmp/mac-gif/real_720p_delta_trans.gif
+          )
+          cat > /tmp/bench_wuffs_mac.c << 'WEOF'
+          #define _POSIX_C_SOURCE 200809L
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <time.h>
+          #define WUFFS_IMPLEMENTATION
+          #define WUFFS_CONFIG__MODULES
+          #define WUFFS_CONFIG__MODULE__BASE
+          #define WUFFS_CONFIG__MODULE__GIF
+          #define WUFFS_CONFIG__MODULE__LZW
+          #include "/tmp/wuffs-v0.4.c"
+          static double now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1000.0 + ts.tv_nsec*1e-6; }
+          static uint64_t fnv64(uint64_t h, const uint8_t *p, size_t n){ for(size_t i=0;i<n;i++){ h^=p[i]; h*=1099511628211ULL; } return h; }
+          int main(int argc, char **argv){
+            if(argc<3) return 2;
+            FILE *fp=fopen(argv[1],"rb"); if(!fp) return 1;
+            fseek(fp,0,SEEK_END); long sz=ftell(fp); fseek(fp,0,SEEK_SET);
+            uint8_t *data=malloc((size_t)sz+64); size_t got=fread(data,1,(size_t)sz,fp); fclose(fp);
+            int iters=atoi(argv[2]);
+            uint64_t hash=14695981039346656037ULL, total_px=0; int fcnt=0;
+            uint8_t *canvas=NULL,*prev=NULL,*work=NULL; size_t ccap=0,wcap=0;
+            double t0=0;
+            for(int it=-1;it<iters;it++){
+              if(it==0) t0=now_ms();
+              wuffs_gif__decoder dec;
+              wuffs_gif__decoder__initialize(&dec,sizeof(dec),WUFFS_VERSION,WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED);
+              wuffs_base__io_buffer src=wuffs_base__ptr_u8__reader(data,got,true);
+              wuffs_base__image_config ic;
+              wuffs_base__status st0=wuffs_gif__decoder__decode_image_config(&dec,&ic,&src);
+              if(!wuffs_base__status__is_ok(&st0)) return 1;
+              uint32_t w=wuffs_base__pixel_config__width(&ic.pixcfg), h=wuffs_base__pixel_config__height(&ic.pixcfg);
+              wuffs_base__pixel_config__set(&ic.pixcfg,WUFFS_BASE__PIXEL_FORMAT__BGRA_NONPREMUL,WUFFS_BASE__PIXEL_SUBSAMPLING__NONE,w,h);
+              uint64_t wl=wuffs_gif__decoder__workbuf_len(&dec).max_incl;
+              if(wl>wcap){ free(work); work=malloc(wl?(size_t)wl:1); wcap=(size_t)wl; }
+              size_t cb=(size_t)w*h*4;
+              if(cb>ccap){ free(canvas); free(prev); canvas=malloc(cb); prev=malloc(cb); ccap=cb; }
+              memset(canvas,0,cb);
+              wuffs_base__pixel_buffer pb;
+              wuffs_base__pixel_buffer__set_from_slice(&pb,&ic.pixcfg,wuffs_base__make_slice_u8(canvas,cb));
+              wuffs_base__slice_u8 wb=wuffs_base__make_slice_u8(work,(size_t)wl);
+              wuffs_base__frame_config fc;
+              wuffs_base__animation_disposal pd=WUFFS_BASE__ANIMATION_DISPOSAL__NONE;
+              wuffs_base__rect_ie_u32 pr={0,0,0,0};
+              int nf=0; uint64_t px=0;
+              while(1){
+                wuffs_base__status st=wuffs_gif__decoder__decode_frame_config(&dec,&fc,&src);
+                if(st.repr==wuffs_base__note__end_of_data || !wuffs_base__status__is_ok(&st)) break;
+                if(pd==WUFFS_BASE__ANIMATION_DISPOSAL__RESTORE_BACKGROUND){
+                  uint32_t x0=pr.min_incl_x,x1=pr.max_excl_x>w?w:pr.max_excl_x,y0=pr.min_incl_y,y1=pr.max_excl_y>h?h:pr.max_excl_y;
+                  for(uint32_t y=y0;y<y1;y++) memset(canvas+((size_t)y*w+x0)*4,0,(size_t)(x1-x0)*4);
+                } else if(pd==WUFFS_BASE__ANIMATION_DISPOSAL__RESTORE_PREVIOUS){
+                  uint32_t x0=pr.min_incl_x,x1=pr.max_excl_x>w?w:pr.max_excl_x,y0=pr.min_incl_y,y1=pr.max_excl_y>h?h:pr.max_excl_y;
+                  for(uint32_t y=y0;y<y1;y++) memcpy(canvas+((size_t)y*w+x0)*4,prev+((size_t)y*w+x0)*4,(size_t)(x1-x0)*4);
+                }
+                wuffs_base__animation_disposal d=wuffs_base__frame_config__disposal(&fc);
+                wuffs_base__rect_ie_u32 r=wuffs_base__frame_config__bounds(&fc);
+                if(d==WUFFS_BASE__ANIMATION_DISPOSAL__RESTORE_PREVIOUS){
+                  uint32_t x0=r.min_incl_x,x1=r.max_excl_x>w?w:r.max_excl_x,y0=r.min_incl_y,y1=r.max_excl_y>h?h:r.max_excl_y;
+                  for(uint32_t y=y0;y<y1;y++) memcpy(prev+((size_t)y*w+x0)*4,canvas+((size_t)y*w+x0)*4,(size_t)(x1-x0)*4);
+                }
+                pd=d; pr=r;
+                wuffs_base__pixel_blend bl=wuffs_base__frame_config__overwrite_instead_of_blend(&fc)?WUFFS_BASE__PIXEL_BLEND__SRC:WUFFS_BASE__PIXEL_BLEND__SRC_OVER;
+                st=wuffs_gif__decoder__decode_frame(&dec,&pb,&src,bl,wb,NULL);
+                if(!wuffs_base__status__is_ok(&st) && st.repr!=wuffs_base__suspension__short_read) break;
+                nf++; px+=(uint64_t)w*h;
+                if(it==-1) hash=fnv64(hash,canvas,cb);
+              }
+              if(it==-1){ fcnt=nf; total_px=px; }
+            }
+            double dt=(now_ms()-t0)/(double)iters;
+            printf("RESULT ms=%.3f fps=%.2f hash=%016llx frames=%d\n",dt,((double)total_px/1e6)/(dt/1000.0),(unsigned long long)hash,fcnt);
+            free(canvas); free(prev); free(work); free(data); return 0;
+          }
+          WEOF
+          clang -O3 -Wno-unused-function /tmp/bench_wuffs_mac.c -o /tmp/bench_wuffs_mac
+          python3 - "$CPU_BRAND" << 'MPY'
+          import os, re, statistics, subprocess, sys
+          cpu = sys.argv[1]
+          ncpu = os.cpu_count() or 3
+          C = "/tmp/mac-corpus"
+          def run_one(bin_path, args):
+              env = dict(os.environ)
+              if "bench_mac_" in bin_path:
+                  bld = "/tmp/upstream-9.1/build" if "bench_mac_up" in bin_path else os.path.abspath("build")
+                  env["DYLD_LIBRARY_PATH"] = ":".join(f"{bld}/{d}" for d in ("libavcodec", "libavformat", "libavutil", "libswscale", "libswresample", "libavfilter"))
+              out = subprocess.check_output([bin_path] + args, text=True, env=env).strip()
+              m = re.search(r"ms=([0-9.]+)\s+fps=([0-9.]+)\s+hash=(\S+)(.*)", out)
+              return float(m.group(1)), float(m.group(2)), m.group(3), m.group(4).strip()
+          cases = [
+              ("swscale 4K10->1080p BGRA (Lanczos full, 1T)",       ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_lanczos", "15", "1"], "ms", True),
+              (f"swscale 4K10->1080p BGRA (Lanczos full, {ncpu}T)", ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_lanczos", "15", str(ncpu)], "ms", True),
+              ("swscale 4K10->1080p BGRA (bicubic full, 1T)",       ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_bicubic_full", "15", "1"], "ms", True),
+              ("swscale 4K10->1080p BGRA (bicubic half, 1T)",       ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_bicubic_half", "15", "1"], "ms", True),
+              ("swscale 4K10->1080p P010LE (bicubic, 1T)",          ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "p010_bicubic", "15", "1"], "ms", True),
+              (f"swscale 4K10->1080p P010LE (bicubic, {ncpu}T)",    ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "p010_bicubic", "15", str(ncpu)], "ms", True),
+              ("4K DNxHR HQX 10b: Decode 1T (48f)",                 ["decode", f"{C}/real_4k_dnxhr_hqx10.mov", "1", "48"], "fps", True),
+              (f"4K DNxHR HQX 10b: Decode {ncpu}T (48f)",           ["decode", f"{C}/real_4k_dnxhr_hqx10.mov", str(ncpu), "48"], "fps", True),
+              ("1080p DNxHR 12b: Decode 1T",                        ["decode", f"{C}/fate_dnxhr_12bit.mov", "1", "30"], "fps", True),
+              ("4K ProRes 422 HQ 10b: Decode 1T (48f)",             ["decode", f"{C}/real_4k_prores_422hq.mov", "1", "48"], "fps", True),
+              (f"4K ProRes 422 HQ 10b: Decode {ncpu}T (48f)",       ["decode", f"{C}/real_4k_prores_422hq.mov", str(ncpu), "48"], "fps", True),
+              ("4K ProRes 4444 12b: Decode 1T (36f)",               ["decode", f"{C}/real_4k_prores_4444.mov", "1", "36"], "fps", True),
+          ]
+          print(f"\n=== Apple Silicon Same-Compiler Clang Zero-PGO Real-Footage A/B ({cpu}) ===")
+          notes = []
+          for label, args, unit, strict in cases:
+              run_one("/tmp/bench_mac_up", args); run_one("/tmp/bench_mac_dk", args)
+              uv, dv = [], []
+              hu = hd = eu = ed = ""
+              for _ in range(5):
+                  msu, fpsu, hu, eu = run_one("/tmp/bench_mac_up", args)
+                  msd, fpsd, hd, ed = run_one("/tmp/bench_mac_dk", args)
+                  uv.append(msu if unit == "ms" else fpsu)
+                  dv.append(msd if unit == "ms" else fpsd)
+              mu, md = statistics.median(uv), statistics.median(dv)
+              if strict and hu != hd:
+                  raise RuntimeError(f"ARM64 HASH MISMATCH on {label}: up={hu} dk={hd}")
+              if args[0] == "swscale":
+                  assert "c_diffs=0" in ed, f"ARM64 swscale c_diffs!=0 on {label}: {ed}"
+              ratio = (mu / md) if unit == "ms" else (md / mu)
+              u_s = f"{mu:.2f} ms" if unit == "ms" else f"{mu:.2f} fps"
+              d_s = f"{md:.2f} ms" if unit == "ms" else f"{md:.2f} fps"
+              print(f"{label:<52} {u_s:>12} -> {d_s:>12} ({ratio:.2f}x) EXACT({hd[:8]})")
+              notes.append(f"{label}: {u_s}->{d_s} ({ratio:.2f}x)")
+          print(f"::notice title=Apple Silicon Real-Footage A/B ({cpu})::{' | '.join(notes)}")
+          # 3-Way Apple Silicon GIF SOTA
+          gifs = [
+              ("real_1080p_dither256.gif", 3, True),
+              ("real_720p_delta_trans.gif", 4, True),
+              ("harvesters.gif", 15, False),
+              ("hibiscus.regular.gif", 40, False),
+              ("hibiscus.primitive.gif", 60, False),
+              ("gifplayer-muybridge.gif", 20, False),
+              ("bricks-dither.gif", 150, False),
+          ]
+          print(f"\n=== Apple Silicon 3-Way GIF SOTA ({cpu}) ===")
+          gnotes = []
+          for name, iters, do_mt in gifs:
+              p = f"/tmp/mac-gif/{name}"
+              u_ms, w_ms, d1_ms, dm_ms = [], [], [], []
+              hu = hw = hd = ""
+              for _ in range(5):
+                  ms, _, hu, _ = run_one("/tmp/bench_mac_up", ["gif-mem", p, "1", "0", str(iters)])
+                  u_ms.append(ms)
+                  ms, _, hw, _ = run_one("/tmp/bench_wuffs_mac", [p, str(iters)])
+                  w_ms.append(ms)
+                  ms, _, hd, _ = run_one("/tmp/bench_mac_dk", ["gif-mem", p, "1", "0", str(iters)])
+                  d1_ms.append(ms)
+                  if do_mt:
+                      ms, _, hmt, _ = run_one("/tmp/bench_mac_dk", ["gif-mem", p, str(ncpu), "0", str(iters)])
+                      assert hmt == hd, f"ARM64 GIF MT mismatch on {name}"
+                      dm_ms.append(ms)
+              assert hu == hd == hw, f"ARM64 GIF MISMATCH on {name}: up={hu} wuffs={hw} dk={hd}"
+              mu, mw, md1 = statistics.median(u_ms), statistics.median(w_ms), statistics.median(d1_ms)
+              mt_s = f" {ncpu}T={statistics.median(dm_ms):.2f}ms({mw/statistics.median(dm_ms):.2f}x W)" if do_mt else ""
+              print(f"{name:<28} FF={mu:.3f}ms Wuffs={mw:.3f}ms Dk1T={md1:.3f}ms ({mw/md1:.2f}x W / {mu/md1:.2f}x FF){mt_s} EXACT({hd[:8]})")
+              gnotes.append(f"{name}: FF={mu:.2f}ms Wuffs={mw:.2f}ms Dk1T={md1:.2f}ms({mw/md1:.2f}x W/{mu/md1:.2f}x FF){mt_s}")
+          print(f"::notice title=Apple Silicon 3-Way GIF SOTA ({cpu})::{' | '.join(gnotes)}")
+          MPY
           git worktree remove --force /tmp/upstream-9.1
       - name: "Final Boss #2b — libdav1d 1.5.5 ARM64 Same-ISA NEON-vs-NEON Controlled A/B Proof (Apple Silicon, Zero PGO)"
         run: |

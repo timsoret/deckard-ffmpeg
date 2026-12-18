@@ -330,7 +330,31 @@ static int cmd_seek_mkv(const char *path, double target_sec)
     return 0;
 }
 
-static int cmd_swscale(const char *raw_path, const char *mode, int iters)
+static struct SwsContext *alloc_sws_ctx(int sw, int sh, enum AVPixelFormat sfmt,
+                                        int dw, int dh, enum AVPixelFormat dfmt,
+                                        int flags, int threads)
+{
+    if (threads <= 1)
+        return sws_getContext(sw, sh, sfmt, dw, dh, dfmt, flags, NULL, NULL, NULL);
+    struct SwsContext *sws = sws_alloc_context();
+    if (!sws)
+        return NULL;
+    av_opt_set_int(sws, "srcw", sw, 0);
+    av_opt_set_int(sws, "srch", sh, 0);
+    av_opt_set_int(sws, "src_format", sfmt, 0);
+    av_opt_set_int(sws, "dstw", dw, 0);
+    av_opt_set_int(sws, "dsth", dh, 0);
+    av_opt_set_int(sws, "dst_format", dfmt, 0);
+    av_opt_set_int(sws, "sws_flags", flags, 0);
+    av_opt_set_int(sws, "threads", threads, 0);
+    if (sws_init_context(sws, NULL, NULL) < 0) {
+        sws_freeContext(sws);
+        return NULL;
+    }
+    return sws;
+}
+
+static int cmd_swscale(const char *raw_path, const char *mode, int iters, int threads)
 {
     const int sw = 3840, sh = 2160;
     const enum AVPixelFormat sfmt = AV_PIX_FMT_YUV420P10LE;
@@ -386,7 +410,9 @@ static int cmd_swscale(const char *raw_path, const char *mode, int iters)
 
     /* Full SIMD run & timing */
     av_force_cpu_flags(orig_flags);
-    struct SwsContext *sws = sws_getContext(sw, sh, sfmt, dw, dh, dfmt, flags, NULL, NULL, NULL);
+    struct SwsContext *sws = alloc_sws_ctx(sw, sh, sfmt, dw, dh, dfmt, flags, threads);
+    if (!sws)
+        return 1;
     sws_scale(sws, (const uint8_t *const *)src_data, src_ls, 0, sh, dst_simd, dst_ls_s);
 
     size_t diffs = 0;
@@ -626,7 +652,7 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "seek-mkv") == 0 && argc >= 4)
         return cmd_seek_mkv(argv[2], atof(argv[3]));
     if (strcmp(argv[1], "swscale") == 0 && argc >= 5)
-        return cmd_swscale(argv[2], argv[3], atoi(argv[4]));
+        return cmd_swscale(argv[2], argv[3], atoi(argv[4]), argc >= 6 ? atoi(argv[5]) : 1);
     if (strcmp(argv[1], "gif-mem") == 0 && argc >= 6)
         return cmd_gif_mem(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
     fprintf(stderr, "Invalid arguments\n");

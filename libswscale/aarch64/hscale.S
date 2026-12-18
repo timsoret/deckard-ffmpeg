@@ -1404,3 +1404,199 @@ function ff_hscale16to19_X4_neon_asm, export=1
 
         ret
 endfunc
+
+// Deckard AArch64 NEON 10/12-bit horizontal scaling fast-paths:
+//   1. ff_hscale10to15_1_id_neon_asm: exact 1:1 identity scale (e.g. 4K10->1080p full-chroma U/V)
+//   2. ff_hscale10to15_8_half_neon_asm: exact 2:1 8-tap constant filter (Bicubic 4K10->1080p)
+//   3. ff_hscale10to15_12_half_neon_asm: exact 2:1 12-tap constant filter (Lanczos3 4K10->1080p)
+
+// void ff_hscale10to15_1_id_neon_asm(int shift_left, int16_t *dst, int dstW, const uint8_t *src)
+function ff_hscale10to15_1_id_neon_asm, export=1
+        dup             v16.4s, w0
+        mov             w4, #32767
+        dup             v17.4s, w4
+
+        cmp             w2, #16
+        b.lt            2f
+1:
+        ld1             {v0.8h, v1.8h}, [x3], #32
+        uxtl            v2.4s,  v0.4h
+        uxtl2           v3.4s,  v0.8h
+        uxtl            v4.4s,  v1.4h
+        uxtl2           v5.4s,  v1.8h
+        ushl            v2.4s,  v2.4s,  v16.4s
+        ushl            v3.4s,  v3.4s,  v16.4s
+        ushl            v4.4s,  v4.4s,  v16.4s
+        ushl            v5.4s,  v5.4s,  v16.4s
+        umin            v2.4s,  v2.4s,  v17.4s
+        umin            v3.4s,  v3.4s,  v17.4s
+        umin            v4.4s,  v4.4s,  v17.4s
+        umin            v5.4s,  v5.4s,  v17.4s
+        xtn             v0.4h,  v2.4s
+        xtn2            v0.8h,  v3.4s
+        xtn             v1.4h,  v4.4s
+        xtn2            v1.8h,  v5.4s
+        st1             {v0.8h, v1.8h}, [x1], #32
+        sub             w2, w2, #16
+        cmp             w2, #16
+        b.ge            1b
+
+2:
+        cmp             w2, #8
+        b.lt            3f
+        ld1             {v0.8h}, [x3], #16
+        uxtl            v2.4s,  v0.4h
+        uxtl2           v3.4s,  v0.8h
+        ushl            v2.4s,  v2.4s,  v16.4s
+        ushl            v3.4s,  v3.4s,  v16.4s
+        umin            v2.4s,  v2.4s,  v17.4s
+        umin            v3.4s,  v3.4s,  v17.4s
+        xtn             v0.4h,  v2.4s
+        xtn2            v0.8h,  v3.4s
+        st1             {v0.8h}, [x1], #16
+        sub             w2, w2, #8
+
+3:
+        cmp             w2, #0
+        b.le            4f
+30:
+        ldrh            w5, [x3], #2
+        lsl             w5, w5, w0
+        cmp             w5, w4
+        csel            w5, w4, w5, gt
+        strh            w5, [x1], #2
+        subs            w2, w2, #1
+        b.gt            30b
+4:
+        ret
+endfunc
+
+// void ff_hscale10to15_8_half_neon_asm(int sh, int16_t *dst, int n8,
+//                                      const uint16_t *src, const int16_t *filter)
+// Uses ld2 sliding window + signed 16x16->32 smlal (safe for <=14-bit src).
+// Filter coeffs live in v6 (must be v0..v15 for .h[idx] encoding).
+function ff_hscale10to15_8_half_neon_asm, export=1
+        cmp             w2, #0
+        b.le            2f
+
+        neg             w5, w0
+        dup             v20.4s, w5              // -sh
+        mov             w5, #32767
+        dup             v21.4s, w5              // max15 = 32767
+        ld1             {v6.8h}, [x4]           // f[0..7]
+        ld2             {v0.8h, v1.8h}, [x3], #32
+1:
+        ld2             {v2.8h, v3.8h}, [x3], #32
+        smull           v16.4s, v0.4h,  v6.h[0]
+        smull2          v17.4s, v0.8h,  v6.h[0]
+        smlal           v16.4s, v1.4h,  v6.h[1]
+        smlal2          v17.4s, v1.8h,  v6.h[1]
+
+        ext             v4.16b, v0.16b, v2.16b, #2
+        ext             v5.16b, v1.16b, v3.16b, #2
+        smlal           v16.4s, v4.4h,  v6.h[2]
+        smlal2          v17.4s, v4.8h,  v6.h[2]
+        smlal           v16.4s, v5.4h,  v6.h[3]
+        smlal2          v17.4s, v5.8h,  v6.h[3]
+
+        ext             v4.16b, v0.16b, v2.16b, #4
+        ext             v5.16b, v1.16b, v3.16b, #4
+        smlal           v16.4s, v4.4h,  v6.h[4]
+        smlal2          v17.4s, v4.8h,  v6.h[4]
+        smlal           v16.4s, v5.4h,  v6.h[5]
+        smlal2          v17.4s, v5.8h,  v6.h[5]
+
+        ext             v4.16b, v0.16b, v2.16b, #6
+        ext             v5.16b, v1.16b, v3.16b, #6
+        smlal           v16.4s, v4.4h,  v6.h[6]
+        smlal2          v17.4s, v4.8h,  v6.h[6]
+        smlal           v16.4s, v5.4h,  v6.h[7]
+        smlal2          v17.4s, v5.8h,  v6.h[7]
+
+        mov             v0.16b, v2.16b
+        mov             v1.16b, v3.16b
+
+        sshl            v16.4s, v16.4s, v20.4s
+        sshl            v17.4s, v17.4s, v20.4s
+        smin            v16.4s, v16.4s, v21.4s
+        smin            v17.4s, v17.4s, v21.4s
+        xtn             v18.4h, v16.4s
+        xtn2            v18.8h, v17.4s
+        st1             {v18.8h}, [x1], #16
+        subs            w2, w2, #1
+        b.gt            1b
+2:
+        ret
+endfunc
+
+// void ff_hscale10to15_12_half_neon_asm(int sh, int16_t *dst, int n8,
+//                                       const uint16_t *src, const int16_t *filter)
+// Exact 2:1 12-tap Lanczos3 downscale; filter coeffs in v6 (0..7) and v7 (8..11).
+function ff_hscale10to15_12_half_neon_asm, export=1
+        cmp             w2, #0
+        b.le            2f
+
+        neg             w5, w0
+        dup             v20.4s, w5
+        mov             w5, #32767
+        dup             v21.4s, w5
+        ld1             {v6.8h}, [x4]           // f[0..7]
+        ldr             d7, [x4, #16]           // f[8..11]
+        ld2             {v0.8h, v1.8h}, [x3], #32
+1:
+        ld2             {v2.8h, v3.8h}, [x3], #32
+        smull           v16.4s, v0.4h,  v6.h[0]
+        smull2          v17.4s, v0.8h,  v6.h[0]
+        smlal           v16.4s, v1.4h,  v6.h[1]
+        smlal2          v17.4s, v1.8h,  v6.h[1]
+
+        ext             v4.16b, v0.16b, v2.16b, #2
+        ext             v5.16b, v1.16b, v3.16b, #2
+        smlal           v16.4s, v4.4h,  v6.h[2]
+        smlal2          v17.4s, v4.8h,  v6.h[2]
+        smlal           v16.4s, v5.4h,  v6.h[3]
+        smlal2          v17.4s, v5.8h,  v6.h[3]
+
+        ext             v4.16b, v0.16b, v2.16b, #4
+        ext             v5.16b, v1.16b, v3.16b, #4
+        smlal           v16.4s, v4.4h,  v6.h[4]
+        smlal2          v17.4s, v4.8h,  v6.h[4]
+        smlal           v16.4s, v5.4h,  v6.h[5]
+        smlal2          v17.4s, v5.8h,  v6.h[5]
+
+        ext             v4.16b, v0.16b, v2.16b, #6
+        ext             v5.16b, v1.16b, v3.16b, #6
+        smlal           v16.4s, v4.4h,  v6.h[6]
+        smlal2          v17.4s, v4.8h,  v6.h[6]
+        smlal           v16.4s, v5.4h,  v6.h[7]
+        smlal2          v17.4s, v5.8h,  v6.h[7]
+
+        ext             v4.16b, v0.16b, v2.16b, #8
+        ext             v5.16b, v1.16b, v3.16b, #8
+        smlal           v16.4s, v4.4h,  v7.h[0]
+        smlal2          v17.4s, v4.8h,  v7.h[0]
+        smlal           v16.4s, v5.4h,  v7.h[1]
+        smlal2          v17.4s, v5.8h,  v7.h[1]
+
+        ext             v4.16b, v0.16b, v2.16b, #10
+        ext             v5.16b, v1.16b, v3.16b, #10
+        smlal           v16.4s, v4.4h,  v7.h[2]
+        smlal2          v17.4s, v4.8h,  v7.h[2]
+        smlal           v16.4s, v5.4h,  v7.h[3]
+        smlal2          v17.4s, v5.8h,  v7.h[3]
+
+        mov             v0.16b, v2.16b
+        mov             v1.16b, v3.16b
+
+        sshl            v16.4s, v16.4s, v20.4s
+        sshl            v17.4s, v17.4s, v20.4s
+        smin            v16.4s, v16.4s, v21.4s
+        smin            v17.4s, v17.4s, v21.4s
+        xtn             v18.4h, v16.4s
+        xtn2            v18.8h, v17.4s
+        st1             {v18.8h}, [x1], #16
+        subs            w2, w2, #1
+        b.gt            1b
+2:
+        ret
+endfunc

@@ -46,6 +46,27 @@ av_cold void ff_idctdsp_init_aarch64(IDCTDSPContext *c, AVCodecContext *avctx,
                 c->idct      = ff_simple_idct_neon;
                 c->perm_type = FF_IDCT_PERM_PARTTRANS;
             }
+        } else if (!avctx->lowres && avctx->bits_per_raw_sample == 10 &&
+                   avctx->codec_id != AV_CODEC_ID_MPEG4 && !c->mpeg4_studio_profile) {
+            if (avctx->idct_algo == FF_IDCT_AUTO ||
+                avctx->idct_algo == FF_IDCT_SIMPLEAUTO ||
+                avctx->idct_algo == FF_IDCT_SIMPLE ||
+                avctx->idct_algo == FF_IDCT_SIMPLENEON) {
+                c->idct_put  = ff_simple_idct10_put_neon;
+                c->idct_add  = NULL;
+                c->idct      = ff_simple_idct10_neon;
+                c->perm_type = FF_IDCT_PERM_TRANSPOSE;
+            }
+        } else if (!avctx->lowres && avctx->bits_per_raw_sample == 12) {
+            if (avctx->idct_algo == FF_IDCT_AUTO ||
+                avctx->idct_algo == FF_IDCT_SIMPLEAUTO ||
+                avctx->idct_algo == FF_IDCT_SIMPLE ||
+                avctx->idct_algo == FF_IDCT_SIMPLENEON) {
+                c->idct_put  = ff_simple_idct12_put_neon;
+                c->idct_add  = NULL;
+                c->idct      = ff_simple_idct12_neon;
+                c->perm_type = FF_IDCT_PERM_TRANSPOSE;
+            }
         }
 
         c->add_pixels_clamped        = ff_add_pixels_clamped_neon;
