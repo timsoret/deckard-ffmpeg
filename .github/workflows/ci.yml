@@ -455,15 +455,22 @@ jobs:
       - name: Run self-contained Upstream FFmpeg FATE Suite
         run: |
           cd build-fate
-          if ! make -j$(nproc) fate > /tmp/fate.log 2>&1; then
+          if ! make -j$(nproc) -k fate > /tmp/fate.log 2>&1; then
             echo "=== FATE FAILURES ==="
-            tail -n 60 /tmp/fate.log
-            for ef in $(find tests/data/fate -name '*.err' -size +0c 2>/dev/null | head -n 10); do
-              echo "--- $ef ---"
-              head -n 40 "$ef"
+            FAILED_TESTS=$(grep -E '^make: \*\*\* \[.*: fate-' /tmp/fate.log || true)
+            echo "$FAILED_TESTS"
+            for rep in $(find tests/data/fate -name '*.rep' 2>/dev/null); do
+              if ! grep -q ':0:' "$rep"; then
+                base="${rep%.rep}"
+                echo "--- FAILED: $base ---"
+                cat "$rep"
+                if [ -s "${base}.err" ]; then head -n 40 "${base}.err"; fi
+                if [ -s "${base}.diff" ]; then head -n 40 "${base}.diff"; fi
+              fi
             done
-            FAIL_LIST=$(grep -E '^TEST|make: \*\*\* \[.*fate-' /tmp/fate.log | tail -n 20 | tr '\n' ' ')
-            echo "::error title=Upstream FATE Failure::$FAIL_LIST"
+            tail -n 60 /tmp/fate.log
+            FAIL_LIST=$(echo "$FAILED_TESTS" | head -n 20 | tr '\n' ' ')
+            echo "::error title=Upstream FATE Failure::${FAIL_LIST:-$(tail -n 15 /tmp/fate.log | tr '\n' ' ')}"
             exit 1
           fi
           FATE_PASSED=$(find tests/data/fate -name '*.rep' -exec grep -l ':0:' {} + | wc -l)
