@@ -120,6 +120,24 @@ SECTION .text
     SAVE_W16    [%1 + %3]    , m3
 %endmacro
 
+; DMVR_4xW16_OFF(dst, dst_stride, dst_stride3, src, src_stride, src_stride3, doff, soff)
+%macro DMVR_4xW16_OFF 8
+    LOAD_W16               m0, [%4 + %8]
+    LOAD_W16               m1, [%4 + %5 + %8]
+    LOAD_W16               m2, [%4 + 2 * %5 + %8]
+    LOAD_W16               m3, [%4 + %6 + %8]
+
+    SHIFT_W16              m0, m4
+    SHIFT_W16              m1, m4
+    SHIFT_W16              m2, m4
+    SHIFT_W16              m3, m4
+
+    SAVE_W16    [%1 + %7]         , m0
+    SAVE_W16    [%1 + %2 + %7]    , m1
+    SAVE_W16    [%1 + 2 * %2 + %7], m2
+    SAVE_W16    [%1 + %3 + %7]    , m3
+%endmacro
+
 ; buf += -stride * h + off
 ; OFFSET_TO_W4(buf, stride, off)
 %macro OFFSET_TO_W4 3
@@ -137,6 +155,34 @@ SECTION .text
 ; void ff_vvc_dmvr_%1_avx2(int16_t *dst, const uint8_t *src, ptrdiff_t src_stride,
 ;     int height, intptr_t mx, intptr_t my, int width);
 %macro DMVR_AVX2 1
+%if %1 == 8
+cglobal vvc_dmvr_%1, 4, 8, 5, dst, src, ss, h, ds, ds3, w, ss3
+%define bd %1
+
+    LOAD_STRIDES
+
+    mov                   wd, wm
+    cmp                   wd, 16
+    jg                  .w20
+ALIGN 16
+.w16:
+    sub                   hd, 4
+    jl                  .end
+    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
+    NEXT_4_LINES           0
+    jmp                 .w16
+
+ALIGN 16
+.w20:
+    sub                   hd, 4
+    jl                  .end
+    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
+    DMVR_4xW16_OFF      dstq, dsq, ds3q, srcq, ssq, ss3q, 32, 16
+    NEXT_4_LINES           0
+    jmp                 .w20
+.end:
+    RET
+%else
 cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
 %define bd %1
 
@@ -148,7 +194,6 @@ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
 
     mov                   wd, wm
     mov                   id, hd
-ALIGN 16
 .w16:
     sub                   id, 4
     jl              .w16_end
@@ -161,7 +206,6 @@ ALIGN 16
     jl               .w4_end
 
     OFFSET_TO_W4
-ALIGN 16
 .w4:
     sub                   hd, 4
     jl               .w4_end
@@ -171,6 +215,7 @@ ALIGN 16
 .w4_end:
 
     RET
+%endif
 %endmacro
 
 ; Load bilinear weight coefficients:

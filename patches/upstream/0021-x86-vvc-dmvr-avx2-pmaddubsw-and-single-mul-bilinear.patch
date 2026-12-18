@@ -1,5 +1,5 @@
 diff --git a/libavcodec/x86/vvc/dmvr.asm b/libavcodec/x86/vvc/dmvr.asm
-index 4c971f970b..56723d0aa7 100644
+index 4c971f970b..b342afea95 100644
 --- a/libavcodec/x86/vvc/dmvr.asm
 +++ b/libavcodec/x86/vvc/dmvr.asm
 @@ -24,11 +24,10 @@
@@ -64,24 +64,71 @@ index 4c971f970b..56723d0aa7 100644
  
  ; DMVR_4xW16(dst, dst_stride, dst_stride3, src, src_stride, src_stride3)
  %macro DMVR_4xW16 6
-@@ -117,6 +148,7 @@ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
+@@ -89,6 +120,24 @@ SECTION .text
+     SAVE_W16    [%1 + %3]    , m3
+ %endmacro
  
-     mov                   wd, wm
-     mov                   id, hd
++; DMVR_4xW16_OFF(dst, dst_stride, dst_stride3, src, src_stride, src_stride3, doff, soff)
++%macro DMVR_4xW16_OFF 8
++    LOAD_W16               m0, [%4 + %8]
++    LOAD_W16               m1, [%4 + %5 + %8]
++    LOAD_W16               m2, [%4 + 2 * %5 + %8]
++    LOAD_W16               m3, [%4 + %6 + %8]
++
++    SHIFT_W16              m0, m4
++    SHIFT_W16              m1, m4
++    SHIFT_W16              m2, m4
++    SHIFT_W16              m3, m4
++
++    SAVE_W16    [%1 + %7]         , m0
++    SAVE_W16    [%1 + %2 + %7]    , m1
++    SAVE_W16    [%1 + 2 * %2 + %7], m2
++    SAVE_W16    [%1 + %3 + %7]    , m3
++%endmacro
++
+ ; buf += -stride * h + off
+ ; OFFSET_TO_W4(buf, stride, off)
+ %macro OFFSET_TO_W4 3
+@@ -106,6 +155,34 @@ SECTION .text
+ ; void ff_vvc_dmvr_%1_avx2(int16_t *dst, const uint8_t *src, ptrdiff_t src_stride,
+ ;     int height, intptr_t mx, intptr_t my, int width);
+ %macro DMVR_AVX2 1
++%if %1 == 8
++cglobal vvc_dmvr_%1, 4, 8, 5, dst, src, ss, h, ds, ds3, w, ss3
++%define bd %1
++
++    LOAD_STRIDES
++
++    mov                   wd, wm
++    cmp                   wd, 16
++    jg                  .w20
 +ALIGN 16
- .w16:
-     sub                   id, 4
-     jl              .w16_end
-@@ -129,6 +161,7 @@ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
-     jl               .w4_end
++.w16:
++    sub                   hd, 4
++    jl                  .end
++    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
++    NEXT_4_LINES           0
++    jmp                 .w16
++
++ALIGN 16
++.w20:
++    sub                   hd, 4
++    jl                  .end
++    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
++    DMVR_4xW16_OFF      dstq, dsq, ds3q, srcq, ssq, ss3q, 32, 16
++    NEXT_4_LINES           0
++    jmp                 .w20
++.end:
++    RET
++%else
+ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
+ %define bd %1
  
-     OFFSET_TO_W4
-+ALIGN 16
- .w4:
-     sub                   hd, 4
-     jl               .w4_end
-@@ -140,49 +173,83 @@ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
+@@ -138,51 +215,86 @@ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
+ .w4_end:
+ 
      RET
++%endif
  %endmacro
  
 -; LOAD_COEFFS(coeffs0, coeffs1, src)
@@ -193,7 +240,7 @@ index 4c971f970b..56723d0aa7 100644
      DMVR_H_1xW16           m0, %4, %7,      0, m4
      DMVR_H_1xW16           m1, %4, %7,     %5, m5
      DMVR_H_1xW16           m2, %4, %7, 2 * %5, m6
-@@ -192,16 +259,16 @@ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
+@@ -192,16 +304,16 @@ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
      SAVE_W16    [%1 + %2]    , m1
      SAVE_W16    [%1 + 2 * %2], m2
      SAVE_W16    [%1 + %3]    , m3
@@ -213,7 +260,7 @@ index 4c971f970b..56723d0aa7 100644
  
      LOAD_STRIDES
      lea                src1q, [srcq + pstride]
-@@ -224,7 +291,23 @@ cglobal vvc_dmvr_h_%1, 4, 10, 13, dst, src, ss, h, ds, ds3, w, ss3, src1, i
+@@ -224,7 +336,23 @@ cglobal vvc_dmvr_h_%1, 4, 10, 13, dst, src, ss, h, ds, ds3, w, ss3, src1, i
  .w4:
      sub                   hd, 4
      jl               .w4_end
@@ -237,7 +284,7 @@ index 4c971f970b..56723d0aa7 100644
      NEXT_4_LINES           1
      jmp                 .w4
  .w4_end:
-@@ -232,41 +315,67 @@ cglobal vvc_dmvr_h_%1, 4, 10, 13, dst, src, ss, h, ds, ds3, w, ss3, src1, i
+@@ -232,41 +360,67 @@ cglobal vvc_dmvr_h_%1, 4, 10, 13, dst, src, ss, h, ds, ds3, w, ss3, src1, i
      RET
  %endmacro
  
@@ -267,18 +314,18 @@ index 4c971f970b..56723d0aa7 100644
 +    DMVR_V8_1xW16 [%1 + %2],      xm1, xm2, 7
 +    DMVR_V8_1xW16 [%1 + 2 * %2],  xm2, xm3, 6
 +    DMVR_V8_1xW16 [%1 + %3],      xm3, xm4, 7
- 
--    BILINEAR               m0, m1, m8, m9, m10, m11
--    BILINEAR               m1, m2, m8, m9, m10, m12
--    BILINEAR               m2, m3, m8, m9, m10, m13
--    BILINEAR               m3, m4, m8, m9, m10, m14
++
 +    movaps               xm0, xm4
 +%else
 +    movu                  m1, [%4 + %5]
 +    movu                  m2, [%4 + 2 * %5]
 +    movu                  m3, [%4 + %6]
 +    movu                  m4, [%4 + 4 * %5]
-+
+ 
+-    BILINEAR               m0, m1, m8, m9, m10, m11
+-    BILINEAR               m1, m2, m8, m9, m10, m12
+-    BILINEAR               m2, m3, m8, m9, m10, m13
+-    BILINEAR               m3, m4, m8, m9, m10, m14
 +    BILINEAR_16           m0, m1, m9, m10, m11, m5
 +    BILINEAR_16           m1, m2, m9, m10, m11, m6
 +    BILINEAR_16           m2, m3, m9, m10, m11, m7
@@ -318,7 +365,7 @@ index 4c971f970b..56723d0aa7 100644
  .w16:
      sub                   id, 4
      jl              .w16_end
-@@ -279,56 +388,100 @@ cglobal vvc_dmvr_v_%1, 4, 9, 15, dst, src, ss, h, ds, ds3, w, ss3, i
+@@ -279,56 +433,100 @@ cglobal vvc_dmvr_v_%1, 4, 9, 15, dst, src, ss, h, ds, ds3, w, ss3, i
      jl               .w4_end
  
      OFFSET_TO_W4
@@ -437,7 +484,7 @@ index 4c971f970b..56723d0aa7 100644
  .w16:
      sub                   id, 4
      jl              .w16_end
-@@ -343,13 +496,55 @@ cglobal vvc_dmvr_hv_%1, 7, 10, 16, dst, src, ss, h, ds, ds3, w, ss3, src1, i
+@@ -343,13 +541,55 @@ cglobal vvc_dmvr_hv_%1, 7, 10, 16, dst, src, ss, h, ds, ds3, w, ss3, src1, i
      OFFSET_TO_W4
      lea                src1q, [srcq + pstride]
  

@@ -78,6 +78,7 @@ DAV1D_ARM64_SUITES = [
 
 def norm_cpu(raw: str) -> str:
     s = re.sub(r"\(R\)|\(TM\)|\(r\)|\(tm\)", "", raw or "")
+    s = re.sub(r"\s+CPU\s+@\s+.*$", "", s)
     s = re.sub(r"\s+\d+-Core Processor$", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     if s.upper().startswith("INTEL XEON PLATINUM "):
