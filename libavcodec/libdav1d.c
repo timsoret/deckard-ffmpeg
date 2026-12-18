@@ -309,16 +309,22 @@ static void libdav1d_user_data_free(const uint8_t *data, void *opaque) {
     av_packet_free(&pkt);
 }
 
-/* Parse uncompressed_header() bits up through refresh_frame_flags (AV1 spec 5.9.2). */
+/* Parse uncompressed_header() bits up through refresh_frame_flags and optional
+ * intra frame_size()/render_size() (AV1 spec 5.9.2). */
 static int parse_av1_frame_header_ref_flags(const Dav1dSequenceHeader *seq,
                                             const uint8_t *payload, int size,
                                             int temporal_id, int spatial_id,
                                             int *show_existing, int *existing_idx,
                                             int *frame_type, int *show_frame,
-                                            uint8_t *refresh_flags)
+                                            uint8_t *refresh_flags,
+                                            int *frame_w, int *frame_h,
+                                            int *render_w, int *render_h)
 {
     GetBitContext gb;
-    int ret, sef = 0, ft, sf, er, sct;
+    int ret, sef = 0, ft, sf, er, sct, fso;
+
+    if (frame_w && frame_h && render_w && render_h)
+        *frame_w = *frame_h = *render_w = *render_h = 0;
 
     if (!seq || size <= 0)
         return AVERROR(EINVAL);
@@ -370,8 +376,12 @@ static int parse_av1_frame_header_ref_flags(const Dav1dSequenceHeader *seq,
     if (seq->frame_id_numbers_present)
         skip_bits_long(&gb, seq->frame_id_n_bits);
 
-    if (!seq->reduced_still_picture_header && ft != AV1_FRAME_SWITCH)
-        skip_bits1(&gb); /* frame_size_override_flag */
+    if (ft == AV1_FRAME_SWITCH)
+        fso = 1;
+    else if (seq->reduced_still_picture_header)
+        fso = 0;
+    else
+        fso = get_bits1(&gb); /* frame_size_override_flag */
 
     if (seq->order_hint)
         skip_bits(&gb, seq->order_hint_n_bits);
@@ -398,7 +408,106 @@ static int parse_av1_frame_header_ref_flags(const Dav1dSequenceHeader *seq,
     else
         *refresh_flags = (ft == AV1_FRAME_SWITCH) ? 0xFF : get_bits(&gb, 8);
 
+    if (frame_w && frame_h && render_w && render_h &&
+        (ft == AV1_FRAME_KEY || ft == AV1_FRAME_INTRA_ONLY)) {
+        int fw, fh, rw, rh;
+        if (*refresh_flags != 0xFF && seq->order_hint && er)
+            skip_bits_long(&gb, 8 * seq->order_hint_n_bits);
+        if (fso) {
+            if (seq->width_n_bits == 0 || seq->width_n_bits > 16 ||
+                seq->height_n_bits == 0 || seq->height_n_bits > 16)
+                return AVERROR_INVALIDDATA;
+            fw = get_bits(&gb, seq->width_n_bits) + 1;
+            fh = get_bits(&gb, seq->height_n_bits) + 1;
+        } else {
+            fw = seq->max_width;
+            fh = seq->max_height;
+        }
+        if (seq->super_res && get_bits1(&gb))
+            skip_bits(&gb, 3); /* coded_denom; upscaled output width stays fw */
+        if (get_bits1(&gb)) { /* render_and_frame_size_different */
+            rw = get_bits(&gb, 16) + 1;
+            rh = get_bits(&gb, 16) + 1;
+        } else {
+            rw = fw;
+            rh = fh;
+        }
+        if (get_bits_left(&gb) >= 0 && fw > 0 && fh > 0 && rw > 0 && rh > 0) {
+            *frame_w  = fw;
+            *frame_h  = fh;
+            *render_w = rw;
+            *render_h = rh;
+        }
+    }
+
     return get_bits_left(&gb) < 0 ? AVERROR_INVALIDDATA : 0;
+}
+
+/* Populate exact coded dimensions, pixel format and SAR from a packet's sequence
+ * header + first visible base-layer intra frame header without running tile decode.
+ * Returns 1 if exact params were populated, 0 to fall back to decoding 1 frame, or < 0 on error. */
+static int libdav1d_probe_packet_params(Libdav1dContext *dav1d, AVCodecContext *c,
+                                        const AVPacket *pkt)
+{
+    Dav1dSequenceHeader seq = dav1d->seq_hdr;
+    int has_seq = dav1d->has_seq_hdr;
+    const uint8_t *buf = pkt->data;
+    int rem = pkt->size;
+    int off = 0;
+
+    if (dav1d->operating_point > 0)
+        return 0;
+
+    while (rem > 0) {
+        int64_t obu_size = 0;
+        int start_pos = 0, type = 0, temporal_id = 0, spatial_id = 0;
+        int len = parse_obu_header(buf + off, rem, &obu_size, &start_pos,
+                                   &type, &temporal_id, &spatial_id);
+        if (len <= 0 || obu_size < 0 || start_pos > len)
+            return 0;
+
+        if (type == AV1_OBU_SEQUENCE_HEADER) {
+            Dav1dSequenceHeader parsed;
+            if (dav1d_parse_sequence_header(&parsed, buf + off, len) >= 0) {
+                seq = parsed;
+                has_seq = 1;
+            }
+        } else if (type == AV1_OBU_FRAME || type == AV1_OBU_FRAME_HEADER) {
+            int sef = 0, existing_idx = 0, ft = 0, sf = 0;
+            int fw = 0, fh = 0, rw = 0, rh = 0;
+            uint8_t refresh_flags = 0;
+
+            if (!has_seq || spatial_id || temporal_id)
+                return 0;
+            if (parse_av1_frame_header_ref_flags(&seq, buf + off + start_pos,
+                                                 (int)obu_size, temporal_id, spatial_id,
+                                                 &sef, &existing_idx, &ft, &sf,
+                                                 &refresh_flags,
+                                                 &fw, &fh, &rw, &rh) < 0)
+                return 0;
+            if (!sef && sf && fw > 0 && fh > 0 && rw > 0 && rh > 0) {
+                AVRational sar;
+                int ret;
+                dav1d->seq_hdr     = seq;
+                dav1d->has_seq_hdr = 1;
+                libdav1d_init_params(c, &seq);
+                ret = ff_set_dimensions(c, fw, fh);
+                if (ret < 0)
+                    return ret;
+                av_reduce(&sar.num, &sar.den,
+                          fh * (int64_t)rw,
+                          fw * (int64_t)rh,
+                          INT_MAX);
+                ff_set_sar(c, sar);
+                return 1;
+            }
+        }
+
+        off += len;
+        rem -= len;
+    }
+
+    return 0;
 }
 
 typedef struct AV1ObuSpan {
@@ -491,7 +600,8 @@ static int libdav1d_plan_skip(Libdav1dContext *dav1d, AVCodecContext *c,
                                                  (int)obu_size,
                                                  temporal_id, spatial_id,
                                                  &sef, &existing_idx,
-                                                 &ft, &sf, &refresh_flags) < 0) {
+                                                 &ft, &sf, &refresh_flags,
+                                                 NULL, NULL, NULL, NULL) < 0) {
                 goto keep_full_verbatim;
             }
 
@@ -525,7 +635,7 @@ static int libdav1d_plan_skip(Libdav1dContext *dav1d, AVCodecContext *c,
                     dav1d->delayed_key_mask &= ~refresh_flags;
             }
 
-            drop_tiles = (type == AV1_OBU_FRAME_HEADER) ? !keep : 0;
+            drop_tiles = !keep;
             break;
         }
         case AV1_OBU_REDUNDANT_FRAME_HEADER:
@@ -595,27 +705,29 @@ static int libdav1d_receive_frame_internal(AVCodecContext *c, Dav1dPicture *p)
         if (pkt->size) {
             AV1ObuSpan spans[32];
             int nb_spans = 0, kept_bytes = 0, all_kept = 1;
+            int need_probe_decode = 0;
             AVPacket *owned;
 
             if (c->skip_frame >= AVDISCARD_ALL) {
-                if (!dav1d->has_seq_hdr || c->pix_fmt == AV_PIX_FMT_NONE ||
-                    !c->width || !c->height) {
-                    Dav1dSequenceHeader seq;
-                    if (dav1d_parse_sequence_header(&seq, pkt->data, pkt->size) == 0) {
-                        dav1d->seq_hdr = seq;
-                        dav1d->has_seq_hdr = 1;
-                        libdav1d_init_params(c, &seq);
-                        ff_set_dimensions(c, seq.max_width, seq.max_height);
+                if (c->pix_fmt == AV_PIX_FMT_NONE || !c->width || !c->height) {
+                    int probe_res = libdav1d_probe_packet_params(dav1d, c, pkt);
+                    if (probe_res < 0) {
+                        av_packet_unref(pkt);
+                        return probe_res;
                     }
-                }
-                if (dav1d->has_seq_hdr && c->pix_fmt != AV_PIX_FMT_NONE &&
-                    c->width > 0 && c->height > 0) {
+                    if (probe_res > 0) {
+                        av_packet_unref(pkt);
+                        return AVERROR(EAGAIN);
+                    }
+                    need_probe_decode = 1;
+                } else {
                     av_packet_unref(pkt);
                     return AVERROR(EAGAIN);
                 }
             }
 
-            if (libdav1d_plan_skip(dav1d, c, pkt, spans, FF_ARRAY_ELEMS(spans),
+            if (!need_probe_decode &&
+                libdav1d_plan_skip(dav1d, c, pkt, spans, FF_ARRAY_ELEMS(spans),
                                    &nb_spans, &kept_bytes, &all_kept) == 0 &&
                 kept_bytes == 0) {
                 av_packet_unref(pkt);

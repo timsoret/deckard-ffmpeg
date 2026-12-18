@@ -1005,6 +1005,7 @@ int ff_dxva2_common_end_frame(AVCodecContext *avctx, AVFrame *frame,
 #endif
     DECODER_BUFFER_DESC             *buffer = NULL, *buffer_slice = NULL;
     int result, runs = 0;
+    int64_t wait_start = 0;
     HRESULT hr = -1;
     unsigned type;
     FFDXVASharedContext *sctx = DXVA_SHARED_CONTEXT(avctx);
@@ -1045,6 +1046,10 @@ int ff_dxva2_common_end_frame(AVCodecContext *avctx, AVFrame *frame,
                                                  NULL);
 #endif
         if (hr != E_PENDING || ++runs > 400)
+            break;
+        if (runs == 1)
+            wait_start = av_gettime_relative();
+        else if (av_gettime_relative() - wait_start >= 150000)
             break;
         ff_dxva2_unlock(avctx);
         dxva2_wait_pending(avctx->hwaccel_context ? NULL : sctx, runs);

@@ -1632,8 +1632,8 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
             ff_progress_frame_replace(&s->next_refs[i], &s->s.refs[i]);
         ff_thread_finish_setup(avctx);
 
-        /* show_existing_frame never modifies refs or entropy state; skip await & output on NONREF+ discard */
-        if (avctx->skip_frame >= AVDISCARD_NONREF)
+        /* show_existing_frame never modifies refs or entropy state; skip await & output on ALL discard */
+        if (avctx->skip_frame >= AVDISCARD_ALL)
             return pkt->size;
 
         ff_progress_frame_await(&s->s.refs[ref], INT_MAX);

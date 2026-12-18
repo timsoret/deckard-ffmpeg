@@ -8,13 +8,13 @@ Subject: [PATCH] aarch64/neon: add 10/12-bit ProRes IDCT and
 - Add ff_p010LEToY_neon, ff_p012LEToY_neon, ff_p010LEToUV_neon, ff_p012LEToUV_neon, and ff_p016LEToUV_neon in libswscale/aarch64/input.S using 16-px/iter hardware LD2 de-interleaving (accelerates VideoToolbox P010LE frames on Apple Silicon).
 - Expand tests/checkasm/proresdsp.c to verify both 10-bit and 12-bit ProRes IDCT (full random + DC-only edge cases) and run checkasm --bench + P010LE/P012LE/P016LE C-vs-NEON SHA-256 parity on macos-15 Apple Silicon CI.
 ---
- libavcodec/aarch64/Makefile                 |   2 +
+ libavcodec/aarch64/Makefile                 |   4 +
  libavcodec/aarch64/proresdsp_init_aarch64.c |  48 ++
  libavcodec/aarch64/proresdsp_neon.S         | 473 ++++++++++++++++++++
  libswscale/aarch64/input.S                  |  93 ++++
  libswscale/aarch64/swscale.c                |  25 ++
  tests/checkasm/proresdsp.c                  |  82 +++-
- 6 files changed, 713 insertions(+), 10 deletions(-)
+ 6 files changed, 715 insertions(+), 10 deletions(-)
  create mode 100644 libavcodec/aarch64/proresdsp_init_aarch64.c
  create mode 100644 libavcodec/aarch64/proresdsp_neon.S
 
@@ -22,19 +22,21 @@ diff --git a/libavcodec/aarch64/Makefile b/libavcodec/aarch64/Makefile
 index 06bbb9152f..e05529a6ac 100644
 --- a/libavcodec/aarch64/Makefile
 +++ b/libavcodec/aarch64/Makefile
-@@ -28,6 +28,7 @@ OBJS-$(CONFIG_BITPACKED_DECODER)        += aarch64/bitpacked_init_aarch64.o
+@@ -28,6 +28,8 @@ OBJS-$(CONFIG_BITPACKED_DECODER)        += aarch64/bitpacked_init_aarch64.o
  OBJS-$(CONFIG_DCA_DECODER)              += aarch64/dcadsp_init_aarch64.o \
                                             aarch64/synth_filter_init.o
  OBJS-$(CONFIG_OPUS_DECODER)             += aarch64/opusdsp_init.o
 +OBJS-$(CONFIG_PRORES_DECODER)           += aarch64/proresdsp_init_aarch64.o
++OBJS-$(CONFIG_PRORES_RAW_DECODER)       += aarch64/proresdsp_init_aarch64.o
  OBJS-$(CONFIG_RV40_DECODER)             += aarch64/rv40dsp_init_aarch64.o
  OBJS-$(CONFIG_VC1DSP)                   += aarch64/vc1dsp_init_aarch64.o
  OBJS-$(CONFIG_VORBIS_DECODER)           += aarch64/vorbisdsp_init.o
-@@ -75,6 +76,7 @@ NEON-OBJS-$(CONFIG_BITPACKED_DECODER)   += aarch64/bitpacked_neon.o
+@@ -75,6 +77,8 @@ NEON-OBJS-$(CONFIG_BITPACKED_DECODER)   += aarch64/bitpacked_neon.o
  NEON-OBJS-$(CONFIG_DCA_DECODER)         += aarch64/dcadsp_neon.o             \
                                             aarch64/synth_filter_neon.o
  NEON-OBJS-$(CONFIG_OPUS_DECODER)        += aarch64/opusdsp_neon.o
 +NEON-OBJS-$(CONFIG_PRORES_DECODER)      += aarch64/proresdsp_neon.o
++NEON-OBJS-$(CONFIG_PRORES_RAW_DECODER)  += aarch64/proresdsp_neon.o
  NEON-OBJS-$(CONFIG_VORBIS_DECODER)      += aarch64/vorbisdsp_neon.o
  NEON-OBJS-$(CONFIG_VP9_DECODER)         += aarch64/vp9itxfm_16bpp_neon.o       \
                                             aarch64/vp9itxfm_neon.o             \

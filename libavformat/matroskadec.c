@@ -5310,6 +5310,49 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
         if (!sti->nb_index_entries)
             goto err;
     }
+    if (!matroska->cues_loaded && (s->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
+        sti->nb_index_entries > 0 &&
+        timestamp < sti->index_entries[0].timestamp &&
+        sti->index_entries[0].pos > matroska->segment_start) {
+        int64_t hi_pos = sti->index_entries[0].pos;
+        MatroskaTrack *target_track = NULL;
+        tracks = matroska->tracks.elem;
+        for (i = 0; i < matroska->tracks.nb_elem; i++) {
+            if (tracks[i].stream == st) {
+                target_track = &tracks[i];
+                break;
+            }
+        }
+        if (target_track) {
+            int64_t bpos = -1, bts = AV_NOPTS_VALUE;
+            if (matroska_cluster_bsearch(matroska, target_track, timestamp,
+                                         matroska->segment_start, hi_pos,
+                                         &bpos, &bts) &&
+                bpos >= matroska->segment_start && bpos < hi_pos) {
+                int clusters_parsed = 0, steps = 0;
+                matroska_reset_status(matroska, 0, bpos);
+                matroska->current_cluster.pos = -1;
+                matroska->done = 0;
+                while (clusters_parsed < 4 && steps++ < 4096 &&
+                       av_index_search_timestamp(st, timestamp, flags) < 0) {
+                    int64_t prev_cpos = matroska->current_cluster.pos;
+                    matroska_clear_queue(matroska);
+                    if (matroska_parse_cluster(matroska) < 0)
+                        break;
+                    if (matroska->current_cluster.pos != prev_cpos)
+                        clusters_parsed++;
+                    if (matroska->current_cluster.pos >= hi_pos)
+                        break;
+                }
+                if ((flags & AVSEEK_FLAG_BACKWARD) &&
+                    av_index_search_timestamp(st, timestamp, flags) < 0) {
+                    matroska_index_backstep(matroska, target_track, st,
+                                            timestamp, flags,
+                                            matroska->segment_start, bpos, -1);
+                }
+            }
+        }
+    }
     timestamp = FFMAX(timestamp, sti->index_entries[0].timestamp);
 
     if ((index = av_index_search_timestamp(st, timestamp, flags)) < 0 ||

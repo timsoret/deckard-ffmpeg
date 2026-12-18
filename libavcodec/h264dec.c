@@ -63,7 +63,22 @@ const uint16_t ff_h264_mb_sizes[4] = { 256, 384, 512, 768 };
 int avpriv_h264_has_num_reorder_frames(AVCodecContext *avctx)
 {
     H264Context *h = avctx->priv_data;
-    return h && h->ps.sps ? h->ps.sps->num_reorder_frames : 0;
+    const SPS *sps;
+    if (!h)
+        return 0;
+    sps = h->ps.sps;
+    if (!sps) {
+        int nb_sps = 0;
+        for (int i = 0; i < MAX_SPS_COUNT; i++) {
+            if (h->ps.sps_list[i]) {
+                sps = h->ps.sps_list[i];
+                nb_sps++;
+            }
+        }
+        if (nb_sps != 1 || !sps->bitstream_restriction_flag)
+            return 0;
+    }
+    return sps->num_reorder_frames;
 }
 
 static void h264_er_decode_mb(void *opaque, int ref, int mv_dir, int mv_type,
@@ -414,9 +429,23 @@ static av_cold int h264_decode_init(AVCodecContext *avctx)
         }
     }
 
-    if (h->ps.sps && h->ps.sps->bitstream_restriction_flag &&
-        h->avctx->has_b_frames < h->ps.sps->num_reorder_frames) {
-        h->avctx->has_b_frames = h->ps.sps->num_reorder_frames;
+    {
+        const SPS *sps = h->ps.sps;
+        if (!sps) {
+            int nb_sps = 0;
+            for (int i = 0; i < MAX_SPS_COUNT; i++) {
+                if (h->ps.sps_list[i]) {
+                    sps = h->ps.sps_list[i];
+                    nb_sps++;
+                }
+            }
+            if (nb_sps != 1)
+                sps = NULL;
+        }
+        if (sps && sps->bitstream_restriction_flag &&
+            h->avctx->has_b_frames < sps->num_reorder_frames) {
+            h->avctx->has_b_frames = sps->num_reorder_frames;
+        }
     }
 
     ff_h264_flush_change(h);

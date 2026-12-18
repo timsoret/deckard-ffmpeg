@@ -2213,7 +2213,8 @@ static int try_decode_frame(AVFormatContext *s, AVStream *st,
         goto fail;
     }
 
-    if (avpriv_codec_get_cap_skip_frame_fill_param(avctx->codec)) {
+    if (avpriv_codec_get_cap_skip_frame_fill_param(avctx->codec) &&
+        has_decode_delay_been_guessed(st)) {
         do_skip_frame = 1;
         skip_frame = avctx->skip_frame;
         avctx->skip_frame = AVDISCARD_ALL;

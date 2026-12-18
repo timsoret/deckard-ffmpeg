@@ -1677,6 +1677,7 @@ int attribute_align_arg sws_scale(SwsContext *sws,
         return AVERROR(EINVAL);
 
     if (c->nb_slice_ctx > 1 && c->slicethread &&
+        srcSlice && srcStride && dst && dstStride &&
         srcSliceY == 0 && srcSliceH == sws->src_h && sws->dst_h >= 64 &&
         c->slice_ctx[0]->dither != SWS_DITHER_ED) {
         int nb_src = av_pix_fmt_count_planes(sws->src_format);
@@ -1689,6 +1690,8 @@ int attribute_align_arg sws_scale(SwsContext *sws,
                 c->frame_dst->data[i]     = (i < nb_dst) ? dst[i] : NULL;
                 c->frame_dst->linesize[i] = (i < nb_dst) ? dstStride[i] : 0;
             }
+            if (sws->src_format == AV_PIX_FMT_PAL8)
+                c->frame_src->data[1] = (uint8_t *)srcSlice[1];
             c->dst_slice_start  = 0;
             c->dst_slice_height = sws->dst_h;
             err = avpriv_slicethread_execute2(c->slicethread, c->nb_slice_ctx, 0);

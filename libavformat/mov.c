@@ -3938,9 +3938,11 @@ static int mov_read_stts(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 
     if (entries) {
         int64_t max_entries = atom.size > 8 ? (atom.size - 8) / 8 : 0;
+        unsigned int cap = (pb->seekable & AVIO_SEEKABLE_NORMAL) ? (1024U * 1024U) : 4096U;
         unsigned int alloc_entries = max_entries > 0
             ? (unsigned int)FFMIN((uint64_t)entries, (uint64_t)max_entries)
             : FFMIN(entries, 1024U);
+        alloc_entries = FFMIN(alloc_entries, cap);
         uint8_t buf[8192];
         const int trace = av_log_get_level() >= AV_LOG_TRACE;
 

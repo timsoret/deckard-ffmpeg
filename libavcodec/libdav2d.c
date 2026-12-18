@@ -358,6 +358,10 @@ static int libdav2d_receive_frame_internal(AVCodecContext *c, Dav2dPicture *p)
             dav2d->draining = 1;
             dav2d_send_data(dav2d->c, NULL);
         } else if (pkt->size) {
+            if (c->skip_frame >= AVDISCARD_ALL) {
+                av_packet_unref(pkt);
+                return AVERROR(EAGAIN);
+            }
             AVPacket *owned = av_packet_alloc();
             if (!owned) {
                 av_packet_unref(pkt);
@@ -635,7 +639,6 @@ const FFCodec ff_libdav2d_decoder = {
     FF_CODEC_RECEIVE_FRAME_CB(libdav2d_receive_frame),
     .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_OTHER_THREADS,
     .caps_internal  = FF_CODEC_CAP_SETS_FRAME_PROPS |
-                      FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM |
                       FF_CODEC_CAP_AUTO_THREADS,
     .p.priv_class   = &libdav2d_class,
     .p.wrapper_name = "libdav2d",
