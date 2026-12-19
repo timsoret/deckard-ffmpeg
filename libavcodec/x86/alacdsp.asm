@@ -405,7 +405,7 @@ cglobal alac_lpc_prediction_4, 6, 13, 12, 0, err, out, nb, bps, coefs, quant, ep
     shl   roundq, cl
 
     vmovd    xm11, quantd          ; shift count for vpsrad
-    vmovq     xm0, [coefsq]        ; xm0 = lpc_coefs[0..3] (int16)
+    vpmovsxwd xm0, [coefsq]        ; xm0 = sign_extend16(lpc_coefs[0..3]) in int32 (zero per-sample unpack!)
     vpxor    xm10, xm10, xm10      ; permanent zero
 
     ; Load sliding window ONCE: dvald = out[0], xm8 = out[1..4]; opq -> &out[5]
@@ -422,11 +422,10 @@ ALIGN 16
     vmovd    xm2, dvald
     vpbroadcastd xm2, xm2          ; v_d
     vpsubd   xm1, xm8, xm2         ; v_diff = pred[j] - d (zero memory reads!)
-    vpmovsxwd xm2, xm0             ; v_c32 = sign_extend16(lpc_coefs)
-    ; 5-cycle vpmuldq dot product (half latency of 10-cycle vpmulld)
-    vpmuldq  xm3, xm1, xm2         ; lanes 0, 2
+    ; 5-cycle vpmuldq dot product (half latency of 10-cycle vpmulld, zero vpmovsxwd!)
+    vpmuldq  xm3, xm1, xm0         ; lanes 0, 2
     vpsrldq  xm4, xm1, 4
-    vpsrldq  xm7, xm2, 4
+    vpsrldq  xm7, xm0, 4
     vpmuldq  xm4, xm4, xm7         ; lanes 1, 3
     vpaddd   xm3, xm3, xm4         ; lane 0 = p0+p1, lane 2 = p2+p3
     vpshufd  xm4, xm3, 0xAA        ; lane 0 = p2+p3
@@ -487,20 +486,22 @@ ALIGN 16
     vpsubd   xm4, xm10, xm6        ; -error_sign
     vpsignd  xm4, xm4, xm1         ; sign_only(diff) * (-error_sign)
     vpand    xm4, xm4, xm3         ; mask inactive lanes
-    vpackssdw xm4, xm4, xm4
-    vpsubw   xm0, xm0, xm4         ; lpc_coefs[j] -= sign (exact 16-bit wrap)
+    vpsubd   xm0, xm0, xm4         ; lpc_coefs[j] -= sign
+    vpslld   xm0, xm0, 16
+    vpsrad   xm0, xm0, 16          ; exact 16-bit wrap in 2 cycles!
 
 .next:
     dec      nbd
     jg .loop
 
+    vpackssdw xm0, xm0, xm0
     vmovq [coefsq], xm0
 .ret:
     RET
 
-; Orders 5, 6, 7, 8 (8-lane YMM, zero-STLF register sliding window, zero vpmulld)
+; Orders 5, 6, 7, 8 (8-lane YMM, zero-STLF register sliding window, 32-bit in-reg coefs)
 %macro ALAC_LPC_YMM 1
-cglobal alac_lpc_prediction_%1, 6, 13, 13, 0, err, out, nb, bps, coefs, quant, ep, op, sshift, round, dval, val, tmp
+cglobal alac_lpc_prediction_%1, 6, 14, 13, 0, err, out, nb, bps, coefs, quant, ep, op, sshift, round, dval, val, tmp, nextd
     mov     tmpd, [errq]
     mov   [outq], tmpd
     cmp      nbd, 1
@@ -536,10 +537,12 @@ cglobal alac_lpc_prediction_%1, 6, 13, 13, 0, err, out, nb, bps, coefs, quant, e
     vmovd    xm11, quantd
     vpxor    m10, m10, m10         ; permanent zero
     ; Load sliding window ONCE: dvald = out[0], m8 = out[1..order]
+    ; Keep m0 ALREADY sign-extended in 8x32-bit (eliminates vpmovsxwd + vextracti128 + vpackssdw!)
     mov    dvald, [opq]
 %if %1 == 5
     vmovq    xm0, [coefsq]
     vpinsrw  xm0, xm0, [coefsq + 8], 4
+    vpmovsxwd m0, xm0
     vmovdqu  m12, [pd_alac_mask5]
     vmovdqu  xm8, [opq + 4]
     vmovd    xm2, [opq + 20]
@@ -547,6 +550,7 @@ cglobal alac_lpc_prediction_%1, 6, 13, 13, 0, err, out, nb, bps, coefs, quant, e
 %elif %1 == 6
     vmovq    xm0, [coefsq]
     vpinsrd  xm0, xm0, [coefsq + 8], 2
+    vpmovsxwd m0, xm0
     vmovdqu  m12, [pd_alac_mask6]
     vmovdqu  xm8, [opq + 4]
     vmovq    xm2, [opq + 20]
@@ -555,13 +559,14 @@ cglobal alac_lpc_prediction_%1, 6, 13, 13, 0, err, out, nb, bps, coefs, quant, e
     vmovq    xm0, [coefsq]
     vpinsrd  xm0, xm0, [coefsq + 8], 2
     vpinsrw  xm0, xm0, [coefsq + 12], 6
+    vpmovsxwd m0, xm0
     vmovdqu  m12, [pd_alac_mask7]
     vmovdqu  xm8, [opq + 4]
     vmovq    xm2, [opq + 20]
     vpinsrd  xm2, xm2, [opq + 28], 2
     vinserti128 m8, m8, xm2, 1
 %else
-    vmovdqu  xm0, [coefsq]
+    vpmovsxwd m0, [coefsq]
     vmovdqu   m8, [opq + 4]
 %endif
 
@@ -576,11 +581,19 @@ ALIGN 16
     vmovd    xm2, dvald
     vpbroadcastd m2, xm2           ; v_d
     vpsubd    m1, m8, m2           ; v_diff = pred[j] - d (zero memory reads!)
-    vpmovsxwd m2, xm0              ; v_c32 (zero in unused lanes for order < 8)
-    ; 5-cycle vpmuldq even/odd dot product
-    vpmuldq   m3, m1, m2           ; lanes 0, 2 | 4, 6
+
+    ; Hoist m8 shift off the vald critical path!
+    vmovd nextdd, xm8              ; next d = old pred[0]
+    vextracti128 xm9, m8, 1        ; hi128 = [p4, p5, p6, p7]
+    vpalignr xm8, xm9, xm8, 4      ; lo128 = [p1, p2, p3, p4]
+%if %1 > 5
+    vpsrldq  xm9, xm9, 4           ; hi128 = [p5, p6, p7, 0]
+%endif
+
+    ; 5-cycle vpmuldq even/odd dot product (zero vpmovsxwd!)
+    vpmuldq   m3, m1, m0           ; lanes 0, 2 | 4, 6
     vpsrldq   m4, m1, 4
-    vpsrldq   m7, m2, 4
+    vpsrldq   m7, m0, 4
     vpmuldq   m4, m4, m7           ; lanes 1, 3 | 5, 7
     vpaddd    m3, m3, m4           ; lane 0=p0+p1, lane 2=p2+p3 | lane 4=p4+p5, lane 6=p6+p7
     vextracti128 xm4, m3, 1
@@ -600,14 +613,15 @@ ALIGN 16
     sar     vald, cl
     mov    [opq], vald             ; write-only store (zero STLF!)
     add      opq, 4
+    mov    dvald, nextdd           ; 0-cycle move elimination
 
-    ; Advance 8-lane in-register sliding window (zero memory reads!)
-    vmovd  dvald, xm8              ; next d = old pred[0]
-    vextracti128 xm4, m8, 1        ; hi128 = [p4, p5, p6, p7]
-    vpalignr xm8, xm4, xm8, 4      ; lo128 = [p1, p2, p3, p4]
-    vpsrldq  xm4, xm4, 4           ; hi128 = [p5, p6, p7, 0]
-    vpinsrd  xm4, xm4, vald, (%1 - 5)
-    vinserti128 m8, m8, xm4, 1
+    ; Finish sliding window insert (only 1-2 ops on vald critical path!)
+%if %1 == 5
+    vmovd    xm9, vald             ; lane 0 = new_y (1 cycle!)
+%else
+    vpinsrd  xm9, xm9, vald, (%1 - 5)
+%endif
+    vinserti128 m8, m8, xm9, 1
 
     test    tmpd, tmpd
     jz .next
@@ -650,14 +664,16 @@ ALIGN 16
     vpsubd    m4, m10, m6          ; -error_sign
     vpsignd   m4, m4, m1           ; sign_only(diff) * (-error_sign)
     vpand     m4, m4, m3
-    vextracti128 xm3, m4, 1
-    vpackssdw xm4, xm4, xm3
-    vpsubw   xm0, xm0, xm4
+    vpsubd    m0, m0, m4           ; lpc_coefs -= sign (in-lane!)
+    vpslld    m0, m0, 16
+    vpsrad    m0, m0, 16           ; exact 16-bit wrap (2 cycles, zero cross-lane!)
 
 .next:
     dec      nbd
     jg .loop
 
+    vextracti128 xm3, m0, 1
+    vpackssdw xm0, xm0, xm3
 %if %1 == 5
     vmovq    [coefsq], xm0
     vpextrw  [coefsq + 8], xm0, 4

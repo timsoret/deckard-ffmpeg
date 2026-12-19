@@ -1024,35 +1024,35 @@ ALIGN 16
 %%le12_loop:
     mov     p3d, [decq - 48]
     imul    p3d, [rsp + 44]
-    mov    tmpd, [decq - 44]
-    imul   tmpd, [rsp + 40]
-    add     p3d, tmpd
+    mov coeffsd, [decq - 44]
+    imul coeffsd, [rsp + 40]
     mov    tmpd, [decq - 40]
     imul   tmpd, [rsp + 36]
     add     p3d, tmpd
     mov    tmpd, [decq - 36]
     imul   tmpd, [rsp + 32]
-    add     p3d, tmpd
+    add coeffsd, tmpd
     mov    tmpd, [decq - 32]
     imul   tmpd, [rsp + 28]
     add     p3d, tmpd
     mov    tmpd, [decq - 28]
     imul   tmpd, [rsp + 24]
-    add     p3d, tmpd
+    add coeffsd, tmpd
     mov    tmpd, [decq - 24]
     imul   tmpd, [rsp + 20]
     add     p3d, tmpd
     mov    tmpd, [decq - 20]
     imul   tmpd, [rsp + 16]
-    add     p3d, tmpd
+    add coeffsd, tmpd
     mov    tmpd, [decq - 16]
     imul   tmpd, [rsp + 12]
     add     p3d, tmpd
     mov    tmpd, p2d
     imul   tmpd, c2d
-    add     p3d, tmpd
+    add coeffsd, tmpd
     mov    tmpd, p1d
     imul   tmpd, c1d
+    add     p3d, coeffsd
     add     p3d, tmpd
     mov    tmpd, p0d
     imul   tmpd, c0d
@@ -1070,9 +1070,10 @@ ALIGN 16
 %endmacro
 
 ; Zero-branch 6-cycle/sample 64-bit GPR-pipelined fast path for FLAC LPC32 orders 1..12.
-; Expects: c_rev64[0..11] (sign-extended int64) at [rsp+64..159], c0q/c1q/c2q loaded,
-;          [rsp+56] available for warmup counter, cl=qlevel, decq=&decoded[pred_order], lend>0.
-%macro FLAC_LPC32_FAST_LE12 0
+; %1 = stack offset of c_rev64[0..11], %2 = stack offset of warmup scratch
+; Expects: c_rev64[0..11] (sign-extended int64) at [rsp+%1..%1+95], c0q/c1q/c2q loaded,
+;          cl=qlevel, decq=&decoded[pred_order], lend>0.
+%macro FLAC_LPC32_FAST_LE12 2
     cmp pred_orderq, 4
     jg %%check_le8
     movsxd  p0q, dword [decq - 4]
@@ -1090,7 +1091,7 @@ ALIGN 16
     movsxd  p3q, dword [decq - 16]
 ALIGN 16
 %%le4_loop:
-    imul    p3q, [rsp + 64 + 24]   ; y4 * c3 (int64)
+    imul    p3q, [rsp + %1 + 24]   ; y4 * c3 (int64)
     mov    tmpq, p2q
     imul   tmpq, c2q               ; y3 * c2
     add     p3q, tmpq
@@ -1119,7 +1120,7 @@ ALIGN 16
     mov     p3q, 8
     sub     p3q, pred_orderq
     jle %%le8_ready
-    mov [rsp + 56], p3q
+    mov [rsp + %2], p3q
 %%le8_warm:
     test   lend, lend
     jle .ret
@@ -1142,7 +1143,7 @@ ALIGN 16
     mov   [decq], p2d
     add    decq, 4
     dec    lend
-    dec qword [rsp + 56]
+    dec qword [rsp + %2]
     jg %%le8_warm
     test   lend, lend
     jle .ret
@@ -1153,18 +1154,18 @@ ALIGN 16
 ALIGN 16
 %%le8_loop:
     movsxd  p3q, dword [decq - 32]
-    imul    p3q, [rsp + 64 + 56]
+    imul    p3q, [rsp + %1 + 56]
     movsxd tmpq, dword [decq - 28]
-    imul   tmpq, [rsp + 64 + 48]
+    imul   tmpq, [rsp + %1 + 48]
     add     p3q, tmpq
     movsxd tmpq, dword [decq - 24]
-    imul   tmpq, [rsp + 64 + 40]
+    imul   tmpq, [rsp + %1 + 40]
     add     p3q, tmpq
     movsxd tmpq, dword [decq - 20]
-    imul   tmpq, [rsp + 64 + 32]
+    imul   tmpq, [rsp + %1 + 32]
     add     p3q, tmpq
     movsxd tmpq, dword [decq - 16]
-    imul   tmpq, [rsp + 64 + 24]
+    imul   tmpq, [rsp + %1 + 24]
     add     p3q, tmpq
     mov    tmpq, p2q
     imul   tmpq, c2q
@@ -1191,7 +1192,7 @@ ALIGN 16
     mov     p3q, 12
     sub     p3q, pred_orderq
     jle %%le12_ready
-    mov [rsp + 56], p3q
+    mov [rsp + %2], p3q
 %%le12_warm:
     test   lend, lend
     jle .ret
@@ -1214,7 +1215,7 @@ ALIGN 16
     mov   [decq], p2d
     add    decq, 4
     dec    lend
-    dec qword [rsp + 56]
+    dec qword [rsp + %2]
     jg %%le12_warm
     test   lend, lend
     jle .ret
@@ -1225,36 +1226,36 @@ ALIGN 16
 ALIGN 16
 %%le12_loop:
     movsxd  p3q, dword [decq - 48]
-    imul    p3q, [rsp + 64 + 88]
-    movsxd tmpq, dword [decq - 44]
-    imul   tmpq, [rsp + 64 + 80]
-    add     p3q, tmpq
+    imul    p3q, [rsp + %1 + 88]
+    movsxd coeffsq, dword [decq - 44]
+    imul   coeffsq, [rsp + %1 + 80]
     movsxd tmpq, dword [decq - 40]
-    imul   tmpq, [rsp + 64 + 72]
+    imul   tmpq, [rsp + %1 + 72]
     add     p3q, tmpq
     movsxd tmpq, dword [decq - 36]
-    imul   tmpq, [rsp + 64 + 64]
-    add     p3q, tmpq
+    imul   tmpq, [rsp + %1 + 64]
+    add coeffsq, tmpq
     movsxd tmpq, dword [decq - 32]
-    imul   tmpq, [rsp + 64 + 56]
+    imul   tmpq, [rsp + %1 + 56]
     add     p3q, tmpq
     movsxd tmpq, dword [decq - 28]
-    imul   tmpq, [rsp + 64 + 48]
-    add     p3q, tmpq
+    imul   tmpq, [rsp + %1 + 48]
+    add coeffsq, tmpq
     movsxd tmpq, dword [decq - 24]
-    imul   tmpq, [rsp + 64 + 40]
+    imul   tmpq, [rsp + %1 + 40]
     add     p3q, tmpq
     movsxd tmpq, dword [decq - 20]
-    imul   tmpq, [rsp + 64 + 32]
-    add     p3q, tmpq
+    imul   tmpq, [rsp + %1 + 32]
+    add coeffsq, tmpq
     movsxd tmpq, dword [decq - 16]
-    imul   tmpq, [rsp + 64 + 24]
+    imul   tmpq, [rsp + %1 + 24]
     add     p3q, tmpq
     mov    tmpq, p2q
     imul   tmpq, c2q
-    add     p3q, tmpq
+    add coeffsq, tmpq
     mov    tmpq, p1q
     imul   tmpq, c1q
+    add     p3q, coeffsq
     add     p3q, tmpq
     mov    tmpq, p0q
     imul   tmpq, c0q
@@ -1273,8 +1274,9 @@ ALIGN 16
 %endmacro
 
 ; Zero-STLF Block-8 Recursive 4+4 AVX2 FLAC LPC16 (exact 32-bit wrap semantics)
-; Keeps previous 8 decoded samples in m10, never zeros [decq], never writes 4-byte stores.
-cglobal flac_lpc_16, 5, 14, 13, 96, decoded, coeffs, pred_order, qlevel, len, dec, p3, c0, c1, c2, p0, p1, p2, tmp
+; Orders 1..12: 6-cyc/sample dual-accumulator GPR pipeline;
+; Orders 13..32: 32B-store-aligned vpalignr Block-8 AVX2 (zero STLF stalls across all 32 taps!).
+cglobal flac_lpc_16, 5, 14, 16, 160, decoded, coeffs, pred_order, qlevel, len, dec, p3, c0, c1, c2, p0, p1, p2, tmp
     sub    lend, pred_orderd
     jle .ret
     movsxdifnidn pred_orderq, pred_orderd
@@ -1284,9 +1286,10 @@ cglobal flac_lpc_16, 5, 14, 13, 96, decoded, coeffs, pred_order, qlevel, len, de
     lea    decq, [decq + pred_orderq*4]
 
     vpxor    m8, m8, m8
-    vmovdqu [rsp +  0], m8         ; zero c_rev[0..7]
-    vmovdqu [rsp + 32], m8         ; zero c_rev[8..15]
-    vmovdqu [rsp + 64], m8         ; zero init m_prev scratch
+    vmovdqu [rsp +   0], m8        ; zero c_rev[0..7]
+    vmovdqu [rsp +  32], m8        ; zero c_rev[8..15]
+    vmovdqu [rsp +  64], m8        ; zero c_rev[16..23]
+    vmovdqu [rsp +  96], m8        ; zero c_rev[24..31]
     xor     p0q, p0q
     mov     p1q, pred_orderq
 .init_crev:
@@ -1294,11 +1297,8 @@ cglobal flac_lpc_16, 5, 14, 13, 96, decoded, coeffs, pred_order, qlevel, len, de
     mov    tmpd, [coeffsq + p1q*4]
     mov    [rsp + p0q*4], tmpd
     inc     p0q
-    cmp     p0q, 12
-    jge .init_crev_done
     test    p1q, p1q
     jg .init_crev
-.init_crev_done:
     mov     c0d, [rsp +  0]
     mov     c1d, [rsp +  4]
     mov     c2d, [rsp +  8]
@@ -1308,6 +1308,39 @@ cglobal flac_lpc_16, 5, 14, 13, 96, decoded, coeffs, pred_order, qlevel, len, de
     FLAC_LPC16_FAST_LE12
 
 .use_simd:
+    ; Compute B*32 = ((pred_order + 7) & ~7) * 4 (in {64, 96, 128} for pred_order 13..32)
+    lea     p3q, [pred_orderq + 7]
+    and     p3q, ~7
+    mov     p0q, p3q
+    shl     p0q, 2
+    mov [rsp + 128], p0q           ; B * 32 bytes
+    sub     p3q, pred_orderq       ; pad = 8*B - pred_order in [0..7]
+    jle .pad_done
+    mov [rsp + 136], p3q
+.pad_warm:
+    test   lend, lend
+    jle .ret
+    mov     p0q, pred_orderq
+    shl     p0q, 2
+    neg     p0q
+    add     p0q, decq
+    xor     p1q, p1q
+    xor     p2d, p2d
+.pad_wtap:
+    mov    tmpd, [p0q + p1q*4]
+    imul   tmpd, [coeffsq + p1q*4]
+    add     p2d, tmpd
+    inc     p1q
+    cmp     p1q, pred_orderq
+    jl .pad_wtap
+    sar     p2d, cl
+    add     p2d, [decq]
+    mov   [decq], p2d
+    add    decq, 4
+    dec    lend
+    dec qword [rsp + 136]
+    jg .pad_warm
+.pad_done:
     vmovdqu xm4, [rsp + 12]        ; {c3, c4, c5, c6}
     vmovdqu xm5, [rsp +  8]        ; {c2, c3, c4, c5}
     vmovdqu xm6, [rsp +  4]        ; {c1, c2, c3, c4}
@@ -1316,7 +1349,7 @@ cglobal flac_lpc_16, 5, 14, 13, 96, decoded, coeffs, pred_order, qlevel, len, de
     cmp    lend, 8
     jl .tail
 
-    ; Build initial m10 = [y_{-8}..y_{-1}] (pred_order >= 13 so [decq-32] is 100% in-bounds!)
+    ; Now decq - decoded >= B*32 bytes; all [decq - 32*b] are 100% in-bounds & 32B store-aligned!
     vmovdqu m10, [decq - 32]
 
 ALIGN 16
@@ -1326,37 +1359,85 @@ ALIGN 16
     vpxor    m0, m0, m0
     vpxor    m1, m1, m1
 
-    cmp pred_orderq, 4
-    jle .tail4
+    ; Phase A: 32B-store-aligned blocks b = B down to 3 (only 1..2 loads, 0 STLF stalls!)
+    mov     p1q, [rsp + 128]       ; b * 32 in {64, 96, 128}
+    mov     p0q, decq
+    sub     p0q, p1q               ; &decoded[i - 8*B]
+    vmovdqu m13, [p0q]             ; V_B
+    cmp     p1q, 64
+    jle .blk2
+.blk_loop:
+    vmovdqu m14, [p0q + 32]        ; V_{b-1} (exact 32B store hit!)
+    vperm2i128 m15, m13, m14, 0x21 ; [hi128(V_b), lo128(V_{b-1})]
+    vpbroadcastd m2, [rsp + p1q -  4]
+    vpmulld      m2, m2, m13
+    vpaddd       m0, m0, m2
+    vpalignr    m12, m15, m13, 4
+    vpbroadcastd m2, [rsp + p1q -  8]
+    vpmulld      m2, m2, m12
+    vpaddd       m1, m1, m2
+    vpalignr    m12, m15, m13, 8
+    vpbroadcastd m2, [rsp + p1q - 12]
+    vpmulld      m2, m2, m12
+    vpaddd       m0, m0, m2
+    vpalignr    m12, m15, m13, 12
+    vpbroadcastd m2, [rsp + p1q - 16]
+    vpmulld      m2, m2, m12
+    vpaddd       m1, m1, m2
+    vpbroadcastd m2, [rsp + p1q - 20]
+    vpmulld      m2, m2, m15
+    vpaddd       m0, m0, m2
+    vpalignr    m12, m14, m15, 4
+    vpbroadcastd m2, [rsp + p1q - 24]
+    vpmulld      m2, m2, m12
+    vpaddd       m1, m1, m2
+    vpalignr    m12, m14, m15, 8
+    vpbroadcastd m2, [rsp + p1q - 28]
+    vpmulld      m2, m2, m12
+    vpaddd       m0, m0, m2
+    vpalignr    m12, m14, m15, 12
+    vpbroadcastd m2, [rsp + p1q - 32]
+    vpmulld      m2, m2, m12
+    vpaddd       m1, m1, m2
+    vmovdqa     m13, m14
+    add     p0q, 32
+    sub     p1q, 32
+    cmp     p1q, 64
+    jg .blk_loop
 
-    cmp pred_orderq, 8
-    jle .tail8
-
-    ; Phase A: strictly non-overlapping taps m = 0 .. pred_order - 9 (zero STLF!)
-    mov     p0q, pred_orderq
-    shl     p0q, 2
-    neg     p0q
-    add     p0q, decq
-    xor     p1q, p1q
-    lea     p2q, [pred_orderq - 9]
-.tap2:
-    cmp     p1q, p2q
-    jge .tap1
-    vpbroadcastd m2, [coeffsq + p1q*4]
-    vpbroadcastd m3, [coeffsq + p1q*4 + 4]
-    vpmulld  m2, m2, [p0q + p1q*4]
-    vpmulld  m3, m3, [p0q + p1q*4 + 4]
-    vpaddd   m0, m0, m2
-    vpaddd   m1, m1, m3
-    add     p1q, 2
-    jmp .tap2
-.tap1:
-    lea     p2q, [pred_orderq - 8]
-    cmp     p1q, p2q
-    jge .tail8
-    vpbroadcastd m2, [coeffsq + p1q*4]
-    vpmulld  m2, m2, [p0q + p1q*4]
-    vpaddd   m0, m0, m2
+.blk2:
+    ; Phase B0: block b = 2 (m13 = V_2, m10 = V_1 in register!)
+    vperm2i128 m15, m13, m10, 0x21
+    vpbroadcastd m2, [rsp + 60]
+    vpmulld      m2, m2, m13
+    vpaddd       m0, m0, m2
+    vpalignr    m12, m15, m13, 4
+    vpbroadcastd m2, [rsp + 56]
+    vpmulld      m2, m2, m12
+    vpaddd       m1, m1, m2
+    vpalignr    m12, m15, m13, 8
+    vpbroadcastd m2, [rsp + 52]
+    vpmulld      m2, m2, m12
+    vpaddd       m0, m0, m2
+    vpalignr    m12, m15, m13, 12
+    vpbroadcastd m2, [rsp + 48]
+    vpmulld      m2, m2, m12
+    vpaddd       m1, m1, m2
+    vpbroadcastd m2, [rsp + 44]
+    vpmulld      m2, m2, m15
+    vpaddd       m0, m0, m2
+    vpalignr    m12, m10, m15, 4
+    vpbroadcastd m2, [rsp + 40]
+    vpmulld      m2, m2, m12
+    vpaddd       m1, m1, m2
+    vpalignr    m12, m10, m15, 8
+    vpbroadcastd m2, [rsp + 36]
+    vpmulld      m2, m2, m12
+    vpaddd       m0, m0, m2
+    vpalignr    m12, m10, m15, 12
+    vpbroadcastd m2, [rsp + 32]
+    vpmulld      m2, m2, m12
+    vpaddd       m1, m1, m2
 
 .tail8:
     ; Phase B1: taps k = 8, 7, 6, 5 in-register from m10 (1 vperm2i128 total!)
@@ -1509,8 +1590,9 @@ ALIGN 16
 %endmacro
 
 ; Zero-STLF Block-4 AVX2 FLAC LPC32 (exact 64-bit signed accumulation)
-; Orders 1..12: 6-cyc/sample 64-bit GPR pipeline; orders 13..32: Zero-STLF Block-4 AVX2!
-cglobal flac_lpc_32, 5, 14, 11, 160, decoded, coeffs, pred_order, qlevel, len, dec, p3, c0, c1, c2, p0, p1, p2, tmp
+; Orders 1..12: 6-cyc/sample dual-accumulator 64-bit GPR pipeline;
+; Orders 13..32: 16B-store-aligned vpalignr Block-4 AVX2 (zero STLF stalls across all 32 taps!).
+cglobal flac_lpc_32, 5, 14, 11, 256, decoded, coeffs, pred_order, qlevel, len, dec, p3, c0, c1, c2, p0, p1, p2, tmp
     sub    lend, pred_orderd
     jle .ret
     movsxdifnidn pred_orderq, pred_orderd
@@ -1521,35 +1603,72 @@ cglobal flac_lpc_32, 5, 14, 11, 160, decoded, coeffs, pred_order, qlevel, len, d
 
     vpxor    m7, m7, m7
     vmovdqu [rsp +   0], m7        ; zero c_rev[0..7]
-    vmovdqu [rsp +  64], m7        ; zero c_rev64[0..3]
-    vmovdqu [rsp +  96], m7        ; zero c_rev64[4..7]
-    vmovdqu [rsp + 128], m7        ; zero c_rev64[8..11]
+    vmovdqu [rsp +  32], m7        ; zero c_rev[8..15]
+    vmovdqu [rsp +  64], m7        ; zero c_rev[16..23]
+    vmovdqu [rsp +  96], m7        ; zero c_rev[24..31]
+    vmovdqu [rsp + 128], m7        ; zero c_rev64[0..3]
+    vmovdqu [rsp + 160], m7        ; zero c_rev64[4..7]
+    vmovdqu [rsp + 192], m7        ; zero c_rev64[8..11]
     xor     p0q, p0q
     mov     p1q, pred_orderq
 .init_crev:
     dec     p1q
     movsxd tmpq, dword [coeffsq + p1q*4]
     mov    [rsp + p0q*4], tmpd
-    mov    [rsp + 64 + p0q*8], tmpq
-    inc     p0q
     cmp     p0q, 12
-    jge .init_crev_done
+    jge .init_crev_next
+    mov    [rsp + 128 + p0q*8], tmpq
+.init_crev_next:
+    inc     p0q
     test    p1q, p1q
     jg .init_crev
-.init_crev_done:
-    mov     c0q, [rsp + 64 +  0]
-    mov     c1q, [rsp + 64 +  8]
-    mov     c2q, [rsp + 64 + 16]
+    mov     c0q, [rsp + 128 +  0]
+    mov     c1q, [rsp + 128 +  8]
+    mov     c2q, [rsp + 128 + 16]
 
     cmp pred_orderq, 12
     jg .use_simd
-    FLAC_LPC32_FAST_LE12
+    FLAC_LPC32_FAST_LE12 128, 224
 
 .use_simd:
+    ; Compute B*16 = ((pred_order + 3) & ~3) * 4 (in {64..128} for pred_order 13..32)
+    lea     p3q, [pred_orderq + 3]
+    and     p3q, ~3
+    mov     p0q, p3q
+    shl     p0q, 2
+    mov [rsp + 224], p0q           ; B * 16 bytes
+    sub     p3q, pred_orderq       ; pad = 4*B - pred_order in [0..3]
+    jle .pad_done
+    mov [rsp + 232], p3q
+.pad_warm:
+    test   lend, lend
+    jle .ret
+    mov     p0q, pred_orderq
+    shl     p0q, 2
+    neg     p0q
+    add     p0q, decq
+    xor     p1q, p1q
+    xor     p2q, p2q
+.pad_wtap:
+    movsxd tmpq, dword [p0q + p1q*4]
+    movsxd  p3q, dword [coeffsq + p1q*4]
+    imul   tmpq, p3q
+    add     p2q, tmpq
+    inc     p1q
+    cmp     p1q, pred_orderq
+    jl .pad_wtap
+    sar     p2q, cl
+    add     p2d, [decq]
+    mov   [decq], p2d
+    add    decq, 4
+    dec    lend
+    dec qword [rsp + 232]
+    jg .pad_warm
+.pad_done:
     cmp    lend, 4
     jl .tail
 
-    ; pred_order >= 13 so [decq - 16] is 100% in-bounds!
+    ; Now decq - decoded >= B*16 bytes; all [decq - 16*b] are 100% in-bounds & exact 16B store-aligned!
     vmovdqu xm10, [decq - 16]
 
 ALIGN 16
@@ -1558,40 +1677,60 @@ ALIGN 16
     vpxor    m0, m0, m0
     vpxor    m1, m1, m1
 
-    cmp pred_orderq, 4
-    jle .tail4
-
-    ; Phase A: strictly non-overlapping taps m = 0 .. pred_order - 5
-    mov     p0q, pred_orderq
-    shl     p0q, 2
-    neg     p0q
-    add     p0q, decq
-    xor     p1q, p1q
-    lea     p2q, [pred_orderq - 5]
-.tap2:
-    cmp     p1q, p2q
-    jge .tap1
-    vpbroadcastd m2, [coeffsq + p1q*4]
-    vpbroadcastd m3, [coeffsq + p1q*4 + 4]
-    vpmovsxdq    m4, [p0q + p1q*4]
-    vpmovsxdq    m5, [p0q + p1q*4 + 4]
+    ; Phase A: 16B-store-aligned blocks b = B down to 3 (4x fewer loads, 0 STLF stalls, OOO ready!)
+    mov     p1q, [rsp + 224]       ; b * 16 (>= 64)
+    mov     p0q, decq
+    sub     p0q, p1q               ; &decoded[i - 4*B]
+    vmovdqu xm6, [p0q]             ; V_B
+.blk_loop:
+    vmovdqu xm7, [p0q + 16]        ; V_{b-1} (exact 16B store hit!)
+    vpbroadcastd m2, [rsp + p1q -  4]
+    vpmovsxdq    m4, xm6
     vpmuldq      m4, m4, m2
-    vpmuldq      m5, m5, m3
     vpaddq       m0, m0, m4
+    vpalignr    xm3, xm7, xm6, 4
+    vpbroadcastd m2, [rsp + p1q -  8]
+    vpmovsxdq    m5, xm3
+    vpmuldq      m5, m5, m2
     vpaddq       m1, m1, m5
-    add     p1q, 2
-    jmp .tap2
-.tap1:
-    lea     p2q, [pred_orderq - 4]
-    cmp     p1q, p2q
-    jge .tail4
-    vpbroadcastd m2, [coeffsq + p1q*4]
-    vpmovsxdq    m4, [p0q + p1q*4]
+    vpalignr    xm3, xm7, xm6, 8
+    vpbroadcastd m2, [rsp + p1q - 12]
+    vpmovsxdq    m4, xm3
     vpmuldq      m4, m4, m2
     vpaddq       m0, m0, m4
+    vpalignr    xm3, xm7, xm6, 12
+    vpbroadcastd m2, [rsp + p1q - 16]
+    vpmovsxdq    m5, xm3
+    vpmuldq      m5, m5, m2
+    vpaddq       m1, m1, m5
+    vmovdqa     xm6, xm7
+    add     p0q, 16
+    sub     p1q, 16
+    cmp     p1q, 32
+    jg .blk_loop
 
-.tail4:
-    ; Phase B: 4-tap in-register XMM tail (zero STLF, zero memory reads from decq!)
+    ; Phase B2: block b = 2 (xm6 = V_2, xm10 = V_1 in register!)
+    vpbroadcastd m2, [rsp + 28]
+    vpmovsxdq    m4, xm6
+    vpmuldq      m4, m4, m2
+    vpaddq       m0, m0, m4
+    vpalignr    xm3, xm10, xm6, 4
+    vpbroadcastd m2, [rsp + 24]
+    vpmovsxdq    m5, xm3
+    vpmuldq      m5, m5, m2
+    vpaddq       m1, m1, m5
+    vpalignr    xm3, xm10, xm6, 8
+    vpbroadcastd m2, [rsp + 20]
+    vpmovsxdq    m4, xm3
+    vpmuldq      m4, m4, m2
+    vpaddq       m0, m0, m4
+    vpalignr    xm3, xm10, xm6, 12
+    vpbroadcastd m2, [rsp + 16]
+    vpmovsxdq    m5, xm3
+    vpmuldq      m5, m5, m2
+    vpaddq       m1, m1, m5
+
+    ; Phase B1: block b = 1 (xm10 = V_1, V_0 = 0 via vpsrldq!)
     vpbroadcastd m2, [rsp + 12]
     vpmovsxdq    m4, xm10
     vpmuldq      m4, m4, m2
@@ -1614,7 +1753,7 @@ ALIGN 16
     vpaddq       m0, m0, m1
 
     SOLVE_4x4_LPC32_REG m0, xm0, xm2, xm9, xm10
-    vmovdqu [decq], xm10           ; single 16-byte store (zero STLF!)
+    vmovdqu [decq], xm10           ; single 16-byte store (exact STLF match!)
 
     add    decq, 16
     sub    lend, 4
@@ -1664,7 +1803,7 @@ cglobal flac_lpc_16, 5, 14, 16, 128, decoded, coeffs, pred_order, qlevel, len, d
     lea    decq, [decq + pred_orderq*4]
 
     vpxor    ym8, ym8, ym8
-    vmovdqu [rsp +  0], ym8        ; zero c_rev[0..7] (256-bit only — zero ZMM downclock on order<=12!)
+    vmovdqu [rsp +  0], ym8        ; zero c_rev[0..7] (256-bit only -- zero ZMM downclock on order<=12!)
     vmovdqu [rsp + 32], ym8        ; zero c_rev[8..15]
     xor     p0q, p0q
     mov     p1q, pred_orderq
@@ -1946,8 +2085,10 @@ ALIGN 16
     RET
 
 ; Zero-STLF Block-8 AVX-512F FLAC LPC32:
-; Orders 1..12: 6-cyc/sample 64-bit GPR pipeline; orders 13..32: Zero-STLF Block-8 AVX-512!
-cglobal flac_lpc_32, 5, 14, 16, 160, decoded, coeffs, pred_order, qlevel, len, dec, p3, c0, c1, c2, p0, p1, p2, tmp
+; Orders 1..12: 6-cyc/sample dual-accumulator 64-bit GPR pipeline (zero ZMM);
+; Orders 13..16: 256-bit Zero-STLF Block-4 AVX2 (zero ZMM downclock!);
+; Orders 17..32: Zero-STLF Block-8 AVX-512F!
+cglobal flac_lpc_32, 5, 14, 16, 256, decoded, coeffs, pred_order, qlevel, len, dec, p3, c0, c1, c2, p0, p1, p2, tmp
     sub    lend, pred_orderd
     jle .ret
     movsxdifnidn pred_orderq, pred_orderd
@@ -1957,7 +2098,8 @@ cglobal flac_lpc_32, 5, 14, 16, 160, decoded, coeffs, pred_order, qlevel, len, d
     lea    decq, [decq + pred_orderq*4]
 
     vpxor   ym10, ym10, ym10
-    vmovdqu [rsp +   0], ym10      ; zero c_rev[0..7] (256-bit only — zero ZMM downclock on order<=12!)
+    vmovdqu [rsp +   0], ym10      ; zero c_rev[0..7] (256-bit only -- zero ZMM downclock on order<=16!)
+    vmovdqu [rsp +  32], ym10      ; zero c_rev[8..15]
     vmovdqu [rsp +  64], ym10      ; zero c_rev64[0..3]
     vmovdqu [rsp +  96], ym10      ; zero c_rev64[4..7]
     vmovdqu [rsp + 128], ym10      ; zero c_rev64[8..11]
@@ -1966,11 +2108,14 @@ cglobal flac_lpc_32, 5, 14, 16, 160, decoded, coeffs, pred_order, qlevel, len, d
 .init_crev:
     dec     p1q
     movsxd tmpq, dword [coeffsq + p1q*4]
-    mov    [rsp + p0q*4], tmpd
-    mov    [rsp + 64 + p0q*8], tmpq
-    inc     p0q
-    cmp     p0q, 12
+    cmp     p0q, 16
     jge .init_crev_done
+    mov    [rsp + p0q*4], tmpd
+    cmp     p0q, 12
+    jge .init_crev_next
+    mov    [rsp + 64 + p0q*8], tmpq
+.init_crev_next:
+    inc     p0q
     test    p1q, p1q
     jg .init_crev
 .init_crev_done:
@@ -1979,8 +2124,137 @@ cglobal flac_lpc_32, 5, 14, 16, 160, decoded, coeffs, pred_order, qlevel, len, d
     mov     c2q, [rsp + 64 + 16]
 
     cmp pred_orderq, 12
+    jg .chk_zmm
+    FLAC_LPC32_FAST_LE12 64, 160
+
+.chk_zmm:
+    cmp pred_orderq, 16
     jg .use_simd
-    FLAC_LPC32_FAST_LE12
+    ; Orders 13..16: 256-bit Zero-STLF Block-4 (B=4, zero ZMM downclock!)
+    mov     p3q, 16
+    sub     p3q, pred_orderq
+    jle .ym_pad_done
+    mov [rsp + 160], p3q
+.ym_pad_warm:
+    test   lend, lend
+    jle .ret
+    mov     p0q, pred_orderq
+    shl     p0q, 2
+    neg     p0q
+    add     p0q, decq
+    xor     p1q, p1q
+    xor     p2q, p2q
+.ym_pad_wtap:
+    movsxd tmpq, dword [p0q + p1q*4]
+    movsxd  p3q, dword [coeffsq + p1q*4]
+    imul   tmpq, p3q
+    add     p2q, tmpq
+    inc     p1q
+    cmp     p1q, pred_orderq
+    jl .ym_pad_wtap
+    sar     p2q, cl
+    add     p2d, [decq]
+    mov   [decq], p2d
+    add    decq, 4
+    dec    lend
+    dec qword [rsp + 160]
+    jg .ym_pad_warm
+.ym_pad_done:
+    cmp    lend, 4
+    jl .tail
+    vmovdqu xm13, [decq - 16]
+ALIGN 16
+.ym_loop4:
+    vmovdqu xm11, [decq]
+    vpxor   ym0, ym0, ym0
+    vpxor   ym1, ym1, ym1
+    vmovdqu xm6, [decq - 64]       ; V_4
+    vmovdqu xm7, [decq - 48]       ; V_3
+    vpbroadcastd ym2, [rsp + 60]
+    vpmovsxdq    ym4, xm6
+    vpmuldq      ym4, ym4, ym2
+    vpaddq       ym0, ym0, ym4
+    vpalignr     xm3, xm7, xm6, 4
+    vpbroadcastd ym2, [rsp + 56]
+    vpmovsxdq    ym5, xm3
+    vpmuldq      ym5, ym5, ym2
+    vpaddq       ym1, ym1, ym5
+    vpalignr     xm3, xm7, xm6, 8
+    vpbroadcastd ym2, [rsp + 52]
+    vpmovsxdq    ym4, xm3
+    vpmuldq      ym4, ym4, ym2
+    vpaddq       ym0, ym0, ym4
+    vpalignr     xm3, xm7, xm6, 12
+    vpbroadcastd ym2, [rsp + 48]
+    vpmovsxdq    ym5, xm3
+    vpmuldq      ym5, ym5, ym2
+    vpaddq       ym1, ym1, ym5
+    vmovdqu xm6, [decq - 32]       ; V_2
+    vpbroadcastd ym2, [rsp + 44]
+    vpmovsxdq    ym4, xm7
+    vpmuldq      ym4, ym4, ym2
+    vpaddq       ym0, ym0, ym4
+    vpalignr     xm3, xm6, xm7, 4
+    vpbroadcastd ym2, [rsp + 40]
+    vpmovsxdq    ym5, xm3
+    vpmuldq      ym5, ym5, ym2
+    vpaddq       ym1, ym1, ym5
+    vpalignr     xm3, xm6, xm7, 8
+    vpbroadcastd ym2, [rsp + 36]
+    vpmovsxdq    ym4, xm3
+    vpmuldq      ym4, ym4, ym2
+    vpaddq       ym0, ym0, ym4
+    vpalignr     xm3, xm6, xm7, 12
+    vpbroadcastd ym2, [rsp + 32]
+    vpmovsxdq    ym5, xm3
+    vpmuldq      ym5, ym5, ym2
+    vpaddq       ym1, ym1, ym5
+    vpbroadcastd ym2, [rsp + 28]
+    vpmovsxdq    ym4, xm6
+    vpmuldq      ym4, ym4, ym2
+    vpaddq       ym0, ym0, ym4
+    vpalignr     xm3, xm13, xm6, 4
+    vpbroadcastd ym2, [rsp + 24]
+    vpmovsxdq    ym5, xm3
+    vpmuldq      ym5, ym5, ym2
+    vpaddq       ym1, ym1, ym5
+    vpalignr     xm3, xm13, xm6, 8
+    vpbroadcastd ym2, [rsp + 20]
+    vpmovsxdq    ym4, xm3
+    vpmuldq      ym4, ym4, ym2
+    vpaddq       ym0, ym0, ym4
+    vpalignr     xm3, xm13, xm6, 12
+    vpbroadcastd ym2, [rsp + 16]
+    vpmovsxdq    ym5, xm3
+    vpmuldq      ym5, ym5, ym2
+    vpaddq       ym1, ym1, ym5
+    vpbroadcastd ym2, [rsp + 12]
+    vpmovsxdq    ym4, xm13
+    vpmuldq      ym4, ym4, ym2
+    vpaddq       ym0, ym0, ym4
+    vpsrldq      xm3, xm13, 4
+    vpbroadcastd ym2, [rsp +  8]
+    vpmovsxdq    ym5, xm3
+    vpmuldq      ym5, ym5, ym2
+    vpaddq       ym1, ym1, ym5
+    vpsrldq      xm3, xm13, 8
+    vpbroadcastd ym2, [rsp +  4]
+    vpmovsxdq    ym4, xm3
+    vpmuldq      ym4, ym4, ym2
+    vpaddq       ym0, ym0, ym4
+    vpsrldq      xm3, xm13, 12
+    vpbroadcastd ym2, [rsp +  0]
+    vpmovsxdq    ym5, xm3
+    vpmuldq      ym5, ym5, ym2
+    vpaddq       ym1, ym1, ym5
+    vpaddq       ym0, ym0, ym1
+    SOLVE_4x4_LPC32_REG ym0, xm0, xm2, xm11, xm13
+    vmovdqu [decq], xm13
+    add    decq, 16
+    sub    lend, 4
+    cmp    lend, 4
+    jge .ym_loop4
+    jmp .tail
 
 .use_simd:
     vpxord   m10, m10, m10

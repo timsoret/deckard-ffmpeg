@@ -371,9 +371,9 @@ jobs:
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
               --enable-decoder=h264,hevc,vp9,mpeg4,prores,dnxhd,rawvideo,pcm_s16le,pcm_s24le,flac,alac,libdav2d,gif \
-              --enable-encoder=rawvideo,prores_ks,dnxhd,flac,alac,gif \
+              --enable-encoder=rawvideo,prores_ks,dnxhd,flac,alac,gif,pcm_s16le \
               --enable-demuxer=mov,matroska,rawvideo,wav,dsf,iff,av2,ivf,gif,flac \
-              --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif,flac \
+              --enable-muxer=mp4,mov,ipod,matroska,rawvideo,null,ivf,gif,flac \
               --enable-parser=gif,flac \
               --enable-filter=scale,format,aformat,aresample,null,anull,v360,blend \
               --extra-cflags="-fno-sanitize=alignment,shift-base -fno-sanitize-recover=all"
@@ -471,7 +471,7 @@ jobs:
           ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
             ./build-asan/ffmpeg -v error -y -i /tmp/asan_divert24.wav -c:a flac -compression_level 8 /tmp/asan_24.flac
           ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-            ./build-asan/ffmpeg -v error -y -i /tmp/asan_divert24.wav -c:a alac /tmp/asan_24.m4a
+            ./build-asan/ffmpeg -v error -y -i /tmp/asan_divert24.wav -c:a alac -f mp4 /tmp/asan_24.m4a
           for af in /tmp/asan_inside.m4a /tmp/asan_24.flac /tmp/asan_24.m4a; do
             if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
                  ./build-asan/ffmpeg -v error -i "$af" -f null - >> /tmp/asan_audio.log 2>&1; then
@@ -577,7 +577,7 @@ jobs:
         run: |
           git fetch --depth=1 origin release/9.1
           git worktree add --detach /tmp/upstream-9.1 FETCH_HEAD
-          CFG_FLAGS="--enable-shared --disable-static --disable-debug --disable-doc --disable-avdevice --disable-network --disable-everything --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample --enable-avfilter --enable-zlib --enable-libdav1d --enable-protocol=file,pipe --enable-decoder=h264,hevc,vp9,libdav1d,prores,dnxhd,gif,rawvideo,aac,opus,vorbis,flac,alac,pcm_s16le,pcm_s24le --enable-encoder=rawvideo,prores_ks,dnxhd,gif,flac,alac,pcm_s16le,pcm_s24le --enable-demuxer=mov,matroska,gif,flac,wav,rawvideo --enable-muxer=mov,mp4,matroska,gif,flac,rawvideo,null --enable-parser=h264,hevc,vp9,av1,gif,aac,opus,flac --enable-filter=scale,format,aformat,aresample,null,anull,fps,split,palettegen,paletteuse"
+          CFG_FLAGS="--enable-shared --disable-static --disable-debug --disable-doc --disable-avdevice --disable-network --disable-everything --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample --enable-avfilter --enable-zlib --enable-libdav1d --enable-protocol=file,pipe --enable-decoder=h264,hevc,vp9,libdav1d,prores,dnxhd,gif,rawvideo,aac,opus,vorbis,flac,alac,pcm_s16le,pcm_s24le --enable-encoder=rawvideo,prores_ks,dnxhd,gif,flac,alac,pcm_s16le,pcm_s24le --enable-demuxer=mov,matroska,gif,flac,wav,rawvideo --enable-muxer=mov,mp4,ipod,matroska,gif,flac,rawvideo,null --enable-parser=h264,hevc,vp9,av1,gif,aac,opus,flac --enable-filter=scale,format,aformat,aresample,null,anull,fps,split,palettegen,paletteuse"
           mkdir -p /tmp/upstream-9.1/build && (
             cd /tmp/upstream-9.1/build
             PKG_CONFIG_PATH=/tmp/dav1d-up-prefix/lib/pkgconfig ../configure $CFG_FLAGS
@@ -627,7 +627,7 @@ jobs:
             ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v dnxhd -profile:v dnxhr_hqx -pix_fmt yuv422p10le -an /tmp/corpus/real_4k_dnxhr_hqx10.mov
             ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/fate_luckynight_16.wav -c:a flac -compression_level 5 /tmp/corpus/real_audio_16b_l5.flac
             ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/fate_divert_24_96k.wav -c:a flac -compression_level 8 /tmp/corpus/real_audio_24b_l8.flac
-            ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/fate_divert_24_96k.wav -c:a alac /tmp/corpus/real_audio_24b_96k.m4a
+            ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/fate_divert_24_96k.wav -c:a alac -f mp4 /tmp/corpus/real_audio_24b_96k.m4a
             ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -c copy -f matroska pipe:1 > /tmp/corpus/cueless_4k_hevc.mkv
           )
           unset LD_LIBRARY_PATH
@@ -896,7 +896,7 @@ jobs:
             --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,rawvideo,aac,opus,flac,alac,pcm_s16le,pcm_s24le \
             --enable-encoder=rawvideo,prores_ks,dnxhd,gif,flac,alac \
             --enable-demuxer=mov,matroska,rawvideo,wav,av2,ivf,gif,flac \
-            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif,flac \
+            --enable-muxer=mp4,mov,ipod,matroska,rawvideo,null,ivf,gif,flac \
             --enable-parser=h264,hevc,vvc,vp9,av1,gif,aac,flac \
             --enable-filter=scale,format,aformat,aresample,null,anull,nlmeans,fps,split,palettegen,paletteuse
       - name: Build FFmpeg & checkasm on ARM64
@@ -1016,7 +1016,7 @@ jobs:
             ./build/ffmpeg -y -v error -ss 10 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 36 -c:v prores_ks -profile:v 4 -qscale:v 2 -pix_fmt yuv444p12le -an /tmp/mac-corpus/real_4k_prores_4444.mov
             ./build/ffmpeg -y -v error -i /tmp/mac-corpus/fate_luckynight_16.wav -c:a flac -compression_level 5 /tmp/mac-corpus/real_audio_16b_l5.flac
             ./build/ffmpeg -y -v error -i /tmp/mac-corpus/fate_divert_24_96k.wav -c:a flac -compression_level 8 /tmp/mac-corpus/real_audio_24b_l8.flac
-            ./build/ffmpeg -y -v error -i /tmp/mac-corpus/fate_divert_24_96k.wav -c:a alac /tmp/mac-corpus/real_audio_24b_96k.m4a
+            ./build/ffmpeg -y -v error -i /tmp/mac-corpus/fate_divert_24_96k.wav -c:a alac -f mp4 /tmp/mac-corpus/real_audio_24b_96k.m4a
             ./build/ffmpeg -y -v error -ss 10 -t 1.2 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 \
               -vf "fps=20,scale=1920:1080:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=floyd_steinberg:diff_mode=rectangle" \
               /tmp/mac-gif/real_1080p_dither256.gif

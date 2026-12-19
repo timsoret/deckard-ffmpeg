@@ -1,16 +1,25 @@
 diff --git a/libavcodec/aarch64/Makefile b/libavcodec/aarch64/Makefile
-index 06bbb9152f..895eed7c6a 100644
+index 06bbb9152f..c52a0ce455 100644
 --- a/libavcodec/aarch64/Makefile
 +++ b/libavcodec/aarch64/Makefile
-@@ -23,6 +23,7 @@ OBJS-$(CONFIG_VP8DSP)                   += aarch64/vp8dsp_init_aarch64.o
+@@ -23,11 +23,16 @@ OBJS-$(CONFIG_VP8DSP)                   += aarch64/vp8dsp_init_aarch64.o
  OBJS-$(CONFIG_AAC_DECODER)              += aarch64/aacpsdsp_init_aarch64.o \
                                             aarch64/sbrdsp_init_aarch64.o
  OBJS-$(CONFIG_AAC_ENCODER)              += aarch64/aacencdsp_init.o
 +OBJS-$(CONFIG_ALAC_DECODER)             += aarch64/alacdsp_init_aarch64.o
  OBJS-$(CONFIG_APV_DECODER)              += aarch64/apv_dsp_init_aarch64.o
  OBJS-$(CONFIG_BITPACKED_DECODER)        += aarch64/bitpacked_init_aarch64.o
++OBJS-$(CONFIG_GIF_DECODER)              += aarch64/gifdsp_init_aarch64.o
  OBJS-$(CONFIG_DCA_DECODER)              += aarch64/dcadsp_init_aarch64.o \
-@@ -46,6 +47,7 @@ ARMV8-OBJS-$(CONFIG_VIDEODSP)           += aarch64/videodsp.o
+                                            aarch64/synth_filter_init.o
++OBJS-$(CONFIG_FLAC_DECODER)             += aarch64/flacdsp_init_aarch64.o
+ OBJS-$(CONFIG_OPUS_DECODER)             += aarch64/opusdsp_init.o
++OBJS-$(CONFIG_PRORES_DECODER)           += aarch64/proresdsp_init_aarch64.o
++OBJS-$(CONFIG_PRORES_RAW_DECODER)       += aarch64/proresdsp_init_aarch64.o
+ OBJS-$(CONFIG_RV40_DECODER)             += aarch64/rv40dsp_init_aarch64.o
+ OBJS-$(CONFIG_VC1DSP)                   += aarch64/vc1dsp_init_aarch64.o
+ OBJS-$(CONFIG_VORBIS_DECODER)           += aarch64/vorbisdsp_init.o
+@@ -46,6 +51,7 @@ ARMV8-OBJS-$(CONFIG_VIDEODSP)           += aarch64/videodsp.o
  # subsystems
  NEON-OBJS-$(CONFIG_AAC_DECODER)         += aarch64/sbrdsp_neon.o
  NEON-OBJS-$(CONFIG_AAC_ENCODER)         += aarch64/aacencdsp_neon.o
@@ -18,22 +27,36 @@ index 06bbb9152f..895eed7c6a 100644
  NEON-OBJS-$(CONFIG_AC3DSP)              += aarch64/ac3dsp_neon.o
  NEON-OBJS-$(CONFIG_FDCTDSP)             += aarch64/fdctdsp_neon.o
  NEON-OBJS-$(CONFIG_H264CHROMA)          += aarch64/h264cmc_neon.o
-@@ -70,7 +72,8 @@ NEON-OBJS-$(CONFIG_VP8DSP)              += aarch64/vp8dsp_neon.o
- 
- # decoders/encoders
+@@ -57,7 +63,8 @@ NEON-OBJS-$(CONFIG_H264QPEL)            += aarch64/h264qpel_neon.o             \
+ NEON-OBJS-$(CONFIG_HPELDSP)             += aarch64/hpeldsp_neon.o
+ NEON-OBJS-$(CONFIG_HUFFYUVDSP)          += aarch64/huffyuvdsp_neon.o
+ NEON-OBJS-$(CONFIG_IDCTDSP)             += aarch64/idctdsp_neon.o              \
+-                                           aarch64/simple_idct_neon.o
++                                           aarch64/simple_idct_neon.o          \
++                                           aarch64/simple_idct10_neon.o
+ NEON-OBJS-$(CONFIG_ME_CMP)              += aarch64/me_cmp_neon.o
+ NEON-OBJS-$(CONFIG_MPEGAUDIODSP)        += aarch64/mpegaudiodsp_neon.o
+ NEON-OBJS-$(CONFIG_MPEGVIDEOENCDSP)     += aarch64/mpegvideoencdsp_neon.o
+@@ -72,9 +79,13 @@ NEON-OBJS-$(CONFIG_VP8DSP)              += aarch64/vp8dsp_neon.o
  NEON-OBJS-$(CONFIG_AAC_DECODER)         += aarch64/aacpsdsp_neon.o
--NEON-OBJS-$(CONFIG_APV_DECODER)         += aarch64/apv_dsp_neon.o
-+NEON-OBJS-$(CONFIG_ALAC_DECODER)             += aarch64/alacdsp_init_aarch64.o
-+OBJS-$(CONFIG_APV_DECODER)         += aarch64/apv_dsp_neon.o
+ NEON-OBJS-$(CONFIG_APV_DECODER)         += aarch64/apv_dsp_neon.o
  NEON-OBJS-$(CONFIG_BITPACKED_DECODER)   += aarch64/bitpacked_neon.o
++NEON-OBJS-$(CONFIG_GIF_DECODER)         += aarch64/gifdsp_neon.o
  NEON-OBJS-$(CONFIG_DCA_DECODER)         += aarch64/dcadsp_neon.o             \
                                             aarch64/synth_filter_neon.o
++NEON-OBJS-$(CONFIG_FLAC_DECODER)        += aarch64/flacdsp_neon.o
+ NEON-OBJS-$(CONFIG_OPUS_DECODER)        += aarch64/opusdsp_neon.o
++NEON-OBJS-$(CONFIG_PRORES_DECODER)      += aarch64/proresdsp_neon.o
++NEON-OBJS-$(CONFIG_PRORES_RAW_DECODER)  += aarch64/proresdsp_neon.o
+ NEON-OBJS-$(CONFIG_VORBIS_DECODER)      += aarch64/vorbisdsp_neon.o
+ NEON-OBJS-$(CONFIG_VP9_DECODER)         += aarch64/vp9itxfm_16bpp_neon.o       \
+                                            aarch64/vp9itxfm_neon.o             \
 diff --git a/libavcodec/aarch64/alacdsp_init_aarch64.c b/libavcodec/aarch64/alacdsp_init_aarch64.c
 new file mode 100644
-index 0000000000..c43a5bd1ed
+index 0000000000..40f8646a91
 --- /dev/null
 +++ b/libavcodec/aarch64/alacdsp_init_aarch64.c
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,44 @@
 +/*
 + * AArch64 NEON ALAC DSP initialization
 + *
@@ -59,23 +82,6 @@ index 0000000000..c43a5bd1ed
 +#include "libavutil/aarch64/cpu.h"
 +#include "libavcodec/alacdsp.h"
 +
-+void ff_alac_decorrelate_stereo_neon(int32_t *buffer[2], int nb_samples,
-+                                     int decorr_shift, int decorr_left_weight);
-+void ff_alac_append_extra_bits_mono_neon(int32_t *buffer[2],
-+                                         int32_t *extra_bits_buffer[2],
-+                                         int extra_bits, int channels, int nb_samples);
-+void ff_alac_append_extra_bits_stereo_neon(int32_t *buffer[2],
-+                                           int32_t *extra_bits_buffer[2],
-+                                           int extra_bits, int channels, int nb_samples);
-+void ff_alac_lpc_prediction_4_neon(int32_t *error_buffer, uint32_t *buffer_out,
-+                                   int nb_samples, int bps, int16_t *lpc_coefs,
-+                                   int lpc_quant);
-+void ff_alac_lpc_prediction_5_neon(int32_t *error_buffer, uint32_t *buffer_out,
-+                                   int nb_samples, int bps, int16_t *lpc_coefs,
-+                                   int lpc_quant);
-+void ff_alac_lpc_prediction_6_neon(int32_t *error_buffer, uint32_t *buffer_out,
-+                                   int nb_samples, int bps, int16_t *lpc_coefs,
-+                                   int lpc_quant);
 +void ff_alac_lpc_prediction_7_neon(int32_t *error_buffer, uint32_t *buffer_out,
 +                                   int nb_samples, int bps, int16_t *lpc_coefs,
 +                                   int lpc_quant);
@@ -88,22 +94,19 @@ index 0000000000..c43a5bd1ed
 +    int cpu_flags = av_get_cpu_flags();
 +
 +    if (have_neon(cpu_flags)) {
-+        c->decorrelate_stereo   = ff_alac_decorrelate_stereo_neon;
-+        c->append_extra_bits[0] = ff_alac_append_extra_bits_mono_neon;
-+        c->append_extra_bits[1] = ff_alac_append_extra_bits_stereo_neon;
-+        c->lpc_prediction[0]    = ff_alac_lpc_prediction_4_neon;
-+        c->lpc_prediction[1]    = ff_alac_lpc_prediction_5_neon;
-+        c->lpc_prediction[2]    = ff_alac_lpc_prediction_6_neon;
-+        c->lpc_prediction[3]    = ff_alac_lpc_prediction_7_neon;
-+        c->lpc_prediction[4]    = ff_alac_lpc_prediction_8_neon;
++        /* Apple Silicon Clang auto-vectorizes decorrelate/append_extra_bits
++         * and beats branchless SIMD on low-order LPC (4-6); enable the
++         * verified winning high-order NEON adaptive LPC kernels (7-8). */
++        c->lpc_prediction[3] = ff_alac_lpc_prediction_7_neon;
++        c->lpc_prediction[4] = ff_alac_lpc_prediction_8_neon;
 +    }
 +}
 diff --git a/libavcodec/aarch64/alacdsp_neon.S b/libavcodec/aarch64/alacdsp_neon.S
 new file mode 100644
-index 0000000000..8f4c1432fb
+index 0000000000..f81cfafb12
 --- /dev/null
 +++ b/libavcodec/aarch64/alacdsp_neon.S
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,474 @@
 +/*
 + * AArch64 NEON ALAC DSP optimizations
 + *
@@ -433,6 +436,10 @@ index 0000000000..8f4c1432fb
 +        ldr             q0,  [x4]
 +.endif
 +
++        // Keep lpc_coefs sign-extended in 32-bit v0.4s / v27.4s (zero per-sample sxtl/xtn!)
++        sxtl2           v27.4s, v0.8h
++        sxtl            v0.4s,  v0.4h
++
 +        ldr             w12, [x1], #4           // d = out[0], x1 -> &out[1]
 +        ld1             {v28.4s}, [x1]          // sliding window lo = out[1..4]
 +        movi            v29.4s, #0
@@ -455,10 +462,8 @@ index 0000000000..8f4c1432fb
 +        dup             v2.4s, w12
 +        sub             v1.4s,  v28.4s, v2.4s   // diff_lo (zero mem read!)
 +        sub             v22.4s, v29.4s, v2.4s   // diff_hi
-+        sxtl            v2.4s,  v0.4h           // c32_lo
-+        sxtl2           v23.4s, v0.8h           // c32_hi
-+        mul             v3.4s,  v1.4s,  v2.4s
-+        mla             v3.4s,  v22.4s, v23.4s  // fused accumulate!
++        mul             v3.4s,  v1.4s,  v0.4s   // dot lo (zero sxtl!)
++        mla             v3.4s,  v22.4s, v27.4s  // fused accumulate hi!
 +        addv            s3,  v3.4s
 +        smov            x13, v3.s[0]
 +        add             x13, x13, x10
@@ -478,66 +483,78 @@ index 0000000000..8f4c1432fb
 +
 +        cbz             w14, 3f
 +
++        // Zero-mul branchless adaptation using sign mask v4 (0 if err>0, -1 if err<0)
 +        asr             w15, w14, #31
-+        orr             w15, w15, #1
 +        dup             v3.4s, w14              // v_e
-+        dup             v4.4s, w15              // v_esign
++        dup             v4.4s, w15              // v_errneg (0 or -1)
 +
 +        abs             v2.4s,  v1.4s
 +        abs             v23.4s, v22.4s
-+        mul             v2.4s,  v2.4s,  v4.4s
-+        mul             v23.4s, v23.4s, v4.4s
-+        sshl            v2.4s,  v2.4s,  v7.4s
-+        sshl            v23.4s, v23.4s, v7.4s
-+        mul             v2.4s,  v2.4s,  v6.4s   // step_lo
-+        mul             v23.4s, v23.4s, v20.4s  // step_hi
++        eor             v2.16b,  v2.16b,  v4.16b
++        eor             v23.16b, v23.16b, v4.16b
++        sub             v2.4s,   v2.4s,   v4.4s   // +/-|diff_lo| (zero mul!)
++        sub             v23.4s,  v23.4s,  v4.4s   // +/-|diff_hi|
++        sshl            v2.4s,   v2.4s,   v7.4s
++        sshl            v23.4s,  v23.4s,  v7.4s
++        mul             v2.4s,   v2.4s,   v6.4s   // step_lo
++        mul             v23.4s,  v23.4s,  v20.4s  // step_hi
 +
 +        // 8-lane inclusive prefix sum -> exclusive = inc - step
 +        ext             v16.16b, v5.16b, v2.16b, #12
-+        add             v16.4s, v2.4s,  v16.4s
++        add             v16.4s,  v2.4s,  v16.4s
 +        ext             v17.16b, v5.16b, v16.16b, #8
-+        add             v16.4s, v16.4s, v17.4s  // inc_lo = [s0, s01, s012, s0123]
++        add             v16.4s,  v16.4s, v17.4s   // inc_lo = [s0, s01, s012, s0123]
 +
 +        ext             v24.16b, v5.16b, v23.16b, #12
-+        add             v24.4s, v23.4s, v24.4s
++        add             v24.4s,  v23.4s, v24.4s
 +        ext             v25.16b, v5.16b, v24.16b, #8
-+        add             v24.4s, v24.4s, v25.4s  // inc_hi_local
-+        dup             v25.4s, v16.s[3]        // broadcast s0123
-+        add             v24.4s, v24.4s, v25.4s  // inc_hi
++        add             v24.4s,  v24.4s, v25.4s   // inc_hi_local
++        dup             v25.4s,  v16.s[3]         // broadcast s0123
++        add             v24.4s,  v24.4s, v25.4s   // inc_hi
 +
-+        sub             v16.4s, v16.4s, v2.4s   // psum_lo
-+        sub             v24.4s, v24.4s, v23.4s  // psum_hi
++        sub             v16.4s,  v16.4s, v2.4s    // psum_lo
++        sub             v24.4s,  v24.4s, v23.4s   // psum_hi
 +
-+        sub             v16.4s, v3.4s,  v16.4s
-+        sub             v24.4s, v3.4s,  v24.4s
-+        mul             v16.4s, v16.4s, v4.4s
-+        mul             v24.4s, v24.4s, v4.4s
-+        cmgt            v16.4s, v16.4s, #0      // mask_lo
-+        cmgt            v24.4s, v24.4s, #0      // mask_hi
++        // Active mask: (err > 0) ? (e > psum) : (psum > e) (zero mul!)
++        cmgt            v17.4s,  v3.4s,  v16.4s
++        cmgt            v18.4s,  v16.4s, v3.4s
++        mov             v19.16b, v4.16b
++        bsl             v19.16b, v18.16b, v17.16b // mask_lo
++
++        cmgt            v17.4s,  v3.4s,  v24.4s
++        cmgt            v18.4s,  v24.4s, v3.4s
++        mov             v16.16b, v4.16b
++        bsl             v16.16b, v18.16b, v17.16b // mask_hi
 +.if \order < 8
-+        and             v24.16b, v24.16b, v21.16b
++        and             v16.16b, v16.16b, v21.16b
 +.endif
 +
-+        neg             v19.4s, v4.4s           // -esign
-+        cmgt            v17.4s, v1.4s, #0
-+        cmlt            v18.4s, v1.4s, #0
-+        sub             v17.4s, v18.4s, v17.4s
-+        mul             v17.4s, v17.4s, v19.4s
-+        and             v17.16b, v17.16b, v16.16b
++        // sign_j = sign_only(diff) * (-esign) without mul!
++        cmgt            v17.4s,  v1.4s,  #0
++        cmlt            v18.4s,  v1.4s,  #0
++        sub             v17.4s,  v17.4s, v18.4s
++        eor             v17.16b, v17.16b, v4.16b
++        sub             v17.4s,  v17.4s, v4.4s
++        and             v17.16b, v17.16b, v19.16b
++        sub             v0.4s,   v0.4s,  v17.4s
++        shl             v0.4s,   v0.4s,  #16
++        sshr            v0.4s,   v0.4s,  #16      // exact 16-bit wrap lo
 +
-+        cmgt            v25.4s, v22.4s, #0
-+        cmlt            v26.4s, v22.4s, #0
-+        sub             v25.4s, v26.4s, v25.4s
-+        mul             v25.4s, v25.4s, v19.4s
-+        and             v25.16b, v25.16b, v24.16b
-+
-+        xtn             v17.4h, v17.4s
-+        xtn2            v17.8h, v25.4s
-+        sub             v0.8h,  v0.8h,  v17.8h
++        cmgt            v25.4s,  v22.4s, #0
++        cmlt            v26.4s,  v22.4s, #0
++        sub             v25.4s,  v25.4s, v26.4s
++        eor             v25.16b, v25.16b, v4.16b
++        sub             v25.4s,  v25.4s, v4.4s
++        and             v25.16b, v25.16b, v16.16b
++        sub             v27.4s,  v27.4s, v25.4s
++        shl             v27.4s,  v27.4s, #16
++        sshr            v27.4s,  v27.4s, #16      // exact 16-bit wrap hi
 +3:
 +        subs            w2,  w2,  #1
 +        b.gt            2b
 +
++        xtn             v0.4h,  v0.4s
++        xtn2            v0.8h,  v27.4s
 +.if \order == 5
 +        str             d0,  [x4]
 +        umov            w9,  v0.h[4]
@@ -961,7 +978,7 @@ index 489ebc6704..73706f152a 100644
  void ff_alacdsp_init_x86(ALACDSPContext *c);
  
 diff --git a/libavcodec/x86/alacdsp.asm b/libavcodec/x86/alacdsp.asm
-index 1cfd302de2..d9c2e71c53 100644
+index 1cfd302de2..8d3d132709 100644
 --- a/libavcodec/x86/alacdsp.asm
 +++ b/libavcodec/x86/alacdsp.asm
 @@ -102,6 +102,7 @@ align 16
@@ -972,7 +989,7 @@ index 1cfd302de2..d9c2e71c53 100644
  %if ARCH_X86_64
  cglobal alac_append_extra_bits_mono, 2, 5, 3, buf, exbuf, exbits, ch, len
  %else
-@@ -131,3 +132,553 @@ align 16
+@@ -131,3 +132,569 @@ align 16
      add     lenq, mmsize*2
      jl .loop
      RET
@@ -1249,7 +1266,7 @@ index 1cfd302de2..d9c2e71c53 100644
 +    shl   roundq, cl
 +
 +    vmovd    xm11, quantd          ; shift count for vpsrad
-+    vmovq     xm0, [coefsq]        ; xm0 = lpc_coefs[0..3] (int16)
++    vpmovsxwd xm0, [coefsq]        ; xm0 = sign_extend16(lpc_coefs[0..3]) in int32 (zero per-sample unpack!)
 +    vpxor    xm10, xm10, xm10      ; permanent zero
 +
 +    ; Load sliding window ONCE: dvald = out[0], xm8 = out[1..4]; opq -> &out[5]
@@ -1266,11 +1283,10 @@ index 1cfd302de2..d9c2e71c53 100644
 +    vmovd    xm2, dvald
 +    vpbroadcastd xm2, xm2          ; v_d
 +    vpsubd   xm1, xm8, xm2         ; v_diff = pred[j] - d (zero memory reads!)
-+    vpmovsxwd xm2, xm0             ; v_c32 = sign_extend16(lpc_coefs)
-+    ; 5-cycle vpmuldq dot product (half latency of 10-cycle vpmulld)
-+    vpmuldq  xm3, xm1, xm2         ; lanes 0, 2
++    ; 5-cycle vpmuldq dot product (half latency of 10-cycle vpmulld, zero vpmovsxwd!)
++    vpmuldq  xm3, xm1, xm0         ; lanes 0, 2
 +    vpsrldq  xm4, xm1, 4
-+    vpsrldq  xm7, xm2, 4
++    vpsrldq  xm7, xm0, 4
 +    vpmuldq  xm4, xm4, xm7         ; lanes 1, 3
 +    vpaddd   xm3, xm3, xm4         ; lane 0 = p0+p1, lane 2 = p2+p3
 +    vpshufd  xm4, xm3, 0xAA        ; lane 0 = p2+p3
@@ -1331,20 +1347,22 @@ index 1cfd302de2..d9c2e71c53 100644
 +    vpsubd   xm4, xm10, xm6        ; -error_sign
 +    vpsignd  xm4, xm4, xm1         ; sign_only(diff) * (-error_sign)
 +    vpand    xm4, xm4, xm3         ; mask inactive lanes
-+    vpackssdw xm4, xm4, xm4
-+    vpsubw   xm0, xm0, xm4         ; lpc_coefs[j] -= sign (exact 16-bit wrap)
++    vpsubd   xm0, xm0, xm4         ; lpc_coefs[j] -= sign
++    vpslld   xm0, xm0, 16
++    vpsrad   xm0, xm0, 16          ; exact 16-bit wrap in 2 cycles!
 +
 +.next:
 +    dec      nbd
 +    jg .loop
 +
++    vpackssdw xm0, xm0, xm0
 +    vmovq [coefsq], xm0
 +.ret:
 +    RET
 +
-+; Orders 5, 6, 7, 8 (8-lane YMM, zero-STLF register sliding window, zero vpmulld)
++; Orders 5, 6, 7, 8 (8-lane YMM, zero-STLF register sliding window, 32-bit in-reg coefs)
 +%macro ALAC_LPC_YMM 1
-+cglobal alac_lpc_prediction_%1, 6, 13, 13, 0, err, out, nb, bps, coefs, quant, ep, op, sshift, round, dval, val, tmp
++cglobal alac_lpc_prediction_%1, 6, 14, 13, 0, err, out, nb, bps, coefs, quant, ep, op, sshift, round, dval, val, tmp, nextd
 +    mov     tmpd, [errq]
 +    mov   [outq], tmpd
 +    cmp      nbd, 1
@@ -1380,10 +1398,12 @@ index 1cfd302de2..d9c2e71c53 100644
 +    vmovd    xm11, quantd
 +    vpxor    m10, m10, m10         ; permanent zero
 +    ; Load sliding window ONCE: dvald = out[0], m8 = out[1..order]
++    ; Keep m0 ALREADY sign-extended in 8x32-bit (eliminates vpmovsxwd + vextracti128 + vpackssdw!)
 +    mov    dvald, [opq]
 +%if %1 == 5
 +    vmovq    xm0, [coefsq]
 +    vpinsrw  xm0, xm0, [coefsq + 8], 4
++    vpmovsxwd m0, xm0
 +    vmovdqu  m12, [pd_alac_mask5]
 +    vmovdqu  xm8, [opq + 4]
 +    vmovd    xm2, [opq + 20]
@@ -1391,6 +1411,7 @@ index 1cfd302de2..d9c2e71c53 100644
 +%elif %1 == 6
 +    vmovq    xm0, [coefsq]
 +    vpinsrd  xm0, xm0, [coefsq + 8], 2
++    vpmovsxwd m0, xm0
 +    vmovdqu  m12, [pd_alac_mask6]
 +    vmovdqu  xm8, [opq + 4]
 +    vmovq    xm2, [opq + 20]
@@ -1399,13 +1420,14 @@ index 1cfd302de2..d9c2e71c53 100644
 +    vmovq    xm0, [coefsq]
 +    vpinsrd  xm0, xm0, [coefsq + 8], 2
 +    vpinsrw  xm0, xm0, [coefsq + 12], 6
++    vpmovsxwd m0, xm0
 +    vmovdqu  m12, [pd_alac_mask7]
 +    vmovdqu  xm8, [opq + 4]
 +    vmovq    xm2, [opq + 20]
 +    vpinsrd  xm2, xm2, [opq + 28], 2
 +    vinserti128 m8, m8, xm2, 1
 +%else
-+    vmovdqu  xm0, [coefsq]
++    vpmovsxwd m0, [coefsq]
 +    vmovdqu   m8, [opq + 4]
 +%endif
 +
@@ -1420,11 +1442,19 @@ index 1cfd302de2..d9c2e71c53 100644
 +    vmovd    xm2, dvald
 +    vpbroadcastd m2, xm2           ; v_d
 +    vpsubd    m1, m8, m2           ; v_diff = pred[j] - d (zero memory reads!)
-+    vpmovsxwd m2, xm0              ; v_c32 (zero in unused lanes for order < 8)
-+    ; 5-cycle vpmuldq even/odd dot product
-+    vpmuldq   m3, m1, m2           ; lanes 0, 2 | 4, 6
++
++    ; Hoist m8 shift off the vald critical path!
++    vmovd nextdd, xm8              ; next d = old pred[0]
++    vextracti128 xm9, m8, 1        ; hi128 = [p4, p5, p6, p7]
++    vpalignr xm8, xm9, xm8, 4      ; lo128 = [p1, p2, p3, p4]
++%if %1 > 5
++    vpsrldq  xm9, xm9, 4           ; hi128 = [p5, p6, p7, 0]
++%endif
++
++    ; 5-cycle vpmuldq even/odd dot product (zero vpmovsxwd!)
++    vpmuldq   m3, m1, m0           ; lanes 0, 2 | 4, 6
 +    vpsrldq   m4, m1, 4
-+    vpsrldq   m7, m2, 4
++    vpsrldq   m7, m0, 4
 +    vpmuldq   m4, m4, m7           ; lanes 1, 3 | 5, 7
 +    vpaddd    m3, m3, m4           ; lane 0=p0+p1, lane 2=p2+p3 | lane 4=p4+p5, lane 6=p6+p7
 +    vextracti128 xm4, m3, 1
@@ -1444,14 +1474,15 @@ index 1cfd302de2..d9c2e71c53 100644
 +    sar     vald, cl
 +    mov    [opq], vald             ; write-only store (zero STLF!)
 +    add      opq, 4
++    mov    dvald, nextdd           ; 0-cycle move elimination
 +
-+    ; Advance 8-lane in-register sliding window (zero memory reads!)
-+    vmovd  dvald, xm8              ; next d = old pred[0]
-+    vextracti128 xm4, m8, 1        ; hi128 = [p4, p5, p6, p7]
-+    vpalignr xm8, xm4, xm8, 4      ; lo128 = [p1, p2, p3, p4]
-+    vpsrldq  xm4, xm4, 4           ; hi128 = [p5, p6, p7, 0]
-+    vpinsrd  xm4, xm4, vald, (%1 - 5)
-+    vinserti128 m8, m8, xm4, 1
++    ; Finish sliding window insert (only 1-2 ops on vald critical path!)
++%if %1 == 5
++    vmovd    xm9, vald             ; lane 0 = new_y (1 cycle!)
++%else
++    vpinsrd  xm9, xm9, vald, (%1 - 5)
++%endif
++    vinserti128 m8, m8, xm9, 1
 +
 +    test    tmpd, tmpd
 +    jz .next
@@ -1494,14 +1525,16 @@ index 1cfd302de2..d9c2e71c53 100644
 +    vpsubd    m4, m10, m6          ; -error_sign
 +    vpsignd   m4, m4, m1           ; sign_only(diff) * (-error_sign)
 +    vpand     m4, m4, m3
-+    vextracti128 xm3, m4, 1
-+    vpackssdw xm4, xm4, xm3
-+    vpsubw   xm0, xm0, xm4
++    vpsubd    m0, m0, m4           ; lpc_coefs -= sign (in-lane!)
++    vpslld    m0, m0, 16
++    vpsrad    m0, m0, 16           ; exact 16-bit wrap (2 cycles, zero cross-lane!)
 +
 +.next:
 +    dec      nbd
 +    jg .loop
 +
++    vextracti128 xm3, m0, 1
++    vpackssdw xm0, xm0, xm3
 +%if %1 == 5
 +    vmovq    [coefsq], xm0
 +    vpextrw  [coefsq + 8], xm0, 4

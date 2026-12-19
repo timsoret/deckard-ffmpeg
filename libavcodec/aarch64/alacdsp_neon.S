@@ -327,6 +327,10 @@ function ff_alac_lpc_prediction_\order\()_neon, export=1
         ldr             q0,  [x4]
 .endif
 
+        // Keep lpc_coefs sign-extended in 32-bit v0.4s / v27.4s (zero per-sample sxtl/xtn!)
+        sxtl2           v27.4s, v0.8h
+        sxtl            v0.4s,  v0.4h
+
         ldr             w12, [x1], #4           // d = out[0], x1 -> &out[1]
         ld1             {v28.4s}, [x1]          // sliding window lo = out[1..4]
         movi            v29.4s, #0
@@ -349,10 +353,8 @@ function ff_alac_lpc_prediction_\order\()_neon, export=1
         dup             v2.4s, w12
         sub             v1.4s,  v28.4s, v2.4s   // diff_lo (zero mem read!)
         sub             v22.4s, v29.4s, v2.4s   // diff_hi
-        sxtl            v2.4s,  v0.4h           // c32_lo
-        sxtl2           v23.4s, v0.8h           // c32_hi
-        mul             v3.4s,  v1.4s,  v2.4s
-        mla             v3.4s,  v22.4s, v23.4s  // fused accumulate!
+        mul             v3.4s,  v1.4s,  v0.4s   // dot lo (zero sxtl!)
+        mla             v3.4s,  v22.4s, v27.4s  // fused accumulate hi!
         addv            s3,  v3.4s
         smov            x13, v3.s[0]
         add             x13, x13, x10
@@ -372,66 +374,78 @@ function ff_alac_lpc_prediction_\order\()_neon, export=1
 
         cbz             w14, 3f
 
+        // Zero-mul branchless adaptation using sign mask v4 (0 if err>0, -1 if err<0)
         asr             w15, w14, #31
-        orr             w15, w15, #1
         dup             v3.4s, w14              // v_e
-        dup             v4.4s, w15              // v_esign
+        dup             v4.4s, w15              // v_errneg (0 or -1)
 
         abs             v2.4s,  v1.4s
         abs             v23.4s, v22.4s
-        mul             v2.4s,  v2.4s,  v4.4s
-        mul             v23.4s, v23.4s, v4.4s
-        sshl            v2.4s,  v2.4s,  v7.4s
-        sshl            v23.4s, v23.4s, v7.4s
-        mul             v2.4s,  v2.4s,  v6.4s   // step_lo
-        mul             v23.4s, v23.4s, v20.4s  // step_hi
+        eor             v2.16b,  v2.16b,  v4.16b
+        eor             v23.16b, v23.16b, v4.16b
+        sub             v2.4s,   v2.4s,   v4.4s   // +/-|diff_lo| (zero mul!)
+        sub             v23.4s,  v23.4s,  v4.4s   // +/-|diff_hi|
+        sshl            v2.4s,   v2.4s,   v7.4s
+        sshl            v23.4s,  v23.4s,  v7.4s
+        mul             v2.4s,   v2.4s,   v6.4s   // step_lo
+        mul             v23.4s,  v23.4s,  v20.4s  // step_hi
 
         // 8-lane inclusive prefix sum -> exclusive = inc - step
         ext             v16.16b, v5.16b, v2.16b, #12
-        add             v16.4s, v2.4s,  v16.4s
+        add             v16.4s,  v2.4s,  v16.4s
         ext             v17.16b, v5.16b, v16.16b, #8
-        add             v16.4s, v16.4s, v17.4s  // inc_lo = [s0, s01, s012, s0123]
+        add             v16.4s,  v16.4s, v17.4s   // inc_lo = [s0, s01, s012, s0123]
 
         ext             v24.16b, v5.16b, v23.16b, #12
-        add             v24.4s, v23.4s, v24.4s
+        add             v24.4s,  v23.4s, v24.4s
         ext             v25.16b, v5.16b, v24.16b, #8
-        add             v24.4s, v24.4s, v25.4s  // inc_hi_local
-        dup             v25.4s, v16.s[3]        // broadcast s0123
-        add             v24.4s, v24.4s, v25.4s  // inc_hi
+        add             v24.4s,  v24.4s, v25.4s   // inc_hi_local
+        dup             v25.4s,  v16.s[3]         // broadcast s0123
+        add             v24.4s,  v24.4s, v25.4s   // inc_hi
 
-        sub             v16.4s, v16.4s, v2.4s   // psum_lo
-        sub             v24.4s, v24.4s, v23.4s  // psum_hi
+        sub             v16.4s,  v16.4s, v2.4s    // psum_lo
+        sub             v24.4s,  v24.4s, v23.4s   // psum_hi
 
-        sub             v16.4s, v3.4s,  v16.4s
-        sub             v24.4s, v3.4s,  v24.4s
-        mul             v16.4s, v16.4s, v4.4s
-        mul             v24.4s, v24.4s, v4.4s
-        cmgt            v16.4s, v16.4s, #0      // mask_lo
-        cmgt            v24.4s, v24.4s, #0      // mask_hi
+        // Active mask: (err > 0) ? (e > psum) : (psum > e) (zero mul!)
+        cmgt            v17.4s,  v3.4s,  v16.4s
+        cmgt            v18.4s,  v16.4s, v3.4s
+        mov             v19.16b, v4.16b
+        bsl             v19.16b, v18.16b, v17.16b // mask_lo
+
+        cmgt            v17.4s,  v3.4s,  v24.4s
+        cmgt            v18.4s,  v24.4s, v3.4s
+        mov             v16.16b, v4.16b
+        bsl             v16.16b, v18.16b, v17.16b // mask_hi
 .if \order < 8
-        and             v24.16b, v24.16b, v21.16b
+        and             v16.16b, v16.16b, v21.16b
 .endif
 
-        neg             v19.4s, v4.4s           // -esign
-        cmgt            v17.4s, v1.4s, #0
-        cmlt            v18.4s, v1.4s, #0
-        sub             v17.4s, v18.4s, v17.4s
-        mul             v17.4s, v17.4s, v19.4s
-        and             v17.16b, v17.16b, v16.16b
+        // sign_j = sign_only(diff) * (-esign) without mul!
+        cmgt            v17.4s,  v1.4s,  #0
+        cmlt            v18.4s,  v1.4s,  #0
+        sub             v17.4s,  v17.4s, v18.4s
+        eor             v17.16b, v17.16b, v4.16b
+        sub             v17.4s,  v17.4s, v4.4s
+        and             v17.16b, v17.16b, v19.16b
+        sub             v0.4s,   v0.4s,  v17.4s
+        shl             v0.4s,   v0.4s,  #16
+        sshr            v0.4s,   v0.4s,  #16      // exact 16-bit wrap lo
 
-        cmgt            v25.4s, v22.4s, #0
-        cmlt            v26.4s, v22.4s, #0
-        sub             v25.4s, v26.4s, v25.4s
-        mul             v25.4s, v25.4s, v19.4s
-        and             v25.16b, v25.16b, v24.16b
-
-        xtn             v17.4h, v17.4s
-        xtn2            v17.8h, v25.4s
-        sub             v0.8h,  v0.8h,  v17.8h
+        cmgt            v25.4s,  v22.4s, #0
+        cmlt            v26.4s,  v22.4s, #0
+        sub             v25.4s,  v25.4s, v26.4s
+        eor             v25.16b, v25.16b, v4.16b
+        sub             v25.4s,  v25.4s, v4.4s
+        and             v25.16b, v25.16b, v16.16b
+        sub             v27.4s,  v27.4s, v25.4s
+        shl             v27.4s,  v27.4s, #16
+        sshr            v27.4s,  v27.4s, #16      // exact 16-bit wrap hi
 3:
         subs            w2,  w2,  #1
         b.gt            2b
 
+        xtn             v0.4h,  v0.4s
+        xtn2            v0.8h,  v27.4s
 .if \order == 5
         str             d0,  [x4]
         umov            w9,  v0.h[4]
