@@ -474,14 +474,14 @@ jobs:
             ./build-asan/ffmpeg -v error -y -i /tmp/asan_divert24.wav -c:a alac -f mp4 /tmp/asan_24.m4a
           for af in /tmp/asan_inside.m4a /tmp/asan_24.flac /tmp/asan_24.m4a; do
             if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-                 ./build-asan/ffmpeg -v error -i "$af" -f null - >> /tmp/asan_audio.log 2>&1; then
+                 ./build-asan/ffmpeg -v error -vn -i "$af" -c:a pcm_s16le -f null - >> /tmp/asan_audio.log 2>&1; then
               cat /tmp/asan_audio.log
               echo "::error title=ASan/LSan/UBSan Failure on FLAC/ALAC ($af)::$(tail -n 30 /tmp/asan_audio.log | tr '\n' ' ')"
               exit 1
             fi
           done
           if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-               ./build-asan/ffmpeg -v error -thread_type slice -threads 4 -i /tmp/asan_dnxhr12.mov -f null - >> /tmp/asan_audio.log 2>&1; then
+               ./build-asan/ffmpeg -v error -an -thread_type slice -threads 4 -i /tmp/asan_dnxhr12.mov -c:v rawvideo -f null - >> /tmp/asan_audio.log 2>&1; then
             cat /tmp/asan_audio.log
             echo "::error title=ASan/LSan/UBSan Failure on DNxHR Slice-MT::$(tail -n 30 /tmp/asan_audio.log | tr '\n' ' ')"
             exit 1

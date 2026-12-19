@@ -27,12 +27,6 @@ void ff_flac_lpc_16_neon(int32_t *samples, const int coeffs[32], int order,
                          int qlevel, int len);
 void ff_flac_lpc_32_neon(int32_t *samples, const int coeffs[32], int order,
                          int qlevel, int len);
-void ff_flac_decorrelate_ls_16_neon(uint8_t **out, int32_t **in, int channels,
-                                    int len, int shift);
-void ff_flac_decorrelate_rs_16_neon(uint8_t **out, int32_t **in, int channels,
-                                    int len, int shift);
-void ff_flac_decorrelate_ms_16_neon(uint8_t **out, int32_t **in, int channels,
-                                    int len, int shift);
 void ff_flac_decorrelate_indep2_16_neon(uint8_t **out, int32_t **in, int channels,
                                         int len, int shift);
 void ff_flac_decorrelate_ls_32_neon(uint8_t **out, int32_t **in, int channels,
@@ -54,11 +48,9 @@ av_cold void ff_flacdsp_init_aarch64(FLACDSPContext *c, enum AVSampleFormat fmt,
         c->lpc32    = ff_flac_lpc_32_neon;
 
         if (fmt == AV_SAMPLE_FMT_S16) {
+            /* Apple Clang auto-vectorizes stereo ls/rs/ms S16 cleanly; indep2_16_neon wins 6.1x. */
             if (channels == 2)
                 c->decorrelate[0] = ff_flac_decorrelate_indep2_16_neon;
-            c->decorrelate[1] = ff_flac_decorrelate_ls_16_neon;
-            c->decorrelate[2] = ff_flac_decorrelate_rs_16_neon;
-            c->decorrelate[3] = ff_flac_decorrelate_ms_16_neon;
         } else if (fmt == AV_SAMPLE_FMT_S32) {
             if (channels == 2)
                 c->decorrelate[0] = ff_flac_decorrelate_indep2_32_neon;

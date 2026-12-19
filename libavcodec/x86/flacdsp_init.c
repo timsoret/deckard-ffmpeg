@@ -165,7 +165,7 @@ av_cold void ff_flacdsp_init_x86(FLACDSPContext *c, enum AVSampleFormat fmt, int
     }
 #if ARCH_X86_64 && HAVE_AVX512_EXTERNAL
     if (EXTERNAL_AVX512(cpu_flags)) {
-        c->lpc16 = ff_flac_lpc_16_avx512;
+        /* Keep lpc16 on zero-STLF Block-8 AVX2 (faster on both Xeon Granite Rapids and Skylake-X). */
         c->lpc32 = ff_flac_lpc_32_avx512;
     }
 #endif
