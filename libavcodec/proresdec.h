@@ -41,6 +41,12 @@ typedef struct {
 } SliceContext;
 
 typedef struct {
+    int error_count;
+    int first_error;
+    uint8_t pad[56];
+} ProresThreadErr;
+
+typedef struct {
     BlockDSPContext bdsp;
     ProresDSPContext prodsp;
     AVFrame *frame;
@@ -50,6 +56,8 @@ typedef struct {
     uint8_t qmat_chroma[64];
     SliceContext *slices;
     int slice_count;             ///< number of slices in the current picture
+    int slices_per_row;          ///< number of slices per macroblock row
+    int rows_per_job;            ///< macroblock rows batched per slice-thread job
     unsigned mb_width;           ///< width of the current picture in mb
     unsigned mb_height;          ///< height of the current picture in mb
     unsigned slice_mb_width;     ///< maximum width of a slice in mb
@@ -61,6 +69,8 @@ typedef struct {
     int alpha_info;
     int16_t *thread_blocks;
     int thread_blocks_cap;
+    ProresThreadErr *thread_errors;
+    int thread_errors_cap;
     void (*unpack_alpha)(GetBitContext *gb, uint16_t *dst, int num_coeffs, const int num_bits);
     enum AVPixelFormat pix_fmt;
 } ProresContext;

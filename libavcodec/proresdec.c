@@ -387,8 +387,9 @@ static int decode_picture_header(AVCodecContext *avctx, const uint8_t *buf, cons
 
     // QT ignores the written value
     // slice_count = AV_RB16(buf + 5);
-    slice_count = ctx->mb_height * ((ctx->mb_width >> log2_slice_mb_width) +
-                                    av_popcount(ctx->mb_width & ctx->slice_mb_width - 1));
+    ctx->slices_per_row = (ctx->mb_width >> log2_slice_mb_width) +
+                          av_popcount(ctx->mb_width & (ctx->slice_mb_width - 1));
+    slice_count = ctx->mb_height * ctx->slices_per_row;
 
     if (ctx->slice_count != slice_count || !ctx->slices) {
         av_freep(&ctx->slices);
@@ -1036,7 +1037,7 @@ static void put_chroma_blocks(const ProresContext *ctx, int mb_count,
     }
 }
 
-static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
+static int decode_slice_luma(AVCodecContext *avctx, const SliceContext *slice,
                              uint16_t *dst, int dst_stride,
                              const uint8_t *buf, unsigned buf_size,
                              const int16_t *qmat)
@@ -1061,7 +1062,7 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
     return 0;
 }
 
-static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
+static int decode_slice_chroma(AVCodecContext *avctx, const SliceContext *slice,
                                uint16_t *dst, int dst_stride,
                                const uint8_t *buf, unsigned buf_size,
                                const int16_t *qmat, int log2_blocks_per_mb)
@@ -1090,7 +1091,7 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
     return 0;
 }
 
-static int decode_slice_chroma_dual_buf(AVCodecContext *avctx, SliceContext *slice,
+static int decode_slice_chroma_dual_buf(AVCodecContext *avctx, const SliceContext *slice,
                                         uint16_t *dst_u, uint16_t *dst_v, int dst_stride,
                                         const uint8_t *buf_u, unsigned u_size,
                                         const uint8_t *buf_v, unsigned v_size,
@@ -1133,7 +1134,7 @@ static int decode_slice_chroma_dual_buf(AVCodecContext *avctx, SliceContext *sli
     return 0;
 }
 
-static int decode_slice_chroma_dual(AVCodecContext *avctx, SliceContext *slice,
+static int decode_slice_chroma_dual(AVCodecContext *avctx, const SliceContext *slice,
                                     uint16_t *dst_u, uint16_t *dst_v, int dst_stride,
                                     const uint8_t *buf_u, unsigned u_size,
                                     const uint8_t *buf_v, unsigned v_size,
@@ -1181,68 +1182,53 @@ static void decode_slice_alpha(const ProresContext *ctx,
     }
 }
 
-static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+static av_always_inline void prores_scale_qmats(const ProresContext *ctx, int qscale,
+                                                int16_t *restrict qm_l, int16_t *restrict qm_c)
+{
+    const uint8_t *restrict ql = ctx->qmat_luma;
+    const uint8_t *restrict qc = ctx->qmat_chroma;
+    for (int i = 0; i < 64; i++) {
+        qm_l[i] = (int16_t)(ql[i] * qscale);
+        qm_c[i] = (int16_t)(qc[i] * qscale);
+    }
+}
+
+static av_noinline int decode_slice_one(AVCodecContext *avctx, const SliceContext *slice,
+                            int luma_stride, int chroma_stride,
+                            int mb_x_shift, int log2_chroma_blocks_per_mb,
+                            int field_shift,
+                            int *last_q, int16_t *qm_l_cache, int16_t *qm_c_cache)
 {
     const ProresContext *ctx = avctx->priv_data;
-    SliceContext *slice = &ctx->slices[jobnr];
     const uint8_t *buf = slice->data;
     AVFrame *pic = ctx->frame;
-    int i, hdr_size, qscale, log2_chroma_blocks_per_mb;
-    int luma_stride, chroma_stride;
+    int hdr_size, qscale;
     int y_data_size, u_data_size, v_data_size, a_data_size, offset;
     uint8_t *dest_y, *dest_u, *dest_v;
-    LOCAL_ALIGNED_32(int16_t, qmat_luma_scaled,  [64]);
-    LOCAL_ALIGNED_32(int16_t, qmat_chroma_scaled,[64]);
-    int mb_x_shift;
     int ret;
 
-    slice->ret = -1;
-    //av_log(avctx, AV_LOG_INFO, "slice %d mb width %d mb x %d y %d\n",
-    //       jobnr, slice->mb_count, slice->mb_x, slice->mb_y);
-
-    // slice header
     hdr_size = buf[0] >> 3;
     qscale = av_clip(buf[1], 1, 224);
-    qscale = qscale > 128 ? qscale - 96 << 2: qscale;
+    qscale = qscale > 128 ? (qscale - 96) << 2 : qscale;
     y_data_size = AV_RB16(buf + 2);
     u_data_size = AV_RB16(buf + 4);
     v_data_size = slice->data_size - y_data_size - u_data_size - hdr_size;
-    if (hdr_size > 7) v_data_size = AV_RB16(buf + 6);
+    if (hdr_size > 7)
+        v_data_size = AV_RB16(buf + 6);
     a_data_size = slice->data_size - y_data_size - u_data_size -
                   v_data_size - hdr_size;
 
-    if (y_data_size < 0 || u_data_size < 0 || v_data_size < 0
-        || hdr_size+y_data_size+u_data_size+v_data_size > slice->data_size){
+    if (y_data_size < 0 || u_data_size < 0 || v_data_size < 0 ||
+        hdr_size + y_data_size + u_data_size + v_data_size > slice->data_size) {
         av_log(avctx, AV_LOG_ERROR, "invalid plane data size\n");
         return AVERROR_INVALIDDATA;
     }
 
     buf += hdr_size;
 
-    {
-        const uint8_t *restrict ql = ctx->qmat_luma;
-        const uint8_t *restrict qc = ctx->qmat_chroma;
-        for (i = 0; i < 64; i++) {
-            qmat_luma_scaled  [i] = (int16_t)(ql[i] * qscale);
-            qmat_chroma_scaled[i] = (int16_t)(qc[i] * qscale);
-        }
-    }
-
-    if (ctx->frame_type == 0) {
-        luma_stride   = pic->linesize[0];
-        chroma_stride = pic->linesize[1];
-    } else {
-        luma_stride   = pic->linesize[0] << 1;
-        chroma_stride = pic->linesize[1] << 1;
-    }
-
-    if (avctx->pix_fmt == AV_PIX_FMT_YUV444P10 || avctx->pix_fmt == AV_PIX_FMT_YUVA444P10 ||
-        avctx->pix_fmt == AV_PIX_FMT_YUV444P12 || avctx->pix_fmt == AV_PIX_FMT_YUVA444P12) {
-        mb_x_shift = 5;
-        log2_chroma_blocks_per_mb = 2;
-    } else {
-        mb_x_shift = 4;
-        log2_chroma_blocks_per_mb = 1;
+    if (qscale != *last_q) {
+        prores_scale_qmats(ctx, qscale, qm_l_cache, qm_c_cache);
+        *last_q = qscale;
     }
 
     offset = (slice->mb_y << 4) * luma_stride + (slice->mb_x << 5);
@@ -1250,24 +1236,24 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int 
     dest_u = pic->data[1] + (slice->mb_y << 4) * chroma_stride + (slice->mb_x << mb_x_shift);
     dest_v = pic->data[2] + (slice->mb_y << 4) * chroma_stride + (slice->mb_x << mb_x_shift);
 
-    if (ctx->frame_type && ctx->first_field ^ !!(ctx->frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST)) {
+    if (field_shift) {
         dest_y += pic->linesize[0];
         dest_u += pic->linesize[1];
         dest_v += pic->linesize[2];
         offset += pic->linesize[3];
     }
 
-    ret = decode_slice_luma(avctx, slice, (uint16_t*)dest_y, luma_stride,
-                            buf, y_data_size, qmat_luma_scaled);
+    ret = decode_slice_luma(avctx, slice, (uint16_t *)dest_y, luma_stride,
+                            buf, y_data_size, qm_l_cache);
     if (ret < 0)
         return ret;
 
     if (!(avctx->flags & AV_CODEC_FLAG_GRAY)) {
-        ret = decode_slice_chroma_dual(avctx, slice, (uint16_t*)dest_u, (uint16_t*)dest_v,
+        ret = decode_slice_chroma_dual(avctx, slice, (uint16_t *)dest_u, (uint16_t *)dest_v,
                                        chroma_stride,
                                        buf + y_data_size, u_data_size,
                                        buf + y_data_size + u_data_size, v_data_size,
-                                       qmat_chroma_scaled, log2_chroma_blocks_per_mb);
+                                       qm_c_cache, log2_chroma_blocks_per_mb);
         if (ret < 0)
             return ret;
     }
@@ -1275,94 +1261,44 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int 
     /* decode alpha plane if available */
     if (ctx->alpha_info && pic->data[3] && a_data_size) {
         uint8_t *dest_a = pic->data[3] + offset;
-        decode_slice_alpha(ctx, (uint16_t*)dest_a, luma_stride,
+        decode_slice_alpha(ctx, (uint16_t *)dest_a, luma_stride,
                            buf + y_data_size + u_data_size + v_data_size,
                            a_data_size, slice->mb_count);
     }
 
-    slice->ret = 0;
     return 0;
 }
 
-static int decode_slice_pair_thread(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+static av_always_inline void prores_record_err(ProresThreadErr *terr, int err)
+{
+    if (terr) {
+        terr->error_count++;
+        if (!terr->first_error)
+            terr->first_error = err;
+    }
+}
+
+static int decode_row_strip_thread(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
 {
     const ProresContext *ctx = avctx->priv_data;
-    int idx0 = jobnr << 1;
-    int idx1 = idx0 + 1;
-    SliceContext *s0, *s1;
-    const uint8_t *b0, *b1;
-    int h0, h1, q0, q1, y0, u0, v0, a0, y1, u1, v1, a1;
-    int luma_stride, chroma_stride, mb_x_shift, log2_chroma_blocks_per_mb;
-    int off0, off1, blocks_per_slice;
-    uint8_t *dy0, *du0, *dv0, *dy1, *du1, *dv1;
     AVFrame *pic = ctx->frame;
+    const int slices_per_row = ctx->slices_per_row;
+    const int row_start = jobnr * ctx->rows_per_job;
+    const int row_end   = FFMIN(row_start + ctx->rows_per_job, (int)ctx->mb_height);
+    const int s_start   = row_start * slices_per_row;
+    const int s_end     = row_end   * slices_per_row;
+    const int is_gray   = !!(avctx->flags & AV_CODEC_FLAG_GRAY);
+    const int field_shift = ctx->frame_type &&
+                            (ctx->first_field ^ !!(pic->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST));
+    int luma_stride, chroma_stride, mb_x_shift, log2_chroma_blocks_per_mb;
+    int16_t *by0 = NULL, *by1 = NULL;
+    ProresThreadErr *terr = (ctx->thread_errors && (unsigned)threadnr < (unsigned)ctx->thread_errors_cap)
+                            ? &ctx->thread_errors[threadnr] : NULL;
+    int last_q = -1;
     LOCAL_ALIGNED_32(int16_t, qm_l0, [64]);
     LOCAL_ALIGNED_32(int16_t, qm_c0, [64]);
     LOCAL_ALIGNED_32(int16_t, qm_l1, [64]);
     LOCAL_ALIGNED_32(int16_t, qm_c1, [64]);
-    const int16_t *p_qm_l1, *p_qm_c1;
-    unsigned bit_idx0, bit_idx1, valid0, valid1;
-    uint64_t bb0, bb1;
-
-    if (idx1 >= ctx->slice_count)
-        return decode_slice_thread(avctx, arg, idx0, threadnr);
-
-    s0 = &ctx->slices[idx0];
-    s1 = &ctx->slices[idx1];
-    if (s0->mb_count != s1->mb_count) {
-        decode_slice_thread(avctx, arg, idx0, threadnr);
-        return decode_slice_thread(avctx, arg, idx1, threadnr);
-    }
-
-    b0 = s0->data;
-    b1 = s1->data;
-    h0 = b0[0] >> 3;
-    h1 = b1[0] >> 3;
-    y0 = AV_RB16(b0 + 2);
-    u0 = AV_RB16(b0 + 4);
-    v0 = (h0 > 7) ? AV_RB16(b0 + 6) : (s0->data_size - y0 - u0 - h0);
-    a0 = s0->data_size - y0 - u0 - v0 - h0;
-    y1 = AV_RB16(b1 + 2);
-    u1 = AV_RB16(b1 + 4);
-    v1 = (h1 > 7) ? AV_RB16(b1 + 6) : (s1->data_size - y1 - u1 - h1);
-    a1 = s1->data_size - y1 - u1 - v1 - h1;
-
-    if (y0 < 0 || u0 < 0 || v0 < 0 || h0 + y0 + u0 + v0 > s0->data_size ||
-        y1 < 0 || u1 < 0 || v1 < 0 || h1 + y1 + u1 + v1 > s1->data_size) {
-        decode_slice_thread(avctx, arg, idx0, threadnr);
-        return decode_slice_thread(avctx, arg, idx1, threadnr);
-    }
-
-    s0->ret = -1;
-    s1->ret = -1;
-
-    q0 = av_clip(b0[1], 1, 224);
-    q0 = q0 > 128 ? (q0 - 96) << 2 : q0;
-    q1 = av_clip(b1[1], 1, 224);
-    q1 = q1 > 128 ? (q1 - 96) << 2 : q1;
-
-    {
-        const uint8_t *restrict ql = ctx->qmat_luma;
-        const uint8_t *restrict qc = ctx->qmat_chroma;
-        for (int i = 0; i < 64; i++) {
-            qm_l0[i] = (int16_t)(ql[i] * q0);
-            qm_c0[i] = (int16_t)(qc[i] * q0);
-        }
-        if (q1 == q0) {
-            p_qm_l1 = qm_l0;
-            p_qm_c1 = qm_c0;
-        } else {
-            for (int i = 0; i < 64; i++) {
-                qm_l1[i] = (int16_t)(ql[i] * q1);
-                qm_c1[i] = (int16_t)(qc[i] * q1);
-            }
-            p_qm_l1 = qm_l1;
-            p_qm_c1 = qm_c1;
-        }
-    }
-
-    b0 += h0;
-    b1 += h1;
 
     if (ctx->frame_type == 0) {
         luma_stride   = pic->linesize[0];
@@ -1381,75 +1317,162 @@ static int decode_slice_pair_thread(AVCodecContext *avctx, void *arg, int jobnr,
         log2_chroma_blocks_per_mb = 1;
     }
 
-    off0 = (s0->mb_y << 4) * luma_stride + (s0->mb_x << 5);
-    dy0  = pic->data[0] + off0;
-    du0  = pic->data[1] + (s0->mb_y << 4) * chroma_stride + (s0->mb_x << mb_x_shift);
-    dv0  = pic->data[2] + (s0->mb_y << 4) * chroma_stride + (s0->mb_x << mb_x_shift);
-
-    off1 = (s1->mb_y << 4) * luma_stride + (s1->mb_x << 5);
-    dy1  = pic->data[0] + off1;
-    du1  = pic->data[1] + (s1->mb_y << 4) * chroma_stride + (s1->mb_x << mb_x_shift);
-    dv1  = pic->data[2] + (s1->mb_y << 4) * chroma_stride + (s1->mb_x << mb_x_shift);
-
-    if (ctx->frame_type && ctx->first_field ^ !!(ctx->frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST)) {
-        dy0  += pic->linesize[0]; du0 += pic->linesize[1]; dv0 += pic->linesize[2]; off0 += pic->linesize[3];
-        dy1  += pic->linesize[0]; du1 += pic->linesize[1]; dv1 += pic->linesize[2]; off1 += pic->linesize[3];
-    }
-
-    /* 1. Interleaved dual-slice Luma decode using persistent 8 KB/thread L1D-hot zeroed scratch.
-     *    put_luma_blocks() consumes and re-zeroes by0/by1 in-place, so chroma immediately reuses
-     *    the exact same 8 KB L1D-hot buffers (keeping 2 SMT threads within 16 KB of L1D). */
-    blocks_per_slice = s0->mb_count << 2;
     if (ctx->prodsp.idct_put2h && ctx->thread_blocks &&
         (unsigned)threadnr < (unsigned)ctx->thread_blocks_cap) {
-        int16_t *by0 = ctx->thread_blocks + (size_t)threadnr * 2 * 2048;
-        int16_t *by1 = by0 + 2048;
+        by0 = ctx->thread_blocks + (size_t)threadnr * 2 * 2048;
+        by1 = by0 + 2048;
+    }
 
-        if (decode_dc_coeffs(b0, y0, by0, blocks_per_slice, &bit_idx0, &bb0, &valid0) < 0 ||
-            decode_dc_coeffs(b1, y1, by1, blocks_per_slice, &bit_idx1, &bb1, &valid1) < 0 ||
-            decode_ac_coeffs_dual(avctx, b0, y0, bit_idx0, by0,
-                                  b1, y1, bit_idx1, by1, blocks_per_slice) < 0) {
-            memset(by0, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
-            memset(by1, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
-            decode_slice_thread(avctx, arg, idx0, threadnr);
-            return decode_slice_thread(avctx, arg, idx1, threadnr);
+    {
+        int s_idx = s_start;
+
+        if (by0) {
+            for (; s_idx + 1 < s_end; s_idx += 2) {
+                const SliceContext *s0 = &ctx->slices[s_idx];
+                const SliceContext *s1 = &ctx->slices[s_idx + 1];
+                const uint8_t *b0, *b1;
+                int h0, h1, q0, q1, y0, u0, v0, a0, y1, u1, v1, a1;
+                int off0, off1, blocks_per_slice;
+                uint8_t *dy0, *du0, *dv0, *dy1, *du1, *dv1;
+                const int16_t *p_qm_l1, *p_qm_c1;
+                unsigned bit_idx0, bit_idx1, valid0, valid1;
+                uint64_t bb0, bb1;
+
+                if (s0->mb_count != s1->mb_count) {
+                    int r0 = decode_slice_one(avctx, s0, luma_stride, chroma_stride,
+                                              mb_x_shift, log2_chroma_blocks_per_mb,
+                                              field_shift, &last_q, qm_l0, qm_c0);
+                    int r1 = decode_slice_one(avctx, s1, luma_stride, chroma_stride,
+                                              mb_x_shift, log2_chroma_blocks_per_mb,
+                                              field_shift, &last_q, qm_l0, qm_c0);
+                    if (r0 < 0) prores_record_err(terr, r0);
+                    if (r1 < 0) prores_record_err(terr, r1);
+                    continue;
+                }
+
+                b0 = s0->data;
+                b1 = s1->data;
+                h0 = b0[0] >> 3;
+                h1 = b1[0] >> 3;
+                y0 = AV_RB16(b0 + 2);
+                u0 = AV_RB16(b0 + 4);
+                v0 = (h0 > 7) ? AV_RB16(b0 + 6) : (s0->data_size - y0 - u0 - h0);
+                a0 = s0->data_size - y0 - u0 - v0 - h0;
+                y1 = AV_RB16(b1 + 2);
+                u1 = AV_RB16(b1 + 4);
+                v1 = (h1 > 7) ? AV_RB16(b1 + 6) : (s1->data_size - y1 - u1 - h1);
+                a1 = s1->data_size - y1 - u1 - v1 - h1;
+
+                if (y0 < 0 || u0 < 0 || v0 < 0 || h0 + y0 + u0 + v0 > s0->data_size ||
+                    y1 < 0 || u1 < 0 || v1 < 0 || h1 + y1 + u1 + v1 > s1->data_size) {
+                    int r0 = decode_slice_one(avctx, s0, luma_stride, chroma_stride,
+                                              mb_x_shift, log2_chroma_blocks_per_mb,
+                                              field_shift, &last_q, qm_l0, qm_c0);
+                    int r1 = decode_slice_one(avctx, s1, luma_stride, chroma_stride,
+                                              mb_x_shift, log2_chroma_blocks_per_mb,
+                                              field_shift, &last_q, qm_l0, qm_c0);
+                    if (r0 < 0) prores_record_err(terr, r0);
+                    if (r1 < 0) prores_record_err(terr, r1);
+                    continue;
+                }
+
+                q0 = av_clip(b0[1], 1, 224);
+                q0 = q0 > 128 ? (q0 - 96) << 2 : q0;
+                q1 = av_clip(b1[1], 1, 224);
+                q1 = q1 > 128 ? (q1 - 96) << 2 : q1;
+
+                if (q0 != last_q) {
+                    prores_scale_qmats(ctx, q0, qm_l0, qm_c0);
+                    last_q = q0;
+                }
+                if (q1 == q0) {
+                    p_qm_l1 = qm_l0;
+                    p_qm_c1 = qm_c0;
+                } else {
+                    prores_scale_qmats(ctx, q1, qm_l1, qm_c1);
+                    p_qm_l1 = qm_l1;
+                    p_qm_c1 = qm_c1;
+                }
+
+                b0 += h0;
+                b1 += h1;
+
+                off0 = (s0->mb_y << 4) * luma_stride + (s0->mb_x << 5);
+                dy0  = pic->data[0] + off0;
+                du0  = pic->data[1] + (s0->mb_y << 4) * chroma_stride + (s0->mb_x << mb_x_shift);
+                dv0  = pic->data[2] + (s0->mb_y << 4) * chroma_stride + (s0->mb_x << mb_x_shift);
+
+                off1 = (s1->mb_y << 4) * luma_stride + (s1->mb_x << 5);
+                dy1  = pic->data[0] + off1;
+                du1  = pic->data[1] + (s1->mb_y << 4) * chroma_stride + (s1->mb_x << mb_x_shift);
+                dv1  = pic->data[2] + (s1->mb_y << 4) * chroma_stride + (s1->mb_x << mb_x_shift);
+
+                if (field_shift) {
+                    dy0 += pic->linesize[0]; du0 += pic->linesize[1]; dv0 += pic->linesize[2]; off0 += pic->linesize[3];
+                    dy1 += pic->linesize[0]; du1 += pic->linesize[1]; dv1 += pic->linesize[2]; off1 += pic->linesize[3];
+                }
+
+                blocks_per_slice = s0->mb_count << 2;
+                if (decode_dc_coeffs(b0, y0, by0, blocks_per_slice, &bit_idx0, &bb0, &valid0) < 0 ||
+                    decode_dc_coeffs(b1, y1, by1, blocks_per_slice, &bit_idx1, &bb1, &valid1) < 0 ||
+                    decode_ac_coeffs_dual(avctx, b0, y0, bit_idx0, by0,
+                                          b1, y1, bit_idx1, by1, blocks_per_slice) < 0) {
+                    memset(by0, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+                    memset(by1, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+                    int r0 = decode_slice_one(avctx, s0, luma_stride, chroma_stride,
+                                              mb_x_shift, log2_chroma_blocks_per_mb,
+                                              field_shift, &last_q, qm_l0, qm_c0);
+                    int r1 = decode_slice_one(avctx, s1, luma_stride, chroma_stride,
+                                              mb_x_shift, log2_chroma_blocks_per_mb,
+                                              field_shift, &last_q, qm_l0, qm_c0);
+                    if (r0 < 0) prores_record_err(terr, r0);
+                    if (r1 < 0) prores_record_err(terr, r1);
+                    continue;
+                }
+
+                put_luma_blocks(ctx, s0->mb_count, (uint16_t *)dy0, luma_stride, by0, qm_l0);
+                put_luma_blocks(ctx, s1->mb_count, (uint16_t *)dy1, luma_stride, by1, p_qm_l1);
+
+                if (!is_gray) {
+                    int rc0 = decode_slice_chroma_dual_buf(avctx, s0, (uint16_t *)du0, (uint16_t *)dv0, chroma_stride,
+                                                           b0 + y0, u0, b0 + y0 + u0, v0, qm_c0,
+                                                           log2_chroma_blocks_per_mb, by0, by1);
+                    if (rc0 >= 0) {
+                        if (ctx->alpha_info && pic->data[3] && a0)
+                            decode_slice_alpha(ctx, (uint16_t *)(pic->data[3] + off0), luma_stride,
+                                               b0 + y0 + u0 + v0, a0, s0->mb_count);
+                    } else {
+                        prores_record_err(terr, rc0);
+                    }
+                    int rc1 = decode_slice_chroma_dual_buf(avctx, s1, (uint16_t *)du1, (uint16_t *)dv1, chroma_stride,
+                                                           b1 + y1, u1, b1 + y1 + u1, v1, p_qm_c1,
+                                                           log2_chroma_blocks_per_mb, by0, by1);
+                    if (rc1 >= 0) {
+                        if (ctx->alpha_info && pic->data[3] && a1)
+                            decode_slice_alpha(ctx, (uint16_t *)(pic->data[3] + off1), luma_stride,
+                                               b1 + y1 + u1 + v1, a1, s1->mb_count);
+                    } else {
+                        prores_record_err(terr, rc1);
+                    }
+                } else {
+                    if (ctx->alpha_info && pic->data[3] && a0)
+                        decode_slice_alpha(ctx, (uint16_t *)(pic->data[3] + off0), luma_stride,
+                                           b0 + y0 + u0 + v0, a0, s0->mb_count);
+                    if (ctx->alpha_info && pic->data[3] && a1)
+                        decode_slice_alpha(ctx, (uint16_t *)(pic->data[3] + off1), luma_stride,
+                                           b1 + y1 + u1 + v1, a1, s1->mb_count);
+                }
+            }
         }
 
-        put_luma_blocks(ctx, s0->mb_count, (uint16_t*)dy0, luma_stride, by0, qm_l0);
-        put_luma_blocks(ctx, s1->mb_count, (uint16_t*)dy1, luma_stride, by1, p_qm_l1);
-
-        /* 2. Interleaved U+V chroma decode reusing now-zeroed L1D-hot by0/by1 */
-        if (!(avctx->flags & AV_CODEC_FLAG_GRAY)) {
-            if (decode_slice_chroma_dual_buf(avctx, s0, (uint16_t*)du0, (uint16_t*)dv0, chroma_stride,
-                                             b0 + y0, u0, b0 + y0 + u0, v0, qm_c0,
-                                             log2_chroma_blocks_per_mb, by0, by1) >= 0) {
-                if (ctx->alpha_info && pic->data[3] && a0)
-                    decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off0), luma_stride,
-                                       b0 + y0 + u0 + v0, a0, s0->mb_count);
-                s0->ret = 0;
-            }
-            if (decode_slice_chroma_dual_buf(avctx, s1, (uint16_t*)du1, (uint16_t*)dv1, chroma_stride,
-                                             b1 + y1, u1, b1 + y1 + u1, v1, p_qm_c1,
-                                             log2_chroma_blocks_per_mb, by0, by1) >= 0) {
-                if (ctx->alpha_info && pic->data[3] && a1)
-                    decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off1), luma_stride,
-                                       b1 + y1 + u1 + v1, a1, s1->mb_count);
-                s1->ret = 0;
-            }
-        } else {
-            if (ctx->alpha_info && pic->data[3] && a0)
-                decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off0), luma_stride,
-                                   b0 + y0 + u0 + v0, a0, s0->mb_count);
-            if (ctx->alpha_info && pic->data[3] && a1)
-                decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off1), luma_stride,
-                                   b1 + y1 + u1 + v1, a1, s1->mb_count);
-            s0->ret = 0;
-            s1->ret = 0;
+        for (; s_idx < s_end; s_idx++) {
+            const SliceContext *s = &ctx->slices[s_idx];
+            int r = decode_slice_one(avctx, s, luma_stride, chroma_stride,
+                                     mb_x_shift, log2_chroma_blocks_per_mb,
+                                     field_shift, &last_q, qm_l0, qm_c0);
+            if (r < 0)
+                prores_record_err(terr, r);
         }
-    } else {
-        /* Non-AVX2 / fallback path without in-place consume-and-zero */
-        decode_slice_thread(avctx, arg, idx0, threadnr);
-        return decode_slice_thread(avctx, arg, idx1, threadnr);
     }
 
     return 0;
@@ -1458,27 +1481,49 @@ static int decode_slice_pair_thread(AVCodecContext *avctx, void *arg, int jobnr,
 static int decode_picture(AVCodecContext *avctx)
 {
     ProresContext *ctx = avctx->priv_data;
-    int i;
-    int error = 0;
+    int i, nb_jobs;
+    int error = 0, first_err = 0;
+    int cap = ctx->thread_errors_cap;
 
-    if (ctx->prodsp.idct_put2h && !ctx->thread_blocks) {
-        int cap = FFMAX(avctx->thread_count, FFMAX(av_cpu_count(), 16));
+    if (!ctx->thread_errors || cap < avctx->thread_count) {
+        cap = FFMAX(avctx->thread_count, FFMAX(av_cpu_count() + 1, 16));
+        av_freep(&ctx->thread_errors);
+        ctx->thread_errors_cap = 0;
+        ctx->thread_errors = av_calloc((size_t)cap, sizeof(*ctx->thread_errors));
+        if (!ctx->thread_errors)
+            return AVERROR(ENOMEM);
+        ctx->thread_errors_cap = cap;
+    } else {
+        memset(ctx->thread_errors, 0, (size_t)cap * sizeof(*ctx->thread_errors));
+    }
+
+    if (ctx->prodsp.idct_put2h && (!ctx->thread_blocks || ctx->thread_blocks_cap < cap)) {
+        av_freep(&ctx->thread_blocks);
+        ctx->thread_blocks_cap = 0;
         ctx->thread_blocks = av_calloc((size_t)cap * 2 * 2048, sizeof(int16_t));
         if (ctx->thread_blocks)
             ctx->thread_blocks_cap = cap;
     }
 
-    avctx->execute2(avctx, decode_slice_pair_thread, NULL, NULL, (ctx->slice_count + 1) >> 1);
+    ctx->rows_per_job = (avctx->thread_count == 1) ? (int)ctx->mb_height : ((ctx->mb_height >= 128) ? 2 : 1);
+    nb_jobs = ((int)ctx->mb_height + ctx->rows_per_job - 1) / ctx->rows_per_job;
 
-    for (i = 0; i < ctx->slice_count; i++)
-        error += ctx->slices[i].ret < 0;
+    avctx->execute2(avctx, decode_row_strip_thread, NULL, NULL, nb_jobs);
+
+    for (i = 0; i < ctx->thread_errors_cap; i++) {
+        if (ctx->thread_errors[i].error_count) {
+            error += ctx->thread_errors[i].error_count;
+            if (!first_err)
+                first_err = ctx->thread_errors[i].first_error;
+        }
+    }
 
     if (error)
         ctx->frame->decode_error_flags = FF_DECODE_ERROR_INVALID_BITSTREAM;
     if (error < ctx->slice_count)
         return 0;
 
-    return ctx->slices[0].ret;
+    return first_err ? first_err : AVERROR_INVALIDDATA;
 }
 
 static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
@@ -1570,6 +1615,7 @@ static av_cold int decode_close(AVCodecContext *avctx)
 
     av_freep(&ctx->slices);
     av_freep(&ctx->thread_blocks);
+    av_freep(&ctx->thread_errors);
     av_refstruct_unref(&ctx->hwaccel_picture_private);
 
     return 0;

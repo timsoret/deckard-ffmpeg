@@ -25,7 +25,9 @@
  */
 
 #include "config.h"
+#include "libavutil/avassert.h"
 #include "libavutil/cpu.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
 #include "libavutil/pixdesc.h"
@@ -38,29 +40,49 @@
 #include "blockdsp.h"
 #include "codec_internal.h"
 #include "decode.h"
-#define  UNCHECKED_BITSTREAM_READER 1
-#include "get_bits.h"
 #include "dnxhddata.h"
 #include "idctdsp.h"
+#include "mathops.h"
 #include "profiles.h"
 #include "thread.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define DNX_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define DNX_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define DNX_LIKELY(x)   (x)
+#define DNX_UNLIKELY(x) (x)
+#endif
+
+typedef struct DNXQuantPair {
+    int32_t scale;
+    int32_t add;
+} DNXQuantPair;
+
+/* Strictly 64-byte aligned and 64-byte multiple (2624 B = 41 cache lines) to
+ * eliminate cross-core false sharing across slice-thread workers. */
 typedef struct RowContext {
-    DECLARE_ALIGNED(32, int16_t, blocks)[12][64];
-    int luma_scale[64];
-    int chroma_scale[64];
-    int luma_add[64];
-    int chroma_add[64];
-    GetBitContext gb;
+    DECLARE_ALIGNED(64, int16_t, blocks)[12][64];
+    DNXQuantPair luma_q[64];
+    DNXQuantPair chroma_q[64];
     int last_dc[3];
     int last_qscale;
     int errors;
     /** -1:not set yet  0:off=RGB  1:on=YUV  2:variable */
     int format;
+    uint8_t pad[40];
 } RowContext;
+
+typedef struct DNXBitReader {
+    uint64_t bb;
+    int valid;
+    const uint8_t *p;
+    const uint8_t *end;
+} DNXBitReader;
 
 typedef struct DNXHDContext {
     AVCodecContext *avctx;
+    void *rows_alloc;
     RowContext *rows;
     BlockDSPContext bdsp;
     const uint8_t* buf;
@@ -72,7 +94,16 @@ typedef struct DNXHDContext {
     uint32_t mb_scan_index[512];
     int data_offset;                    // End of mb_scan_index, where macroblocks start
     int cur_field;                      ///< current interlaced field
-    VLC ac_vlc, dc_vlc, run_vlc;
+    /* Flat L1-resident VLC tables (~10 KiB total): zero indirection on hot path.
+     * - dc_lut[128]:       (len << 4) | bits  (0 = invalid)
+     * - run_lut[1024]:     (bits << 8) | run  (0 = invalid)
+     * - ac_lut[2048]:      bits in [3:0] (0 -> subtable if !(entry & 0x80)),
+     *                      flags in [5:4], eob in bit 6, level in [15:8]
+     * - ac_sub_lut[64*32]: suffix table for 12..16-bit AC codes */
+    uint8_t  dc_lut[128];
+    uint16_t run_lut[1024];
+    uint16_t ac_lut[2048];
+    uint16_t ac_sub_lut[64 * 32];
     IDCTDSPContext idsp;
     void (*idct_put2)(uint8_t *dst0, uint8_t *dst1, ptrdiff_t line_size,
                       int16_t *blk0, int16_t *blk1);
@@ -85,23 +116,22 @@ typedef struct DNXHDContext {
     int lla;
     int mbaff;
     int act;
-    int (*decode_dct_block)(const struct DNXHDContext *ctx,
-                            RowContext *row, int n);
+    int (*decode_mb_blocks)(const struct DNXHDContext *ctx, RowContext *row,
+                            DNXBitReader *br, unsigned *ac_mask_out);
 } DNXHDContext;
 
-#define DNXHD_VLC_BITS 11
-#define DNXHD_DC_VLC_BITS 7
-
-static int dnxhd_decode_dct_block_8(const DNXHDContext *ctx,
-                                    RowContext *row, int n);
-static int dnxhd_decode_dct_block_10(const DNXHDContext *ctx,
-                                     RowContext *row, int n);
-static int dnxhd_decode_dct_block_10_444(const DNXHDContext *ctx,
-                                         RowContext *row, int n);
-static int dnxhd_decode_dct_block_12(const DNXHDContext *ctx,
-                                     RowContext *row, int n);
-static int dnxhd_decode_dct_block_12_444(const DNXHDContext *ctx,
-                                         RowContext *row, int n);
+static int dnxhd_decode_mb_blocks_8(const DNXHDContext *ctx, RowContext *row,
+                                    DNXBitReader *br, unsigned *ac_mask_out);
+static int dnxhd_decode_mb_blocks_10(const DNXHDContext *ctx, RowContext *row,
+                                     DNXBitReader *br, unsigned *ac_mask_out);
+static int dnxhd_decode_mb_blocks_10_hqx(const DNXHDContext *ctx, RowContext *row,
+                                         DNXBitReader *br, unsigned *ac_mask_out);
+static int dnxhd_decode_mb_blocks_10_444(const DNXHDContext *ctx, RowContext *row,
+                                         DNXBitReader *br, unsigned *ac_mask_out);
+static int dnxhd_decode_mb_blocks_12(const DNXHDContext *ctx, RowContext *row,
+                                     DNXBitReader *br, unsigned *ac_mask_out);
+static int dnxhd_decode_mb_blocks_12_444(const DNXHDContext *ctx, RowContext *row,
+                                         DNXBitReader *br, unsigned *ac_mask_out);
 
 static av_cold int dnxhd_decode_init(AVCodecContext *avctx)
 {
@@ -116,18 +146,19 @@ static av_cold int dnxhd_decode_init(AVCodecContext *avctx)
     avctx->coded_width  = FFALIGN(avctx->width,  16);
     avctx->coded_height = FFALIGN(avctx->height, 16);
 
-    ctx->rows = av_calloc(avctx->thread_count, sizeof(*ctx->rows));
-    if (!ctx->rows)
+    ctx->rows_alloc = av_calloc((size_t)avctx->thread_count * sizeof(*ctx->rows) + 64, 1);
+    if (!ctx->rows_alloc)
         return AVERROR(ENOMEM);
+    ctx->rows = (RowContext *)FFALIGN((uintptr_t)ctx->rows_alloc, 64);
 
     return 0;
 }
 
 static int dnxhd_init_vlc(DNXHDContext *ctx, uint32_t cid, int bitdepth)
 {
-    int ret;
     if (cid != ctx->cid) {
         const CIDEntry *cid_table = ff_dnxhd_get_cid_table(cid);
+        int dc_count, k, sub_count = 0;
 
         if (!cid_table) {
             av_log(ctx->avctx, AV_LOG_ERROR, "unsupported cid %"PRIu32"\n", cid);
@@ -142,31 +173,82 @@ static int dnxhd_init_vlc(DNXHDContext *ctx, uint32_t cid, int bitdepth)
         ctx->cid_table = cid_table;
         av_log(ctx->avctx, AV_LOG_VERBOSE, "Profile cid %"PRIu32".\n", cid);
 
-        ff_vlc_free(&ctx->ac_vlc);
-        ff_vlc_free(&ctx->dc_vlc);
-        ff_vlc_free(&ctx->run_vlc);
+        /* 1. Flat 7-bit DC LUT (128 bytes) */
+        memset(ctx->dc_lut, 0, sizeof(ctx->dc_lut));
+        dc_count = bitdepth > 8 ? 14 : 12;
+        for (k = 0; k < dc_count; k++) {
+            unsigned bits = cid_table->dc_bits[k];
+            unsigned code = cid_table->dc_codes[k];
+            unsigned shift = 7u - bits;
+            unsigned start = code << shift;
+            unsigned end   = (code + 1u) << shift;
+            uint8_t  val   = (uint8_t)((k << 4) | bits);
+            av_assert0(bits >= 1 && bits <= 7 && end <= 128u);
+            for (unsigned idx = start; idx < end; idx++)
+                ctx->dc_lut[idx] = val;
+        }
 
-        if ((ret = vlc_init(&ctx->ac_vlc, DNXHD_VLC_BITS, 257,
-                 ctx->cid_table->ac_bits, 1, 1,
-                 ctx->cid_table->ac_codes, 2, 2, 0)) < 0)
-            goto out;
-        if ((ret = vlc_init(&ctx->dc_vlc, DNXHD_DC_VLC_BITS, bitdepth > 8 ? 14 : 12,
-                 ctx->cid_table->dc_bits, 1, 1,
-                 ctx->cid_table->dc_codes, 1, 1, 0)) < 0)
-            goto out;
-        if ((ret = ff_vlc_init_sparse(&ctx->run_vlc, DNXHD_VLC_BITS, 62,
-                 ctx->cid_table->run_bits, 1, 1,
-                 ctx->cid_table->run_codes, 2, 2,
-                 ctx->cid_table->run, 1, 1, 0)) < 0)
-            goto out;
+        /* 2. Flat 10-bit Run LUT (2 KiB): all DNxHD/DNxHR run_bits <= 10 */
+        memset(ctx->run_lut, 0, sizeof(ctx->run_lut));
+        for (k = 0; k < 62; k++) {
+            unsigned bits = cid_table->run_bits[k];
+            unsigned code = cid_table->run_codes[k];
+            unsigned shift = 10u - bits;
+            unsigned start = code << shift;
+            unsigned end   = (code + 1u) << shift;
+            uint16_t val   = (uint16_t)((bits << 8) | cid_table->run[k]);
+            av_assert0(bits >= 1 && bits <= 10 && end <= 1024u);
+            for (unsigned idx = start; idx < end; idx++)
+                ctx->run_lut[idx] = val;
+        }
+
+        /* 3. Fused 11-bit + 5-bit AC LUTs (4 KiB + 4 KiB) embedding (level, flags, eob, bits) */
+        for (k = 0; k < 2048; k++)
+            ctx->ac_lut[k] = 0x0080u;
+        memset(ctx->ac_sub_lut, 0, sizeof(ctx->ac_sub_lut));
+
+        for (k = 0; k < 257; k++) {
+            unsigned bits  = cid_table->ac_bits[k];
+            unsigned code  = cid_table->ac_codes[k];
+            unsigned level = cid_table->ac_info[2 * k + 0];
+            unsigned flags = cid_table->ac_info[2 * k + 1];
+            unsigned is_eob = (k == cid_table->eob_index) ? 0x40u : 0u;
+            if (bits <= 11u) {
+                unsigned shift = 11u - bits;
+                unsigned start = code << shift;
+                unsigned end   = (code + 1u) << shift;
+                uint16_t val   = (uint16_t)((level << 8) | is_eob | (flags << 4) | bits);
+                av_assert0(bits >= 1 && end <= 2048u);
+                for (unsigned idx = start; idx < end; idx++)
+                    ctx->ac_lut[idx] = val;
+            } else {
+                unsigned sbits  = bits - 11u;
+                unsigned prefix = code >> sbits;
+                unsigned suffix = code & ((1u << sbits) - 1u);
+                unsigned sub_idx;
+                av_assert0(bits <= 16u && prefix < 2048u);
+                if (ctx->ac_lut[prefix] == 0x0080u) {
+                    av_assert0(sub_count < 64);
+                    sub_idx = (unsigned)sub_count++;
+                    ctx->ac_lut[prefix] = (uint16_t)(sub_idx << 8);
+                } else {
+                    sub_idx = ctx->ac_lut[prefix] >> 8;
+                }
+                {
+                    unsigned shift = 5u - sbits;
+                    unsigned start = suffix << shift;
+                    unsigned end   = (suffix + 1u) << shift;
+                    uint16_t val   = (uint16_t)((level << 8) | is_eob | (flags << 4) | sbits);
+                    uint16_t *sub  = ctx->ac_sub_lut + sub_idx * 32u;
+                    for (unsigned idx = start; idx < end; idx++)
+                        sub[idx] = val;
+                }
+            }
+        }
 
         ctx->cid = cid;
     }
-    ret = 0;
-out:
-    if (ret < 0)
-        av_log(ctx->avctx, AV_LOG_ERROR, "vlc_init failed\n");
-    return ret;
+    return 0;
 }
 
 static int dnxhd_get_profile(int cid)
@@ -270,31 +352,31 @@ static int dnxhd_decode_header(DNXHDContext *ctx, AVFrame *frame,
             avpriv_request_sample(ctx->avctx, "4:4:4 8 bits");
             return AVERROR_INVALIDDATA;
         } else if (bitdepth == 10) {
-            ctx->decode_dct_block = dnxhd_decode_dct_block_10_444;
+            ctx->decode_mb_blocks = dnxhd_decode_mb_blocks_10_444;
             ctx->level_bias = 32;
             ctx->pix_fmt = ctx->act ? AV_PIX_FMT_YUV444P10
                                     : AV_PIX_FMT_GBRP10;
         } else {
-            ctx->decode_dct_block = dnxhd_decode_dct_block_12_444;
+            ctx->decode_mb_blocks = dnxhd_decode_mb_blocks_12_444;
             ctx->level_bias = 32;
             ctx->pix_fmt = ctx->act ? AV_PIX_FMT_YUV444P12
                                     : AV_PIX_FMT_GBRP12;
         }
     } else if (bitdepth == 12) {
-        ctx->decode_dct_block = dnxhd_decode_dct_block_12;
+        ctx->decode_mb_blocks = dnxhd_decode_mb_blocks_12;
         ctx->level_bias = 8;
         ctx->pix_fmt = AV_PIX_FMT_YUV422P12;
     } else if (bitdepth == 10) {
         if (ctx->avctx->profile == AV_PROFILE_DNXHR_HQX) {
-            ctx->decode_dct_block = dnxhd_decode_dct_block_10_444;
+            ctx->decode_mb_blocks = dnxhd_decode_mb_blocks_10_hqx;
             ctx->level_bias = 32;
         } else {
-            ctx->decode_dct_block = dnxhd_decode_dct_block_10;
+            ctx->decode_mb_blocks = dnxhd_decode_mb_blocks_10;
             ctx->level_bias = 8;
         }
         ctx->pix_fmt = AV_PIX_FMT_YUV422P10;
     } else {
-        ctx->decode_dct_block = dnxhd_decode_dct_block_8;
+        ctx->decode_mb_blocks = dnxhd_decode_mb_blocks_8;
         ctx->level_bias = 32;
         ctx->pix_fmt = AV_PIX_FMT_YUV422P;
     }
@@ -324,6 +406,8 @@ static int dnxhd_decode_header(DNXHDContext *ctx, AVFrame *frame,
                 ctx->idct_put2 = ff_simple_idct12_put2_avx2;
         }
 #endif
+        for (i = 0; i < ctx->avctx->thread_count; i++)
+            memset(ctx->rows[i].blocks, 0, sizeof(ctx->rows[i].blocks));
     }
 
     // make sure profile size constraints are respected
@@ -396,293 +480,390 @@ static int dnxhd_decode_header(DNXHDContext *ctx, AVFrame *frame,
     return 0;
 }
 
-static av_always_inline int dnxhd_decode_dct_block(const DNXHDContext *ctx,
-                                                   RowContext *row,
-                                                   int n,
-                                                   int index_bits,
-                                                   int level_bias,
-                                                   int level_shift,
-                                                   int dc_shift)
+static av_always_inline void dnx_refill(uint64_t *pbb, int *pvalid,
+                                        const uint8_t **pp, const uint8_t *end)
 {
-    int i, j, index1, len, flags;
-    int level, component, sign;
-    const int *scale, *add;
-    const uint8_t *ac_info = ctx->cid_table->ac_info;
-    int16_t *block = row->blocks[n];
-    const int eob_index     = ctx->cid_table->eob_index;
-    int ret = 0;
-    OPEN_READER(bs, &row->gb);
-
-    if (!ctx->idct_put2 || (ctx->avctx->flags & AV_CODEC_FLAG_GRAY))
-        ctx->bdsp.clear_block(block);
-
-    if (!ctx->is_444) {
-        if (n & 2) {
-            component = 1 + (n & 1);
-        } else {
-            component = 0;
-        }
-    } else {
-        component = (n >> 1) % 3;
-    }
-
-    if (component) {
-        scale = row->chroma_scale;
-        add   = row->chroma_add;
-    } else {
-        scale = row->luma_scale;
-        add   = row->luma_add;
-    }
-
-    UPDATE_CACHE(bs, &row->gb);
-    GET_VLC(len, bs, &row->gb, ctx->dc_vlc.table, DNXHD_DC_VLC_BITS, 1);
-    if (len < 0) {
-        ret = len;
-        goto error;
-    }
-    if (len) {
-        level = GET_CACHE(bs, &row->gb);
-        LAST_SKIP_BITS(bs, &row->gb, len);
-        sign  = ~level >> 31;
-        level = (NEG_USR32(sign ^ level, len) ^ sign) - sign;
-        row->last_dc[component] += level * (1 << dc_shift);
-    }
-    block[0] = row->last_dc[component];
-
-    i = 0;
-
-    UPDATE_CACHE(bs, &row->gb);
-    GET_VLC(index1, bs, &row->gb, ctx->ac_vlc.table,
-            DNXHD_VLC_BITS, 2);
-
-    while (index1 != eob_index) {
-        level = ac_info[2*index1+0];
-        flags = ac_info[2*index1+1];
-
-        sign = SHOW_SBITS(bs, &row->gb, 1);
-        SKIP_BITS(bs, &row->gb, 1);
-
-        if (flags & 1) {
-            level += SHOW_UBITS(bs, &row->gb, index_bits) << 7;
-            SKIP_BITS(bs, &row->gb, index_bits);
-        }
-
-        if (flags & 2) {
-            int run;
-            UPDATE_CACHE(bs, &row->gb);
-            GET_VLC(run, bs, &row->gb, ctx->run_vlc.table,
-                    DNXHD_VLC_BITS, 2);
-            i += run;
-        }
-
-        if (++i > 63) {
-            av_log(ctx->avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", n, i);
-            ret = -1;
-            break;
-        }
-
-        j      = ctx->permutated_scantable[i];
-        level  = (level * scale[i] + add[i]) >> level_shift;
-
-        block[j] = (level ^ sign) - sign;
-
-        UPDATE_CACHE(bs, &row->gb);
-        GET_VLC(index1, bs, &row->gb, ctx->ac_vlc.table,
-                DNXHD_VLC_BITS, 2);
-    }
-error:
-    CLOSE_READER(bs, &row->gb);
-    return ret;
-}
-
-static int dnxhd_decode_dct_block_8(const DNXHDContext *ctx,
-                                    RowContext *row, int n)
-{
-    return dnxhd_decode_dct_block(ctx, row, n, 4, 32, 6, 0);
-}
-
-static int dnxhd_decode_dct_block_10(const DNXHDContext *ctx,
-                                     RowContext *row, int n)
-{
-    return dnxhd_decode_dct_block(ctx, row, n, 6, 8, 4, 0);
-}
-
-static int dnxhd_decode_dct_block_10_444(const DNXHDContext *ctx,
-                                         RowContext *row, int n)
-{
-    return dnxhd_decode_dct_block(ctx, row, n, 6, 32, 6, 0);
-}
-
-static int dnxhd_decode_dct_block_12(const DNXHDContext *ctx,
-                                     RowContext *row, int n)
-{
-    return dnxhd_decode_dct_block(ctx, row, n, 6, 8, 4, 2);
-}
-
-static int dnxhd_decode_dct_block_12_444(const DNXHDContext *ctx,
-                                         RowContext *row, int n)
-{
-    return dnxhd_decode_dct_block(ctx, row, n, 6, 32, 4, 2);
-}
-
-static int dnxhd_decode_macroblock(const DNXHDContext *ctx, RowContext *row,
-                                   AVFrame *frame, int x, int y)
-{
-    int shift1 = ctx->bit_depth >= 10;
-    int dct_linesize_luma   = frame->linesize[0];
-    int dct_linesize_chroma = frame->linesize[1];
-    uint8_t *dest_y, *dest_u, *dest_v;
-    int dct_y_offset, dct_x_offset;
-    int qscale, i, act;
-    int interlaced_mb = 0;
-
-    if (ctx->mbaff) {
-        interlaced_mb = get_bits1(&row->gb);
-        qscale = get_bits(&row->gb, 10);
-    } else {
-        qscale = get_bits(&row->gb, 11);
-    }
-    act = get_bits1(&row->gb);
-    if (act) {
-        if (!ctx->act) {
-            static int act_warned;
-            if (!act_warned) {
-                act_warned = 1;
-                av_log(ctx->avctx, AV_LOG_ERROR,
-                       "ACT flag set, in violation of frame header.\n");
+    if (*pvalid <= 32) {
+        const uint8_t *p = *pp;
+        if (DNX_LIKELY(p + 4 <= end)) {
+            *pbb |= (uint64_t)AV_RB32(p) << (32 - *pvalid);
+            *pp = p + 4;
+            *pvalid += 32;
+        } else if (p < end) {
+            while (p < end && *pvalid <= 56) {
+                *pbb |= (uint64_t)(*p++) << (56 - *pvalid);
+                *pvalid += 8;
             }
-        } else if (row->format == -1) {
-            row->format = act;
-        } else if (row->format != act) {
-            row->format = 2; // Variable
+            *pp = p;
         }
     }
+}
 
-    if (qscale != row->last_qscale) {
-        const int bias = ctx->level_bias;
-        const uint8_t *lw = ctx->cid_table->luma_weight;
-        const uint8_t *cw = ctx->cid_table->chroma_weight;
-        for (i = 0; i < 64; i++) {
-            int ls = qscale * lw[i];
-            int cs = qscale * cw[i];
-            row->luma_scale[i]   = ls;
-            row->chroma_scale[i] = cs;
-            row->luma_add[i]     = (ls >> 1) + ((bias < 32 || lw[i] != bias) ? bias : 0);
-            row->chroma_add[i]   = (cs >> 1) + ((bias < 32 || cw[i] != bias) ? bias : 0);
-        }
-        row->last_qscale = qscale;
+static av_always_inline void dnx_splat_8x8_u16(uint8_t *dst, ptrdiff_t line_size, uint16_t val)
+{
+    uint64_t v4 = (uint64_t)val * 0x0001000100010001ULL;
+    for (int y = 0; y < 8; y++) {
+        AV_WN64(dst, v4);
+        AV_WN64(dst + 8, v4);
+        dst += line_size;
     }
+}
 
-    for (i = 0; i < 8 + 4 * ctx->is_444; i++) {
-        if (ctx->decode_dct_block(ctx, row, i) < 0)
-            return AVERROR_INVALIDDATA;
-    }
-
-    if (frame->flags & AV_FRAME_FLAG_INTERLACED) {
-        dct_linesize_luma   <<= 1;
-        dct_linesize_chroma <<= 1;
-    }
-
-    dest_y = frame->data[0] + ((y * dct_linesize_luma)   << 4) + (x << (4 + shift1));
-    dest_u = frame->data[1] + ((y * dct_linesize_chroma) << 4) + (x << (3 + shift1 + ctx->is_444));
-    dest_v = frame->data[2] + ((y * dct_linesize_chroma) << 4) + (x << (3 + shift1 + ctx->is_444));
-
-    if ((frame->flags & AV_FRAME_FLAG_INTERLACED) && ctx->cur_field) {
-        dest_y += frame->linesize[0];
-        dest_u += frame->linesize[1];
-        dest_v += frame->linesize[2];
-    }
-    if (interlaced_mb) {
-        dct_linesize_luma   <<= 1;
-        dct_linesize_chroma <<= 1;
-    }
-
-    dct_y_offset = interlaced_mb ? frame->linesize[0] : (dct_linesize_luma << 3);
-    dct_x_offset = 8 << shift1;
-    if (ctx->idct_put2 && !(ctx->avctx->flags & AV_CODEC_FLAG_GRAY)) {
-        if (!ctx->is_444) {
-            ctx->idct_put2(dest_y,                dest_y + dct_x_offset,
-                           dct_linesize_luma,     row->blocks[0], row->blocks[1]);
-            ctx->idct_put2(dest_y + dct_y_offset, dest_y + dct_y_offset + dct_x_offset,
-                           dct_linesize_luma,     row->blocks[4], row->blocks[5]);
-            dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
-            ctx->idct_put2(dest_u,                dest_u + dct_y_offset,
-                           dct_linesize_chroma,   row->blocks[2], row->blocks[6]);
-            ctx->idct_put2(dest_v,                dest_v + dct_y_offset,
-                           dct_linesize_chroma,   row->blocks[3], row->blocks[7]);
+static av_always_inline void dnx_idct_put2_or_dc(const DNXHDContext *ctx,
+                                                 uint8_t *dst0, uint8_t *dst1,
+                                                 ptrdiff_t line_size,
+                                                 int16_t *blk0, int16_t *blk1,
+                                                 unsigned ac_pair_mask)
+{
+    if (!ac_pair_mask) {
+        int dc0 = blk0[0], dc1 = blk1[0];
+        uint16_t v0, v1;
+        blk0[0] = 0;
+        blk1[0] = 0;
+        if (ctx->bit_depth == 10) {
+            v0 = (uint16_t)av_clip_uintp2((av_clip_int16(dc0 * 4) + 16) >> 5, 10);
+            v1 = (uint16_t)av_clip_uintp2((av_clip_int16(dc1 * 4) + 16) >> 5, 10);
         } else {
-            ctx->idct_put2(dest_y,                dest_y + dct_x_offset,
-                           dct_linesize_luma,     row->blocks[0], row->blocks[1]);
-            ctx->idct_put2(dest_y + dct_y_offset, dest_y + dct_y_offset + dct_x_offset,
-                           dct_linesize_luma,     row->blocks[6], row->blocks[7]);
-            dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
-            ctx->idct_put2(dest_u,                dest_u + dct_x_offset,
-                           dct_linesize_chroma,   row->blocks[2], row->blocks[3]);
-            ctx->idct_put2(dest_u + dct_y_offset, dest_u + dct_y_offset + dct_x_offset,
-                           dct_linesize_chroma,   row->blocks[8], row->blocks[9]);
-            ctx->idct_put2(dest_v,                dest_v + dct_x_offset,
-                           dct_linesize_chroma,   row->blocks[4], row->blocks[5]);
-            ctx->idct_put2(dest_v + dct_y_offset, dest_v + dct_y_offset + dct_x_offset,
-                           dct_linesize_chroma,   row->blocks[10], row->blocks[11]);
+            v0 = (uint16_t)av_clip_uintp2(((int16_t)(av_clip_int16((dc0 + 1) >> 1) + 2)) >> 2, 12);
+            v1 = (uint16_t)av_clip_uintp2(((int16_t)(av_clip_int16((dc1 + 1) >> 1) + 2)) >> 2, 12);
         }
-    } else if (!ctx->is_444) {
-        ctx->idsp.idct_put(dest_y,                               dct_linesize_luma, row->blocks[0]);
-        ctx->idsp.idct_put(dest_y + dct_x_offset,                dct_linesize_luma, row->blocks[1]);
-        ctx->idsp.idct_put(dest_y + dct_y_offset,                dct_linesize_luma, row->blocks[4]);
-        ctx->idsp.idct_put(dest_y + dct_y_offset + dct_x_offset, dct_linesize_luma, row->blocks[5]);
+        dnx_splat_8x8_u16(dst0, line_size, v0);
+        dnx_splat_8x8_u16(dst1, line_size, v1);
+        return;
+    }
+    ctx->idct_put2(dst0, dst1, line_size, blk0, blk1);
+}
 
-        if (!(ctx->avctx->flags & AV_CODEC_FLAG_GRAY)) {
-            dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
-            ctx->idsp.idct_put(dest_u,                dct_linesize_chroma, row->blocks[2]);
-            ctx->idsp.idct_put(dest_v,                dct_linesize_chroma, row->blocks[3]);
-            ctx->idsp.idct_put(dest_u + dct_y_offset, dct_linesize_chroma, row->blocks[6]);
-            ctx->idsp.idct_put(dest_v + dct_y_offset, dct_linesize_chroma, row->blocks[7]);
+static av_always_inline int dnxhd_decode_mb_blocks_tmpl(const DNXHDContext *ctx,
+                                                        RowContext *row,
+                                                        DNXBitReader *br,
+                                                        unsigned *ac_mask_out,
+                                                        int index_bits,
+                                                        int level_shift,
+                                                        int dc_shift,
+                                                        int is_444)
+{
+    const uint8_t  *restrict dc_lut     = ctx->dc_lut;
+    const uint16_t *restrict ac_lut     = ctx->ac_lut;
+    const uint16_t *restrict ac_sub_lut = ctx->ac_sub_lut;
+    const uint16_t *restrict run_lut    = ctx->run_lut;
+    const uint8_t  *restrict scantable  = ctx->permutated_scantable;
+    const int need_clear = !ctx->idct_put2 || (ctx->avctx->flags & AV_CODEC_FLAG_GRAY);
+    const int nblocks    = is_444 ? 12 : 8;
+    uint64_t bb          = br->bb;
+    int valid            = br->valid;
+    const uint8_t *p     = br->p;
+    const uint8_t *end   = br->end;
+    unsigned ac_mask     = 0;
+
+    for (int n = 0; n < nblocks; n++) {
+        int16_t *restrict block = row->blocks[n];
+        int component = is_444 ? ((n >> 1) % 3) : ((n & 2) ? (1 + (n & 1)) : 0);
+        const DNXQuantPair *restrict q = component ? row->chroma_q : row->luma_q;
+        uint32_t dc_ent, len, bits;
+        int i = 0;
+
+        if (need_clear)
+            ctx->bdsp.clear_block(block);
+
+        /* Decode DC coefficient (max 7 + 13 = 20 bits) */
+        dnx_refill(&bb, &valid, &p, end);
+        dc_ent = dc_lut[bb >> 57];
+        bits   = dc_ent & 0xFu;
+        if (DNX_UNLIKELY(!bits)) {
+            br->bb = bb; br->valid = valid; br->p = p;
+            return -1;
         }
-    } else {
-        ctx->idsp.idct_put(dest_y,                               dct_linesize_luma, row->blocks[0]);
-        ctx->idsp.idct_put(dest_y + dct_x_offset,                dct_linesize_luma, row->blocks[1]);
-        ctx->idsp.idct_put(dest_y + dct_y_offset,                dct_linesize_luma, row->blocks[6]);
-        ctx->idsp.idct_put(dest_y + dct_y_offset + dct_x_offset, dct_linesize_luma, row->blocks[7]);
+        len = dc_ent >> 4;
+        bb <<= bits;
+        valid -= (int)bits;
+        if (len) {
+            int32_t top  = (int32_t)(bb >> 32);
+            int32_t sign = ~top >> 31;
+            int32_t diff = ((int32_t)(((uint32_t)(sign ^ top)) >> (32u - len)) ^ sign) - sign;
+            bb <<= len;
+            valid -= (int)len;
+            row->last_dc[component] += diff * (1 << dc_shift);
+        }
+        block[0] = (int16_t)row->last_dc[component];
 
-        if (!(ctx->avctx->flags & AV_CODEC_FLAG_GRAY)) {
-            dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
-            ctx->idsp.idct_put(dest_u,                               dct_linesize_chroma, row->blocks[2]);
-            ctx->idsp.idct_put(dest_u + dct_x_offset,                dct_linesize_chroma, row->blocks[3]);
-            ctx->idsp.idct_put(dest_u + dct_y_offset,                dct_linesize_chroma, row->blocks[8]);
-            ctx->idsp.idct_put(dest_u + dct_y_offset + dct_x_offset, dct_linesize_chroma, row->blocks[9]);
-            ctx->idsp.idct_put(dest_v,                               dct_linesize_chroma, row->blocks[4]);
-            ctx->idsp.idct_put(dest_v + dct_x_offset,                dct_linesize_chroma, row->blocks[5]);
-            ctx->idsp.idct_put(dest_v + dct_y_offset,                dct_linesize_chroma, row->blocks[10]);
-            ctx->idsp.idct_put(dest_v + dct_y_offset + dct_x_offset, dct_linesize_chroma, row->blocks[11]);
+        /* Decode AC coefficients (max 16 + 1 + 6 + 10 = 33 bits per coeff) */
+        for (;;) {
+            uint32_t entry;
+            int level, flags, sign;
+
+            dnx_refill(&bb, &valid, &p, end);
+            entry = ac_lut[bb >> 53];
+            bits  = entry & 0xFu;
+            if (DNX_UNLIKELY(!bits)) {
+                if (DNX_UNLIKELY(entry & 0x80u)) {
+                    br->bb = bb; br->valid = valid; br->p = p;
+                    return -1;
+                }
+                bb <<= 11;
+                valid -= 11;
+                entry = ac_sub_lut[(entry >> 3) + (bb >> 59)];
+                bits  = entry & 0xFu;
+                if (DNX_UNLIKELY(!bits)) {
+                    br->bb = bb; br->valid = valid; br->p = p;
+                    return -1;
+                }
+            }
+            bb <<= bits;
+            valid -= (int)bits;
+            if (entry & 0x40u)
+                break;
+
+            level = (int)(entry >> 8);
+            flags = (int)((entry >> 4) & 3u);
+
+            sign = (int)((int64_t)bb >> 63);
+            bb <<= 1;
+            valid -= 1;
+
+            if (flags & 1) {
+                level += (int)(bb >> (64 - index_bits)) << 7;
+                bb <<= index_bits;
+                valid -= index_bits;
+            }
+
+            if (flags & 2) {
+                uint32_t re    = run_lut[bb >> 54];
+                unsigned rbits = re >> 8;
+                if (DNX_UNLIKELY(!rbits)) {
+                    br->bb = bb; br->valid = valid; br->p = p;
+                    return -1;
+                }
+                bb <<= rbits;
+                valid -= (int)rbits;
+                i += (int)(re & 0xFFu);
+            }
+
+            if (DNX_UNLIKELY(++i > 63)) {
+                av_log(ctx->avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", n, i);
+                br->bb = bb; br->valid = valid; br->p = p;
+                return -1;
+            }
+
+            level = (level * q[i].scale + q[i].add) >> level_shift;
+            block[scantable[i]] = (int16_t)((level ^ sign) - sign);
+            ac_mask |= 1u << n;
         }
     }
 
+    br->bb = bb;
+    br->valid = valid;
+    br->p = p;
+    *ac_mask_out = ac_mask;
     return 0;
+}
+
+static int dnxhd_decode_mb_blocks_8(const DNXHDContext *ctx, RowContext *row,
+                                    DNXBitReader *br, unsigned *ac_mask_out)
+{
+    return dnxhd_decode_mb_blocks_tmpl(ctx, row, br, ac_mask_out, 4, 6, 0, 0);
+}
+
+static int dnxhd_decode_mb_blocks_10(const DNXHDContext *ctx, RowContext *row,
+                                     DNXBitReader *br, unsigned *ac_mask_out)
+{
+    return dnxhd_decode_mb_blocks_tmpl(ctx, row, br, ac_mask_out, 6, 4, 0, 0);
+}
+
+static int dnxhd_decode_mb_blocks_10_hqx(const DNXHDContext *ctx, RowContext *row,
+                                         DNXBitReader *br, unsigned *ac_mask_out)
+{
+    return dnxhd_decode_mb_blocks_tmpl(ctx, row, br, ac_mask_out, 6, 6, 0, 0);
+}
+
+static int dnxhd_decode_mb_blocks_10_444(const DNXHDContext *ctx, RowContext *row,
+                                         DNXBitReader *br, unsigned *ac_mask_out)
+{
+    return dnxhd_decode_mb_blocks_tmpl(ctx, row, br, ac_mask_out, 6, 6, 0, 1);
+}
+
+static int dnxhd_decode_mb_blocks_12(const DNXHDContext *ctx, RowContext *row,
+                                     DNXBitReader *br, unsigned *ac_mask_out)
+{
+    return dnxhd_decode_mb_blocks_tmpl(ctx, row, br, ac_mask_out, 6, 4, 2, 0);
+}
+
+static int dnxhd_decode_mb_blocks_12_444(const DNXHDContext *ctx, RowContext *row,
+                                         DNXBitReader *br, unsigned *ac_mask_out)
+{
+    return dnxhd_decode_mb_blocks_tmpl(ctx, row, br, ac_mask_out, 6, 4, 2, 1);
 }
 
 static int dnxhd_decode_row(AVCodecContext *avctx, void *data,
                             int rownb, int threadnb)
 {
     const DNXHDContext *ctx = avctx->priv_data;
+    AVFrame *frame = data;
     uint32_t offset = ctx->mb_scan_index[rownb];
     RowContext *row = ctx->rows + threadnb;
-    int x, ret;
+    const int shift1 = ctx->bit_depth >= 10;
+    const int is_interlaced = !!(frame->flags & AV_FRAME_FLAG_INTERLACED);
+    const int is_gray = !!(ctx->avctx->flags & AV_CODEC_FLAG_GRAY);
+    const int use_idct2 = ctx->idct_put2 && !is_gray;
+    const ptrdiff_t base_ls_luma   = is_interlaced ? (ptrdiff_t)frame->linesize[0] << 1 : frame->linesize[0];
+    const ptrdiff_t base_ls_chroma = is_interlaced ? (ptrdiff_t)frame->linesize[1] << 1 : frame->linesize[1];
+    const int dct_x_offset = 8 << shift1;
+    const int y_step = 16 << shift1;
+    const int c_step = 8 << (shift1 + ctx->is_444);
+    uint8_t *row_y = frame->data[0] + ((ptrdiff_t)rownb * base_ls_luma   << 4);
+    uint8_t *row_u = frame->data[1] + ((ptrdiff_t)rownb * base_ls_chroma << 4);
+    uint8_t *row_v = frame->data[2] + ((ptrdiff_t)rownb * base_ls_chroma << 4);
+    DNXBitReader br;
 
-    if (ctx->idct_put2 && !(ctx->avctx->flags & AV_CODEC_FLAG_GRAY))
-        memset(row->blocks, 0, sizeof(row->blocks));
+    if (is_interlaced && ctx->cur_field) {
+        row_y += frame->linesize[0];
+        row_u += frame->linesize[1];
+        row_v += frame->linesize[2];
+    }
+
+    if ((int64_t)ctx->buf_size - offset < 0) {
+        row->errors++;
+        return AVERROR_INVALIDDATA;
+    }
+
+    br.p   = ctx->buf + offset;
+    br.end = ctx->buf + ctx->buf_size;
+    if (br.p + 8 <= br.end) {
+        br.bb    = AV_RB64(br.p);
+        br.p    += 8;
+        br.valid = 64;
+    } else {
+        br.bb    = 0;
+        br.valid = 0;
+        dnx_refill(&br.bb, &br.valid, &br.p, br.end);
+        dnx_refill(&br.bb, &br.valid, &br.p, br.end);
+    }
+
     row->last_dc[0] =
     row->last_dc[1] =
     row->last_dc[2] = 1 << (ctx->bit_depth + 2); // for levels +2^(bitdepth-1)
-    ret = init_get_bits8(&row->gb, ctx->buf + offset, ctx->buf_size - offset);
-    if (ret < 0) {
-        row->errors++;
-        return ret;
-    }
-    for (x = 0; x < ctx->mb_width; x++) {
-        int ret = dnxhd_decode_macroblock(ctx, row, data, x, rownb);
-        if (ret < 0) {
+
+    for (unsigned x = 0; x < ctx->mb_width; x++) {
+        int qscale, act, interlaced_mb = 0;
+        unsigned ac_mask = 0;
+        ptrdiff_t dct_linesize_luma   = base_ls_luma;
+        ptrdiff_t dct_linesize_chroma = base_ls_chroma;
+        ptrdiff_t dct_y_offset;
+        uint8_t *dest_y = row_y + (size_t)x * (size_t)y_step;
+        uint8_t *dest_u = row_u + (size_t)x * (size_t)c_step;
+        uint8_t *dest_v = row_v + (size_t)x * (size_t)c_step;
+
+        dnx_refill(&br.bb, &br.valid, &br.p, br.end);
+        if (ctx->mbaff) {
+            interlaced_mb = (int)(br.bb >> 63);
+            qscale = (int)((br.bb >> 53) & 0x3FFu);
+            act    = (int)((br.bb >> 52) & 1u);
+        } else {
+            qscale = (int)(br.bb >> 53);
+            act    = (int)((br.bb >> 52) & 1u);
+        }
+        br.bb <<= 12;
+        br.valid -= 12;
+
+        if (DNX_UNLIKELY(act)) {
+            if (!ctx->act) {
+                static int act_warned;
+                if (!act_warned) {
+                    act_warned = 1;
+                    av_log(ctx->avctx, AV_LOG_ERROR,
+                           "ACT flag set, in violation of frame header.\n");
+                }
+            } else if (row->format == -1) {
+                row->format = act;
+            } else if (row->format != act) {
+                row->format = 2; // Variable
+            }
+        }
+
+        if (qscale != row->last_qscale) {
+            const int bias = ctx->level_bias;
+            const uint8_t *restrict lw = ctx->cid_table->luma_weight;
+            const uint8_t *restrict cw = ctx->cid_table->chroma_weight;
+            for (int i = 0; i < 64; i++) {
+                int ls = qscale * lw[i];
+                int cs = qscale * cw[i];
+                row->luma_q[i].scale   = ls;
+                row->luma_q[i].add     = (ls >> 1) + ((bias < 32 || lw[i] != bias) ? bias : 0);
+                row->chroma_q[i].scale = cs;
+                row->chroma_q[i].add   = (cs >> 1) + ((bias < 32 || cw[i] != bias) ? bias : 0);
+            }
+            row->last_qscale = qscale;
+        }
+
+        if (DNX_UNLIKELY(ctx->decode_mb_blocks(ctx, row, &br, &ac_mask) < 0)) {
+            if (use_idct2)
+                memset(row->blocks, 0, sizeof(row->blocks));
             row->errors++;
-            return ret;
+            return AVERROR_INVALIDDATA;
+        }
+
+        if (interlaced_mb) {
+            dct_linesize_luma   <<= 1;
+            dct_linesize_chroma <<= 1;
+        }
+
+        dct_y_offset = interlaced_mb ? frame->linesize[0] : (dct_linesize_luma << 3);
+        if (use_idct2) {
+            if (!ctx->is_444) {
+                dnx_idct_put2_or_dc(ctx, dest_y,                dest_y + dct_x_offset,
+                                    dct_linesize_luma,   row->blocks[0], row->blocks[1], ac_mask & ((1u << 0) | (1u << 1)));
+                dnx_idct_put2_or_dc(ctx, dest_y + dct_y_offset, dest_y + dct_y_offset + dct_x_offset,
+                                    dct_linesize_luma,   row->blocks[4], row->blocks[5], ac_mask & ((1u << 4) | (1u << 5)));
+                dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
+                dnx_idct_put2_or_dc(ctx, dest_u,                dest_u + dct_y_offset,
+                                    dct_linesize_chroma, row->blocks[2], row->blocks[6], ac_mask & ((1u << 2) | (1u << 6)));
+                dnx_idct_put2_or_dc(ctx, dest_v,                dest_v + dct_y_offset,
+                                    dct_linesize_chroma, row->blocks[3], row->blocks[7], ac_mask & ((1u << 3) | (1u << 7)));
+            } else {
+                dnx_idct_put2_or_dc(ctx, dest_y,                dest_y + dct_x_offset,
+                                    dct_linesize_luma,   row->blocks[0], row->blocks[1], ac_mask & ((1u << 0) | (1u << 1)));
+                dnx_idct_put2_or_dc(ctx, dest_y + dct_y_offset, dest_y + dct_y_offset + dct_x_offset,
+                                    dct_linesize_luma,   row->blocks[6], row->blocks[7], ac_mask & ((1u << 6) | (1u << 7)));
+                dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
+                dnx_idct_put2_or_dc(ctx, dest_u,                dest_u + dct_x_offset,
+                                    dct_linesize_chroma, row->blocks[2], row->blocks[3], ac_mask & ((1u << 2) | (1u << 3)));
+                dnx_idct_put2_or_dc(ctx, dest_u + dct_y_offset, dest_u + dct_y_offset + dct_x_offset,
+                                    dct_linesize_chroma, row->blocks[8], row->blocks[9], ac_mask & ((1u << 8) | (1u << 9)));
+                dnx_idct_put2_or_dc(ctx, dest_v,                dest_v + dct_x_offset,
+                                    dct_linesize_chroma, row->blocks[4], row->blocks[5], ac_mask & ((1u << 4) | (1u << 5)));
+                dnx_idct_put2_or_dc(ctx, dest_v + dct_y_offset, dest_v + dct_y_offset + dct_x_offset,
+                                    dct_linesize_chroma, row->blocks[10], row->blocks[11], ac_mask & ((1u << 10) | (1u << 11)));
+            }
+        } else if (!ctx->is_444) {
+            ctx->idsp.idct_put(dest_y,                               dct_linesize_luma, row->blocks[0]);
+            ctx->idsp.idct_put(dest_y + dct_x_offset,                dct_linesize_luma, row->blocks[1]);
+            ctx->idsp.idct_put(dest_y + dct_y_offset,                dct_linesize_luma, row->blocks[4]);
+            ctx->idsp.idct_put(dest_y + dct_y_offset + dct_x_offset, dct_linesize_luma, row->blocks[5]);
+
+            if (!is_gray) {
+                dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
+                ctx->idsp.idct_put(dest_u,                dct_linesize_chroma, row->blocks[2]);
+                ctx->idsp.idct_put(dest_v,                dct_linesize_chroma, row->blocks[3]);
+                ctx->idsp.idct_put(dest_u + dct_y_offset, dct_linesize_chroma, row->blocks[6]);
+                ctx->idsp.idct_put(dest_v + dct_y_offset, dct_linesize_chroma, row->blocks[7]);
+            }
+        } else {
+            ctx->idsp.idct_put(dest_y,                               dct_linesize_luma, row->blocks[0]);
+            ctx->idsp.idct_put(dest_y + dct_x_offset,                dct_linesize_luma, row->blocks[1]);
+            ctx->idsp.idct_put(dest_y + dct_y_offset,                dct_linesize_luma, row->blocks[6]);
+            ctx->idsp.idct_put(dest_y + dct_y_offset + dct_x_offset, dct_linesize_luma, row->blocks[7]);
+
+            if (!is_gray) {
+                dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
+                ctx->idsp.idct_put(dest_u,                               dct_linesize_chroma, row->blocks[2]);
+                ctx->idsp.idct_put(dest_u + dct_x_offset,                dct_linesize_chroma, row->blocks[3]);
+                ctx->idsp.idct_put(dest_u + dct_y_offset,                dct_linesize_chroma, row->blocks[8]);
+                ctx->idsp.idct_put(dest_u + dct_y_offset + dct_x_offset, dct_linesize_chroma, row->blocks[9]);
+                ctx->idsp.idct_put(dest_v,                               dct_linesize_chroma, row->blocks[4]);
+                ctx->idsp.idct_put(dest_v + dct_x_offset,                dct_linesize_chroma, row->blocks[5]);
+                ctx->idsp.idct_put(dest_v + dct_y_offset,                dct_linesize_chroma, row->blocks[10]);
+                ctx->idsp.idct_put(dest_v + dct_y_offset + dct_x_offset, dct_linesize_chroma, row->blocks[11]);
+            }
         }
     }
 
@@ -794,11 +975,8 @@ static av_cold int dnxhd_decode_close(AVCodecContext *avctx)
 {
     DNXHDContext *ctx = avctx->priv_data;
 
-    ff_vlc_free(&ctx->ac_vlc);
-    ff_vlc_free(&ctx->dc_vlc);
-    ff_vlc_free(&ctx->run_vlc);
-
-    av_freep(&ctx->rows);
+    av_freep(&ctx->rows_alloc);
+    ctx->rows = NULL;
 
     return 0;
 }

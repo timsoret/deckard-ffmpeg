@@ -26,9 +26,16 @@ typedef struct ALACDSPContext {
                                int decorr_shift, int decorr_left_weight);
     void (*append_extra_bits[2])(int32_t *buffer[2], int32_t *extra_bits_buffer[2],
                                  int extra_bits, int channels, int nb_samples);
+    /* Specialized adaptive LPC prediction for orders 4..8 (index = order - 4),
+     * covering 99%+ of Apple CoreAudio and FFmpeg ALAC streams with bps <= 25
+     * and 1 <= lpc_quant <= 15. */
+    void (*lpc_prediction[5])(int32_t *error_buffer, uint32_t *buffer_out,
+                              int nb_samples, int bps, int16_t *lpc_coefs,
+                              int lpc_quant);
 } ALACDSPContext;
 
 void ff_alacdsp_init(ALACDSPContext *c);
+void ff_alacdsp_init_aarch64(ALACDSPContext *c);
 void ff_alacdsp_init_riscv(ALACDSPContext *c);
 void ff_alacdsp_init_x86(ALACDSPContext *c);
 

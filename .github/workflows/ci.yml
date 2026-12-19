@@ -47,7 +47,7 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,gif,aac,mp3,opus,vorbis,flac,pcm_s16le \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,gif,aac,mp3,opus,vorbis,flac,alac,pcm_s16le \
             --enable-encoder=rawvideo,prores_ks,v210,gif,pcm_s16le \
             --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav,av2,ivf,gif \
             --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
@@ -77,6 +77,12 @@ jobs:
           GBENCH=$(./build/tests/checkasm/checkasm --test=gifdsp --bench 2>&1)
           echo "$GBENCH"
           echo "::notice title=x86_64 Deckard GIF DSP Bench::$(echo "$GBENCH" | grep -E 'gif_' | tr '\n' ' ')"
+          FBENCH=$(./build/tests/checkasm/checkasm --test=flacdsp --bench 2>&1)
+          echo "$FBENCH"
+          echo "::notice title=x86_64 FLAC DSP AVX2/AVX-512 Bench::$(echo "$FBENCH" | grep -E 'flac_' | tr '\n' ' ')"
+          ABENCH=$(./build/tests/checkasm/checkasm --test=alacdsp --bench 2>&1)
+          echo "$ABENCH"
+          echo "::notice title=x86_64 ALAC DSP AVX2 Bench::$(echo "$ABENCH" | grep -E 'alac_' | tr '\n' ' ')"
           # Zero-PGO identical-binary real 4K60 H.264 8-bit benchmark on Linux GCC (interleaved 5-run median)
           curl -fsSL -o /tmp/jf_4k_avc_40m.mp4 "https://repo.jellyfin.org/test-videos/SDR/AVC/Test%20Jellyfin%204K%20AVC%2040M.mp4"
           CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
@@ -364,12 +370,12 @@ jobs:
               --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vp9,mpeg4,prores,rawvideo,pcm_s16le,libdav2d,gif \
-              --enable-encoder=rawvideo,prores_ks,gif \
-              --enable-demuxer=mov,matroska,rawvideo,dsf,iff,av2,ivf,gif \
-              --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
-              --enable-parser=gif \
-              --enable-filter=scale,format,null,v360,blend \
+              --enable-decoder=h264,hevc,vp9,mpeg4,prores,dnxhd,rawvideo,pcm_s16le,pcm_s24le,flac,alac,libdav2d,gif \
+              --enable-encoder=rawvideo,prores_ks,dnxhd,flac,alac,gif \
+              --enable-demuxer=mov,matroska,rawvideo,wav,dsf,iff,av2,ivf,gif,flac \
+              --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif,flac \
+              --enable-parser=gif,flac \
+              --enable-filter=scale,format,aformat,aresample,null,anull,v360,blend \
               --extra-cflags="-fno-sanitize=alignment,shift-base -fno-sanitize-recover=all"
             make -j$(nproc) ffmpeg
           )
@@ -459,7 +465,28 @@ jobs:
               fi
             done
           done
-          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (11/11, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (0 leaks) + Deckard GIF 1T/4T (5 real/truncated GIFs, 0 leaks)"
+          curl -fsSL --retry 3 -o /tmp/asan_inside.m4a "https://fate-suite.ffmpeg.org/lossless-audio/inside.m4a"
+          curl -fsSL --retry 3 -o /tmp/asan_divert24.wav "https://fate-suite.ffmpeg.org/audio-reference/divertimenti_2ch_96kHz_s24.wav"
+          curl -fsSL --retry 3 -o /tmp/asan_dnxhr12.mov "https://fate-suite.ffmpeg.org/dnxhd/dnxhr_cid1271_12bit.mov"
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+            ./build-asan/ffmpeg -v error -y -i /tmp/asan_divert24.wav -c:a flac -compression_level 8 /tmp/asan_24.flac
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+            ./build-asan/ffmpeg -v error -y -i /tmp/asan_divert24.wav -c:a alac /tmp/asan_24.m4a
+          for af in /tmp/asan_inside.m4a /tmp/asan_24.flac /tmp/asan_24.m4a; do
+            if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+                 ./build-asan/ffmpeg -v error -i "$af" -f null - >> /tmp/asan_audio.log 2>&1; then
+              cat /tmp/asan_audio.log
+              echo "::error title=ASan/LSan/UBSan Failure on FLAC/ALAC ($af)::$(tail -n 30 /tmp/asan_audio.log | tr '\n' ' ')"
+              exit 1
+            fi
+          done
+          if ! ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+               ./build-asan/ffmpeg -v error -thread_type slice -threads 4 -i /tmp/asan_dnxhr12.mov -f null - >> /tmp/asan_audio.log 2>&1; then
+            cat /tmp/asan_audio.log
+            echo "::error title=ASan/LSan/UBSan Failure on DNxHR Slice-MT::$(tail -n 30 /tmp/asan_audio.log | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (11/11, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (0 leaks) + Deckard GIF 1T/4T (5 real/truncated GIFs, 0 leaks) + FLAC/ALAC 16b/24b + DNxHR Slice-MT (0 leaks)"
 
   linux-fate:
     name: Linux x86_64 (Upstream FFmpeg FATE Suite + 0-ULP gblur Proof)
@@ -550,7 +577,7 @@ jobs:
         run: |
           git fetch --depth=1 origin release/9.1
           git worktree add --detach /tmp/upstream-9.1 FETCH_HEAD
-          CFG_FLAGS="--enable-shared --disable-static --disable-debug --disable-doc --disable-avdevice --disable-network --disable-everything --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample --enable-avfilter --enable-zlib --enable-libdav1d --enable-protocol=file,pipe --enable-decoder=h264,hevc,vp9,libdav1d,prores,dnxhd,gif,rawvideo,aac,opus,vorbis,pcm_s16le,pcm_s24le --enable-encoder=rawvideo,prores_ks,dnxhd,gif,pcm_s16le --enable-demuxer=mov,matroska,gif,rawvideo --enable-muxer=mov,matroska,gif,rawvideo,null --enable-parser=h264,hevc,vp9,av1,gif,aac,opus --enable-filter=scale,format,null,anull,fps,split,palettegen,paletteuse"
+          CFG_FLAGS="--enable-shared --disable-static --disable-debug --disable-doc --disable-avdevice --disable-network --disable-everything --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample --enable-avfilter --enable-zlib --enable-libdav1d --enable-protocol=file,pipe --enable-decoder=h264,hevc,vp9,libdav1d,prores,dnxhd,gif,rawvideo,aac,opus,vorbis,flac,alac,pcm_s16le,pcm_s24le --enable-encoder=rawvideo,prores_ks,dnxhd,gif,flac,alac,pcm_s16le,pcm_s24le --enable-demuxer=mov,matroska,gif,flac,wav,rawvideo --enable-muxer=mov,mp4,matroska,gif,flac,rawvideo,null --enable-parser=h264,hevc,vp9,av1,gif,aac,opus,flac --enable-filter=scale,format,aformat,aresample,null,anull,fps,split,palettegen,paletteuse"
           mkdir -p /tmp/upstream-9.1/build && (
             cd /tmp/upstream-9.1/build
             PKG_CONFIG_PATH=/tmp/dav1d-up-prefix/lib/pkgconfig ../configure $CFG_FLAGS
@@ -587,6 +614,9 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/jf_4k_hevc_8bit_40m.mp4  "https://repo.jellyfin.org/test-videos/SDR/HEVC%208bit/Test%20Jellyfin%204K%20HEVC%208bit%2040M.mp4"
           curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/jf_4k_av1_hdr10_40m.mp4  "https://repo.jellyfin.org/test-videos/HDR/HDR10/AV1/Test%20Jellyfin%204K%20AV1%20HDR10%2040M.mp4"
           curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/fate_dnxhr_12bit.mov     "https://fate-suite.ffmpeg.org/dnxhd/dnxhr_cid1271_12bit.mov"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/fate_inside_alac.m4a     "https://fate-suite.ffmpeg.org/lossless-audio/inside.m4a"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/fate_luckynight_16.wav   "https://fate-suite.ffmpeg.org/audio-reference/luckynight_2ch_44kHz_s16.wav"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/fate_divert_24_96k.wav   "https://fate-suite.ffmpeg.org/audio-reference/divertimenti_2ch_96kHz_s24.wav"
           curl -fsSL --retry 2 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/corpus/bbb_1080p_vp9.webm       "https://upload.wikimedia.org/wikipedia/commons/transcoded/c/c0/Big_Buck_Bunny_4K.webm/Big_Buck_Bunny_4K.webm.1080p.vp9.webm" || rm -f /tmp/corpus/bbb_1080p_vp9.webm
 
           (
@@ -595,6 +625,9 @@ jobs:
             ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an /tmp/corpus/real_4k_prores_422hq.mov
             ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 36 -c:v prores_ks -profile:v 4 -qscale:v 2 -pix_fmt yuv444p12le -an /tmp/corpus/real_4k_prores_4444.mov
             ./build-e2e/ffmpeg -y -v error -ss 10 -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v dnxhd -profile:v dnxhr_hqx -pix_fmt yuv422p10le -an /tmp/corpus/real_4k_dnxhr_hqx10.mov
+            ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/fate_luckynight_16.wav -c:a flac -compression_level 5 /tmp/corpus/real_audio_16b_l5.flac
+            ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/fate_divert_24_96k.wav -c:a flac -compression_level 8 /tmp/corpus/real_audio_24b_l8.flac
+            ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/fate_divert_24_96k.wav -c:a alac /tmp/corpus/real_audio_24b_96k.m4a
             ./build-e2e/ffmpeg -y -v error -i /tmp/corpus/jf_4k_hevc_hdr10_40m.mp4 -c copy -f matroska pipe:1 > /tmp/corpus/cueless_4k_hevc.mkv
           )
           unset LD_LIBRARY_PATH
@@ -632,10 +665,15 @@ jobs:
               ("4K60 AV1 10b HDR10: Decode 4T (180f, libdav1d)",       ["decode", f"{C}/jf_4k_av1_hdr10_40m.mp4", "4", "180", "libdav1d"], "fps", True),
               ("4K ProRes 422 HQ 10b: Decode 1T (48f)",                ["decode", f"{C}/real_4k_prores_422hq.mov", "1", "48"], "fps", True),
               ("4K ProRes 422 HQ 10b: Decode MT (48f)",                ["decode", f"{C}/real_4k_prores_422hq.mov", str(ncpu), "48"], "fps", True),
+              ("4K ProRes 422 HQ 10b: Decode MT Slice (48f)",          ["decode-slice", f"{C}/real_4k_prores_422hq.mov", str(ncpu), "48"], "fps", True),
               ("4K ProRes 4444 12b: Decode 1T (36f)",                  ["decode", f"{C}/real_4k_prores_4444.mov", "1", "36"], "fps", True),
-              ("4K ProRes 4444 12b: Decode MT (36f)",                  ["decode", f"{C}/real_4k_prores_4444.mov", str(ncpu), "36"], "fps", True),
+              ("4K ProRes 4444 12b: Decode MT Slice (36f)",            ["decode-slice", f"{C}/real_4k_prores_4444.mov", str(ncpu), "36"], "fps", True),
               ("4K DNxHR HQX 10b: Decode 1T (48f)",                    ["decode", f"{C}/real_4k_dnxhr_hqx10.mov", "1", "48"], "fps", True),
-              ("4K DNxHR HQX 10b: Decode MT (48f)",                    ["decode", f"{C}/real_4k_dnxhr_hqx10.mov", str(ncpu), "48"], "fps", True),
+              ("4K DNxHR HQX 10b: Decode MT Slice (48f)",              ["decode-slice", f"{C}/real_4k_dnxhr_hqx10.mov", str(ncpu), "48"], "fps", True),
+              ("FLAC 16b 44.1kHz L5 (FATE): Decode 1T",                ["audio-mem", f"{C}/real_audio_16b_l5.flac", "1", "20"], "ms", True),
+              ("FLAC 24b 96kHz L8 (FATE): Decode 1T",                  ["audio-mem", f"{C}/real_audio_24b_l8.flac", "1", "10"], "ms", True),
+              ("ALAC 16b CoreAudio (FATE inside.m4a): Decode 1T",      ["audio-mem", f"{C}/fate_inside_alac.m4a", "1", "10"], "ms", True),
+              ("ALAC 24b 96kHz (FATE): Decode 1T",                     ["audio-mem", f"{C}/real_audio_24b_96k.m4a", "1", "10"], "ms", True),
               ("swscale 4K10->1080p BGRA (Lanczos full, 1T)",          ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_lanczos", "20"], "ms", True),
               ("swscale 4K10->1080p BGRA (bicubic full, 1T)",          ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_bicubic_full", "20"], "ms", True),
               ("swscale 4K10->1080p BGRA (bicubic half, 1T)",          ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "bgra_bicubic_half", "20"], "ms", False),
@@ -855,12 +893,12 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,rawvideo,aac,opus,flac,pcm_s16le \
-            --enable-encoder=rawvideo,prores_ks,dnxhd,gif \
-            --enable-demuxer=mov,matroska,rawvideo,av2,ivf,gif \
-            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
-            --enable-parser=h264,hevc,vvc,vp9,av1,gif,aac \
-            --enable-filter=scale,format,null,nlmeans,fps,split,palettegen,paletteuse
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,rawvideo,aac,opus,flac,alac,pcm_s16le,pcm_s24le \
+            --enable-encoder=rawvideo,prores_ks,dnxhd,gif,flac,alac \
+            --enable-demuxer=mov,matroska,rawvideo,wav,av2,ivf,gif,flac \
+            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif,flac \
+            --enable-parser=h264,hevc,vvc,vp9,av1,gif,aac,flac \
+            --enable-filter=scale,format,aformat,aresample,null,anull,nlmeans,fps,split,palettegen,paletteuse
       - name: Build FFmpeg & checkasm on ARM64
         run: |
           if ! make -C build -j$(sysctl -n hw.ncpu) ffmpeg ffprobe tests/checkasm/checkasm > build.log 2>&1; then
@@ -885,6 +923,12 @@ jobs:
           GBENCH=$(./build/tests/checkasm/checkasm --test=gifdsp --bench 2>&1)
           echo "$GBENCH"
           echo "::notice title=Apple Silicon Deckard GIF NEON Bench::$(echo "$GBENCH" | grep -E 'gif_' | tr '\n' ' ')"
+          FBENCH=$(./build/tests/checkasm/checkasm --test=flacdsp --bench 2>&1)
+          echo "$FBENCH"
+          echo "::notice title=Apple Silicon FLAC NEON Bench::$(echo "$FBENCH" | grep -E 'flac_' | tr '\n' ' ')"
+          ABENCH=$(./build/tests/checkasm/checkasm --test=alacdsp --bench 2>&1)
+          echo "$ABENCH"
+          echo "::notice title=Apple Silicon ALAC NEON Bench::$(echo "$ABENCH" | grep -E 'alac_' | tr '\n' ' ')"
           DYLD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
           python3 -c '
           import subprocess, hashlib
@@ -928,11 +972,11 @@ jobs:
               --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vvc,prores,dnxhd,gif,rawvideo \
-              --enable-demuxer=mov,matroska,gif,rawvideo \
-              --enable-muxer=mov,rawvideo,null \
-              --enable-parser=gif \
-              --enable-filter=scale,format,null,nlmeans
+              --enable-decoder=h264,hevc,vvc,prores,dnxhd,gif,rawvideo,flac,alac,aac,pcm_s16le,pcm_s24le \
+              --enable-demuxer=mov,matroska,gif,flac,wav,rawvideo \
+              --enable-muxer=mov,mp4,flac,rawvideo,null \
+              --enable-parser=gif,flac,aac \
+              --enable-filter=scale,format,aformat,aresample,null,anull,nlmeans
             make -j$(sysctl -n hw.ncpu) ffmpeg tests/checkasm/checkasm
           )
           python3 bench/perf_gate.py \
@@ -957,6 +1001,9 @@ jobs:
           mkdir -p /tmp/mac-corpus /tmp/mac-gif
           curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 "https://repo.jellyfin.org/test-videos/HDR/HDR10/HEVC/Test%20Jellyfin%204K%20HEVC%20HDR10%2040M.mp4"
           curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/mac-corpus/fate_dnxhr_12bit.mov "https://fate-suite.ffmpeg.org/dnxhd/dnxhr_cid1271_12bit.mov"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/mac-corpus/fate_inside_alac.m4a "https://fate-suite.ffmpeg.org/lossless-audio/inside.m4a"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/mac-corpus/fate_luckynight_16.wav "https://fate-suite.ffmpeg.org/audio-reference/luckynight_2ch_44kHz_s16.wav"
+          curl -fsSL --retry 3 --retry-delay 2 -A "deckard-ffmpeg-ci/1.0" -o /tmp/mac-corpus/fate_divert_24_96k.wav "https://fate-suite.ffmpeg.org/audio-reference/divertimenti_2ch_96kHz_s24.wav"
           for gname in harvesters.gif hibiscus.regular.gif hibiscus.primitive.gif gifplayer-muybridge.gif bricks-dither.gif; do
             curl -fsSL --retry 3 -o "/tmp/mac-gif/$gname" "https://raw.githubusercontent.com/google/wuffs/main/test/data/$gname"
           done
@@ -967,6 +1014,9 @@ jobs:
             ./build/ffmpeg -y -v error -ss 10 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v dnxhd -profile:v dnxhr_hqx -pix_fmt yuv422p10le -an /tmp/mac-corpus/real_4k_dnxhr_hqx10.mov
             ./build/ffmpeg -y -v error -ss 10 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 48 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an /tmp/mac-corpus/real_4k_prores_422hq.mov
             ./build/ffmpeg -y -v error -ss 10 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 -frames:v 36 -c:v prores_ks -profile:v 4 -qscale:v 2 -pix_fmt yuv444p12le -an /tmp/mac-corpus/real_4k_prores_4444.mov
+            ./build/ffmpeg -y -v error -i /tmp/mac-corpus/fate_luckynight_16.wav -c:a flac -compression_level 5 /tmp/mac-corpus/real_audio_16b_l5.flac
+            ./build/ffmpeg -y -v error -i /tmp/mac-corpus/fate_divert_24_96k.wav -c:a flac -compression_level 8 /tmp/mac-corpus/real_audio_24b_l8.flac
+            ./build/ffmpeg -y -v error -i /tmp/mac-corpus/fate_divert_24_96k.wav -c:a alac /tmp/mac-corpus/real_audio_24b_96k.m4a
             ./build/ffmpeg -y -v error -ss 10 -t 1.2 -i /tmp/mac-corpus/jf_4k_hevc_hdr10_40m.mp4 \
               -vf "fps=20,scale=1920:1080:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=floyd_steinberg:diff_mode=rectangle" \
               /tmp/mac-gif/real_1080p_dither256.gif
@@ -1072,11 +1122,15 @@ jobs:
               ("swscale 4K10->1080p P010LE (bicubic, 1T)",          ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "p010_bicubic", "15", "1"], "ms", True),
               (f"swscale 4K10->1080p P010LE (bicubic, {ncpu}T)",    ["swscale", f"{C}/real_4k_hdr10_1frame.raw", "p010_bicubic", "15", str(ncpu)], "ms", True),
               ("4K DNxHR HQX 10b: Decode 1T (48f)",                 ["decode", f"{C}/real_4k_dnxhr_hqx10.mov", "1", "48"], "fps", True),
-              (f"4K DNxHR HQX 10b: Decode {ncpu}T (48f)",           ["decode", f"{C}/real_4k_dnxhr_hqx10.mov", str(ncpu), "48"], "fps", True),
+              (f"4K DNxHR HQX 10b: Decode {ncpu}T Slice (48f)",     ["decode-slice", f"{C}/real_4k_dnxhr_hqx10.mov", str(ncpu), "48"], "fps", True),
               ("1080p DNxHR 12b: Decode 1T",                        ["decode", f"{C}/fate_dnxhr_12bit.mov", "1", "30"], "fps", True),
               ("4K ProRes 422 HQ 10b: Decode 1T (48f)",             ["decode", f"{C}/real_4k_prores_422hq.mov", "1", "48"], "fps", True),
-              (f"4K ProRes 422 HQ 10b: Decode {ncpu}T (48f)",       ["decode", f"{C}/real_4k_prores_422hq.mov", str(ncpu), "48"], "fps", True),
+              (f"4K ProRes 422 HQ 10b: Decode {ncpu}T Slice (48f)", ["decode-slice", f"{C}/real_4k_prores_422hq.mov", str(ncpu), "48"], "fps", True),
               ("4K ProRes 4444 12b: Decode 1T (36f)",               ["decode", f"{C}/real_4k_prores_4444.mov", "1", "36"], "fps", True),
+              ("FLAC 16b 44.1kHz L5 (FATE): Decode 1T",             ["audio-mem", f"{C}/real_audio_16b_l5.flac", "1", "20"], "ms", True),
+              ("FLAC 24b 96kHz L8 (FATE): Decode 1T",               ["audio-mem", f"{C}/real_audio_24b_l8.flac", "1", "10"], "ms", True),
+              ("ALAC 16b CoreAudio (FATE inside.m4a): Decode 1T",   ["audio-mem", f"{C}/fate_inside_alac.m4a", "1", "10"], "ms", True),
+              ("ALAC 24b 96kHz (FATE): Decode 1T",                  ["audio-mem", f"{C}/real_audio_24b_96k.m4a", "1", "10"], "ms", True),
           ]
           print(f"\n=== Apple Silicon Same-Compiler Clang Zero-PGO Real-Footage A/B ({cpu}) ===")
           notes = []

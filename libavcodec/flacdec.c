@@ -32,9 +32,13 @@
  */
 
 #include <limits.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#include <intrin.h>
+#endif
 
 #include "libavutil/avassert.h"
 #include "libavutil/crc.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "avcodec.h"
@@ -69,7 +73,29 @@ typedef struct FLACContext {
     int buggy_lpc;                          ///< use workaround for old lavc encoded files
 
     FLACDSPContext dsp;
+    enum AVSampleFormat dsp_fmt;
+    int dsp_channels;
 } FLACContext;
+
+static av_always_inline unsigned flac_clz64(uint64_t x)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long idx;
+    _BitScanReverse64(&idx, x);
+    return 63u - (unsigned)idx;
+#elif defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_clzll(x);
+#else
+    unsigned n = 0;
+    if (!(x >> 32)) { n += 32; x <<= 32; }
+    if (!(x >> 48)) { n += 16; x <<= 16; }
+    if (!(x >> 56)) { n += 8;  x <<= 8;  }
+    if (!(x >> 60)) { n += 4;  x <<= 4;  }
+    if (!(x >> 62)) { n += 2;  x <<= 2;  }
+    if (!(x >> 63)) { n += 1; }
+    return n;
+#endif
+}
 
 static int allocate_buffers(FLACContext *s);
 
@@ -101,6 +127,8 @@ static av_cold int flac_decode_init(AVCodecContext *avctx)
     int ret;
     FLACContext *s = avctx->priv_data;
     s->avctx = avctx;
+    s->dsp_fmt = AV_SAMPLE_FMT_NONE;
+    s->dsp_channels = 0;
 
     /* for now, the raw FLAC header is allowed to be passed to the decoder as
        frame data instead of extradata. */
@@ -120,6 +148,8 @@ static av_cold int flac_decode_init(AVCodecContext *avctx)
     flac_set_bps(s);
     ff_flacdsp_init(&s->dsp, avctx->sample_fmt,
                     s->stream_info.channels);
+    s->dsp_fmt = avctx->sample_fmt;
+    s->dsp_channels = s->stream_info.channels;
     s->got_streaminfo = 1;
 
     return 0;
@@ -206,6 +236,8 @@ static int parse_streaminfo(FLACContext *s, const uint8_t *buf, int buf_size)
     flac_set_bps(s);
     ff_flacdsp_init(&s->dsp, s->avctx->sample_fmt,
                     s->stream_info.channels);
+    s->dsp_fmt = s->avctx->sample_fmt;
+    s->dsp_channels = s->stream_info.channels;
     s->got_streaminfo = 1;
 
     return 0;
@@ -281,15 +313,125 @@ static int decode_residuals(FLACContext *s, int32_t *decoded, int pred_order)
                 *decoded++ = get_sbits_long(&gb, tmp);
         } else {
             int real_limit = (tmp > 1) ? (INT_MAX >> (tmp - 1)) + 2 : INT_MAX;
-            for (; i < samples; i++) {
-                int v = get_sr_golomb_flac(&gb, tmp, real_limit, 1);
-                if (v == 0x80000000){
-                    av_log(s->avctx, AV_LOG_ERROR, "invalid residual\n");
-                    return AVERROR_INVALIDDATA;
-                }
+            const uint8_t *buf_base = gb.buffer;
+            const uint8_t *buf_end  = buf_base + ((unsigned)gb.size_in_bits >> 3);
+            unsigned pos = (unsigned)get_bits_count(&gb);
+            const uint8_t *p = buf_base + (pos >> 3);
+            uint64_t bb = 0;
+            int valid = 0;
+            int have_bb = 0;
 
-                *decoded++ = v;
+            if (p + 8 <= buf_end) {
+                bb = AV_RB64(p) << (pos & 7u);
+                p += 8;
+                valid = 64 - (int)(pos & 7u);
+                have_bb = 1;
             }
+
+            if (tmp == 0) {
+                const uint8_t *safe_end = (buf_end - buf_base >= 8) ? (buf_end - 8) : buf_base;
+                while (i < samples) {
+                    if (have_bb) {
+                        while (i < samples && p <= safe_end) {
+                            unsigned q, total;
+                            if (valid <= 32) {
+                                bb |= (uint64_t)AV_RB32(p) << (32 - valid);
+                                p += 4;
+                                valid += 32;
+                            }
+                            q = flac_clz64(bb | 1ULL);
+                            total = q + 1u;
+                            if (total <= (unsigned)valid && bb != 0) {
+                                bb = (q < 63u) ? (bb << total) : 0;
+                                valid -= (int)total;
+                                *decoded++ = (int32_t)((q >> 1) ^ -(int32_t)(q & 1u));
+                                i++;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (i >= samples)
+                            break;
+                        gb.index = (int)((p - buf_base) * 8 - valid);
+                        have_bb = 0;
+                    }
+                    {
+                        int v = get_sr_golomb_flac(&gb, 0, real_limit, 1);
+                        if (v == 0x80000000) {
+                            av_log(s->avctx, AV_LOG_ERROR, "invalid residual\n");
+                            return AVERROR_INVALIDDATA;
+                        }
+                        *decoded++ = v;
+                        i++;
+                    }
+                    pos = (unsigned)get_bits_count(&gb);
+                    p = buf_base + (pos >> 3);
+                    if (p + 8 <= buf_end) {
+                        bb = AV_RB64(p) << (pos & 7u);
+                        p += 8;
+                        valid = 64 - (int)(pos & 7u);
+                        have_bb = 1;
+                    }
+                }
+            } else {
+                const unsigned k = (unsigned)tmp;
+                const unsigned rem_shift = 64u - k;
+                const uint8_t *safe_end = (buf_end - buf_base >= 8) ? (buf_end - 8) : buf_base;
+                while (i < samples) {
+                    if (have_bb && k <= 25u) {
+                        /* For k <= 25, real_limit >= 129 > 64, so total <= valid
+                         * guarantees BOTH bb != 0 (since clz64(1)=63 => total=64+k>valid)
+                         * AND q < real_limit - 1 in a single branch! */
+                        while (i < samples && p <= safe_end) {
+                            unsigned q, total;
+                            if (valid <= 32) {
+                                bb |= (uint64_t)AV_RB32(p) << (32 - valid);
+                                p += 4;
+                                valid += 32;
+                            }
+                            q = flac_clz64(bb | 1ULL);
+                            total = q + 1u + k;
+                            if (total <= (unsigned)valid) {
+                                uint64_t t = bb << (q + 1u);
+                                unsigned u = (q << k) | (unsigned)(t >> rem_shift);
+                                bb = t << k;
+                                valid -= (int)total;
+                                *decoded++ = (int32_t)((u >> 1) ^ -(int32_t)(u & 1u));
+                                i++;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (i >= samples)
+                            break;
+                        gb.index = (int)((p - buf_base) * 8 - valid);
+                        have_bb = 0;
+                    } else if (have_bb) {
+                        gb.index = (int)((p - buf_base) * 8 - valid);
+                        have_bb = 0;
+                    }
+                    {
+                        int v = get_sr_golomb_flac(&gb, tmp, real_limit, 1);
+                        if (v == 0x80000000) {
+                            av_log(s->avctx, AV_LOG_ERROR, "invalid residual\n");
+                            return AVERROR_INVALIDDATA;
+                        }
+                        *decoded++ = v;
+                        i++;
+                    }
+                    pos = (unsigned)get_bits_count(&gb);
+                    p = buf_base + (pos >> 3);
+                    if (p + 8 <= buf_end) {
+                        bb = AV_RB64(p) << (pos & 7u);
+                        p += 8;
+                        valid = 64 - (int)(pos & 7u);
+                        have_bb = 1;
+                    }
+                }
+            }
+
+            if (have_bb)
+                gb.index = (int)((p - buf_base) * 8 - valid);
         }
         i= 0;
     }
@@ -672,8 +814,13 @@ static int decode_frame(FLACContext *s)
         s->got_streaminfo = 1;
         dump_headers(s->avctx, &s->stream_info);
     }
-    ff_flacdsp_init(&s->dsp, s->avctx->sample_fmt,
-                    s->stream_info.channels);
+    if (s->dsp_fmt != s->avctx->sample_fmt ||
+        s->dsp_channels != s->stream_info.channels) {
+        ff_flacdsp_init(&s->dsp, s->avctx->sample_fmt,
+                        s->stream_info.channels);
+        s->dsp_fmt = s->avctx->sample_fmt;
+        s->dsp_channels = s->stream_info.channels;
+    }
 
 //    dump_headers(s->avctx, &s->stream_info);
 

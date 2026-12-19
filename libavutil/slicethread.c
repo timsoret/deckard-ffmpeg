@@ -24,6 +24,9 @@
 #include "thread.h"
 #include "time.h"
 #include "avassert.h"
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64))
+#include <intrin.h>
+#endif
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <emmintrin.h>
 #endif
@@ -32,11 +35,7 @@
 
 #if HAVE_PTHREADS || HAVE_W32THREADS || HAVE_OS2THREADS
 
-enum WorkerState {
-    WORKER_IDLE = 0,
-    WORKER_WORK = 1,
-    WORKER_EXIT = 2,
-};
+#define SLICE_DISPATCH_EXIT 0xFFFFu
 
 static inline void slice_cpu_pause(void)
 {
@@ -49,12 +48,30 @@ static inline void slice_cpu_pause(void)
 #endif
 }
 
+static inline unsigned slice_ctz64(uint64_t x)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long idx;
+    _BitScanForward64(&idx, x);
+    return (unsigned)idx;
+#elif defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_ctzll(x);
+#else
+    unsigned idx = 0;
+    while (!(x & 1ULL)) {
+        x >>= 1;
+        idx++;
+    }
+    return idx;
+#endif
+}
+
 typedef struct WorkerContext {
     AVSliceThread   *ctx;
     pthread_t       thread;
     pthread_mutex_t mutex;
     pthread_cond_t  cond;
-    atomic_uint     state;
+    unsigned        id;
     atomic_int      sleeping;
     int             ready;
     uint8_t         pad[64];
@@ -65,22 +82,34 @@ struct AVSliceThread {
     int             nb_threads;
     int             nb_active_threads;
     int             nb_jobs;
+    unsigned        worker_tid_offset;
 
     int64_t         last_done_us;
     int             burst_streak;
-    atomic_uint     spin_budget_us;
+    uint64_t        caller_epoch;
 
-    uint8_t         pad1[64];
-    atomic_uint     first_job;
-    uint8_t         pad2[64];
-    atomic_uint     current_job;
-    uint8_t         pad3[64];
-    atomic_uint     workers_done;
-    atomic_uint     main_waiting;
-    uint8_t         pad4[64];
-    pthread_mutex_t done_mutex;
-    pthread_cond_t  done_cond;
-    atomic_int      error;
+    /* Cache-line isolated dispatch broadcast: written once by caller,
+     * read-shared by all workers. Bits [63:16] = epoch, [15:0] = active worker count
+     * (or SLICE_DISPATCH_EXIT on teardown). */
+    uint8_t              pad1[64];
+    atomic_uint_fast64_t dispatch_word;
+    atomic_uint          spin_budget_us;
+
+    uint8_t              pad2[64];
+    atomic_uint_fast64_t sleeping_mask;
+    atomic_uint          sleeping_overflow;
+
+    uint8_t              pad3[64];
+    atomic_uint          current_job;
+
+    uint8_t              pad4[64];
+    atomic_uint          workers_done;
+    atomic_uint          main_waiting;
+
+    uint8_t              pad5[64];
+    pthread_mutex_t      done_mutex;
+    pthread_cond_t       done_cond;
+    atomic_int           error;
 
     void            *priv;
     int            (*worker_func)(void *priv, int jobnr, int threadnr, int nb_jobs, int nb_threads);
@@ -94,13 +123,14 @@ struct AVSliceThread {
 };
 
 static void run_job_range(AVSliceThread *ctx, unsigned start, unsigned end,
-                          unsigned first_job, unsigned nb_jobs, unsigned nb_active_threads)
+                          unsigned threadnr, unsigned nb_jobs, unsigned nb_active_threads)
 {
     for (unsigned job = start; job < end; job++) {
         int ret = atomic_load_explicit(&ctx->error, memory_order_relaxed);
         if (ret)
             break;
-        ret = ctx->worker_func(ctx->priv, job, first_job, nb_jobs, nb_active_threads);
+        ret = ctx->worker_func(ctx->priv, (int)job, (int)threadnr,
+                               (int)nb_jobs, (int)nb_active_threads);
         if (ret) {
             int prev = 0;
             atomic_compare_exchange_strong_explicit(&ctx->error, &prev, ret,
@@ -111,15 +141,21 @@ static void run_job_range(AVSliceThread *ctx, unsigned start, unsigned end,
     }
 }
 
-static void run_jobs_work(AVSliceThread *ctx, unsigned nb_jobs, unsigned nb_active_threads)
+static void run_jobs_work(AVSliceThread *ctx, unsigned threadnr,
+                          unsigned nb_jobs, unsigned nb_active_threads)
 {
-    unsigned first_job = atomic_fetch_add_explicit(&ctx->first_job, 1, memory_order_acq_rel);
     unsigned cur;
 
-    if (first_job < nb_jobs)
-        run_job_range(ctx, first_job, first_job + 1, first_job, nb_jobs, nb_active_threads);
+    /* Fast 1:1 dispatch (e.g. swscale slices where nb_jobs == nb_active_threads):
+     * zero atomic traffic on current_job. */
+    if (nb_jobs <= nb_active_threads) {
+        if (threadnr < nb_jobs)
+            run_job_range(ctx, threadnr, threadnr + 1, threadnr, nb_jobs, nb_active_threads);
+        return;
+    }
 
-    /* Guided Self-Scheduling (GSS): large 16-job chunks during bulk, tapering smoothly to 1 */
+    /* Contiguous Guided Self-Scheduling (GSS) starting at job 0: preserves spatial
+     * strip locality with core-pinned threadnr and tapers smoothly to 1 at the tail. */
     cur = atomic_load_explicit(&ctx->current_job, memory_order_relaxed);
     while (cur < nb_jobs) {
         unsigned rem, chunk;
@@ -135,7 +171,7 @@ static void run_jobs_work(AVSliceThread *ctx, unsigned nb_jobs, unsigned nb_acti
                                                   memory_order_relaxed,
                                                   memory_order_relaxed)) {
             run_job_range(ctx, cur, FFMIN(cur + chunk, nb_jobs),
-                          first_job, nb_jobs, nb_active_threads);
+                          threadnr, nb_jobs, nb_active_threads);
             cur = atomic_load_explicit(&ctx->current_job, memory_order_relaxed);
         }
     }
@@ -145,6 +181,8 @@ static void *attribute_align_arg thread_worker(void *v)
 {
     WorkerContext *w = v;
     AVSliceThread *ctx = w->ctx;
+    const unsigned my_id = w->id;
+    uint64_t seen_epoch = 0;
 
     pthread_mutex_lock(&w->mutex);
     w->ready = 1;
@@ -152,40 +190,74 @@ static void *attribute_align_arg thread_worker(void *v)
     pthread_mutex_unlock(&w->mutex);
 
     while (1) {
-        unsigned st = atomic_load_explicit(&w->state, memory_order_acquire);
-        if (st == WORKER_IDLE) {
+        uint64_t dw = atomic_load_explicit(&ctx->dispatch_word, memory_order_acquire);
+        uint64_t ep = dw >> 16;
+        unsigned active = (unsigned)(dw & 0xFFFFu);
+
+        if (active == SLICE_DISPATCH_EXIT)
+            return NULL;
+
+        if (ep == seen_epoch || my_id >= active) {
+            seen_epoch = ep;
             unsigned budget = atomic_load_explicit(&ctx->spin_budget_us, memory_order_relaxed);
             if (budget > 0) {
                 int64_t deadline = av_gettime_relative() + (int64_t)budget;
                 do {
-                    for (int k = 0; k < 16; k++) {
+                    for (int k = 0; k < 64; k++) {
                         slice_cpu_pause();
-                        st = atomic_load_explicit(&w->state, memory_order_acquire);
-                        if (st != WORKER_IDLE)
-                            break;
+                        dw = atomic_load_explicit(&ctx->dispatch_word, memory_order_acquire);
+                        ep = dw >> 16;
+                        active = (unsigned)(dw & 0xFFFFu);
+                        if (active == SLICE_DISPATCH_EXIT)
+                            return NULL;
+                        if (ep != seen_epoch) {
+                            if (my_id < active)
+                                goto have_work;
+                            seen_epoch = ep;
+                        }
                     }
-                } while (st == WORKER_IDLE && av_gettime_relative() < deadline);
+                } while (av_gettime_relative() < deadline);
             }
-        }
-        if (st == WORKER_IDLE) {
+
             pthread_mutex_lock(&w->mutex);
-            atomic_store_explicit(&w->sleeping, 1, memory_order_seq_cst);
-            while ((st = atomic_load_explicit(&w->state, memory_order_seq_cst)) == WORKER_IDLE)
+            if (my_id < 64u) {
+                atomic_fetch_or_explicit(&ctx->sleeping_mask, 1ULL << my_id,
+                                         memory_order_seq_cst);
+            } else {
+                atomic_store_explicit(&w->sleeping, 1, memory_order_seq_cst);
+                atomic_fetch_add_explicit(&ctx->sleeping_overflow, 1, memory_order_seq_cst);
+            }
+            while (1) {
+                dw = atomic_load_explicit(&ctx->dispatch_word, memory_order_seq_cst);
+                ep = dw >> 16;
+                active = (unsigned)(dw & 0xFFFFu);
+                if (active == SLICE_DISPATCH_EXIT)
+                    break;
+                if (ep != seen_epoch && my_id < active)
+                    break;
+                seen_epoch = ep;
                 pthread_cond_wait(&w->cond, &w->mutex);
-            atomic_store_explicit(&w->sleeping, 0, memory_order_relaxed);
+            }
+            if (my_id < 64u) {
+                atomic_fetch_and_explicit(&ctx->sleeping_mask, ~(1ULL << my_id),
+                                          memory_order_relaxed);
+            } else {
+                atomic_store_explicit(&w->sleeping, 0, memory_order_relaxed);
+                atomic_fetch_sub_explicit(&ctx->sleeping_overflow, 1, memory_order_relaxed);
+            }
             pthread_mutex_unlock(&w->mutex);
+
+            if (active == SLICE_DISPATCH_EXIT)
+                return NULL;
         }
 
-        if (st == WORKER_EXIT)
-            return NULL;
-
+have_work:
+        seen_epoch = ep;
         {
             unsigned nb_jobs           = (unsigned)ctx->nb_jobs;
             unsigned nb_active_threads = (unsigned)ctx->nb_active_threads;
-            run_jobs_work(ctx, nb_jobs, nb_active_threads);
-            /* Reset per-worker state to IDLE BEFORE incrementing workers_done so the
-             * caller cannot start the next dispatch and race on w->state. */
-            atomic_store_explicit(&w->state, WORKER_IDLE, memory_order_release);
+            unsigned threadnr          = my_id + ctx->worker_tid_offset;
+            run_jobs_work(ctx, threadnr, nb_jobs, nb_active_threads);
             if (atomic_fetch_add_explicit(&ctx->workers_done, 1, memory_order_seq_cst) == nb_active_threads - 1) {
                 if (atomic_load_explicit(&ctx->main_waiting, memory_order_seq_cst)) {
                     pthread_mutex_lock(&ctx->done_mutex);
@@ -219,6 +291,7 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
     nb_workers = nb_threads;
     if (!main_func)
         nb_workers--;
+    av_assert0(nb_workers < (int)SLICE_DISPATCH_EXIT);
 
     *pctx = ctx = av_mallocz(sizeof(*ctx));
     if (!ctx)
@@ -235,11 +308,15 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
     ctx->nb_threads        = nb_threads;
     ctx->nb_active_threads = 0;
     ctx->nb_jobs           = 0;
+    ctx->worker_tid_offset = 0;
     ctx->last_done_us      = 0;
     ctx->burst_streak      = 0;
+    ctx->caller_epoch      = 0;
 
+    atomic_init(&ctx->dispatch_word, 0);
     atomic_init(&ctx->spin_budget_us, 0);
-    atomic_init(&ctx->first_job, 0);
+    atomic_init(&ctx->sleeping_mask, 0);
+    atomic_init(&ctx->sleeping_overflow, 0);
     atomic_init(&ctx->current_job, 0);
     atomic_init(&ctx->workers_done, 0);
     atomic_init(&ctx->main_waiting, 0);
@@ -262,8 +339,8 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
     for (i = 0; i < nb_workers; i++) {
         WorkerContext *w = &ctx->workers[i];
         w->ctx = ctx;
+        w->id  = (unsigned)i;
         w->ready = 0;
-        atomic_init(&w->state, WORKER_IDLE);
         atomic_init(&w->sleeping, 0);
 
         if ((ret = pthread_mutex_init(&w->mutex, NULL))) {
@@ -300,54 +377,77 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
 int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_main)
 {
     int nb_workers, is_last = 0, ret = 0;
+    int run_main = ctx->main_func && execute_main;
     unsigned nb_active, spin_us = 0;
 
     av_assert0(nb_jobs > 0);
     nb_active              = (unsigned)FFMIN(nb_jobs, ctx->nb_threads);
     ctx->nb_jobs           = nb_jobs;
     ctx->nb_active_threads = (int)nb_active;
+    ctx->worker_tid_offset = run_main ? 0U : 1U;
     atomic_store_explicit(&ctx->error, 0, memory_order_relaxed);
-    atomic_store_explicit(&ctx->first_job, 0, memory_order_relaxed);
-    atomic_store_explicit(&ctx->current_job, nb_active, memory_order_relaxed);
+    atomic_store_explicit(&ctx->current_job, 0, memory_order_relaxed);
     atomic_store_explicit(&ctx->workers_done, 0, memory_order_relaxed);
     atomic_store_explicit(&ctx->main_waiting, 0, memory_order_relaxed);
 
     nb_workers = (int)nb_active;
-    if (!ctx->main_func || !execute_main)
+    if (!run_main)
         nb_workers--;
 
     if (nb_workers > 0) {
-        /* Adaptive time-bounded spin: stay at 0 us (immediate sleep) for periodic
-         * frame/filter dispatches (e.g. 60-240 Hz), and enable a short 25 us
-         * time-bounded spin only during genuine back-to-back bursts (gap <= 100 us). */
+        /* Adaptive time-bounded spin: stay at 0 us (immediate OS sleep) for periodic
+         * playback/filter cadence (e.g. 60 Hz = 16,667 us gap), and enable a bounded
+         * 250 us spin only during genuine back-to-back decode bursts (gap <= 600 us). */
         int64_t now_us = av_gettime_relative();
-        if (ctx->last_done_us && (now_us - ctx->last_done_us) <= 100) {
+        uint64_t next_epoch, dw, smask, need, wake;
+
+        if (ctx->last_done_us && (now_us - ctx->last_done_us) <= 600) {
             if (ctx->burst_streak < 4)
                 ctx->burst_streak++;
         } else {
             ctx->burst_streak = 0;
         }
-        spin_us = (ctx->burst_streak >= 2) ? 25U : 0U;
+        spin_us = (ctx->burst_streak >= 2) ? 250U : 0U;
         atomic_store_explicit(&ctx->spin_budget_us, spin_us, memory_order_relaxed);
 
-        /* Targeted per-worker wake: signal ONLY the nb_workers needed for this dispatch
-         * so idle workers stay asleep and can never race across epochs. */
-        for (int i = 0; i < nb_workers; i++) {
-            WorkerContext *w = &ctx->workers[i];
-            atomic_store_explicit(&w->state, WORKER_WORK, memory_order_seq_cst);
-            if (atomic_load_explicit(&w->sleeping, memory_order_seq_cst)) {
-                pthread_mutex_lock(&w->mutex);
-                pthread_cond_signal(&w->cond);
-                pthread_mutex_unlock(&w->mutex);
+        /* Single cache-line broadcast wakes all spinning workers in 1 atomic store;
+         * sleeping_mask restricts mutex/cond signals strictly to sleeping workers. */
+        next_epoch = ++ctx->caller_epoch;
+        dw = (next_epoch << 16) | (uint64_t)(unsigned)nb_workers;
+        atomic_store_explicit(&ctx->dispatch_word, dw, memory_order_seq_cst);
+
+        smask = atomic_load_explicit(&ctx->sleeping_mask, memory_order_seq_cst);
+        need  = (nb_workers >= 64) ? ~0ULL : ((1ULL << nb_workers) - 1ULL);
+        wake  = smask & need;
+        while (wake) {
+            unsigned idx = slice_ctz64(wake);
+            WorkerContext *w = &ctx->workers[idx];
+            wake &= wake - 1ULL;
+            pthread_mutex_lock(&w->mutex);
+            pthread_cond_signal(&w->cond);
+            pthread_mutex_unlock(&w->mutex);
+        }
+        if (nb_workers > 64 &&
+            atomic_load_explicit(&ctx->sleeping_overflow, memory_order_seq_cst)) {
+            for (int i = 64; i < nb_workers; i++) {
+                WorkerContext *w = &ctx->workers[i];
+                if (atomic_load_explicit(&w->sleeping, memory_order_seq_cst)) {
+                    pthread_mutex_lock(&w->mutex);
+                    pthread_cond_signal(&w->cond);
+                    pthread_mutex_unlock(&w->mutex);
+                }
             }
         }
     }
 
-    if (ctx->main_func && execute_main) {
+    if (run_main) {
         ret = ctx->main_func(ctx->priv);
     } else {
-        run_jobs_work(ctx, (unsigned)nb_jobs, nb_active);
-        is_last = (atomic_fetch_add_explicit(&ctx->workers_done, 1, memory_order_seq_cst) == nb_active - 1);
+        run_jobs_work(ctx, 0U, (unsigned)nb_jobs, nb_active);
+        if (nb_workers == 0)
+            is_last = 1;
+        else
+            is_last = (atomic_fetch_add_explicit(&ctx->workers_done, 1, memory_order_seq_cst) == nb_active - 1);
     }
 
     if (!is_last) {
@@ -355,7 +455,7 @@ int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_mai
         if (!done && spin_us > 0) {
             int64_t deadline = av_gettime_relative() + (int64_t)spin_us;
             do {
-                for (int k = 0; k < 16; k++) {
+                for (int k = 0; k < 64; k++) {
                     if (atomic_load_explicit(&ctx->workers_done, memory_order_acquire) >= nb_active) {
                         done = 1;
                         break;
@@ -395,12 +495,16 @@ av_cold void avpriv_slicethread_free(AVSliceThread **pctx)
     if (!ctx->main_func)
         nb_workers--;
 
-    for (i = 0; i < nb_workers; i++) {
-        WorkerContext *w = &ctx->workers[i];
-        pthread_mutex_lock(&w->mutex);
-        atomic_store_explicit(&w->state, WORKER_EXIT, memory_order_seq_cst);
-        pthread_cond_signal(&w->cond);
-        pthread_mutex_unlock(&w->mutex);
+    if (nb_workers > 0) {
+        uint64_t next_epoch = ++ctx->caller_epoch;
+        uint64_t dw = (next_epoch << 16) | (uint64_t)SLICE_DISPATCH_EXIT;
+        atomic_store_explicit(&ctx->dispatch_word, dw, memory_order_seq_cst);
+        for (i = 0; i < nb_workers; i++) {
+            WorkerContext *w = &ctx->workers[i];
+            pthread_mutex_lock(&w->mutex);
+            pthread_cond_signal(&w->cond);
+            pthread_mutex_unlock(&w->mutex);
+        }
     }
 
     for (i = 0; i < nb_workers; i++) {

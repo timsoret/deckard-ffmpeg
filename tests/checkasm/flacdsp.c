@@ -196,7 +196,7 @@ void checkasm_check_flacdsp(void)
         { AV_SAMPLE_FMT_S16, 16 },
         { AV_SAMPLE_FMT_S32, 32 },
     };
-    static const signed char pred_orders[] = { 13, 16, 29, 32 };
+    static const signed char pred_orders[] = { 4, 8, 12, 13, 16, 29, 32 };
     FLACDSPContext h;
     int i, j;
 

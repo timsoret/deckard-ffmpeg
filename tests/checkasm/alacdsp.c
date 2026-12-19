@@ -113,8 +113,55 @@ static void check_append_extra_bits(void)
     report("append_extra_bits");
 }
 
+static void check_lpc_prediction(void)
+{
+    LOCAL_ALIGNED_16(int32_t, err_buf, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint32_t, ref_out, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint32_t, new_out, [BUF_SIZE]);
+    int16_t ref_coefs[16], new_coefs[16];
+    ALACDSPContext c;
+    static const int bps_list[] = { 16, 17, 24, 25 };
+
+    ff_alacdsp_init(&c);
+    for (int idx = 0; idx < 5; idx++) {
+        int order = idx + 4;
+        if (check_func(c.lpc_prediction[idx], "alac_lpc_prediction_%d", order)) {
+            declare_func(void, int32_t *error_buffer, uint32_t *buffer_out,
+                         int nb_samples, int bps, int16_t *lpc_coefs, int lpc_quant);
+            for (int b = 0; b < FF_ARRAY_ELEMS(bps_list); b++) {
+                int bps = bps_list[b];
+                int quant = (rnd() % 12) + 4;
+                const int test_lens[] = { 1, 2, order, order + 1, order + 2, BUF_SIZE };
+                for (int t = 0; t < FF_ARRAY_ELEMS(test_lens); t++) {
+                    int len = test_lens[t];
+                    for (int i = 0; i < BUF_SIZE; i++) {
+                        err_buf[i] = sign_extend(rnd(), bps > 16 ? 18 : 12);
+                        ref_out[i] = new_out[i] = 0x5A5A5A5Au;
+                    }
+                    for (int j = 0; j < 16; j++)
+                        ref_coefs[j] = new_coefs[j] = sign_extend(rnd(), 12);
+
+                    call_ref(err_buf, ref_out, len, bps, ref_coefs, quant);
+                    call_new(err_buf, new_out, len, bps, new_coefs, quant);
+                    if (memcmp(ref_out, new_out, BUF_SIZE * sizeof(uint32_t)) ||
+                        memcmp(ref_coefs, new_coefs, sizeof(ref_coefs)))
+                        fail();
+                }
+            }
+            for (int i = 0; i < BUF_SIZE; i++)
+                err_buf[i] = sign_extend(rnd(), 12);
+            for (int j = 0; j < 16; j++)
+                new_coefs[j] = sign_extend(rnd(), 12);
+            bench_new(err_buf, new_out, BUF_SIZE, 16, new_coefs, 9);
+        }
+    }
+
+    report("lpc_prediction");
+}
+
 void checkasm_check_alacdsp(void)
 {
     check_decorrelate_stereo();
     check_append_extra_bits();
+    check_lpc_prediction();
 }

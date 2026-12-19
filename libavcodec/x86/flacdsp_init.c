@@ -29,9 +29,19 @@ void ff_flac_lpc_32_sse4(int32_t *samples, const int coeffs[32], int order,
                          int qlevel, int len);
 void ff_flac_lpc_32_xop(int32_t *samples, const int coeffs[32], int order,
                         int qlevel, int len);
+void ff_flac_lpc_16_avx2(int32_t *samples, const int coeffs[32], int order,
+                         int qlevel, int len);
+void ff_flac_lpc_32_avx2(int32_t *samples, const int coeffs[32], int order,
+                         int qlevel, int len);
+void ff_flac_lpc_16_avx512(int32_t *samples, const int coeffs[32], int order,
+                           int qlevel, int len);
+void ff_flac_lpc_32_avx512(int32_t *samples, const int coeffs[32], int order,
+                           int qlevel, int len);
 
 void ff_flac_wasted_32_sse2(int32_t *decoded, int wasted, int len);
 void ff_flac_wasted_33_sse4(int64_t *decoded, const int32_t *residual, int wasted, int len);
+void ff_flac_wasted_32_avx2(int32_t *decoded, int wasted, int len);
+void ff_flac_wasted_33_avx2(int64_t *decoded, const int32_t *residual, int wasted, int len);
 
 #define DECORRELATE_FUNCS(fmt, opt)                                                      \
 void ff_flac_decorrelate_ls_##fmt##_##opt(uint8_t **out, int32_t **in, int channels,     \
@@ -53,12 +63,18 @@ void ff_flac_decorrelate_indep8_##fmt##_##opt(uint8_t **out, int32_t **in, int c
 
 DECORRELATE_FUNCS(16, sse2);
 DECORRELATE_FUNCS(16,  avx);
+DECORRELATE_FUNCS(16, avx2);
 DECORRELATE_FUNCS(32, sse2);
 DECORRELATE_FUNCS(32,  avx);
+DECORRELATE_FUNCS(32, avx2);
 DECORRELATE_IFUNCS(16, ssse3);
 DECORRELATE_IFUNCS(16,  avx);
 DECORRELATE_IFUNCS(32, ssse3);
 DECORRELATE_IFUNCS(32,  avx);
+void ff_flac_decorrelate_indep2_16_avx2(uint8_t **out, int32_t **in, int channels,
+                                        int len, int shift);
+void ff_flac_decorrelate_indep2_32_avx2(uint8_t **out, int32_t **in, int channels,
+                                        int len, int shift);
 
 av_cold void ff_flacdsp_init_x86(FLACDSPContext *c, enum AVSampleFormat fmt, int channels)
 {
@@ -126,4 +142,31 @@ av_cold void ff_flacdsp_init_x86(FLACDSPContext *c, enum AVSampleFormat fmt, int
     if (EXTERNAL_XOP(cpu_flags)) {
         c->lpc32 = ff_flac_lpc_32_xop;
     }
+    if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+        c->wasted32 = ff_flac_wasted_32_avx2;
+        c->wasted33 = ff_flac_wasted_33_avx2;
+#if ARCH_X86_64
+        c->lpc16 = ff_flac_lpc_16_avx2;
+        c->lpc32 = ff_flac_lpc_32_avx2;
+        if (fmt == AV_SAMPLE_FMT_S16) {
+            if (channels == 2)
+                c->decorrelate[0] = ff_flac_decorrelate_indep2_16_avx2;
+            c->decorrelate[1] = ff_flac_decorrelate_ls_16_avx2;
+            c->decorrelate[2] = ff_flac_decorrelate_rs_16_avx2;
+            c->decorrelate[3] = ff_flac_decorrelate_ms_16_avx2;
+        } else if (fmt == AV_SAMPLE_FMT_S32) {
+            if (channels == 2)
+                c->decorrelate[0] = ff_flac_decorrelate_indep2_32_avx2;
+            c->decorrelate[1] = ff_flac_decorrelate_ls_32_avx2;
+            c->decorrelate[2] = ff_flac_decorrelate_rs_32_avx2;
+            c->decorrelate[3] = ff_flac_decorrelate_ms_32_avx2;
+        }
+#endif
+    }
+#if ARCH_X86_64 && HAVE_AVX512_EXTERNAL
+    if (EXTERNAL_AVX512(cpu_flags)) {
+        c->lpc16 = ff_flac_lpc_16_avx512;
+        c->lpc32 = ff_flac_lpc_32_avx512;
+    }
+#endif
 }

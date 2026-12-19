@@ -46,8 +46,12 @@
  */
 
 #include <inttypes.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#include <intrin.h>
+#endif
 
 #include "libavutil/channel_layout.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "avcodec.h"
@@ -88,6 +92,26 @@ typedef struct ALACContext {
     ALACDSPContext dsp;
 } ALACContext;
 
+static av_always_inline unsigned alac_clz64(uint64_t x)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long idx;
+    _BitScanReverse64(&idx, x);
+    return 63u - (unsigned)idx;
+#elif defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_clzll(x);
+#else
+    unsigned n = 0;
+    if (!(x >> 32)) { n += 32; x <<= 32; }
+    if (!(x >> 48)) { n += 16; x <<= 16; }
+    if (!(x >> 56)) { n += 8;  x <<= 8;  }
+    if (!(x >> 60)) { n += 4;  x <<= 4;  }
+    if (!(x >> 62)) { n += 2;  x <<= 2;  }
+    if (!(x >> 63)) { n += 1; }
+    return n;
+#endif
+}
+
 static inline unsigned int decode_scalar(GetBitContext *gb, int k, int bps)
 {
     unsigned int x = get_unary_0_9(gb);
@@ -110,25 +134,154 @@ static inline unsigned int decode_scalar(GetBitContext *gb, int k, int bps)
     return x;
 }
 
+static av_always_inline int alac_decode_scalar_fast(uint64_t *pbb, int *pvalid,
+                                                    const uint8_t **pp,
+                                                    const uint8_t *buf_end,
+                                                    int k, int bps,
+                                                    unsigned int *x_out)
+{
+    uint64_t bb = *pbb;
+    int valid   = *pvalid;
+    const uint8_t *p = *pp;
+    uint64_t inv;
+    unsigned int x;
+
+    if (k <= 0 || k > 25 || bps <= 0 || bps > 32)
+        return 0;
+
+    if (valid <= 32) {
+        if (p + 4 <= buf_end) {
+            bb |= (uint64_t)AV_RB32(p) << (32 - valid);
+            p += 4;
+            valid += 32;
+        } else {
+            return 0;
+        }
+    }
+
+    inv = ~bb;
+    x = inv ? alac_clz64(inv) : 64u;
+    if (x >= 9u) {
+        if (valid < 9 + bps) {
+            if (valid <= 32 && p + 4 <= buf_end) {
+                bb |= (uint64_t)AV_RB32(p) << (32 - valid);
+                p += 4;
+                valid += 32;
+            }
+            if (valid < 9 + bps) {
+                /* Consume 9 unary bits and refill again if still short */
+                bb <<= 9;
+                valid -= 9;
+                if (valid <= 32 && p + 4 <= buf_end) {
+                    bb |= (uint64_t)AV_RB32(p) << (32 - valid);
+                    p += 4;
+                    valid += 32;
+                }
+                if (valid < bps)
+                    return 0;
+                x = (bps == 32) ? (unsigned int)(bb >> 32)
+                                : (unsigned int)(bb >> (64 - bps));
+                bb = (bps == 32) ? (bb << 32) : (bb << bps);
+                valid -= bps;
+                *pbb = bb; *pvalid = valid; *pp = p;
+                *x_out = x;
+                return 1;
+            }
+        }
+        bb <<= 9;
+        valid -= 9;
+        x = (bps == 32) ? (unsigned int)(bb >> 32)
+                        : (unsigned int)(bb >> (64 - bps));
+        bb = (bps == 32) ? (bb << 32) : (bb << bps);
+        valid -= bps;
+    } else {
+        unsigned int u_bits = x + 1u;
+        if (valid < (int)u_bits + k)
+            return 0;
+        bb <<= u_bits;
+        valid -= (int)u_bits;
+        if (k != 1) {
+            unsigned int extrabits = (unsigned int)(bb >> (64 - k));
+            x = (x << k) - x;
+            if (extrabits > 1u) {
+                x += extrabits - 1u;
+                bb <<= k;
+                valid -= k;
+            } else {
+                bb <<= (k - 1);
+                valid -= (k - 1);
+            }
+        }
+    }
+
+    *pbb = bb;
+    *pvalid = valid;
+    *pp = p;
+    *x_out = x;
+    return 1;
+}
+
 static int rice_decompress(ALACContext *alac, int32_t *output_buffer,
                             int nb_samples, int bps, int rice_history_mult)
 {
     GetBitContext *gb = &alac->gb;
+    const uint8_t *buf_base = gb->buffer;
+    const uint8_t *buf_end  = buf_base + ((unsigned)gb->size_in_bits >> 3);
+    const int rice_limit    = alac->rice_limit;
+    unsigned int history    = alac->rice_initial_history;
+    int sign_modifier       = 0;
+    uint64_t bb             = 0;
+    int valid               = 0;
+    int have_bb             = 0;
+    const uint8_t *p        = buf_end;
     int i;
-    unsigned int history = alac->rice_initial_history;
-    int sign_modifier = 0;
+
+    {
+        unsigned pos = (unsigned)get_bits_count(gb);
+        if ((int)pos < gb->size_in_bits) {
+            const uint8_t *q = buf_base + (pos >> 3);
+            if (q + 8 <= buf_end) {
+                bb = AV_RB64(q) << (pos & 7u);
+                p = q + 8;
+                valid = 64 - (int)(pos & 7u);
+                have_bb = 1;
+            }
+        }
+    }
 
     for (i = 0; i < nb_samples; i++) {
         int k;
         unsigned int x;
 
-        if (get_bits_left(gb) <= 0)
-            return AVERROR_INVALIDDATA;
-
-        /* calculate rice param and decode next value */
         k = av_log2((history >> 9) + 3);
-        k = FFMIN(k, alac->rice_limit);
-        x = decode_scalar(gb, k, bps);
+        if (k > rice_limit)
+            k = rice_limit;
+
+        if (have_bb &&
+            alac_decode_scalar_fast(&bb, &valid, &p, buf_end, k, bps, &x)) {
+            /* fast path decoded x cleanly */
+        } else {
+            if (have_bb) {
+                gb->index = (int)((p - buf_base) * 8 - valid);
+                have_bb = 0;
+            }
+            if (get_bits_left(gb) <= 0)
+                return AVERROR_INVALIDDATA;
+            x = decode_scalar(gb, k, bps);
+            {
+                unsigned pos = (unsigned)get_bits_count(gb);
+                if ((int)pos < gb->size_in_bits) {
+                    const uint8_t *q = buf_base + (pos >> 3);
+                    if (q + 8 <= buf_end) {
+                        bb = AV_RB64(q) << (pos & 7u);
+                        p = q + 8;
+                        valid = 64 - (int)(pos & 7u);
+                        have_bb = 1;
+                    }
+                }
+            }
+        }
+
         x += sign_modifier;
         sign_modifier = 0;
         output_buffer[i] = (x >> 1) ^ -(x & 1);
@@ -142,12 +295,35 @@ static int rice_decompress(ALACContext *alac, int32_t *output_buffer,
 
         /* special case: there may be compressed blocks of 0 */
         if ((history < 128) && (i + 1 < nb_samples)) {
+            unsigned int block_u;
             int block_size;
 
-            /* calculate rice param and decode block size */
             k = 7 - av_log2(history) + ((history + 16) >> 6);
-            k = FFMIN(k, alac->rice_limit);
-            block_size = decode_scalar(gb, k, 16);
+            if (k > rice_limit)
+                k = rice_limit;
+
+            if (have_bb &&
+                alac_decode_scalar_fast(&bb, &valid, &p, buf_end, k, 16, &block_u)) {
+                block_size = (int)block_u;
+            } else {
+                if (have_bb) {
+                    gb->index = (int)((p - buf_base) * 8 - valid);
+                    have_bb = 0;
+                }
+                block_size = decode_scalar(gb, k, 16);
+                {
+                    unsigned pos = (unsigned)get_bits_count(gb);
+                    if ((int)pos < gb->size_in_bits) {
+                        const uint8_t *q = buf_base + (pos >> 3);
+                        if (q + 8 <= buf_end) {
+                            bb = AV_RB64(q) << (pos & 7u);
+                            p = q + 8;
+                            valid = 64 - (int)(pos & 7u);
+                            have_bb = 1;
+                        }
+                    }
+                }
+            }
 
             if (block_size > 0) {
                 if (block_size >= nb_samples - i) {
@@ -165,6 +341,10 @@ static int rice_decompress(ALACContext *alac, int32_t *output_buffer,
             history = 0;
         }
     }
+
+    if (have_bb)
+        gb->index = (int)((p - buf_base) * 8 - valid);
+
     return 0;
 }
 
@@ -353,9 +533,17 @@ static int decode_element(AVCodecContext *avctx, AVFrame *frame, int ch_index,
                 av_log(avctx, AV_LOG_WARNING, "unknown prediction type: %i\n",
                        prediction_type[ch]);
             }
-            lpc_prediction(alac->predict_error_buffer[ch],
-                           alac->output_samples_buffer[ch], alac->nb_samples,
-                           bps, lpc_coefs[ch], lpc_order[ch], lpc_quant[ch]);
+            if ((unsigned)(lpc_order[ch] - 4) <= 4u &&
+                bps <= 25 && lpc_quant[ch] >= 1 && lpc_quant[ch] <= 15) {
+                alac->dsp.lpc_prediction[lpc_order[ch] - 4](
+                    alac->predict_error_buffer[ch],
+                    alac->output_samples_buffer[ch], alac->nb_samples,
+                    bps, lpc_coefs[ch], lpc_quant[ch]);
+            } else {
+                lpc_prediction(alac->predict_error_buffer[ch],
+                               alac->output_samples_buffer[ch], alac->nb_samples,
+                               bps, lpc_coefs[ch], lpc_order[ch], lpc_quant[ch]);
+            }
         }
     } else {
         const int sample_size = alac->sample_size;

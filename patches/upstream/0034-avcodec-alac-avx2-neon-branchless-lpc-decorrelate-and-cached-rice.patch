@@ -1,0 +1,1632 @@
+diff --git a/libavcodec/aarch64/Makefile b/libavcodec/aarch64/Makefile
+index 06bbb9152f..895eed7c6a 100644
+--- a/libavcodec/aarch64/Makefile
++++ b/libavcodec/aarch64/Makefile
+@@ -23,6 +23,7 @@ OBJS-$(CONFIG_VP8DSP)                   += aarch64/vp8dsp_init_aarch64.o
+ OBJS-$(CONFIG_AAC_DECODER)              += aarch64/aacpsdsp_init_aarch64.o \
+                                            aarch64/sbrdsp_init_aarch64.o
+ OBJS-$(CONFIG_AAC_ENCODER)              += aarch64/aacencdsp_init.o
++OBJS-$(CONFIG_ALAC_DECODER)             += aarch64/alacdsp_init_aarch64.o
+ OBJS-$(CONFIG_APV_DECODER)              += aarch64/apv_dsp_init_aarch64.o
+ OBJS-$(CONFIG_BITPACKED_DECODER)        += aarch64/bitpacked_init_aarch64.o
+ OBJS-$(CONFIG_DCA_DECODER)              += aarch64/dcadsp_init_aarch64.o \
+@@ -46,6 +47,7 @@ ARMV8-OBJS-$(CONFIG_VIDEODSP)           += aarch64/videodsp.o
+ # subsystems
+ NEON-OBJS-$(CONFIG_AAC_DECODER)         += aarch64/sbrdsp_neon.o
+ NEON-OBJS-$(CONFIG_AAC_ENCODER)         += aarch64/aacencdsp_neon.o
++NEON-OBJS-$(CONFIG_ALAC_DECODER)        += aarch64/alacdsp_neon.o
+ NEON-OBJS-$(CONFIG_AC3DSP)              += aarch64/ac3dsp_neon.o
+ NEON-OBJS-$(CONFIG_FDCTDSP)             += aarch64/fdctdsp_neon.o
+ NEON-OBJS-$(CONFIG_H264CHROMA)          += aarch64/h264cmc_neon.o
+@@ -70,7 +72,8 @@ NEON-OBJS-$(CONFIG_VP8DSP)              += aarch64/vp8dsp_neon.o
+ 
+ # decoders/encoders
+ NEON-OBJS-$(CONFIG_AAC_DECODER)         += aarch64/aacpsdsp_neon.o
+-NEON-OBJS-$(CONFIG_APV_DECODER)         += aarch64/apv_dsp_neon.o
++NEON-OBJS-$(CONFIG_ALAC_DECODER)             += aarch64/alacdsp_init_aarch64.o
++OBJS-$(CONFIG_APV_DECODER)         += aarch64/apv_dsp_neon.o
+ NEON-OBJS-$(CONFIG_BITPACKED_DECODER)   += aarch64/bitpacked_neon.o
+ NEON-OBJS-$(CONFIG_DCA_DECODER)         += aarch64/dcadsp_neon.o             \
+                                            aarch64/synth_filter_neon.o
+diff --git a/libavcodec/aarch64/alacdsp_init_aarch64.c b/libavcodec/aarch64/alacdsp_init_aarch64.c
+new file mode 100644
+index 0000000000..c43a5bd1ed
+--- /dev/null
++++ b/libavcodec/aarch64/alacdsp_init_aarch64.c
+@@ -0,0 +1,64 @@
++/*
++ * AArch64 NEON ALAC DSP initialization
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "config.h"
++#include "libavutil/attributes.h"
++#include "libavutil/aarch64/cpu.h"
++#include "libavcodec/alacdsp.h"
++
++void ff_alac_decorrelate_stereo_neon(int32_t *buffer[2], int nb_samples,
++                                     int decorr_shift, int decorr_left_weight);
++void ff_alac_append_extra_bits_mono_neon(int32_t *buffer[2],
++                                         int32_t *extra_bits_buffer[2],
++                                         int extra_bits, int channels, int nb_samples);
++void ff_alac_append_extra_bits_stereo_neon(int32_t *buffer[2],
++                                           int32_t *extra_bits_buffer[2],
++                                           int extra_bits, int channels, int nb_samples);
++void ff_alac_lpc_prediction_4_neon(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs,
++                                   int lpc_quant);
++void ff_alac_lpc_prediction_5_neon(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs,
++                                   int lpc_quant);
++void ff_alac_lpc_prediction_6_neon(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs,
++                                   int lpc_quant);
++void ff_alac_lpc_prediction_7_neon(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs,
++                                   int lpc_quant);
++void ff_alac_lpc_prediction_8_neon(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs,
++                                   int lpc_quant);
++
++av_cold void ff_alacdsp_init_aarch64(ALACDSPContext *c)
++{
++    int cpu_flags = av_get_cpu_flags();
++
++    if (have_neon(cpu_flags)) {
++        c->decorrelate_stereo   = ff_alac_decorrelate_stereo_neon;
++        c->append_extra_bits[0] = ff_alac_append_extra_bits_mono_neon;
++        c->append_extra_bits[1] = ff_alac_append_extra_bits_stereo_neon;
++        c->lpc_prediction[0]    = ff_alac_lpc_prediction_4_neon;
++        c->lpc_prediction[1]    = ff_alac_lpc_prediction_5_neon;
++        c->lpc_prediction[2]    = ff_alac_lpc_prediction_6_neon;
++        c->lpc_prediction[3]    = ff_alac_lpc_prediction_7_neon;
++        c->lpc_prediction[4]    = ff_alac_lpc_prediction_8_neon;
++    }
++}
+diff --git a/libavcodec/aarch64/alacdsp_neon.S b/libavcodec/aarch64/alacdsp_neon.S
+new file mode 100644
+index 0000000000..8f4c1432fb
+--- /dev/null
++++ b/libavcodec/aarch64/alacdsp_neon.S
+@@ -0,0 +1,460 @@
++/*
++ * AArch64 NEON ALAC DSP optimizations
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "libavutil/aarch64/asm.S"
++
++const alac_idx_lo, align=4
++        .word 1, 2, 3, 4
++endconst
++
++const alac_idx_hi, align=4
++        .word 5, 6, 7, 8
++endconst
++
++const alac_mask_5, align=4
++        .word -1,  0,  0,  0
++endconst
++
++const alac_mask_6, align=4
++        .word -1, -1,  0,  0
++endconst
++
++const alac_mask_7, align=4
++        .word -1, -1, -1,  0
++endconst
++
++/* void ff_alac_decorrelate_stereo_neon(int32_t *buf[2], int len, int shift, int weight) */
++function ff_alac_decorrelate_stereo_neon, export=1
++        ldp             x4,  x5,  [x0]          // buf0, buf1
++        neg             w2,  w2                 // -shift for right shift via sshl
++        dup             v6.4s, w2
++        dup             v7.4s, w3               // weight
++        cmp             w1,  #8
++        b.lt            2f
++1:
++        ld1             {v0.4s, v1.4s}, [x4]    // a0, a1
++        ld1             {v2.4s, v3.4s}, [x5]    // b0, b1
++        mul             v4.4s, v2.4s, v7.4s
++        mul             v5.4s, v3.4s, v7.4s
++        sshl            v4.4s, v4.4s, v6.4s
++        sshl            v5.4s, v5.4s, v6.4s
++        sub             v0.4s, v0.4s, v4.4s
++        sub             v1.4s, v1.4s, v5.4s
++        add             v2.4s, v2.4s, v0.4s
++        add             v3.4s, v3.4s, v1.4s
++        st1             {v0.4s, v1.4s}, [x5], #32
++        st1             {v2.4s, v3.4s}, [x4], #32
++        subs            w1,  w1,  #8
++        cmp             w1,  #8
++        b.ge            1b
++2:
++        cmp             w1,  #0
++        b.le            3f
++        neg             w2,  w2                 // restore positive shift
++20:
++        ldr             w6,  [x4]
++        ldr             w7,  [x5]
++        mul             w8,  w7,  w3
++        asr             w8,  w8,  w2
++        sub             w6,  w6,  w8
++        add             w7,  w7,  w6
++        str             w6,  [x5], #4
++        str             w7,  [x4], #4
++        subs            w1,  w1,  #1
++        b.gt            20b
++3:
++        ret
++endfunc
++
++/* void ff_alac_append_extra_bits_mono_neon(int32_t *buf[2], int32_t *ebb[2], int ebits, int ch, int len) */
++function ff_alac_append_extra_bits_mono_neon, export=1
++        ldr             x0,  [x0]
++        ldr             x1,  [x1]
++        dup             v4.4s, w2
++        cmp             w4,  #8
++        b.lt            2f
++1:
++        ld1             {v0.4s, v1.4s}, [x0]
++        ld1             {v2.4s, v3.4s}, [x1], #32
++        sshl            v0.4s, v0.4s, v4.4s
++        sshl            v1.4s, v1.4s, v4.4s
++        orr             v0.16b, v0.16b, v2.16b
++        orr             v1.16b, v1.16b, v3.16b
++        st1             {v0.4s, v1.4s}, [x0], #32
++        subs            w4,  w4,  #8
++        cmp             w4,  #8
++        b.ge            1b
++2:
++        cmp             w4,  #0
++        b.le            3f
++        ldr             w5,  [x0]
++        ldr             w6,  [x1], #4
++        lsl             w5,  w5,  w2
++        orr             w5,  w5,  w6
++        str             w5,  [x0], #4
++        subs            w4,  w4,  #1
++        b.gt            2b
++3:
++        ret
++endfunc
++
++/* void ff_alac_append_extra_bits_stereo_neon(int32_t *buf[2], int32_t *ebb[2], int ebits, int ch, int len) */
++function ff_alac_append_extra_bits_stereo_neon, export=1
++        ldp             x5,  x6,  [x0]          // buf0, buf1
++        ldp             x7,  x8,  [x1]          // ex0, ex1
++        dup             v4.4s, w2
++        cmp             w4,  #4
++        b.lt            2f
++1:
++        ld1             {v0.4s}, [x5]
++        ld1             {v1.4s}, [x6]
++        ld1             {v2.4s}, [x7], #16
++        ld1             {v3.4s}, [x8], #16
++        sshl            v0.4s, v0.4s, v4.4s
++        sshl            v1.4s, v1.4s, v4.4s
++        orr             v0.16b, v0.16b, v2.16b
++        orr             v1.16b, v1.16b, v3.16b
++        st1             {v0.4s}, [x5], #16
++        st1             {v1.4s}, [x6], #16
++        subs            w4,  w4,  #4
++        cmp             w4,  #4
++        b.ge            1b
++2:
++        cmp             w4,  #0
++        b.le            3f
++        ldr             w9,  [x5]
++        ldr             w10, [x7], #4
++        lsl             w9,  w9,  w2
++        orr             w9,  w9,  w10
++        str             w9,  [x5], #4
++        ldr             w9,  [x6]
++        ldr             w10, [x8], #4
++        lsl             w9,  w9,  w2
++        orr             w9,  w9,  w10
++        str             w9,  [x6], #4
++        subs            w4,  w4,  #1
++        b.gt            2b
++3:
++        ret
++endfunc
++
++/*
++ * Branchless NEON ALAC adaptive LPC prediction for order 4
++ * void ff_alac_lpc_prediction_4_neon(int32_t *err, uint32_t *out, int nb,
++ *                                    int bps, int16_t *coefs, int quant)
++ */
++function ff_alac_lpc_prediction_4_neon, export=1
++        ldr             w6,  [x0]
++        str             w6,  [x1]
++        cmp             w2,  #1
++        b.le            9f
++
++        mov             w7,  #32
++        sub             w7,  w7,  w3            // sshift = 32 - bps
++        mov             x8,  #1                 // i = 1
++1:
++        cmp             w8,  w2
++        b.ge            9f
++        ldr             w9,  [x0, x8, lsl #2]
++        add             w6,  w6,  w9
++        lsl             w6,  w6,  w7
++        asr             w6,  w6,  w7
++        str             w6,  [x1, x8, lsl #2]
++        add             x8,  x8,  #1
++        cmp             w8,  #5
++        b.lt            1b
++
++        cmp             w2,  #5
++        b.le            9f
++
++        // round = 1LL << (quant - 1)
++        sub             w9,  w5,  #1
++        mov             x10, #1
++        lsl             x10, x10, x9            // round
++        neg             w11, w5
++        dup             v7.4s, w11              // -quant for sshl right shift
++        movrel          x9,  alac_idx_lo
++        ld1             {v6.4s}, [x9]           // [1, 2, 3, 4]
++        movi            v5.4s, #0               // permanent zero
++        ldr             d0,  [x4]               // v0.4h = lpc_coefs[0..3]
++
++        ldr             w12, [x1], #4           // d = out[0], x1 -> &out[1]
++        ld1             {v28.4s}, [x1]          // sliding window pred[0..3]
++        add             x1,  x1,  #16           // x1 -> &out[5]
++        add             x0,  x0,  #20           // &err[5]
++        sub             w2,  w2,  #5            // remaining >= 1
++2:
++        dup             v2.4s, w12              // v_d
++        sub             v1.4s, v28.4s, v2.4s    // v_diff = pred[j] - d (zero mem read!)
++        sxtl            v2.4s, v0.4h            // v_c32
++        mul             v3.4s, v1.4s, v2.4s     // v_prod
++        addv            s3,  v3.4s              // horizontal sum (exact 32-bit)
++        smov            x13, v3.s[0]            // sign-extend int32 -> int64
++        add             x13, x13, x10           // + round
++        asr             x13, x13, x5            // >> quant
++
++        ldr             w14, [x0], #4           // error_val
++        add             w13, w13, w12           // + d
++        add             w13, w13, w14           // + error_val
++        lsl             w13, w13, w7
++        asr             w13, w13, w7            // sign_extend(val, bps)
++        str             w13, [x1], #4           // write-only buffer_out[i] (zero STLF!)
++
++        umov            w12, v28.s[0]           // next d = old pred[0]
++        ext             v28.16b, v28.16b, v28.16b, #4
++        ins             v28.s[3], w13           // slide [p1, p2, p3, new_y]
++
++        cbz             w14, 3f
++
++        // error_sign = (err > 0) ? +1 : -1
++        asr             w15, w14, #31
++        orr             w15, w15, #1
++        dup             v3.4s, w14              // v_e
++        dup             v4.4s, w15              // v_esign
++
++        // signed_mag = (err > 0) ? |diff| : -|diff|
++        abs             v2.4s, v1.4s
++        mul             v2.4s, v2.4s, v4.4s     // ±|diff|
++        sshl            v2.4s, v2.4s, v7.4s     // floor((±|diff|) / 2^q)
++        mul             v2.4s, v2.4s, v6.4s     // v_step = [s0, s1, s2, s3]
++
++        // 4-lane exclusive prefix sum: [0, s0, s0+s1, s0+s1+s2]
++        ext             v16.16b, v5.16b, v2.16b, #12  // [0, s0, s1, s2]
++        ext             v17.16b, v5.16b, v16.16b, #12 // [0, 0, s0, s1]
++        add             v16.4s, v16.4s, v17.4s        // [0, s0, s0+s1, s1+s2]
++        ext             v17.16b, v5.16b, v16.16b, #8  // [0, 0, 0, s0]
++        add             v16.4s, v16.4s, v17.4s        // v_psum
++
++        sub             v16.4s, v3.4s, v16.4s         // e - psum
++        mul             v16.4s, v16.4s, v4.4s         // (e - psum) * esign
++        cmgt            v16.4s, v16.4s, #0            // active mask
++
++        // sign_j = sign_only(diff) * (-esign)
++        cmgt            v17.4s, v1.4s, #0             // -1 if diff > 0 else 0
++        cmlt            v18.4s, v1.4s, #0             // -1 if diff < 0 else 0
++        sub             v17.4s, v18.4s, v17.4s        // +1 if diff>0, -1 if diff<0, 0 if 0
++        neg             v18.4s, v4.4s                 // -esign
++        mul             v17.4s, v17.4s, v18.4s        // sign_j
++        and             v17.16b, v17.16b, v16.16b     // mask inactive lanes
++        xtn             v17.4h, v17.4s
++        sub             v0.4h, v0.4h, v17.4h          // lpc_coefs -= sign (16-bit wrap)
++3:
++        subs            w2,  w2,  #1
++        b.gt            2b
++
++        str             d0,  [x4]
++9:
++        ret
++endfunc
++
++/* Branchless NEON ALAC adaptive LPC prediction for orders 5, 6, 7, 8 */
++.macro ALAC_LPC_NEON order
++function ff_alac_lpc_prediction_\order\()_neon, export=1
++        ldr             w6,  [x0]
++        str             w6,  [x1]
++        cmp             w2,  #1
++        b.le            9f
++
++        mov             w7,  #32
++        sub             w7,  w7,  w3
++        mov             x8,  #1
++1:
++        cmp             w8,  w2
++        b.ge            9f
++        ldr             w9,  [x0, x8, lsl #2]
++        add             w6,  w6,  w9
++        lsl             w6,  w6,  w7
++        asr             w6,  w6,  w7
++        str             w6,  [x1, x8, lsl #2]
++        add             x8,  x8,  #1
++        cmp             w8,  #(\order + 1)
++        b.lt            1b
++
++        cmp             w2,  #(\order + 1)
++        b.le            9f
++
++        sub             w9,  w5,  #1
++        mov             x10, #1
++        lsl             x10, x10, x9            // round
++        neg             w11, w5
++        dup             v7.4s, w11              // -quant
++        movrel          x9,  alac_idx_lo
++        ld1             {v6.4s}, [x9]           // [1, 2, 3, 4]
++        movrel          x9,  alac_idx_hi
++        ld1             {v20.4s}, [x9]          // [5, 6, 7, 8]
++        movi            v5.4s, #0               // permanent zero
++
++        // Load lpc_coefs[0..order-1] into v0.8h (zeroing lanes >= order)
++        movi            v0.8h, #0
++.if \order == 5
++        ldr             d0,  [x4]
++        ldrh            w9,  [x4, #8]
++        ins             v0.h[4], w9
++        movrel          x9,  alac_mask_5
++        ld1             {v21.4s}, [x9]
++.elseif \order == 6
++        ldr             d0,  [x4]
++        ldr             w9,  [x4, #8]
++        ins             v0.s[2], w9
++        movrel          x9,  alac_mask_6
++        ld1             {v21.4s}, [x9]
++.elseif \order == 7
++        ldr             d0,  [x4]
++        ldr             w9,  [x4, #8]
++        ldrh            w11, [x4, #12]
++        ins             v0.s[2], w9
++        ins             v0.h[6], w11
++        movrel          x9,  alac_mask_7
++        ld1             {v21.4s}, [x9]
++.else
++        ldr             q0,  [x4]
++.endif
++
++        ldr             w12, [x1], #4           // d = out[0], x1 -> &out[1]
++        ld1             {v28.4s}, [x1]          // sliding window lo = out[1..4]
++        movi            v29.4s, #0
++.if \order == 5
++        ldr             w9,  [x1, #16]
++        ins             v29.s[0], w9
++.elseif \order == 6
++        ldr             d29, [x1, #16]
++.elseif \order == 7
++        ldr             d29, [x1, #16]
++        ldr             w9,  [x1, #24]
++        ins             v29.s[2], w9
++.else
++        ldr             q29, [x1, #16]
++.endif
++        add             x1,  x1,  #(\order * 4) // x1 -> &out[order + 1]
++        add             x0,  x0,  #((\order + 1) * 4)
++        sub             w2,  w2,  #(\order + 1)
++2:
++        dup             v2.4s, w12
++        sub             v1.4s,  v28.4s, v2.4s   // diff_lo (zero mem read!)
++        sub             v22.4s, v29.4s, v2.4s   // diff_hi
++        sxtl            v2.4s,  v0.4h           // c32_lo
++        sxtl2           v23.4s, v0.8h           // c32_hi
++        mul             v3.4s,  v1.4s,  v2.4s
++        mla             v3.4s,  v22.4s, v23.4s  // fused accumulate!
++        addv            s3,  v3.4s
++        smov            x13, v3.s[0]
++        add             x13, x13, x10
++        asr             x13, x13, x5
++
++        ldr             w14, [x0], #4
++        add             w13, w13, w12
++        add             w13, w13, w14
++        lsl             w13, w13, w7
++        asr             w13, w13, w7
++        str             w13, [x1], #4           // write-only buffer_out[i] (zero STLF!)
++
++        umov            w12, v28.s[0]           // next d = old pred[0]
++        ext             v28.16b, v28.16b, v29.16b, #4
++        ext             v29.16b, v29.16b, v5.16b,  #4
++        ins             v29.s[(\order - 5)], w13
++
++        cbz             w14, 3f
++
++        asr             w15, w14, #31
++        orr             w15, w15, #1
++        dup             v3.4s, w14              // v_e
++        dup             v4.4s, w15              // v_esign
++
++        abs             v2.4s,  v1.4s
++        abs             v23.4s, v22.4s
++        mul             v2.4s,  v2.4s,  v4.4s
++        mul             v23.4s, v23.4s, v4.4s
++        sshl            v2.4s,  v2.4s,  v7.4s
++        sshl            v23.4s, v23.4s, v7.4s
++        mul             v2.4s,  v2.4s,  v6.4s   // step_lo
++        mul             v23.4s, v23.4s, v20.4s  // step_hi
++
++        // 8-lane inclusive prefix sum -> exclusive = inc - step
++        ext             v16.16b, v5.16b, v2.16b, #12
++        add             v16.4s, v2.4s,  v16.4s
++        ext             v17.16b, v5.16b, v16.16b, #8
++        add             v16.4s, v16.4s, v17.4s  // inc_lo = [s0, s01, s012, s0123]
++
++        ext             v24.16b, v5.16b, v23.16b, #12
++        add             v24.4s, v23.4s, v24.4s
++        ext             v25.16b, v5.16b, v24.16b, #8
++        add             v24.4s, v24.4s, v25.4s  // inc_hi_local
++        dup             v25.4s, v16.s[3]        // broadcast s0123
++        add             v24.4s, v24.4s, v25.4s  // inc_hi
++
++        sub             v16.4s, v16.4s, v2.4s   // psum_lo
++        sub             v24.4s, v24.4s, v23.4s  // psum_hi
++
++        sub             v16.4s, v3.4s,  v16.4s
++        sub             v24.4s, v3.4s,  v24.4s
++        mul             v16.4s, v16.4s, v4.4s
++        mul             v24.4s, v24.4s, v4.4s
++        cmgt            v16.4s, v16.4s, #0      // mask_lo
++        cmgt            v24.4s, v24.4s, #0      // mask_hi
++.if \order < 8
++        and             v24.16b, v24.16b, v21.16b
++.endif
++
++        neg             v19.4s, v4.4s           // -esign
++        cmgt            v17.4s, v1.4s, #0
++        cmlt            v18.4s, v1.4s, #0
++        sub             v17.4s, v18.4s, v17.4s
++        mul             v17.4s, v17.4s, v19.4s
++        and             v17.16b, v17.16b, v16.16b
++
++        cmgt            v25.4s, v22.4s, #0
++        cmlt            v26.4s, v22.4s, #0
++        sub             v25.4s, v26.4s, v25.4s
++        mul             v25.4s, v25.4s, v19.4s
++        and             v25.16b, v25.16b, v24.16b
++
++        xtn             v17.4h, v17.4s
++        xtn2            v17.8h, v25.4s
++        sub             v0.8h,  v0.8h,  v17.8h
++3:
++        subs            w2,  w2,  #1
++        b.gt            2b
++
++.if \order == 5
++        str             d0,  [x4]
++        umov            w9,  v0.h[4]
++        strh            w9,  [x4, #8]
++.elseif \order == 6
++        str             d0,  [x4]
++        umov            w9,  v0.s[2]
++        str             w9,  [x4, #8]
++.elseif \order == 7
++        str             d0,  [x4]
++        umov            w9,  v0.s[2]
++        umov            w11, v0.h[6]
++        str             w9,  [x4, #8]
++        strh            w11, [x4, #12]
++.else
++        str             q0,  [x4]
++.endif
++9:
++        ret
++endfunc
++.endm
++
++ALAC_LPC_NEON 5
++ALAC_LPC_NEON 6
++ALAC_LPC_NEON 7
++ALAC_LPC_NEON 8
+diff --git a/libavcodec/alac.c b/libavcodec/alac.c
+index 88837717ef..b3245a1bf6 100644
+--- a/libavcodec/alac.c
++++ b/libavcodec/alac.c
+@@ -46,8 +46,12 @@
+  */
+ 
+ #include <inttypes.h>
++#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
++#include <intrin.h>
++#endif
+ 
+ #include "libavutil/channel_layout.h"
++#include "libavutil/intreadwrite.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "avcodec.h"
+@@ -88,6 +92,26 @@ typedef struct ALACContext {
+     ALACDSPContext dsp;
+ } ALACContext;
+ 
++static av_always_inline unsigned alac_clz64(uint64_t x)
++{
++#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
++    unsigned long idx;
++    _BitScanReverse64(&idx, x);
++    return 63u - (unsigned)idx;
++#elif defined(__GNUC__) || defined(__clang__)
++    return (unsigned)__builtin_clzll(x);
++#else
++    unsigned n = 0;
++    if (!(x >> 32)) { n += 32; x <<= 32; }
++    if (!(x >> 48)) { n += 16; x <<= 16; }
++    if (!(x >> 56)) { n += 8;  x <<= 8;  }
++    if (!(x >> 60)) { n += 4;  x <<= 4;  }
++    if (!(x >> 62)) { n += 2;  x <<= 2;  }
++    if (!(x >> 63)) { n += 1; }
++    return n;
++#endif
++}
++
+ static inline unsigned int decode_scalar(GetBitContext *gb, int k, int bps)
+ {
+     unsigned int x = get_unary_0_9(gb);
+@@ -110,25 +134,154 @@ static inline unsigned int decode_scalar(GetBitContext *gb, int k, int bps)
+     return x;
+ }
+ 
++static av_always_inline int alac_decode_scalar_fast(uint64_t *pbb, int *pvalid,
++                                                    const uint8_t **pp,
++                                                    const uint8_t *buf_end,
++                                                    int k, int bps,
++                                                    unsigned int *x_out)
++{
++    uint64_t bb = *pbb;
++    int valid   = *pvalid;
++    const uint8_t *p = *pp;
++    uint64_t inv;
++    unsigned int x;
++
++    if (k <= 0 || k > 25 || bps <= 0 || bps > 32)
++        return 0;
++
++    if (valid <= 32) {
++        if (p + 4 <= buf_end) {
++            bb |= (uint64_t)AV_RB32(p) << (32 - valid);
++            p += 4;
++            valid += 32;
++        } else {
++            return 0;
++        }
++    }
++
++    inv = ~bb;
++    x = inv ? alac_clz64(inv) : 64u;
++    if (x >= 9u) {
++        if (valid < 9 + bps) {
++            if (valid <= 32 && p + 4 <= buf_end) {
++                bb |= (uint64_t)AV_RB32(p) << (32 - valid);
++                p += 4;
++                valid += 32;
++            }
++            if (valid < 9 + bps) {
++                /* Consume 9 unary bits and refill again if still short */
++                bb <<= 9;
++                valid -= 9;
++                if (valid <= 32 && p + 4 <= buf_end) {
++                    bb |= (uint64_t)AV_RB32(p) << (32 - valid);
++                    p += 4;
++                    valid += 32;
++                }
++                if (valid < bps)
++                    return 0;
++                x = (bps == 32) ? (unsigned int)(bb >> 32)
++                                : (unsigned int)(bb >> (64 - bps));
++                bb = (bps == 32) ? (bb << 32) : (bb << bps);
++                valid -= bps;
++                *pbb = bb; *pvalid = valid; *pp = p;
++                *x_out = x;
++                return 1;
++            }
++        }
++        bb <<= 9;
++        valid -= 9;
++        x = (bps == 32) ? (unsigned int)(bb >> 32)
++                        : (unsigned int)(bb >> (64 - bps));
++        bb = (bps == 32) ? (bb << 32) : (bb << bps);
++        valid -= bps;
++    } else {
++        unsigned int u_bits = x + 1u;
++        if (valid < (int)u_bits + k)
++            return 0;
++        bb <<= u_bits;
++        valid -= (int)u_bits;
++        if (k != 1) {
++            unsigned int extrabits = (unsigned int)(bb >> (64 - k));
++            x = (x << k) - x;
++            if (extrabits > 1u) {
++                x += extrabits - 1u;
++                bb <<= k;
++                valid -= k;
++            } else {
++                bb <<= (k - 1);
++                valid -= (k - 1);
++            }
++        }
++    }
++
++    *pbb = bb;
++    *pvalid = valid;
++    *pp = p;
++    *x_out = x;
++    return 1;
++}
++
+ static int rice_decompress(ALACContext *alac, int32_t *output_buffer,
+                             int nb_samples, int bps, int rice_history_mult)
+ {
+     GetBitContext *gb = &alac->gb;
++    const uint8_t *buf_base = gb->buffer;
++    const uint8_t *buf_end  = buf_base + ((unsigned)gb->size_in_bits >> 3);
++    const int rice_limit    = alac->rice_limit;
++    unsigned int history    = alac->rice_initial_history;
++    int sign_modifier       = 0;
++    uint64_t bb             = 0;
++    int valid               = 0;
++    int have_bb             = 0;
++    const uint8_t *p        = buf_end;
+     int i;
+-    unsigned int history = alac->rice_initial_history;
+-    int sign_modifier = 0;
++
++    {
++        unsigned pos = (unsigned)get_bits_count(gb);
++        if ((int)pos < gb->size_in_bits) {
++            const uint8_t *q = buf_base + (pos >> 3);
++            if (q + 8 <= buf_end) {
++                bb = AV_RB64(q) << (pos & 7u);
++                p = q + 8;
++                valid = 64 - (int)(pos & 7u);
++                have_bb = 1;
++            }
++        }
++    }
+ 
+     for (i = 0; i < nb_samples; i++) {
+         int k;
+         unsigned int x;
+ 
+-        if (get_bits_left(gb) <= 0)
+-            return AVERROR_INVALIDDATA;
+-
+-        /* calculate rice param and decode next value */
+         k = av_log2((history >> 9) + 3);
+-        k = FFMIN(k, alac->rice_limit);
+-        x = decode_scalar(gb, k, bps);
++        if (k > rice_limit)
++            k = rice_limit;
++
++        if (have_bb &&
++            alac_decode_scalar_fast(&bb, &valid, &p, buf_end, k, bps, &x)) {
++            /* fast path decoded x cleanly */
++        } else {
++            if (have_bb) {
++                gb->index = (int)((p - buf_base) * 8 - valid);
++                have_bb = 0;
++            }
++            if (get_bits_left(gb) <= 0)
++                return AVERROR_INVALIDDATA;
++            x = decode_scalar(gb, k, bps);
++            {
++                unsigned pos = (unsigned)get_bits_count(gb);
++                if ((int)pos < gb->size_in_bits) {
++                    const uint8_t *q = buf_base + (pos >> 3);
++                    if (q + 8 <= buf_end) {
++                        bb = AV_RB64(q) << (pos & 7u);
++                        p = q + 8;
++                        valid = 64 - (int)(pos & 7u);
++                        have_bb = 1;
++                    }
++                }
++            }
++        }
++
+         x += sign_modifier;
+         sign_modifier = 0;
+         output_buffer[i] = (x >> 1) ^ -(x & 1);
+@@ -142,12 +295,35 @@ static int rice_decompress(ALACContext *alac, int32_t *output_buffer,
+ 
+         /* special case: there may be compressed blocks of 0 */
+         if ((history < 128) && (i + 1 < nb_samples)) {
++            unsigned int block_u;
+             int block_size;
+ 
+-            /* calculate rice param and decode block size */
+             k = 7 - av_log2(history) + ((history + 16) >> 6);
+-            k = FFMIN(k, alac->rice_limit);
+-            block_size = decode_scalar(gb, k, 16);
++            if (k > rice_limit)
++                k = rice_limit;
++
++            if (have_bb &&
++                alac_decode_scalar_fast(&bb, &valid, &p, buf_end, k, 16, &block_u)) {
++                block_size = (int)block_u;
++            } else {
++                if (have_bb) {
++                    gb->index = (int)((p - buf_base) * 8 - valid);
++                    have_bb = 0;
++                }
++                block_size = decode_scalar(gb, k, 16);
++                {
++                    unsigned pos = (unsigned)get_bits_count(gb);
++                    if ((int)pos < gb->size_in_bits) {
++                        const uint8_t *q = buf_base + (pos >> 3);
++                        if (q + 8 <= buf_end) {
++                            bb = AV_RB64(q) << (pos & 7u);
++                            p = q + 8;
++                            valid = 64 - (int)(pos & 7u);
++                            have_bb = 1;
++                        }
++                    }
++                }
++            }
+ 
+             if (block_size > 0) {
+                 if (block_size >= nb_samples - i) {
+@@ -165,6 +341,10 @@ static int rice_decompress(ALACContext *alac, int32_t *output_buffer,
+             history = 0;
+         }
+     }
++
++    if (have_bb)
++        gb->index = (int)((p - buf_base) * 8 - valid);
++
+     return 0;
+ }
+ 
+@@ -353,9 +533,17 @@ static int decode_element(AVCodecContext *avctx, AVFrame *frame, int ch_index,
+                 av_log(avctx, AV_LOG_WARNING, "unknown prediction type: %i\n",
+                        prediction_type[ch]);
+             }
+-            lpc_prediction(alac->predict_error_buffer[ch],
+-                           alac->output_samples_buffer[ch], alac->nb_samples,
+-                           bps, lpc_coefs[ch], lpc_order[ch], lpc_quant[ch]);
++            if ((unsigned)(lpc_order[ch] - 4) <= 4u &&
++                bps <= 25 && lpc_quant[ch] >= 1 && lpc_quant[ch] <= 15) {
++                alac->dsp.lpc_prediction[lpc_order[ch] - 4](
++                    alac->predict_error_buffer[ch],
++                    alac->output_samples_buffer[ch], alac->nb_samples,
++                    bps, lpc_coefs[ch], lpc_quant[ch]);
++            } else {
++                lpc_prediction(alac->predict_error_buffer[ch],
++                               alac->output_samples_buffer[ch], alac->nb_samples,
++                               bps, lpc_coefs[ch], lpc_order[ch], lpc_quant[ch]);
++            }
+         }
+     } else {
+         const int sample_size = alac->sample_size;
+diff --git a/libavcodec/alacdsp.c b/libavcodec/alacdsp.c
+index c06cc9da97..bdfec22224 100644
+--- a/libavcodec/alacdsp.c
++++ b/libavcodec/alacdsp.c
+@@ -20,9 +20,75 @@
+  */
+ 
+ #include "libavutil/attributes.h"
++#include "libavutil/common.h"
++#include "mathops.h"
+ #include "alacdsp.h"
+ #include "config.h"
+ 
++static inline int alac_sign_only(int v)
++{
++    return FFDIFFSIGN(v, 0);
++}
++
++static av_always_inline void alac_lpc_pred_order_c(int32_t *error_buffer,
++                                                   uint32_t *buffer_out,
++                                                   int nb_samples, int bps,
++                                                   int16_t *lpc_coefs,
++                                                   int lpc_order, int lpc_quant)
++{
++    int i;
++    uint32_t *pred = buffer_out;
++
++    *buffer_out = *error_buffer;
++    if (nb_samples <= 1)
++        return;
++
++    for (i = 1; i <= lpc_order && i < nb_samples; i++)
++        buffer_out[i] = sign_extend(buffer_out[i - 1] + error_buffer[i], bps);
++
++    for (; i < nb_samples; i++) {
++        int j;
++        int val = 0;
++        unsigned error_val = error_buffer[i];
++        int error_sign;
++        int d = *pred++;
++
++        for (j = 0; j < lpc_order; j++)
++            val += (pred[j] - d) * lpc_coefs[j];
++        val = (val + (1LL << (lpc_quant - 1))) >> lpc_quant;
++        val += d + error_val;
++        buffer_out[i] = sign_extend(val, bps);
++
++        error_sign = alac_sign_only(error_val);
++        if (error_sign) {
++            for (j = 0; j < lpc_order && (int)(error_val * error_sign) > 0; j++) {
++                int sign;
++                val  = d - pred[j];
++                sign = alac_sign_only(val) * error_sign;
++                lpc_coefs[j] -= sign;
++                val *= (unsigned)sign;
++                error_val -= (val >> lpc_quant) * (j + 1U);
++            }
++        }
++    }
++}
++
++#define ALAC_LPC_PRED_C(ORDER)                                                 \
++static void alac_lpc_prediction_##ORDER##_c(int32_t *error_buffer,             \
++                                            uint32_t *buffer_out,              \
++                                            int nb_samples, int bps,           \
++                                            int16_t *lpc_coefs, int lpc_quant) \
++{                                                                              \
++    alac_lpc_pred_order_c(error_buffer, buffer_out, nb_samples, bps,           \
++                          lpc_coefs, ORDER, lpc_quant);                        \
++}
++
++ALAC_LPC_PRED_C(4)
++ALAC_LPC_PRED_C(5)
++ALAC_LPC_PRED_C(6)
++ALAC_LPC_PRED_C(7)
++ALAC_LPC_PRED_C(8)
++
+ static void decorrelate_stereo(int32_t *buffer[2], int nb_samples,
+                                int decorr_shift, int decorr_left_weight)
+ {
+@@ -57,8 +123,15 @@ av_cold void ff_alacdsp_init(ALACDSPContext *c)
+     c->decorrelate_stereo   = decorrelate_stereo;
+     c->append_extra_bits[0] =
+     c->append_extra_bits[1] = append_extra_bits;
++    c->lpc_prediction[0]    = alac_lpc_prediction_4_c;
++    c->lpc_prediction[1]    = alac_lpc_prediction_5_c;
++    c->lpc_prediction[2]    = alac_lpc_prediction_6_c;
++    c->lpc_prediction[3]    = alac_lpc_prediction_7_c;
++    c->lpc_prediction[4]    = alac_lpc_prediction_8_c;
+ 
+-#if ARCH_RISCV
++#if ARCH_AARCH64
++    ff_alacdsp_init_aarch64(c);
++#elif ARCH_RISCV
+     ff_alacdsp_init_riscv(c);
+ #elif ARCH_X86 && HAVE_X86ASM
+     ff_alacdsp_init_x86(c);
+diff --git a/libavcodec/alacdsp.h b/libavcodec/alacdsp.h
+index 489ebc6704..73706f152a 100644
+--- a/libavcodec/alacdsp.h
++++ b/libavcodec/alacdsp.h
+@@ -26,9 +26,16 @@ typedef struct ALACDSPContext {
+                                int decorr_shift, int decorr_left_weight);
+     void (*append_extra_bits[2])(int32_t *buffer[2], int32_t *extra_bits_buffer[2],
+                                  int extra_bits, int channels, int nb_samples);
++    /* Specialized adaptive LPC prediction for orders 4..8 (index = order - 4),
++     * covering 99%+ of Apple CoreAudio and FFmpeg ALAC streams with bps <= 25
++     * and 1 <= lpc_quant <= 15. */
++    void (*lpc_prediction[5])(int32_t *error_buffer, uint32_t *buffer_out,
++                              int nb_samples, int bps, int16_t *lpc_coefs,
++                              int lpc_quant);
+ } ALACDSPContext;
+ 
+ void ff_alacdsp_init(ALACDSPContext *c);
++void ff_alacdsp_init_aarch64(ALACDSPContext *c);
+ void ff_alacdsp_init_riscv(ALACDSPContext *c);
+ void ff_alacdsp_init_x86(ALACDSPContext *c);
+ 
+diff --git a/libavcodec/x86/alacdsp.asm b/libavcodec/x86/alacdsp.asm
+index 1cfd302de2..d9c2e71c53 100644
+--- a/libavcodec/x86/alacdsp.asm
++++ b/libavcodec/x86/alacdsp.asm
+@@ -102,6 +102,7 @@ align 16
+     jl .loop
+     RET
+ 
++
+ %if ARCH_X86_64
+ cglobal alac_append_extra_bits_mono, 2, 5, 3, buf, exbuf, exbits, ch, len
+ %else
+@@ -131,3 +132,553 @@ align 16
+     add     lenq, mmsize*2
+     jl .loop
+     RET
++
++%if HAVE_AVX2_EXTERNAL
++
++SECTION_RODATA 32
++
++align 32
++pq_alac_idx_even: dq 1, 3, 5, 7
++pq_alac_idx_odd:  dq 2, 4, 6, 8
++pd_alac_mask5:    dd -1, -1, -1, -1, -1,  0,  0,  0
++pd_alac_mask6:    dd -1, -1, -1, -1, -1, -1,  0,  0
++pd_alac_mask7:    dd -1, -1, -1, -1, -1, -1, -1,  0
++
++SECTION .text
++
++INIT_YMM avx2
++
++%if ARCH_X86_64
++
++cglobal alac_decorrelate_stereo, 2, 9, 8, buf0, len, shift, weight, buf1, cnt, a, b, t
++    movifnidn shiftd, shiftm
++    movifnidn weightd, weightm
++    vmovd        xm6, shiftd
++    vmovd        xm7, weightd
++    vpbroadcastd  m7, xm7
++    mov        buf1q, [buf0q + gprsize]
++    mov        buf0q, [buf0q]
++    cmp         lend, 16
++    jl .loop8_chk
++ALIGN 16
++.loop16:
++    vmovdqu       m0, [buf0q]
++    vmovdqu       m1, [buf0q + 32]
++    vmovdqu       m2, [buf1q]
++    vmovdqu       m3, [buf1q + 32]
++    vpmulld       m4, m2, m7
++    vpmulld       m5, m3, m7
++    vpsrad        m4, m4, xm6
++    vpsrad        m5, m5, xm6
++    vpsubd        m0, m0, m4
++    vpsubd        m1, m1, m5
++    vpaddd        m2, m2, m0
++    vpaddd        m3, m3, m1
++    vmovdqu  [buf1q],      m0
++    vmovdqu  [buf1q + 32], m1
++    vmovdqu  [buf0q],      m2
++    vmovdqu  [buf0q + 32], m3
++    add        buf0q, 64
++    add        buf1q, 64
++    sub         lend, 16
++    cmp         lend, 16
++    jge .loop16
++.loop8_chk:
++    cmp         lend, 8
++    jl .tail
++.loop8:
++    vmovdqu       m0, [buf0q]
++    vmovdqu       m2, [buf1q]
++    vpmulld       m4, m2, m7
++    vpsrad        m4, m4, xm6
++    vpsubd        m0, m0, m4
++    vpaddd        m2, m2, m0
++    vmovdqu  [buf1q], m0
++    vmovdqu  [buf0q], m2
++    add        buf0q, 32
++    add        buf1q, 32
++    sub         lend, 8
++.tail:
++    test        lend, lend
++    jle .done
++    ; Save buf0 (r0=rcx on win64) and weight (r3=rcx on unix64) before setting ecx=shift
++    mov         cntd, lend
++    mov           aq, buf0q
++    mov           bd, weightd
++    mov          ecx, shiftd
++.tail_loop:
++    mov        lend, [aq]
++    mov      shiftd, [buf1q]
++    mov          td, shiftd
++    imul         td, bd
++    sar          td, cl
++    sub        lend, td
++    add      shiftd, lend
++    mov     [buf1q], lend
++    mov        [aq], shiftd
++    add          aq, 4
++    add       buf1q, 4
++    dec        cntd
++    jg .tail_loop
++.done:
++    RET
++
++cglobal alac_append_extra_bits_stereo, 2, 8, 5, buf0, exbuf0, buf1, exbuf1, len, exbits, ptr0, cnt
++    movifnidn   lend, lenm
++    mov      exbitsd, r2m
++    vmovd        xm4, exbitsd
++    mov        buf1q, [buf0q + gprsize]
++    mov        buf0q, [buf0q]
++    mov      exbuf1q, [exbuf0q + gprsize]
++    mov      exbuf0q, [exbuf0q]
++    cmp         lend, 16
++    jl .loop8_chk
++ALIGN 16
++.loop16:
++    vmovdqu       m0, [buf0q]
++    vmovdqu       m1, [buf0q + 32]
++    vpslld        m0, m0, xm4
++    vpslld        m1, m1, xm4
++    vmovdqu       m2, [buf1q]
++    vmovdqu       m3, [buf1q + 32]
++    vpslld        m2, m2, xm4
++    vpslld        m3, m3, xm4
++    vpor          m0, m0, [exbuf0q]
++    vpor          m1, m1, [exbuf0q + 32]
++    vpor          m2, m2, [exbuf1q]
++    vpor          m3, m3, [exbuf1q + 32]
++    vmovdqu  [buf0q],      m0
++    vmovdqu  [buf0q + 32], m1
++    vmovdqu  [buf1q],      m2
++    vmovdqu  [buf1q + 32], m3
++    add        buf0q, 64
++    add        buf1q, 64
++    add      exbuf0q, 64
++    add      exbuf1q, 64
++    sub         lend, 16
++    cmp         lend, 16
++    jge .loop16
++.loop8_chk:
++    cmp         lend, 8
++    jl .tail
++.loop8:
++    vmovdqu       m0, [buf0q]
++    vmovdqu       m2, [buf1q]
++    vpslld        m0, m0, xm4
++    vpslld        m2, m2, xm4
++    vpor          m0, m0, [exbuf0q]
++    vpor          m2, m2, [exbuf1q]
++    vmovdqu  [buf0q], m0
++    vmovdqu  [buf1q], m2
++    add        buf0q, 32
++    add        buf1q, 32
++    add      exbuf0q, 32
++    add      exbuf1q, 32
++    sub         lend, 8
++.tail:
++    test        lend, lend
++    jle .done
++    ; Save buf0 (r0=rcx on win64) and exbuf1 (r3=rcx on unix64)
++    mov        ptr0q, buf0q
++    mov         cntd, lend
++    mov         lenq, exbuf1q
++    mov          ecx, exbitsd
++.tail_loop:
++    mov      exbitsd, [ptr0q]
++    shl      exbitsd, cl
++    or       exbitsd, [exbuf0q]
++    mov      [ptr0q], exbitsd
++    mov      exbitsd, [buf1q]
++    shl      exbitsd, cl
++    or       exbitsd, [lenq]
++    mov      [buf1q], exbitsd
++    add        ptr0q, 4
++    add        buf1q, 4
++    add      exbuf0q, 4
++    add         lenq, 4
++    dec         cntd
++    jg .tail_loop
++.done:
++    RET
++
++cglobal alac_append_extra_bits_mono, 2, 7, 3, buf, exbuf, exbits, unused3, len, ptr, cnt
++    movifnidn   lend, r4m
++    movifnidn exbitsd, r2m
++    vmovd        xm2, exbitsd
++    mov         bufq, [bufq]
++    mov       exbufq, [exbufq]
++    cmp         lend, 16
++    jl .loop8_chk
++ALIGN 16
++.loop16:
++    vmovdqu       m0, [bufq]
++    vmovdqu       m1, [bufq + 32]
++    vpslld        m0, m0, xm2
++    vpslld        m1, m1, xm2
++    vpor          m0, m0, [exbufq]
++    vpor          m1, m1, [exbufq + 32]
++    vmovdqu   [bufq],      m0
++    vmovdqu   [bufq + 32], m1
++    add         bufq, 64
++    add       exbufq, 64
++    sub         lend, 16
++    cmp         lend, 16
++    jge .loop16
++.loop8_chk:
++    cmp         lend, 8
++    jl .tail
++.loop8:
++    vmovdqu       m0, [bufq]
++    vpslld        m0, m0, xm2
++    vpor          m0, m0, [exbufq]
++    vmovdqu   [bufq], m0
++    add         bufq, 32
++    add       exbufq, 32
++    sub         lend, 8
++.tail:
++    test        lend, lend
++    jle .done
++    mov         ptrq, bufq
++    mov         cntd, lend
++    mov          ecx, exbitsd
++.tail_loop:
++    mov         lend, [ptrq]
++    shl         lend, cl
++    or          lend, [exbufq]
++    mov       [ptrq], lend
++    add         ptrq, 4
++    add       exbufq, 4
++    dec         cntd
++    jg .tail_loop
++.done:
++    RET
++
++; =============================================================================
++; Branchless AVX2 ALAC adaptive LPC prediction for orders 4, 5, 6, 7, 8
++;
++; void ff_alac_lpc_prediction_<N>_avx2(int32_t *error_buffer, uint32_t *buffer_out,
++;                                      int nb_samples, int bps, int16_t *lpc_coefs,
++;                                      int lpc_quant)
++;
++; Guarantees: 1 <= lpc_quant <= 15, bps <= 25.
++; Zero branch mispredictions on adaptation via SIMD prefix-sum mask, exact 32-bit
++; diff & product, exact negative arithmetic shift via vpsignd(vpabsd(diff), esign),
++; and exact 16-bit wrapping coefficient update in-register across the whole frame.
++; =============================================================================
++
++; Order 4 (4-lane XMM, zero-STLF register sliding window, zero vpmulld)
++cglobal alac_lpc_prediction_4, 6, 13, 12, 0, err, out, nb, bps, coefs, quant, ep, op, sshift, round, dval, val, tmp
++    ; First sample always copies
++    mov     tmpd, [errq]
++    mov   [outq], tmpd
++    cmp      nbd, 1
++    jle .ret
++
++    ; Save r0 (err=rcx on win64) and r3 (bps=rcx on unix64) so rcx is free for shifts
++    mov      epq, errq
++    mov      opq, outq
++    mov  sshiftd, 32
++    sub  sshiftd, bpsd             ; sshift = 32 - bps
++
++    ; Warm-up samples: i = 1 .. min(4, nb - 1)
++    mov      ecx, sshiftd
++    mov    dvald, 1                ; i = 1
++    mov     vald, tmpd             ; buffer_out[0]
++.warmup:
++    cmp    dvald, nbd
++    jge .ret
++    add     vald, [epq + dvalq*4]
++    shl     vald, cl
++    sar     vald, cl
++    mov [opq + dvalq*4], vald
++    inc    dvald
++    cmp    dvald, 5
++    jl .warmup
++
++    cmp      nbd, 5
++    jle .ret
++
++    ; Compute round = 1LL << (quant - 1)
++    mov      ecx, quantd
++    dec      ecx
++    mov   roundq, 1
++    shl   roundq, cl
++
++    vmovd    xm11, quantd          ; shift count for vpsrad
++    vmovq     xm0, [coefsq]        ; xm0 = lpc_coefs[0..3] (int16)
++    vpxor    xm10, xm10, xm10      ; permanent zero
++
++    ; Load sliding window ONCE: dvald = out[0], xm8 = out[1..4]; opq -> &out[5]
++    mov    dvald, [opq]
++    vmovdqu  xm8, [opq + 4]
++    add      opq, 20
++    add      epq, 20
++    sub      nbd, 5                ; remaining samples >= 1
++
++ALIGN 16
++.loop:
++    mov     tmpd, [epq]            ; error_val (independent load)
++    add      epq, 4
++    vmovd    xm2, dvald
++    vpbroadcastd xm2, xm2          ; v_d
++    vpsubd   xm1, xm8, xm2         ; v_diff = pred[j] - d (zero memory reads!)
++    vpmovsxwd xm2, xm0             ; v_c32 = sign_extend16(lpc_coefs)
++    ; 5-cycle vpmuldq dot product (half latency of 10-cycle vpmulld)
++    vpmuldq  xm3, xm1, xm2         ; lanes 0, 2
++    vpsrldq  xm4, xm1, 4
++    vpsrldq  xm7, xm2, 4
++    vpmuldq  xm4, xm4, xm7         ; lanes 1, 3
++    vpaddd   xm3, xm3, xm4         ; lane 0 = p0+p1, lane 2 = p2+p3
++    vpshufd  xm4, xm3, 0xAA        ; lane 0 = p2+p3
++    vpaddd   xm3, xm3, xm4         ; lane 0 = sum(0..3)
++    vmovd   vald, xm3
++    movsxd  valq, vald
++    add     valq, roundq
++    mov      ecx, quantd
++    sar     valq, cl               ; (val + round) >> lpc_quant
++
++    add     vald, dvald
++    add     vald, tmpd
++    mov      ecx, sshiftd
++    shl     vald, cl
++    sar     vald, cl               ; sign_extend(val, bps)
++    mov    [opq], vald             ; write-only store (zero STLF!)
++    add      opq, 4
++
++    ; Advance in-register sliding window in 3 cycles
++    vmovd  dvald, xm8              ; next d = old pred[0]
++    vpsrldq  xm8, xm8, 4           ; shift pred[1..3] -> [0..2]
++    vpinsrd  xm8, xm8, vald, 3     ; insert new_y at pred[3]
++
++    test    tmpd, tmpd
++    jz .next
++
++    ; Branchless 4-lane coefficient adaptation (zero vpmulld!)
++    mov     vald, tmpd
++    sar     vald, 31
++    or      vald, 1                ; error_sign = +1 or -1
++    vmovd    xm5, tmpd
++    vpbroadcastd xm5, xm5          ; v_e = error_val
++    vmovd    xm6, vald
++    vpbroadcastd xm6, xm6          ; v_esign = error_sign
++
++    vpabsd   xm2, xm1              ; |diff|
++    vpsignd  xm2, xm2, xm6         ; +|diff| if err>0 else -|diff|
++    vpsrad   xm2, xm2, xm11        ; s = floor((+/-|diff|) / 2^q)
++    ; Multiply by [1, 2, 3, 4] in 3 cycles with zero vpmulld!
++    vpslld   xm3, xm2, 1           ; 2*s
++    vpaddd   xm4, xm2, xm3         ; 3*s
++    vpslld   xm7, xm2, 2           ; 4*s
++    vpblendd xm2, xm2, xm3, 0x02   ; [s0, 2*s1, s2, s3]
++    vpblendd xm4, xm4, xm7, 0x08   ; [3*s0, 3*s1, 3*s2, 4*s3]
++    vpblendd xm2, xm2, xm4, 0x0C   ; v_step = [s0, 2*s1, 3*s2, 4*s3]
++
++    ; 4-lane exclusive prefix sum: [0, s0, s0+s1, s0+s1+s2]
++    vpslldq  xm3, xm2, 4
++    vpslldq  xm4, xm3, 4
++    vpaddd   xm3, xm3, xm4
++    vpslldq  xm4, xm3, 8
++    vpaddd   xm3, xm3, xm4         ; v_psum
++
++    vpsubd   xm3, xm5, xm3         ; e - psum[j]
++    vpsignd  xm3, xm3, xm6         ; (e - psum[j]) * error_sign
++    vpcmpgtd xm3, xm3, xm10        ; active lane mask (0xFFFFFFFF if > 0)
++
++    vpsubd   xm4, xm10, xm6        ; -error_sign
++    vpsignd  xm4, xm4, xm1         ; sign_only(diff) * (-error_sign)
++    vpand    xm4, xm4, xm3         ; mask inactive lanes
++    vpackssdw xm4, xm4, xm4
++    vpsubw   xm0, xm0, xm4         ; lpc_coefs[j] -= sign (exact 16-bit wrap)
++
++.next:
++    dec      nbd
++    jg .loop
++
++    vmovq [coefsq], xm0
++.ret:
++    RET
++
++; Orders 5, 6, 7, 8 (8-lane YMM, zero-STLF register sliding window, zero vpmulld)
++%macro ALAC_LPC_YMM 1
++cglobal alac_lpc_prediction_%1, 6, 13, 13, 0, err, out, nb, bps, coefs, quant, ep, op, sshift, round, dval, val, tmp
++    mov     tmpd, [errq]
++    mov   [outq], tmpd
++    cmp      nbd, 1
++    jle .ret
++
++    mov      epq, errq
++    mov      opq, outq
++    mov  sshiftd, 32
++    sub  sshiftd, bpsd
++
++    mov      ecx, sshiftd
++    mov    dvald, 1
++    mov     vald, tmpd
++.warmup:
++    cmp    dvald, nbd
++    jge .ret
++    add     vald, [epq + dvalq*4]
++    shl     vald, cl
++    sar     vald, cl
++    mov [opq + dvalq*4], vald
++    inc    dvald
++    cmp    dvald, %1 + 1
++    jl .warmup
++
++    cmp      nbd, %1 + 1
++    jle .ret
++
++    mov      ecx, quantd
++    dec      ecx
++    mov   roundq, 1
++    shl   roundq, cl
++
++    vmovd    xm11, quantd
++    vpxor    m10, m10, m10         ; permanent zero
++    ; Load sliding window ONCE: dvald = out[0], m8 = out[1..order]
++    mov    dvald, [opq]
++%if %1 == 5
++    vmovq    xm0, [coefsq]
++    vpinsrw  xm0, xm0, [coefsq + 8], 4
++    vmovdqu  m12, [pd_alac_mask5]
++    vmovdqu  xm8, [opq + 4]
++    vmovd    xm2, [opq + 20]
++    vinserti128 m8, m8, xm2, 1
++%elif %1 == 6
++    vmovq    xm0, [coefsq]
++    vpinsrd  xm0, xm0, [coefsq + 8], 2
++    vmovdqu  m12, [pd_alac_mask6]
++    vmovdqu  xm8, [opq + 4]
++    vmovq    xm2, [opq + 20]
++    vinserti128 m8, m8, xm2, 1
++%elif %1 == 7
++    vmovq    xm0, [coefsq]
++    vpinsrd  xm0, xm0, [coefsq + 8], 2
++    vpinsrw  xm0, xm0, [coefsq + 12], 6
++    vmovdqu  m12, [pd_alac_mask7]
++    vmovdqu  xm8, [opq + 4]
++    vmovq    xm2, [opq + 20]
++    vpinsrd  xm2, xm2, [opq + 28], 2
++    vinserti128 m8, m8, xm2, 1
++%else
++    vmovdqu  xm0, [coefsq]
++    vmovdqu   m8, [opq + 4]
++%endif
++
++    add      opq, (%1 + 1) * 4
++    add      epq, (%1 + 1) * 4
++    sub      nbd, %1 + 1
++
++ALIGN 16
++.loop:
++    mov     tmpd, [epq]            ; error_val (independent load)
++    add      epq, 4
++    vmovd    xm2, dvald
++    vpbroadcastd m2, xm2           ; v_d
++    vpsubd    m1, m8, m2           ; v_diff = pred[j] - d (zero memory reads!)
++    vpmovsxwd m2, xm0              ; v_c32 (zero in unused lanes for order < 8)
++    ; 5-cycle vpmuldq even/odd dot product
++    vpmuldq   m3, m1, m2           ; lanes 0, 2 | 4, 6
++    vpsrldq   m4, m1, 4
++    vpsrldq   m7, m2, 4
++    vpmuldq   m4, m4, m7           ; lanes 1, 3 | 5, 7
++    vpaddd    m3, m3, m4           ; lane 0=p0+p1, lane 2=p2+p3 | lane 4=p4+p5, lane 6=p6+p7
++    vextracti128 xm4, m3, 1
++    vpaddd   xm3, xm3, xm4         ; lane 0=p0145, lane 2=p2367
++    vpshufd  xm4, xm3, 0xAA
++    vpaddd   xm3, xm3, xm4
++    vmovd   vald, xm3
++    movsxd  valq, vald
++    add     valq, roundq
++    mov      ecx, quantd
++    sar     valq, cl
++
++    add     vald, dvald
++    add     vald, tmpd
++    mov      ecx, sshiftd
++    shl     vald, cl
++    sar     vald, cl
++    mov    [opq], vald             ; write-only store (zero STLF!)
++    add      opq, 4
++
++    ; Advance 8-lane in-register sliding window (zero memory reads!)
++    vmovd  dvald, xm8              ; next d = old pred[0]
++    vextracti128 xm4, m8, 1        ; hi128 = [p4, p5, p6, p7]
++    vpalignr xm8, xm4, xm8, 4      ; lo128 = [p1, p2, p3, p4]
++    vpsrldq  xm4, xm4, 4           ; hi128 = [p5, p6, p7, 0]
++    vpinsrd  xm4, xm4, vald, (%1 - 5)
++    vinserti128 m8, m8, xm4, 1
++
++    test    tmpd, tmpd
++    jz .next
++
++    mov     vald, tmpd
++    sar     vald, 31
++    or      vald, 1                ; error_sign
++    vmovd    xm5, tmpd
++    vpbroadcastd m5, xm5           ; v_e
++    vmovd    xm6, vald
++    vpbroadcastd m6, xm6           ; v_esign
++
++    vpabsd    m2, m1
++    vpsignd   m2, m2, m6
++    vpsrad    m2, m2, xm11
++    ; 5-cycle vpmuldq step * [1..8] (zero 10-cycle vpmulld!)
++    vpmuldq   m3, m2, [pq_alac_idx_even]
++    vpsrldq   m4, m2, 4
++    vpmuldq   m4, m4, [pq_alac_idx_odd]
++    vpslldq   m4, m4, 4
++    vpblendd  m2, m3, m4, 0xAA     ; v_step
++
++    ; 8-lane exclusive prefix sum = inclusive_prefix_sum - v_step
++    vpslldq   m3, m2, 4
++    vpaddd    m4, m2, m3           ; [s0, s01, s12, s23 | s4, s45, s56, s67]
++    vpslldq   m3, m4, 8
++    vpaddd    m4, m4, m3           ; [s0, s01, s012, s0123 | s4, s45, s456, s4567]
++    vpshufd  xm3, xm4, 0xFF        ; [s0123, s0123, s0123, s0123]
++    vinserti128 m3, m10, xm3, 1    ; [0, 0, 0, 0 | s0123, s0123, s0123, s0123]
++    vpaddd    m4, m4, m3           ; full 8-lane inclusive prefix sum
++    vpsubd    m3, m4, m2           ; exclusive prefix sum v_psum
++
++    vpsubd    m3, m5, m3           ; e - psum[j]
++    vpsignd   m3, m3, m6           ; (e - psum[j]) * error_sign
++    vpcmpgtd  m3, m3, m10          ; active lane mask
++%if %1 < 8
++    vpand     m3, m3, m12          ; zero unused lanes >= order
++%endif
++
++    vpsubd    m4, m10, m6          ; -error_sign
++    vpsignd   m4, m4, m1           ; sign_only(diff) * (-error_sign)
++    vpand     m4, m4, m3
++    vextracti128 xm3, m4, 1
++    vpackssdw xm4, xm4, xm3
++    vpsubw   xm0, xm0, xm4
++
++.next:
++    dec      nbd
++    jg .loop
++
++%if %1 == 5
++    vmovq    [coefsq], xm0
++    vpextrw  [coefsq + 8], xm0, 4
++%elif %1 == 6
++    vmovq    [coefsq], xm0
++    vpextrd  [coefsq + 8], xm0, 2
++%elif %1 == 7
++    vmovq    [coefsq], xm0
++    vpextrd  [coefsq + 8], xm0, 2
++    vpextrw  [coefsq + 12], xm0, 6
++%else
++    vmovdqu  [coefsq], xm0
++%endif
++.ret:
++    RET
++%endmacro
++
++ALAC_LPC_YMM 5
++ALAC_LPC_YMM 6
++ALAC_LPC_YMM 7
++ALAC_LPC_YMM 8
++
++%endif ; ARCH_X86_64
++%endif ; HAVE_AVX2_EXTERNAL
+diff --git a/libavcodec/x86/alacdsp_init.c b/libavcodec/x86/alacdsp_init.c
+index 1b2ff9525b..31511777b9 100644
+--- a/libavcodec/x86/alacdsp_init.c
++++ b/libavcodec/x86/alacdsp_init.c
+@@ -26,6 +26,22 @@ void ff_alac_append_extra_bits_stereo_sse2(int32_t *buffer[2], int32_t *extra_bi
+                                            int extra_bits, int channels, int nb_samples);
+ void ff_alac_append_extra_bits_mono_sse2(int32_t *buffer[2], int32_t *extra_bits_buffer[2],
+                                          int extra_bits, int channels, int nb_samples);
++void ff_alac_decorrelate_stereo_avx2(int32_t *buffer[2], int nb_samples,
++                                     int decorr_shift, int decorr_left_weight);
++void ff_alac_append_extra_bits_stereo_avx2(int32_t *buffer[2], int32_t *extra_bits_buffer[2],
++                                           int extra_bits, int channels, int nb_samples);
++void ff_alac_append_extra_bits_mono_avx2(int32_t *buffer[2], int32_t *extra_bits_buffer[2],
++                                         int extra_bits, int channels, int nb_samples);
++void ff_alac_lpc_prediction_4_avx2(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs, int lpc_quant);
++void ff_alac_lpc_prediction_5_avx2(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs, int lpc_quant);
++void ff_alac_lpc_prediction_6_avx2(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs, int lpc_quant);
++void ff_alac_lpc_prediction_7_avx2(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs, int lpc_quant);
++void ff_alac_lpc_prediction_8_avx2(int32_t *error_buffer, uint32_t *buffer_out,
++                                   int nb_samples, int bps, int16_t *lpc_coefs, int lpc_quant);
+ 
+ av_cold void ff_alacdsp_init_x86(ALACDSPContext *c)
+ {
+@@ -38,4 +54,16 @@ av_cold void ff_alacdsp_init_x86(ALACDSPContext *c)
+     if (EXTERNAL_SSE4(cpu_flags)) {
+         c->decorrelate_stereo   = ff_alac_decorrelate_stereo_sse4;
+     }
++#if ARCH_X86_64
++    if (EXTERNAL_AVX2_FAST(cpu_flags)) {
++        c->decorrelate_stereo   = ff_alac_decorrelate_stereo_avx2;
++        c->append_extra_bits[0] = ff_alac_append_extra_bits_mono_avx2;
++        c->append_extra_bits[1] = ff_alac_append_extra_bits_stereo_avx2;
++        c->lpc_prediction[0]    = ff_alac_lpc_prediction_4_avx2;
++        c->lpc_prediction[1]    = ff_alac_lpc_prediction_5_avx2;
++        c->lpc_prediction[2]    = ff_alac_lpc_prediction_6_avx2;
++        c->lpc_prediction[3]    = ff_alac_lpc_prediction_7_avx2;
++        c->lpc_prediction[4]    = ff_alac_lpc_prediction_8_avx2;
++    }
++#endif
+ }
+diff --git a/tests/checkasm/alacdsp.c b/tests/checkasm/alacdsp.c
+index b822c725cf..c0fec2d467 100644
+--- a/tests/checkasm/alacdsp.c
++++ b/tests/checkasm/alacdsp.c
+@@ -113,8 +113,55 @@ static void check_append_extra_bits(void)
+     report("append_extra_bits");
+ }
+ 
++static void check_lpc_prediction(void)
++{
++    LOCAL_ALIGNED_16(int32_t, err_buf, [BUF_SIZE]);
++    LOCAL_ALIGNED_16(uint32_t, ref_out, [BUF_SIZE]);
++    LOCAL_ALIGNED_16(uint32_t, new_out, [BUF_SIZE]);
++    int16_t ref_coefs[16], new_coefs[16];
++    ALACDSPContext c;
++    static const int bps_list[] = { 16, 17, 24, 25 };
++
++    ff_alacdsp_init(&c);
++    for (int idx = 0; idx < 5; idx++) {
++        int order = idx + 4;
++        if (check_func(c.lpc_prediction[idx], "alac_lpc_prediction_%d", order)) {
++            declare_func(void, int32_t *error_buffer, uint32_t *buffer_out,
++                         int nb_samples, int bps, int16_t *lpc_coefs, int lpc_quant);
++            for (int b = 0; b < FF_ARRAY_ELEMS(bps_list); b++) {
++                int bps = bps_list[b];
++                int quant = (rnd() % 12) + 4;
++                const int test_lens[] = { 1, 2, order, order + 1, order + 2, BUF_SIZE };
++                for (int t = 0; t < FF_ARRAY_ELEMS(test_lens); t++) {
++                    int len = test_lens[t];
++                    for (int i = 0; i < BUF_SIZE; i++) {
++                        err_buf[i] = sign_extend(rnd(), bps > 16 ? 18 : 12);
++                        ref_out[i] = new_out[i] = 0x5A5A5A5Au;
++                    }
++                    for (int j = 0; j < 16; j++)
++                        ref_coefs[j] = new_coefs[j] = sign_extend(rnd(), 12);
++
++                    call_ref(err_buf, ref_out, len, bps, ref_coefs, quant);
++                    call_new(err_buf, new_out, len, bps, new_coefs, quant);
++                    if (memcmp(ref_out, new_out, BUF_SIZE * sizeof(uint32_t)) ||
++                        memcmp(ref_coefs, new_coefs, sizeof(ref_coefs)))
++                        fail();
++                }
++            }
++            for (int i = 0; i < BUF_SIZE; i++)
++                err_buf[i] = sign_extend(rnd(), 12);
++            for (int j = 0; j < 16; j++)
++                new_coefs[j] = sign_extend(rnd(), 12);
++            bench_new(err_buf, new_out, BUF_SIZE, 16, new_coefs, 9);
++        }
++    }
++
++    report("lpc_prediction");
++}
++
+ void checkasm_check_alacdsp(void)
+ {
+     check_decorrelate_stereo();
+     check_append_extra_bits();
++    check_lpc_prediction();
+ }

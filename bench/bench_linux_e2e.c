@@ -34,6 +34,7 @@
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/samplefmt.h>
 #include <libswscale/swscale.h>
 
 static double now_ms(void)
@@ -103,7 +104,7 @@ static int cmd_probe(const char *path)
     return 0;
 }
 
-static int cmd_decode(const char *path, int threads, int max_frames, const char *decoder_name)
+static int cmd_decode(const char *path, int threads, int max_frames, const char *decoder_name, int force_slice)
 {
     AVFormatContext *fmt = NULL;
     AVCodecContext *ctx = NULL;
@@ -135,6 +136,8 @@ static int cmd_decode(const char *path, int threads, int max_frames, const char 
     if (!ctx || avcodec_parameters_to_context(ctx, fmt->streams[vs]->codecpar) < 0)
         goto fail;
     ctx->thread_count = threads;
+    if (force_slice)
+        ctx->thread_type = FF_THREAD_SLICE;
     if (avcodec_open2(ctx, dec, NULL) < 0)
         goto fail;
     pkt = av_packet_alloc();
@@ -636,17 +639,138 @@ static int cmd_gif_mem(const char *path, int threads, int e2e, int iters)
     return 0;
 }
 
+static uint64_t hash_audio_frame(uint64_t h, const AVFrame *f)
+{
+    int bps = av_get_bytes_per_sample((enum AVSampleFormat)f->format);
+    int planar = av_sample_fmt_is_planar((enum AVSampleFormat)f->format);
+    int ch = f->ch_layout.nb_channels;
+    if (bps <= 0 || ch <= 0)
+        return h;
+    if (planar) {
+        size_t sz = (size_t)f->nb_samples * (size_t)bps;
+        for (int c = 0; c < ch; c++)
+            if (f->extended_data[c])
+                h = fnv1a_update(h, f->extended_data[c], sz);
+    } else {
+        size_t sz = (size_t)f->nb_samples * (size_t)bps * (size_t)ch;
+        if (f->data[0])
+            h = fnv1a_update(h, f->data[0], sz);
+    }
+    return h;
+}
+
+static int cmd_audio_mem(const char *path, int threads, int iters)
+{
+    AVFormatContext *fmt = NULL;
+    if (avformat_open_input(&fmt, path, NULL, NULL) < 0)
+        return 1;
+    if (avformat_find_stream_info(fmt, NULL) < 0) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    int si = -1;
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            si = (int)i;
+            break;
+        }
+    }
+    if (si < 0) {
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    int cap = 1024, npkts = 0;
+    AVPacket **pkts = malloc(sizeof(*pkts) * (size_t)cap);
+    AVPacket *tmp = av_packet_alloc();
+    if (!pkts || !tmp) {
+        free(pkts);
+        av_packet_free(&tmp);
+        avformat_close_input(&fmt);
+        return 1;
+    }
+    while (av_read_frame(fmt, tmp) >= 0) {
+        if (tmp->stream_index == si) {
+            if (npkts == cap) {
+                cap *= 2;
+                AVPacket **np = realloc(pkts, sizeof(*pkts) * (size_t)cap);
+                if (!np) break;
+                pkts = np;
+            }
+            pkts[npkts] = av_packet_alloc();
+            av_packet_move_ref(pkts[npkts], tmp);
+            npkts++;
+        } else {
+            av_packet_unref(tmp);
+        }
+    }
+    av_packet_free(&tmp);
+
+    const AVCodec *dec = avcodec_find_decoder(fmt->streams[si]->codecpar->codec_id);
+    if (!dec || npkts == 0) {
+        for (int i = 0; i < npkts; i++) av_packet_free(&pkts[i]);
+        free(pkts);
+        avformat_close_input(&fmt);
+        return 1;
+    }
+
+    uint64_t ref_hash = 14695981039346656037ULL;
+    int64_t total_samples = 0;
+    double t0 = 0.0;
+    if (iters < 1) iters = 1;
+
+    for (int it = -1; it < iters; it++) {
+        if (it == 0)
+            t0 = now_ms();
+        AVCodecContext *ctx = avcodec_alloc_context3(dec);
+        avcodec_parameters_to_context(ctx, fmt->streams[si]->codecpar);
+        ctx->thread_count = threads;
+        if (avcodec_open2(ctx, dec, NULL) < 0) {
+            avcodec_free_context(&ctx);
+            break;
+        }
+        AVFrame *frm = av_frame_alloc();
+        int64_t samps = 0;
+        for (int i = 0; i <= npkts; i++) {
+            if (avcodec_send_packet(ctx, i < npkts ? pkts[i] : NULL) < 0 && i < npkts)
+                continue;
+            while (avcodec_receive_frame(ctx, frm) == 0) {
+                if (it == -1)
+                    ref_hash = hash_audio_frame(ref_hash, frm);
+                samps += frm->nb_samples;
+                av_frame_unref(frm);
+            }
+        }
+        if (it == -1)
+            total_samples = samps;
+        av_frame_free(&frm);
+        avcodec_free_context(&ctx);
+    }
+
+    double dt = (now_ms() - t0) / (double)iters;
+    double msps = dt > 0.0 ? ((double)total_samples / (dt * 1000.0)) : 0.0;
+    printf("RESULT ms=%.3f fps=%.2f hash=%016llx samples=%lld\n",
+           dt, msps, (unsigned long long)ref_hash, (long long)total_samples);
+
+    for (int i = 0; i < npkts; i++)
+        av_packet_free(&pkts[i]);
+    free(pkts);
+    avformat_close_input(&fmt);
+    return total_samples > 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     av_log_set_level(AV_LOG_ERROR);
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <probe|decode|seek-exact|seek-mkv|swscale|gif-mem> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s <probe|decode|decode-slice|seek-exact|seek-mkv|swscale|gif-mem|audio-mem> ...\n", argv[0]);
         return 2;
     }
     if (strcmp(argv[1], "probe") == 0)
         return cmd_probe(argv[2]);
     if (strcmp(argv[1], "decode") == 0 && argc >= 5)
-        return cmd_decode(argv[2], atoi(argv[3]), atoi(argv[4]), argc >= 6 ? argv[5] : "auto");
+        return cmd_decode(argv[2], atoi(argv[3]), atoi(argv[4]), argc >= 6 ? argv[5] : "auto", 0);
+    if (strcmp(argv[1], "decode-slice") == 0 && argc >= 5)
+        return cmd_decode(argv[2], atoi(argv[3]), atoi(argv[4]), argc >= 6 ? argv[5] : "auto", 1);
     if (strcmp(argv[1], "seek-exact") == 0 && argc >= 5)
         return cmd_seek_exact(argv[2], atof(argv[3]), atoi(argv[4]), argc >= 6 ? argv[5] : "auto");
     if (strcmp(argv[1], "seek-mkv") == 0 && argc >= 4)
@@ -655,6 +779,8 @@ int main(int argc, char **argv)
         return cmd_swscale(argv[2], argv[3], atoi(argv[4]), argc >= 6 ? atoi(argv[5]) : 1);
     if (strcmp(argv[1], "gif-mem") == 0 && argc >= 6)
         return cmd_gif_mem(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
+    if (strcmp(argv[1], "audio-mem") == 0 && argc >= 5)
+        return cmd_audio_mem(argv[2], atoi(argv[3]), atoi(argv[4]));
     fprintf(stderr, "Invalid arguments\n");
     return 2;
 }
