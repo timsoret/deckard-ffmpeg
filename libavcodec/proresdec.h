@@ -54,6 +54,8 @@ typedef struct {
     int frame_type;              ///< 0 = progressive, 1 = tff, 2 = bff
     uint8_t qmat_luma[64];
     uint8_t qmat_chroma[64];
+    uint8_t qmat_luma_raw[64];
+    uint8_t qmat_chroma_raw[64];
     SliceContext *slices;
     int slice_count;             ///< number of slices in the current picture
     int slices_per_row;          ///< number of slices per macroblock row

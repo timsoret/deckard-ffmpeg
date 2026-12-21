@@ -243,11 +243,13 @@ static int decode_frame_header(ProresContext *ctx, const uint8_t *buf,
     width  = AV_RB16(buf + 8);
     height = AV_RB16(buf + 10);
 
-    if (width != avctx->width || height != avctx->height) {
+    if (width != avctx->coded_width || height != avctx->coded_height ||
+        AV_CEIL_RSHIFT(width, avctx->lowres) != avctx->width ||
+        AV_CEIL_RSHIFT(height, avctx->lowres) != avctx->height) {
         int ret;
 
         av_log(avctx, AV_LOG_WARNING, "picture resolution change: %dx%d -> %dx%d\n",
-               avctx->width, avctx->height, width, height);
+               avctx->coded_width, avctx->coded_height, width, height);
         if ((ret = ff_set_dimensions(avctx, width, height)) < 0)
             return ret;
         dimensions_changed = 1;
@@ -294,21 +296,25 @@ static int decode_frame_header(ProresContext *ctx, const uint8_t *buf,
         enum AVPixelFormat pix_fmts[HWACCEL_MAX + 2], *fmtp = pix_fmts;
         int ret;
 
-        ctx->pix_fmt = pix_fmt;
+        if (avctx->lowres) {
+            avctx->pix_fmt = ctx->pix_fmt = pix_fmt;
+        } else {
+            ctx->pix_fmt = pix_fmt;
 
 #if CONFIG_PRORES_VIDEOTOOLBOX_HWACCEL
-        *fmtp++ = AV_PIX_FMT_VIDEOTOOLBOX;
+            *fmtp++ = AV_PIX_FMT_VIDEOTOOLBOX;
 #endif
 #if CONFIG_PRORES_VULKAN_HWACCEL
-        *fmtp++ = AV_PIX_FMT_VULKAN;
+            *fmtp++ = AV_PIX_FMT_VULKAN;
 #endif
-        *fmtp++ = ctx->pix_fmt;
-        *fmtp = AV_PIX_FMT_NONE;
+            *fmtp++ = ctx->pix_fmt;
+            *fmtp = AV_PIX_FMT_NONE;
 
-        if ((ret = ff_get_format(avctx, pix_fmts)) < 0)
-            return ret;
+            if ((ret = ff_get_format(avctx, pix_fmts)) < 0)
+                return ret;
 
-        avctx->pix_fmt = ret;
+            avctx->pix_fmt = ret;
+        }
 #else
         avctx->pix_fmt = ctx->pix_fmt = pix_fmt;
 #endif
@@ -328,9 +334,11 @@ static int decode_frame_header(ProresContext *ctx, const uint8_t *buf,
             av_log(avctx, AV_LOG_ERROR, "Header truncated\n");
             return AVERROR_INVALIDDATA;
         }
+        memcpy(ctx->qmat_luma_raw, ptr, 64);
         ff_permute_scantable(ctx->qmat_luma, ctx->prodsp.idct_permutation, ptr);
         ptr += 64;
     } else {
+        memset(ctx->qmat_luma_raw, 4, 64);
         memset(ctx->qmat_luma, 4, 64);
     }
 
@@ -339,8 +347,10 @@ static int decode_frame_header(ProresContext *ctx, const uint8_t *buf,
             av_log(avctx, AV_LOG_ERROR, "Header truncated\n");
             return AVERROR_INVALIDDATA;
         }
+        memcpy(ctx->qmat_chroma_raw, ptr, 64);
         ff_permute_scantable(ctx->qmat_chroma, ctx->prodsp.idct_permutation, ptr);
     } else {
+        memcpy(ctx->qmat_chroma_raw, ctx->qmat_luma_raw, 64);
         memcpy(ctx->qmat_chroma, ctx->qmat_luma, 64);
     }
 
@@ -379,11 +389,11 @@ static int decode_picture_header(AVCodecContext *avctx, const uint8_t *buf, cons
     ctx->slice_mb_width  = 1 << log2_slice_mb_width;
     ctx->slice_mb_height = 1 << log2_slice_mb_height;
 
-    ctx->mb_width  = (avctx->width  + 15) >> 4;
+    ctx->mb_width  = (avctx->coded_width  + 15) >> 4;
     if (ctx->frame_type)
-        ctx->mb_height = (avctx->height + 31) >> 5;
+        ctx->mb_height = (avctx->coded_height + 31) >> 5;
     else
-        ctx->mb_height = (avctx->height + 15) >> 4;
+        ctx->mb_height = (avctx->coded_height + 15) >> 4;
 
     // QT ignores the written value
     // slice_count = AV_RB16(buf + 5);
@@ -1478,6 +1488,513 @@ static int decode_row_strip_thread(AVCodecContext *avctx, void *arg, int jobnr, 
     return 0;
 }
 
+static av_always_inline uint16_t prores_lowres_clip(int val, int bits_12)
+{
+    /* Match ProRes 10-bit (bias 512, [4..1019]) & 12-bit (bias 2048, [4..4091]) */
+    if (bits_12) {
+        int p = (((val + 1) >> 1) + 8192 + 2) >> 2;
+        return (uint16_t)av_clip(p, 4, 4091);
+    } else {
+        int p = (((val + 1) >> 1) + 8192 + 8) >> 4;
+        return (uint16_t)av_clip(p, 4, 1019);
+    }
+}
+
+/* Decode only the leading blocks_per_slice DC coefficients into compact out[0..n-1]
+ * with stride coeff_stride (1 for lowres=3, 4 for lowres=2, 16 for lowres=1). */
+static int decode_dc_coeffs_lowres(const uint8_t *buf, unsigned buf_size,
+                                   int16_t *out, int blocks_per_slice, int coeff_stride,
+                                   unsigned *pbit_idx)
+{
+    const unsigned total_bits = buf_size << 3;
+    const unsigned safe_limit = total_bits > 64 ? total_bits - 64 : 0;
+    unsigned bit_idx = 0, bits_valid = 0, bits, code, dc_cb;
+    uint64_t bitbuf = 0;
+    int16_t prev_dc;
+    int i, sign;
+
+    if (!buf_size) {
+        for (i = 0; i < blocks_per_slice; i++)
+            out[i * coeff_stride] = 0;
+        *pbit_idx = 0;
+        return 0;
+    }
+
+    if (safe_limit) {
+        bitbuf     = AV_RB64(buf);
+        bits_valid = 64;
+        if (prores_decode_cw_slow((uint32_t)(bitbuf >> 32), FIRST_DC_CB, &code, &bits) < 0)
+            return AVERROR_INVALIDDATA;
+        bitbuf    <<= bits;
+        bits_valid -= bits;
+        bit_idx     = bits;
+    } else {
+        if (prores_decode_cw_slow(prores_peek32_safe(buf, buf_size, 0), FIRST_DC_CB, &code, &bits) < 0)
+            return AVERROR_INVALIDDATA;
+        bit_idx = bits;
+    }
+
+    prev_dc = TOSIGNED(code);
+    out[0]  = prev_dc;
+    out    += coeff_stride;
+
+    dc_cb = 3;
+    sign  = 0;
+    for (i = 1; i < blocks_per_slice; i++, out += coeff_stride) {
+        if (bit_idx < safe_limit) {
+            uint16_t e;
+            if (bits_valid < 8) {
+                bitbuf     = AV_RB64(buf + (bit_idx >> 3)) << (bit_idx & 7);
+                bits_valid = 64 - (bit_idx & 7);
+            }
+            e = prores_dc_lut[dc_cb][bitbuf >> 56];
+            if (e) {
+                bits        = e & 0xF;
+                dc_cb       = (e >> 4) & 0xF;
+                code        = e >> 8;
+                bitbuf    <<= bits;
+                bits_valid -= bits;
+                bit_idx    += bits;
+            } else {
+                bitbuf     = AV_RB64(buf + (bit_idx >> 3)) << (bit_idx & 7);
+                bits_valid = 64 - (bit_idx & 7);
+                if (prores_decode_cw_slow((uint32_t)(bitbuf >> 32), dc_cb_code[dc_cb], &code, &bits) < 0)
+                    return AVERROR_INVALIDDATA;
+                dc_cb       = dc_to_cb_idx[FFMIN(code, 6U)];
+                bitbuf    <<= bits;
+                bits_valid -= bits;
+                bit_idx    += bits;
+            }
+        } else {
+            if (prores_decode_cw_slow(prores_peek32_safe(buf, buf_size, bit_idx),
+                                      dc_cb_code[dc_cb], &code, &bits) < 0)
+                return AVERROR_INVALIDDATA;
+            dc_cb      = dc_to_cb_idx[FFMIN(code, 6U)];
+            bit_idx   += bits;
+            bits_valid = 0;
+        }
+
+        if (code) sign ^= -(int)(code & 1);
+        else      sign  = 0;
+        prev_dc += (int16_t)((((int)(code + 1) >> 1) ^ sign) - sign);
+        out[0]   = prev_dc;
+    }
+
+    *pbit_idx = bit_idx;
+    return 0;
+}
+
+/* Early-exit AC decoder for lowres=2 (max_scan=4: top-left 2x2) and lowres=1 (max_scan=16: top-left 4x4).
+ * Both progressive and interlaced ProRes scans place the exact 2x2 block in indices 0..3
+ * and the exact 4x4 block in indices 0..15, so decoding stops immediately once pos reaches the cutoff! */
+static int decode_ac_coeffs_lowres(const uint8_t *buf, unsigned buf_size,
+                                   unsigned bit_idx, int16_t *out,
+                                   int log2_block_count, const uint8_t *raw_scan,
+                                   unsigned max_scan, int lowres)
+{
+    const unsigned blocks_per_slice = 1U << log2_block_count;
+    const unsigned block_mask       = blocks_per_slice - 1;
+    const unsigned cutoff           = max_scan << log2_block_count;
+    const unsigned total_bits       = buf_size << 3;
+    const uint8_t *const safe_ptr   = buf_size > 14 ? buf + buf_size - 14 : buf;
+    unsigned pos = block_mask, run_cb = 0, lev_cb = 1;
+
+    if (!buf_size)
+        return 0;
+
+    if ((bit_idx >> 3) + 14 < buf_size) {
+        const uint8_t *ptr = buf + (bit_idx >> 3);
+        uint64_t bitbuf    = AV_RB64(ptr) << (bit_idx & 7);
+        unsigned bits_valid = 64 - (bit_idx & 7);
+        ptr += 8;
+
+        while (ptr < safe_ptr) {
+            uint16_t re, le;
+            unsigned bits_r, bits_l, raw_idx, dst_idx;
+            int16_t coeff;
+
+            if (bits_valid < 18) {
+                bitbuf     |= (AV_RB64(ptr) >> 24) << (24 - bits_valid);
+                ptr        += 5;
+                bits_valid += 40;
+            }
+
+            re = prores_ac_run_lut[run_cb][bitbuf >> 56];
+            if (re) {
+                bits_r      = re & 0xF;
+                run_cb      = (re >> 4) & 0xF;
+                pos        += re >> 8;
+                bitbuf    <<= bits_r;
+                bits_valid -= bits_r;
+            } else {
+                uint16_t qe;
+                unsigned run_val;
+                if (bits_valid < 32) {
+                    bitbuf     |= (uint64_t)AV_RB32(ptr) << (32 - bits_valid);
+                    ptr        += 4;
+                    bits_valid += 32;
+                }
+                qe     = prores_run_q_lut[run_cb][av_log2((uint32_t)(bitbuf >> 32))];
+                bits_r = qe & 0xFF;
+                if (!bits_r)
+                    return AVERROR_INVALIDDATA;
+                run_val     = (unsigned)(bitbuf >> (64 - bits_r)) + (int8_t)(qe >> 8);
+                run_cb      = run_to_cb_idx[FFMIN(run_val, 15U)];
+                pos        += run_val + 1;
+                bitbuf    <<= bits_r;
+                bits_valid -= bits_r;
+                if (bits_valid < 10) {
+                    bitbuf     |= (uint64_t)AV_RB32(ptr) << (32 - bits_valid);
+                    ptr        += 4;
+                    bits_valid += 32;
+                }
+            }
+
+            if (pos >= cutoff)
+                return 0;
+
+            le = prores_ac_lev_lut[lev_cb][bitbuf >> 54];
+            if (le) {
+                bits_l      = le & 0xF;
+                lev_cb      = (le >> 4) & 0xF;
+                bitbuf    <<= bits_l;
+                bits_valid -= bits_l;
+                coeff       = (int8_t)(le >> 8);
+            } else {
+                uint16_t qe;
+                uint32_t raw;
+                unsigned lev_val;
+                int sign;
+                if (bits_valid < 32) {
+                    bitbuf     |= (uint64_t)AV_RB32(ptr) << (32 - bits_valid);
+                    ptr        += 4;
+                    bits_valid += 32;
+                }
+                qe     = prores_lev_q_lut[lev_cb][av_log2((uint32_t)(bitbuf >> 32))];
+                bits_l = qe & 0xFF;
+                if (!bits_l)
+                    return AVERROR_INVALIDDATA;
+                raw         = (uint32_t)(bitbuf >> (63 - bits_l));
+                lev_val     = (raw >> 1) + (int8_t)(qe >> 8);
+                sign        = -(int)(raw & 1);
+                bitbuf    <<= bits_l + 1;
+                bits_valid -= bits_l + 1;
+                lev_cb      = lev_to_cb_idx[FFMIN(lev_val, 9U)];
+                coeff       = (int16_t)((lev_val ^ sign) - sign);
+            }
+
+            raw_idx = raw_scan[pos >> log2_block_count];
+            if (lowres == 2)
+                dst_idx = ((pos & block_mask) << 2) + ((raw_idx >> 3) << 1) + (raw_idx & 1);
+            else
+                dst_idx = ((pos & block_mask) << 4) + ((raw_idx >> 3) << 2) + (raw_idx & 3);
+            out[dst_idx] = coeff;
+        }
+
+        bit_idx = (unsigned)((ptr - buf) << 3) - bits_valid;
+    }
+
+    for (;;) {
+        int left_bits = (int)total_bits - (int)bit_idx;
+        uint32_t peek;
+        unsigned val, bits, raw_idx, dst_idx;
+        int sign;
+
+        if (left_bits <= 0)
+            break;
+        peek = prores_peek32_safe(buf, buf_size, bit_idx);
+        if (left_bits < 32 && !(peek >> (32 - left_bits)))
+            break;
+
+        if (prores_decode_cw_slow(peek, ac_cb_code[run_cb], &val, &bits) < 0)
+            return AVERROR_INVALIDDATA;
+        bit_idx += bits;
+        run_cb   = run_to_cb_idx[FFMIN(val, 15U)];
+
+        pos += val + 1;
+        if (pos >= cutoff)
+            break;
+
+        peek = prores_peek32_safe(buf, buf_size, bit_idx);
+        if (prores_decode_cw_slow(peek, ac_cb_code[lev_cb], &val, &bits) < 0)
+            return AVERROR_INVALIDDATA;
+        bit_idx += bits;
+        val     += 1;
+        lev_cb   = lev_to_cb_idx[FFMIN(val, 9U)];
+
+        if (bit_idx < total_bits)
+            sign = -((buf[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1);
+        else
+            sign = 0;
+        bit_idx += 1;
+
+        raw_idx = raw_scan[pos >> log2_block_count];
+        if (lowres == 2)
+            dst_idx = ((pos & block_mask) << 2) + ((raw_idx >> 3) << 1) + (raw_idx & 1);
+        else
+            dst_idx = ((pos & block_mask) << 4) + ((raw_idx >> 3) << 2) + (raw_idx & 3);
+        out[dst_idx] = (int16_t)((val ^ sign) - sign);
+    }
+
+    return 0;
+}
+
+static void put_block_lowres(uint16_t *plane, int stride_u16, int out_w, int out_h,
+                             int field_mode, int field_shift,
+                             int bx, int by, const int16_t *blk,
+                             const uint8_t *qmat_raw, int qscale,
+                             int lowres, int bits_12)
+{
+    if (lowres == 3) {
+        int fy = field_mode ? ((by << 1) + field_shift) : by;
+        if (bx < out_w && fy < out_h) {
+            int val = (int)blk[0] * (int)qmat_raw[0] * qscale;
+            plane[fy * stride_u16 + bx] = prores_lowres_clip(val, bits_12);
+        }
+    } else if (lowres == 2) {
+        /* Analytical 4x4-box-filtered 2x2 IDCT (cos basis weight 232/256) */
+        int d00 = (int)blk[0] * (int)qmat_raw[0] * qscale;
+        int d01 = (int)blk[1] * (int)qmat_raw[1] * qscale;
+        int d10 = (int)blk[2] * (int)qmat_raw[8] * qscale;
+        int d11 = (int)blk[3] * (int)qmat_raw[9] * qscale;
+        int r00 = d00 + ((d01 * 232 + 128) >> 8);
+        int r01 = d00 - ((d01 * 232 + 128) >> 8);
+        int r10 = d10 + ((d11 * 232 + 128) >> 8);
+        int r11 = d10 - ((d11 * 232 + 128) >> 8);
+        int p[2][2] = {
+            { r00 + ((r10 * 232 + 128) >> 8), r01 + ((r11 * 232 + 128) >> 8) },
+            { r00 - ((r10 * 232 + 128) >> 8), r01 - ((r11 * 232 + 128) >> 8) },
+        };
+        for (int dy = 0; dy < 2; dy++) {
+            int fy = field_mode ? (((by + dy) << 1) + field_shift) : (by + dy);
+            if (fy >= out_h)
+                continue;
+            uint16_t *row = plane + fy * stride_u16;
+            for (int dx = 0; dx < 2; dx++) {
+                if (bx + dx < out_w)
+                    row[bx + dx] = prores_lowres_clip(p[dy][dx], bits_12);
+            }
+        }
+    } else {
+        /* Analytical 2x2-box-filtered 4x4 IDCT */
+        int tmp[16];
+        for (int r = 0; r < 4; r++) {
+            int c0 = (int)blk[r * 4 + 0] * (int)qmat_raw[r * 8 + 0] * qscale;
+            int c1 = (int)blk[r * 4 + 1] * (int)qmat_raw[r * 8 + 1] * qscale;
+            int c2 = (int)blk[r * 4 + 2] * (int)qmat_raw[r * 8 + 2] * qscale;
+            int c3 = (int)blk[r * 4 + 3] * (int)qmat_raw[r * 8 + 3] * qscale;
+            int e0 = c0 + ((c2 * 237 + 128) >> 8);
+            int e1 = c0 - ((c2 * 237 + 128) >> 8);
+            int o0 = (c1 * 328 + c3 * 115 + 128) >> 8;
+            int o1 = (c1 * 136 - c3 * 278 + 128) >> 8;
+            tmp[r * 4 + 0] = e0 + o0;
+            tmp[r * 4 + 1] = e1 + o1;
+            tmp[r * 4 + 2] = e1 - o1;
+            tmp[r * 4 + 3] = e0 - o0;
+        }
+        for (int c = 0; c < 4; c++) {
+            int c0 = tmp[0 + c], c1 = tmp[4 + c], c2 = tmp[8 + c], c3 = tmp[12 + c];
+            int e0 = c0 + ((c2 * 237 + 128) >> 8);
+            int e1 = c0 - ((c2 * 237 + 128) >> 8);
+            int o0 = (c1 * 328 + c3 * 115 + 128) >> 8;
+            int o1 = (c1 * 136 - c3 * 278 + 128) >> 8;
+            int col_out[4] = { e0 + o0, e1 + o1, e1 - o1, e0 - o0 };
+            if (bx + c >= out_w)
+                continue;
+            for (int dy = 0; dy < 4; dy++) {
+                int fy = field_mode ? (((by + dy) << 1) + field_shift) : (by + dy);
+                if (fy < out_h)
+                    plane[fy * stride_u16 + bx + c] = prores_lowres_clip(col_out[dy], bits_12);
+            }
+        }
+    }
+}
+
+static int decode_slice_plane_lowres(AVCodecContext *avctx, const SliceContext *slice,
+                                     uint16_t *plane, int stride_u16, int out_w, int out_h,
+                                     int field_mode, int field_shift,
+                                     const uint8_t *buf, unsigned buf_size,
+                                     const uint8_t *qmat_raw, int qscale,
+                                     int is_chroma, int log2_blocks_per_mb)
+{
+    const ProresContext *ctx = avctx->priv_data;
+    const int lowres = avctx->lowres;
+    const int bits_12 = avctx->bits_per_raw_sample == 12;
+    const int blk_px = 8 >> lowres; /* 4, 2, or 1 */
+    const int coeff_stride = blk_px * blk_px; /* 16, 4, or 1 */
+    const int blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
+    const int log2_slice_blocks = av_log2(blocks_per_slice);
+    const uint8_t *raw_scan = ctx->frame_type ? ff_prores_interlaced_scan : ff_prores_progressive_scan;
+    int16_t coeffs[32 * 16];
+    unsigned bit_idx = 0;
+    int ret, i;
+
+    if (lowres < 3)
+        memset(coeffs, 0, (size_t)blocks_per_slice * coeff_stride * sizeof(int16_t));
+
+    ret = decode_dc_coeffs_lowres(buf, buf_size, coeffs, blocks_per_slice, coeff_stride, &bit_idx);
+    if (ret < 0)
+        return ret;
+
+    if (lowres < 3 && buf_size) {
+        unsigned max_scan = (lowres == 2) ? 4U : 16U;
+        ret = decode_ac_coeffs_lowres(buf, buf_size, bit_idx, coeffs,
+                                      log2_slice_blocks, raw_scan, max_scan, lowres);
+        if (ret < 0)
+            return ret;
+    }
+
+    if (!is_chroma) {
+        /* Luma MB: 2x2 blocks in row-major order (0=TL, 1=TR, 2=BL, 3=BR) */
+        for (i = 0; i < (int)slice->mb_count; i++) {
+            int bx = (int)(slice->mb_x + i) * 2 * blk_px;
+            int by = (int)slice->mb_y * 2 * blk_px;
+            const int16_t *mb = coeffs + i * 4 * coeff_stride;
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx,          by,          mb + 0 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx + blk_px, by,          mb + 1 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx,          by + blk_px, mb + 2 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx + blk_px, by + blk_px, mb + 3 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+        }
+    } else if (log2_blocks_per_mb == 2) {
+        /* 4:4:4 Chroma MB: 2x2 blocks in column-major order (0=TL, 1=BL, 2=TR, 3=BR) */
+        for (i = 0; i < (int)slice->mb_count; i++) {
+            int bx = (int)(slice->mb_x + i) * 2 * blk_px;
+            int by = (int)slice->mb_y * 2 * blk_px;
+            const int16_t *mb = coeffs + i * 4 * coeff_stride;
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx,          by,          mb + 0 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx,          by + blk_px, mb + 1 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx + blk_px, by,          mb + 2 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx + blk_px, by + blk_px, mb + 3 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+        }
+    } else {
+        /* 4:2:2 Chroma MB: 1x2 blocks (0=T, 1=B) */
+        for (i = 0; i < (int)slice->mb_count; i++) {
+            int bx = (int)(slice->mb_x + i) * blk_px;
+            int by = (int)slice->mb_y * 2 * blk_px;
+            const int16_t *mb = coeffs + i * 2 * coeff_stride;
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx, by,          mb + 0 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+            put_block_lowres(plane, stride_u16, out_w, out_h, field_mode, field_shift,
+                             bx, by + blk_px, mb + 1 * coeff_stride, qmat_raw, qscale, lowres, bits_12);
+        }
+    }
+
+    return 0;
+}
+
+static int decode_row_strip_lowres_thread(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    const ProresContext *ctx = avctx->priv_data;
+    AVFrame *pic = ctx->frame;
+    const int slices_per_row = ctx->slices_per_row;
+    const int row_start = jobnr * ctx->rows_per_job;
+    const int row_end   = FFMIN(row_start + ctx->rows_per_job, (int)ctx->mb_height);
+    const int s_start   = row_start * slices_per_row;
+    const int s_end     = row_end   * slices_per_row;
+    const int is_gray   = !!(avctx->flags & AV_CODEC_FLAG_GRAY);
+    const int field_mode  = !!ctx->frame_type;
+    const int field_shift = ctx->frame_type &&
+                            (ctx->first_field ^ !!(pic->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST));
+    const int out_w = avctx->width;
+    const int out_h = avctx->height;
+    const int is_444 = (avctx->pix_fmt == AV_PIX_FMT_YUV444P10 || avctx->pix_fmt == AV_PIX_FMT_YUVA444P10 ||
+                        avctx->pix_fmt == AV_PIX_FMT_YUV444P12 || avctx->pix_fmt == AV_PIX_FMT_YUVA444P12);
+    const int out_cw = is_444 ? out_w : AV_CEIL_RSHIFT(out_w, 1);
+    const int log2_c = is_444 ? 2 : 1;
+    const int stride_y = pic->linesize[0] >> 1;
+    const int stride_u = pic->linesize[1] >> 1;
+    const int stride_v = pic->linesize[2] >> 1;
+    ProresThreadErr *terr = (ctx->thread_errors && (unsigned)threadnr < (unsigned)ctx->thread_errors_cap)
+                            ? &ctx->thread_errors[threadnr] : NULL;
+
+    for (int s_idx = s_start; s_idx < s_end; s_idx++) {
+        const SliceContext *s = &ctx->slices[s_idx];
+        const uint8_t *buf = s->data;
+        int hdr_size, qscale, y_sz, u_sz, v_sz, a_sz, ret;
+
+        if (s->data_size < 6) {
+            prores_record_err(terr, AVERROR_INVALIDDATA);
+            continue;
+        }
+        hdr_size = buf[0] >> 3;
+        if (hdr_size < 6 || hdr_size > s->data_size) {
+            prores_record_err(terr, AVERROR_INVALIDDATA);
+            continue;
+        }
+        qscale = av_clip(buf[1], 1, 224);
+        y_sz = AV_RB16(buf + 2);
+        u_sz = AV_RB16(buf + 4);
+        v_sz = (hdr_size > 7 && s->data_size >= 8) ? AV_RB16(buf + 6) : (s->data_size - y_sz - u_sz - hdr_size);
+        a_sz = s->data_size - y_sz - u_sz - v_sz - hdr_size;
+
+        if (y_sz < 0 || u_sz < 0 || v_sz < 0 || hdr_size + y_sz + u_sz + v_sz > s->data_size) {
+            prores_record_err(terr, AVERROR_INVALIDDATA);
+            continue;
+        }
+        qscale = qscale > 128 ? (qscale - 96) << 2 : qscale;
+        buf += hdr_size;
+
+        ret = decode_slice_plane_lowres(avctx, s, (uint16_t *)pic->data[0], stride_y,
+                                        out_w, out_h, field_mode, field_shift,
+                                        buf, y_sz, ctx->qmat_luma_raw, qscale, 0, 2);
+        if (ret < 0) {
+            prores_record_err(terr, ret);
+            continue;
+        }
+
+        if (!is_gray) {
+            ret = decode_slice_plane_lowres(avctx, s, (uint16_t *)pic->data[1], stride_u,
+                                            out_cw, out_h, field_mode, field_shift,
+                                            buf + y_sz, u_sz, ctx->qmat_chroma_raw, qscale, 1, log2_c);
+            if (ret < 0) {
+                prores_record_err(terr, ret);
+                continue;
+            }
+            ret = decode_slice_plane_lowres(avctx, s, (uint16_t *)pic->data[2], stride_v,
+                                            out_cw, out_h, field_mode, field_shift,
+                                            buf + y_sz + u_sz, v_sz, ctx->qmat_chroma_raw, qscale, 1, log2_c);
+            if (ret < 0) {
+                prores_record_err(terr, ret);
+                continue;
+            }
+        }
+
+        if (ctx->alpha_info && pic->data[3] && a_sz > 0) {
+            GetBitContext gb;
+            LOCAL_ALIGNED_32(int16_t, abuf, [8 * 4 * 64]);
+            int step = 1 << avctx->lowres;
+            int out_bw = (16 * (int)s->mb_count) >> avctx->lowres;
+            int out_bh = 16 >> avctx->lowres;
+            int base_x = ((int)s->mb_x * 16) >> avctx->lowres;
+            int base_y = ((int)s->mb_y * 16) >> avctx->lowres;
+            int stride_a = pic->linesize[3] >> 1;
+            uint16_t *dst_a = (uint16_t *)pic->data[3];
+
+            init_get_bits(&gb, buf + y_sz + u_sz + v_sz, a_sz << 3);
+            ctx->unpack_alpha(&gb, abuf, s->mb_count * 4 * 64, ctx->alpha_info == 2 ? 16 : 8);
+            for (int dy = 0; dy < out_bh; dy++) {
+                int fy = field_mode ? (((base_y + dy) << 1) + field_shift) : (base_y + dy);
+                if (fy >= out_h)
+                    continue;
+                const int16_t *src_row = abuf + (dy * step) * (16 * (int)s->mb_count);
+                uint16_t *dst_row = dst_a + fy * stride_a;
+                for (int dx = 0; dx < out_bw && base_x + dx < out_w; dx++)
+                    dst_row[base_x + dx] = (uint16_t)src_row[dx * step];
+            }
+        }
+    }
+
+    return 0;
+}
+
 static int decode_picture(AVCodecContext *avctx)
 {
     ProresContext *ctx = avctx->priv_data;
@@ -1508,7 +2025,8 @@ static int decode_picture(AVCodecContext *avctx)
     ctx->rows_per_job = (avctx->thread_count == 1) ? (int)ctx->mb_height : ((ctx->mb_height >= 128) ? 2 : 1);
     nb_jobs = ((int)ctx->mb_height + ctx->rows_per_job - 1) / ctx->rows_per_job;
 
-    avctx->execute2(avctx, decode_row_strip_thread, NULL, NULL, nb_jobs);
+    avctx->execute2(avctx, avctx->lowres ? decode_row_strip_lowres_thread : decode_row_strip_thread,
+                    NULL, NULL, nb_jobs);
 
     for (i = 0; i < ctx->thread_errors_cap; i++) {
         if (ctx->thread_errors[i].error_count) {
@@ -1645,6 +2163,7 @@ const FFCodec ff_prores_decoder = {
     FF_CODEC_DECODE_CB(decode_frame),
     UPDATE_THREAD_CONTEXT(update_thread_context),
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_SLICE_THREADS | AV_CODEC_CAP_FRAME_THREADS,
+    .p.max_lowres   = 3,
     .caps_internal  = FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM,
     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_prores_profiles),
 #if HWACCEL_MAX
