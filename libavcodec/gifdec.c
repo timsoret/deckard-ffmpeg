@@ -58,7 +58,7 @@
 #define GIF_SB_BUF_SIZE          4096
 #define GIF_SB_BUF_PAD           128
 #define GIF_BAND_BYTES           131072
-#define GIF_LZW_BATCH            128
+#define GIF_LZW_BATCH            256
 
 /* Packed 8-byte LZW dictionary entry (32 KB total for 4097 entries, 1 cache line/code):
  *   Short string (bit 63 == 0, len in 1..7):
@@ -393,18 +393,17 @@ static size_t gif_lzw_decode_chunk(GifLzwState *st, const GifDSPContext *dsp,
         }
 
         /* 2. Ensure enough buffered bits for a batch of up to GIF_LZW_BATCH codes */
+        int need_bits  = GIF_LZW_BATCH * cursize;
         int avail_bits = (st->sb_len << 3) - st->bitpos;
-        if (avail_bits < GIF_LZW_BATCH * cursize && !st->sb_eof) {
+        if (avail_bits < need_bits && !st->sb_eof) {
             gif_lzw_refill_sb(st);
             avail_bits = (st->sb_len << 3) - st->bitpos;
         }
-        int avail_codes = avail_bits / cursize;
-        if (avail_codes <= 0) {
+        int batch = GIF_LIKELY(avail_bits >= need_bits) ? GIF_LZW_BATCH : (avail_bits / cursize);
+        if (GIF_UNLIKELY(batch <= 0)) {
             st->stopped = 1;
             break;
         }
-
-        int batch = FFMIN(GIF_LZW_BATCH, avail_codes);
         if (cursize < GIF_LZW_MAXBITS) {
             int until_bump = top_slot - slot;
             if (batch > until_bump)
@@ -1353,22 +1352,59 @@ static int gif_decode_frame_mt(AVCodecContext *avctx, AVFrame *rframe,
                             s->cur_frame.f != NULL;
     const int pipe_linear = (use_fast && !desc->is_interleaved && !truncated &&
                              !s->keyframe && !s->prev_is_solid_bg &&
-                             !full_opaque && desc->left == 0 && desc->pw == s->screen_width &&
-                             desc->top == 0 && desc->height == sh &&
-                             s->last_frame.f != NULL);
+                             !full_opaque && s->last_frame.f != NULL &&
+                             desc->left >= 0 && desc->top >= 0 &&
+                             desc->pw > 0 && desc->height > 0 &&
+                             desc->left + desc->pw <= s->screen_width &&
+                             desc->top + desc->height <= sh);
 
     if (pipe_linear) {
         const AVFrame *prev_f = s->last_frame.f;
+        const int sw = s->screen_width;
+        const int rect_top = desc->top;
+        const int rect_bot = desc->top + desc->height;
+        const int left = desc->left;
+        const int right_x = desc->left + desc->pw;
+        const size_t full_row_bytes  = (size_t)sw * 4;
+        const size_t left_bytes      = (size_t)left * 4;
+        const size_t right_bytes     = (size_t)(sw - right_x) * 4;
+        const ptrdiff_t sls = prev_f->linesize[0];
+        const ptrdiff_t dls = rframe->linesize[0];
         if (prev_f->width != rframe->width || prev_f->height != rframe->height)
             goto non_pipe_path;
         const AVFrame *oop_src = (trans_idx >= 0) ? prev_f : NULL;
         for (int y0 = 0; y0 < sh; y0 += 128) {
             int y1 = FFMIN(sh, y0 + 128);
+            int by0 = FFMAX(y0, rect_top);
+            int by1 = FFMIN(y1, rect_bot);
             ff_progress_frame_await(&s->last_frame, y1);
-            gif_composite_linear_band(&s->dsp, rframe, oop_src, s->idx_buf, desc->width,
-                                      0, 0, desc->pw, y0, y1,
-                                      desc->pal, desc->pal_planar,
-                                      trans_idx, desc->code_size, all_opaque_alpha);
+            if (by0 >= by1) {
+                for (int y = y0; y < y1; y++)
+                    memcpy(rframe->data[0] + (ptrdiff_t)y * dls,
+                           prev_f->data[0] + (ptrdiff_t)y * sls, full_row_bytes);
+            } else {
+                for (int y = y0; y < by0; y++)
+                    memcpy(rframe->data[0] + (ptrdiff_t)y * dls,
+                           prev_f->data[0] + (ptrdiff_t)y * sls, full_row_bytes);
+                if (left_bytes || right_bytes) {
+                    for (int y = by0; y < by1; y++) {
+                        uint8_t *dst_r = rframe->data[0] + (ptrdiff_t)y * dls;
+                        const uint8_t *src_r = prev_f->data[0] + (ptrdiff_t)y * sls;
+                        if (left_bytes)
+                            memcpy(dst_r, src_r, left_bytes);
+                        if (right_bytes)
+                            memcpy(dst_r + (size_t)right_x * 4, src_r + (size_t)right_x * 4, right_bytes);
+                    }
+                }
+                gif_composite_linear_band(&s->dsp, rframe, oop_src, s->idx_buf, desc->width,
+                                          left, rect_top, desc->pw,
+                                          by0 - rect_top, by1 - rect_top,
+                                          desc->pal, desc->pal_planar,
+                                          trans_idx, desc->code_size, all_opaque_alpha);
+                for (int y = by1; y < y1; y++)
+                    memcpy(rframe->data[0] + (ptrdiff_t)y * dls,
+                           prev_f->data[0] + (ptrdiff_t)y * sls, full_row_bytes);
+            }
             if (report_rows)
                 ff_progress_frame_report(&s->cur_frame, y1);
         }
