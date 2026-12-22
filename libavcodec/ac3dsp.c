@@ -396,6 +396,7 @@ av_cold void ff_ac3dsp_init(AC3DSPContext *c)
     c->out_channels          = 0;
     c->downmix               = NULL;
     c->downmix_fixed         = NULL;
+    c->decode_mantissas_float = NULL;
 
 #if ARCH_AARCH64
     ff_ac3dsp_init_aarch64(c);

@@ -60,6 +60,13 @@ static const float scale_factors[25] = {
     0x1p-20f, 0x1p-21f, 0x1p-22f, 0x1p-23f, 0x1p-24f,
 };
 
+static float ac3_bap1_mant_f[32][3];
+static float ac3_bap2_mant_f[128][3];
+static float ac3_bap3_mant_f[8];
+static float ac3_bap4_mant_f[128][2];
+static float ac3_bap5_mant_f[16];
+static AC3MantFloatTables ac3_mant_float_tabs;
+
 /*
  * Initialize tables at runtime.
  */
@@ -79,6 +86,43 @@ static av_cold void ac3_float_tables_init(void)
         ff_ac3_heavy_dynamic_range_tab[i] = powf(2.0f, v) * ((i & 0xF) | 0x10);
     }
     ff_ac3_init_static();
+
+    for (int i = 0; i < 25; i++)
+        ac3_mant_float_tabs.scale_factors[i] = scale_factors[i];
+    for (int i = 0; i < 32; i++)
+        for (int j = 0; j < 3; j++) {
+            float v = (float)ff_ac3_bap1_mantissas[i][j];
+            ac3_bap1_mant_f[i][j] = v;
+            ac3_mant_float_tabs.bap1[i][j] = v;
+        }
+    for (int i = 0; i < 128; i++)
+        for (int j = 0; j < 3; j++) {
+            float v = (float)ff_ac3_bap2_mantissas[i][j];
+            ac3_bap2_mant_f[i][j] = v;
+            ac3_mant_float_tabs.bap2[i][j] = v;
+        }
+    for (int i = 0; i < 8; i++) {
+        float v = (float)ff_ac3_bap3_mantissas[i];
+        ac3_bap3_mant_f[i] = v;
+        ac3_mant_float_tabs.bap3[i] = v;
+    }
+    for (int i = 0; i < 128; i++)
+        for (int j = 0; j < 2; j++) {
+            float v = (float)ff_ac3_bap4_mantissas[i][j];
+            ac3_bap4_mant_f[i][j] = v;
+            ac3_mant_float_tabs.bap4[i][j] = v;
+        }
+    for (int i = 0; i < 16; i++) {
+        float v = (float)ff_ac3_bap5_mantissas[i];
+        ac3_bap5_mant_f[i] = v;
+        ac3_mant_float_tabs.bap5[i] = v;
+    }
+    for (int i = 0; i < 16; i++) {
+        int qbits = ff_ac3_quantization_tab[i];
+        ac3_mant_float_tabs.qbits[i] = (uint8_t)qbits;
+        ac3_mant_float_tabs.qmask[i] =
+            (qbits > 0 && qbits <= 24) ? ~((1U << (24 - qbits)) - 1U) : 0U;
+    }
 }
 #endif
 
@@ -324,6 +368,117 @@ static int decode_exponents(AC3DecodeContext *s,
 
     /* unpack groups */
     group_size = exp_strategy + (exp_strategy == EXP_D45);
+
+#if !CACHED_BITSTREAM_READER
+    if (ngrps > 0 && group_size > 0 && gbc->index + ngrps * 7 <= gbc->size_in_bits - 64) {
+        const uint8_t *buf = gbc->buffer;
+        unsigned int bitpos = gbc->index;
+        uint64_t bitbuf = 0;
+        int bits_left = 0;
+        prevexp = absexp;
+
+        if (group_size == 1) {
+            for (grp = 0; grp < ngrps; grp++) {
+                const uint8_t *t;
+                int e0, e1, e2;
+                if (bits_left < 7) {
+                    bitbuf    = AV_RB64(buf + (bitpos >> 3)) << (bitpos & 7);
+                    bits_left = 64 - (int)(bitpos & 7);
+                }
+                expacc = (int)(bitbuf >> 57);
+                bitbuf <<= 7;
+                bitpos += 7;
+                bits_left -= 7;
+                if (expacc >= 125) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "expacc %d is out-of-range\n", expacc);
+                    return AVERROR_INVALIDDATA;
+                }
+                t  = ff_ac3_ungroup_3_in_7_bits_tab[expacc];
+                e0 = prevexp + t[0] - 2;
+                e1 = e0 + t[1] - 2;
+                e2 = e1 + t[2] - 2;
+                if ((unsigned)e0 > 24U || (unsigned)e1 > 24U || (unsigned)e2 > 24U) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "exponent is out-of-range\n");
+                    return AVERROR_INVALIDDATA;
+                }
+                prevexp  = e2;
+                dexps[0] = e0;
+                dexps[1] = e1;
+                dexps[2] = e2;
+                dexps   += 3;
+            }
+        } else if (group_size == 2) {
+            for (grp = 0; grp < ngrps; grp++) {
+                const uint8_t *t;
+                int e0, e1, e2;
+                if (bits_left < 7) {
+                    bitbuf    = AV_RB64(buf + (bitpos >> 3)) << (bitpos & 7);
+                    bits_left = 64 - (int)(bitpos & 7);
+                }
+                expacc = (int)(bitbuf >> 57);
+                bitbuf <<= 7;
+                bitpos += 7;
+                bits_left -= 7;
+                if (expacc >= 125) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "expacc %d is out-of-range\n", expacc);
+                    return AVERROR_INVALIDDATA;
+                }
+                t  = ff_ac3_ungroup_3_in_7_bits_tab[expacc];
+                e0 = prevexp + t[0] - 2;
+                e1 = e0 + t[1] - 2;
+                e2 = e1 + t[2] - 2;
+                if ((unsigned)e0 > 24U || (unsigned)e1 > 24U || (unsigned)e2 > 24U) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "exponent is out-of-range\n");
+                    return AVERROR_INVALIDDATA;
+                }
+                prevexp  = e2;
+                dexps[0] = dexps[1] = e0;
+                dexps[2] = dexps[3] = e1;
+                dexps[4] = dexps[5] = e2;
+                dexps   += 6;
+            }
+        } else {
+            for (grp = 0; grp < ngrps; grp++) {
+                const uint8_t *t;
+                int e0, e1, e2;
+                if (bits_left < 7) {
+                    bitbuf    = AV_RB64(buf + (bitpos >> 3)) << (bitpos & 7);
+                    bits_left = 64 - (int)(bitpos & 7);
+                }
+                expacc = (int)(bitbuf >> 57);
+                bitbuf <<= 7;
+                bitpos += 7;
+                bits_left -= 7;
+                if (expacc >= 125) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "expacc %d is out-of-range\n", expacc);
+                    return AVERROR_INVALIDDATA;
+                }
+                t  = ff_ac3_ungroup_3_in_7_bits_tab[expacc];
+                e0 = prevexp + t[0] - 2;
+                e1 = e0 + t[1] - 2;
+                e2 = e1 + t[2] - 2;
+                if ((unsigned)e0 > 24U || (unsigned)e1 > 24U || (unsigned)e2 > 24U) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "exponent is out-of-range\n");
+                    return AVERROR_INVALIDDATA;
+                }
+                prevexp = e2;
+                AV_WN32(dexps + 0, (uint8_t)e0 * 0x01010101U);
+                AV_WN32(dexps + 4, (uint8_t)e1 * 0x01010101U);
+                AV_WN32(dexps + 8, (uint8_t)e2 * 0x01010101U);
+                dexps += 12;
+            }
+        }
+        gbc->index = bitpos;
+        return 0;
+    }
+#endif
+
     for (grp = 0, i = 0; grp < ngrps; grp++) {
         expacc = get_bits(gbc, 7);
         if (expacc >= 125) {
@@ -372,21 +527,21 @@ static void calc_transform_coeffs_cpl(AC3DecodeContext *s)
             if (s->channel_in_cpl[ch]) {
 #if USE_FIXED
                 int cpl_coord = s->cpl_coords[ch][band] << 5;
-#else
-                float cpl_coord = s->cpl_coords[ch][band] * (1.0f / (1 << 23));
-#endif
                 for (bin = band_start; bin < band_end; bin++) {
-#if USE_FIXED
                     s->coeffs[ch][bin] =
                         MULH(s->coeffs[CPL_CH][bin] * (1 << 4), cpl_coord);
-#else
-                    s->coeffs[ch][bin] = s->coeffs[CPL_CH][bin] * cpl_coord;
-#endif
                 }
                 if (ch == 2 && s->phase_flags[band]) {
                     for (bin = band_start; bin < band_end; bin++)
                         s->coeffs[2][bin] = -s->coeffs[2][bin];
                 }
+#else
+                float cpl_coord = s->cpl_coords[ch][band] * (1.0f / (1 << 23));
+                if (ch == 2 && s->phase_flags[band])
+                    cpl_coord = -cpl_coord;
+                for (bin = band_start; bin < band_end; bin++)
+                    s->coeffs[ch][bin] = s->coeffs[CPL_CH][bin] * cpl_coord;
+#endif
             }
         }
         bin = band_end;
@@ -397,9 +552,15 @@ static void calc_transform_coeffs_cpl(AC3DecodeContext *s)
  * Grouped mantissas for 3-level 5-level and 11-level quantization
  */
 typedef struct mant_groups {
+#if USE_FIXED
     int b1_mant[2];
     int b2_mant[2];
     int b4_mant;
+#else
+    float b1_mant[2];
+    float b2_mant[2];
+    float b4_mant;
+#endif
     int b1;
     int b2;
     int b4;
@@ -429,9 +590,10 @@ static av_always_inline int dequantize_dexp24_dither(int mantissa)
  * Decode the transform coefficients for a particular channel
  * reference: Section 7.3 Quantization and Decoding of Mantissas
  */
-static void ac3_decode_transform_coeffs_ch(AC3DecodeContext *s, int ch_index, mant_groups *m)
+static av_noinline void ac3_decode_transform_coeffs_ch_tail(AC3DecodeContext *s,
+                                                            int ch_index, mant_groups *m,
+                                                            int freq)
 {
-    int start_freq = s->start_freq[ch_index];
     int end_freq   = s->end_freq[ch_index];
     uint8_t *baps  = s->bap[ch_index];
     int8_t *exps   = s->dexps[ch_index];
@@ -439,28 +601,21 @@ static void ac3_decode_transform_coeffs_ch(AC3DecodeContext *s, int ch_index, ma
     int dither     = (ch_index == CPL_CH) || s->dither_flag[ch_index];
 #if USE_FIXED
     int coeff_bits = fixed_coeff_bits(s);
-#else
-    int coeff_bits = 0;
 #endif
     GetBitContext *gbc = &s->gbc;
-    int freq;
 
-    for (freq = start_freq; freq < end_freq; freq++) {
+    for (; freq < end_freq; freq++) {
         int bap = baps[freq];
+#if USE_FIXED
         int mantissa;
         switch (bap) {
         case 0:
-            /* random noise with approximate range of -0.707 to 0.707 */
             if (dither) {
                 mantissa = (((av_lfg_get(&s->dith_state)>>8)*181)>>8) - 5931008;
-#if USE_FIXED
-                /* At dexp 24 the dither is below half a Q0 step. Keep two
-                 * fractional bits so it is not truncated to -1 or 0. */
                 if (coeff_bits && exps[freq] == AC3_FIXED_EXPONENT_MAX) {
                     coeffs[freq] = dequantize_dexp24_dither(mantissa);
                     continue;
                 }
-#endif
             } else {
                 mantissa = 0;
             }
@@ -506,8 +661,7 @@ static void ac3_decode_transform_coeffs_ch(AC3DecodeContext *s, int ch_index, ma
         case 5:
             mantissa = ff_ac3_bap5_mantissas[get_bits(gbc, 4)];
             break;
-        default: /* 6 to 15 */
-            /* Shift mantissa and sign-extend it. */
+        default:
             if (bap > 15) {
                 av_log(s->avctx, AV_LOG_ERROR, "bap %d is invalid in plain AC-3\n", bap);
                 bap = 15;
@@ -516,7 +670,224 @@ static void ac3_decode_transform_coeffs_ch(AC3DecodeContext *s, int ch_index, ma
             break;
         }
         coeffs[freq] = dequantize_coeff(mantissa, exps[freq], coeff_bits);
+#else
+        float mant_f;
+        switch (bap) {
+        case 0:
+            if (dither) {
+                int mantissa = (((av_lfg_get(&s->dith_state)>>8)*181)>>8) - 5931008;
+                mant_f = (float)mantissa;
+            } else {
+                coeffs[freq] = 0.0f;
+                continue;
+            }
+            break;
+        case 1:
+            if (m->b1) {
+                m->b1--;
+                mant_f = m->b1_mant[m->b1];
+            } else {
+                int bits      = get_bits(gbc, 5);
+                mant_f        = ac3_bap1_mant_f[bits][0];
+                m->b1_mant[1] = ac3_bap1_mant_f[bits][1];
+                m->b1_mant[0] = ac3_bap1_mant_f[bits][2];
+                m->b1         = 2;
+            }
+            break;
+        case 2:
+            if (m->b2) {
+                m->b2--;
+                mant_f = m->b2_mant[m->b2];
+            } else {
+                int bits      = get_bits(gbc, 7);
+                mant_f        = ac3_bap2_mant_f[bits][0];
+                m->b2_mant[1] = ac3_bap2_mant_f[bits][1];
+                m->b2_mant[0] = ac3_bap2_mant_f[bits][2];
+                m->b2         = 2;
+            }
+            break;
+        case 3:
+            mant_f = ac3_bap3_mant_f[get_bits(gbc, 3)];
+            break;
+        case 4:
+            if (m->b4) {
+                m->b4 = 0;
+                mant_f = m->b4_mant;
+            } else {
+                int bits   = get_bits(gbc, 7);
+                mant_f     = ac3_bap4_mant_f[bits][0];
+                m->b4_mant = ac3_bap4_mant_f[bits][1];
+                m->b4      = 1;
+            }
+            break;
+        case 5:
+            mant_f = ac3_bap5_mant_f[get_bits(gbc, 4)];
+            break;
+        default:
+            if (bap > 15) {
+                av_log(s->avctx, AV_LOG_ERROR, "bap %d is invalid in plain AC-3\n", bap);
+                bap = 15;
+            }
+            mant_f = (float)((int)((unsigned)get_sbits(gbc, ff_ac3_quantization_tab[bap]) << (24 - ff_ac3_quantization_tab[bap])));
+            break;
+        }
+        coeffs[freq] = mant_f * scale_factors[exps[freq]];
+#endif
     }
+}
+
+static void ac3_decode_transform_coeffs_ch(AC3DecodeContext *s, int ch_index, mant_groups *m)
+{
+    int start_freq = s->start_freq[ch_index];
+    int end_freq   = s->end_freq[ch_index];
+    int freq = start_freq;
+
+#if !USE_FIXED && !CACHED_BITSTREAM_READER
+    const uint8_t *baps = s->bap[ch_index];
+    const int8_t  *exps = s->dexps[ch_index];
+    INTFLOAT *coeffs = s->coeffs[ch_index];
+    int dither     = (ch_index == CPL_CH) || s->dither_flag[ch_index];
+    GetBitContext *gbc = &s->gbc;
+
+    if (s->ac3dsp.decode_mantissas_float && gbc->size_in_bits > 64) {
+        AC3MantDecodeState st;
+        st.tabs       = &ac3_mant_float_tabs;
+        st.buf        = gbc->buffer;
+        st.dith_state = s->dith_state.state;
+        st.dith_index = &s->dith_state.index;
+        st.b1_mant[0] = m->b1_mant[0];
+        st.b1_mant[1] = m->b1_mant[1];
+        st.b2_mant[0] = m->b2_mant[0];
+        st.b2_mant[1] = m->b2_mant[1];
+        st.b4_mant    = m->b4_mant;
+        st.b1         = m->b1;
+        st.b2         = m->b2;
+        st.b4         = m->b4;
+        st.bitpos     = gbc->index;
+        st.safe_limit = (unsigned int)(gbc->size_in_bits - 64);
+        st.dither     = dither;
+        freq = s->ac3dsp.decode_mantissas_float(coeffs, baps, exps,
+                                                start_freq, end_freq, &st);
+        gbc->index    = st.bitpos;
+        m->b1         = st.b1;
+        m->b1_mant[0] = st.b1_mant[0];
+        m->b1_mant[1] = st.b1_mant[1];
+        m->b2         = st.b2;
+        m->b2_mant[0] = st.b2_mant[0];
+        m->b2_mant[1] = st.b2_mant[1];
+        m->b4         = st.b4;
+        m->b4_mant    = st.b4_mant;
+        if (freq < end_freq)
+            ac3_decode_transform_coeffs_ch_tail(s, ch_index, m, freq);
+        return;
+    }
+
+    if (gbc->size_in_bits > 32) {
+        const uint8_t *buf = gbc->buffer;
+        unsigned int bitpos = gbc->index;
+        unsigned int safe_limit = (unsigned int)(gbc->size_in_bits - 32);
+        int b1 = m->b1, b2 = m->b2, b4 = m->b4;
+        float b1_next = (b1 == 2) ? m->b1_mant[1] : m->b1_mant[0];
+        float b1_last = m->b1_mant[0];
+        float b2_next = (b2 == 2) ? m->b2_mant[1] : m->b2_mant[0];
+        float b2_last = m->b2_mant[0];
+        float b4_next = m->b4_mant;
+
+#define AC3_READ_UBITS(n) ( \
+    (AV_RB32(buf + (bitpos >> 3)) << (bitpos & 7)) >> (32 - (n)))
+
+        for (; freq < end_freq; freq++) {
+            int bap = baps[freq];
+            float mant_f;
+            if (bitpos >= safe_limit)
+                break;
+
+            switch (bap) {
+            case 0:
+                if (dither) {
+                    int mantissa = (((av_lfg_get(&s->dith_state) >> 8) * 181) >> 8) - 5931008;
+                    mant_f = (float)mantissa;
+                } else {
+                    coeffs[freq] = 0.0f;
+                    continue;
+                }
+                break;
+            case 1:
+                if (b1) {
+                    b1--;
+                    mant_f  = b1_next;
+                    b1_next = b1_last;
+                } else {
+                    int bits = AC3_READ_UBITS(5);
+                    bitpos  += 5;
+                    mant_f   = ac3_bap1_mant_f[bits][0];
+                    b1_next  = ac3_bap1_mant_f[bits][1];
+                    b1_last  = ac3_bap1_mant_f[bits][2];
+                    b1       = 2;
+                }
+                break;
+            case 2:
+                if (b2) {
+                    b2--;
+                    mant_f  = b2_next;
+                    b2_next = b2_last;
+                } else {
+                    int bits = AC3_READ_UBITS(7);
+                    bitpos  += 7;
+                    mant_f   = ac3_bap2_mant_f[bits][0];
+                    b2_next  = ac3_bap2_mant_f[bits][1];
+                    b2_last  = ac3_bap2_mant_f[bits][2];
+                    b2       = 2;
+                }
+                break;
+            case 3: {
+                int bits = AC3_READ_UBITS(3);
+                bitpos  += 3;
+                mant_f   = ac3_bap3_mant_f[bits];
+                break;
+            }
+            case 4:
+                if (b4) {
+                    b4 = 0;
+                    mant_f = b4_next;
+                } else {
+                    int bits = AC3_READ_UBITS(7);
+                    bitpos  += 7;
+                    mant_f   = ac3_bap4_mant_f[bits][0];
+                    b4_next  = ac3_bap4_mant_f[bits][1];
+                    b4       = 1;
+                }
+                break;
+            case 5: {
+                int bits = AC3_READ_UBITS(4);
+                bitpos  += 4;
+                mant_f   = ac3_bap5_mant_f[bits];
+                break;
+            }
+            default: {
+                int qbits, mantissa;
+                if (bap > 15)
+                    goto fast_done;
+                qbits = ff_ac3_quantization_tab[bap];
+                mantissa = (int)((uint32_t)((int32_t)(AV_RB32(buf + (bitpos >> 3)) << (bitpos & 7)) >> (32 - qbits)) << (24 - qbits));
+                bitpos += qbits;
+                mant_f = (float)mantissa;
+                break;
+            }
+            }
+            coeffs[freq] = mant_f * scale_factors[exps[freq]];
+        }
+#undef AC3_READ_UBITS
+    fast_done:
+        gbc->index = bitpos;
+        m->b1 = b1; m->b1_mant[0] = b1_last; m->b1_mant[1] = b1_next;
+        m->b2 = b2; m->b2_mant[0] = b2_last; m->b2_mant[1] = b2_next;
+        m->b4 = b4; m->b4_mant    = b4_next;
+    }
+#endif /* !USE_FIXED && !CACHED_BITSTREAM_READER */
+
+    if (freq < end_freq)
+        ac3_decode_transform_coeffs_ch_tail(s, ch_index, m, freq);
 }
 
 /**
@@ -581,9 +952,8 @@ static inline void decode_transform_coeffs(AC3DecodeContext *s, int blk)
         } else {
             end = s->end_freq[ch];
         }
-        do
-            s->coeffs[ch][end] = 0;
-        while (++end < 256);
+        if (end < 256)
+            memset(&s->coeffs[ch][end], 0, (256 - end) * sizeof(INTFLOAT));
     }
 
     /* zero the dithered coefficients for appropriate channels */

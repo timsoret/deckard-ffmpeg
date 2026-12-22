@@ -41,6 +41,9 @@ typedef struct SBRDSPContext {
     void (*hf_apply_noise[4])(INTFLOAT (*Y)[2], const AAC_FLOAT *s_m,
                               const AAC_FLOAT *q_filt, int noise,
                               int kx, int m_max);
+    void (*qmf_window_us)(INTFLOAT *out, const INTFLOAT *v, const INTFLOAT *win);
+    void (*qmf_window_ds)(INTFLOAT *out, const INTFLOAT *v, const INTFLOAT *win);
+    void (*qmf_ana_window)(INTFLOAT *z, const INTFLOAT *win, const INTFLOAT *x);
 } SBRDSPContext;
 
 extern const INTFLOAT AAC_RENAME(ff_sbr_noise_table)[][2];

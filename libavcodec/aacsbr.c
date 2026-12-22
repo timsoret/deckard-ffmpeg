@@ -291,7 +291,7 @@ static void sbr_hf_assemble(float Y1[38][64][2],
                             SpectralBandReplication *sbr, SBRData *ch_data,
                             const int e_a[2])
 {
-    int e, i, j, m;
+    int e, i, m;
     const int h_SL = 4 * !sbr->bs_smoothing_mode;
     const int kx = sbr->kx[1];
     const int m_max = sbr->m[1];
@@ -336,16 +336,22 @@ static void sbr_hf_assemble(float Y1[38][64][2],
             float *g_filt, *q_filt;
 
             if (h_SL && e != e_a[0] && e != e_a[1]) {
+                const int idx1 = i + h_SL;
+                const float *g0 = g_temp[idx1 - 0], *g1 = g_temp[idx1 - 1];
+                const float *g2 = g_temp[idx1 - 2], *g3 = g_temp[idx1 - 3];
+                const float *g4 = g_temp[idx1 - 4];
+                const float *q0 = q_temp[idx1 - 0], *q1 = q_temp[idx1 - 1];
+                const float *q2 = q_temp[idx1 - 2], *q3 = q_temp[idx1 - 3];
+                const float *q4 = q_temp[idx1 - 4];
                 g_filt = g_filt_tab;
                 q_filt = q_filt_tab;
                 for (m = 0; m < m_max; m++) {
-                    const int idx1 = i + h_SL;
-                    g_filt[m] = 0.0f;
-                    q_filt[m] = 0.0f;
-                    for (j = 0; j <= h_SL; j++) {
-                        g_filt[m] += g_temp[idx1 - j][m] * h_smooth[j];
-                        q_filt[m] += q_temp[idx1 - j][m] * h_smooth[j];
-                    }
+                    g_filt[m] = g0[m] * h_smooth[0] + g1[m] * h_smooth[1]
+                              + g2[m] * h_smooth[2] + g3[m] * h_smooth[3]
+                              + g4[m] * h_smooth[4];
+                    q_filt[m] = q0[m] * h_smooth[0] + q1[m] * h_smooth[1]
+                              + q2[m] * h_smooth[2] + q3[m] * h_smooth[3]
+                              + q4[m] * h_smooth[4];
                 }
             } else {
                 g_filt = g_temp[i + h_SL];

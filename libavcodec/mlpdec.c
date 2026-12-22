@@ -222,6 +222,9 @@ static enum AVChannel thd_channel_layout_extract_channel(uint64_t channel_layout
 }
 
 static VLC huff_vlc[3];
+#if VLC_BITS == 9
+static uint8_t huff_vlc_lut[3][512][2];
+#endif
 
 /** Initialize static data, constant between all invocations of the codec. */
 
@@ -234,6 +237,17 @@ static av_cold void init_static(void)
         vlc_init(&huff_vlc[i], VLC_BITS, 18,
                  &ff_mlp_huffman_tables[i][0][1], 2, 1,
                  &ff_mlp_huffman_tables[i][0][0], 2, 1, VLC_INIT_USE_STATIC);
+#if VLC_BITS == 9
+        for (int j = 0; j < 512; j++) {
+            if (huff_vlc[i].table[j].len > 0) {
+                huff_vlc_lut[i][j][0] = (uint8_t)huff_vlc[i].table[j].len;
+                huff_vlc_lut[i][j][1] = (uint8_t)(int8_t)huff_vlc[i].table[j].sym;
+            } else {
+                huff_vlc_lut[i][j][0] = 0;
+                huff_vlc_lut[i][j][1] = (uint8_t)(int8_t)-1;
+            }
+        }
+#endif
     }
 
     ff_mlp_init_crc();
@@ -994,6 +1008,86 @@ static void filter_channel(MLPDecodeContext *m, unsigned int substr,
     memcpy(iir->state, iirbuf - s->blocksize, MAX_IIR_ORDER * sizeof(int32_t));
 }
 
+static void filter_channels(MLPDecodeContext *m, unsigned int substr)
+{
+    SubStream *s = &m->substream[substr];
+    LOCAL_ALIGNED_32(int32_t, fir_buf, [MAX_BLOCKSIZE + MAX_FIR_ORDER], [MAX_CHANNELS]);
+    LOCAL_ALIGNED_32(int32_t, iir_buf, [MAX_BLOCKSIZE + MAX_IIR_ORDER], [MAX_CHANNELS]);
+    LOCAL_ALIGNED_32(MLPFilterChannelsParams, params, [1]);
+    int max_fir = 0, max_iir = 0;
+    unsigned int ch;
+
+    for (ch = s->min_channel; ch <= s->max_channel; ch++) {
+        FilterParams *fir = &s->channel_params[ch].filter_params[FIR];
+        FilterParams *iir = &s->channel_params[ch].filter_params[IIR];
+        if (fir->order > max_fir)
+            max_fir = fir->order;
+        if (iir->order > max_iir)
+            max_iir = iir->order;
+    }
+
+    memset(params, 0, sizeof(*params));
+    for (ch = 0; ch < MAX_CHANNELS; ch++)
+        params->mask[ch] = -1;
+
+    memset(&fir_buf[MAX_BLOCKSIZE][0], 0, MAX_FIR_ORDER * MAX_CHANNELS * sizeof(int32_t));
+    if (max_iir || s->blocksize < MAX_IIR_ORDER)
+        memset(&iir_buf[MAX_BLOCKSIZE][0], 0, MAX_IIR_ORDER * MAX_CHANNELS * sizeof(int32_t));
+
+    for (ch = s->min_channel; ch <= s->max_channel; ch++) {
+        ChannelParams *cp = &s->channel_params[ch];
+        FilterParams *fir = &cp->filter_params[FIR];
+        FilterParams *iir = &cp->filter_params[IIR];
+        int k;
+
+        if (ch & 1) {
+            unsigned int lane = ch & ~1U;
+            params->shift_o[ch >> 1] = fir->shift;
+            for (k = 0; k < fir->order; k++)
+                params->fir_co[k][lane] = cp->coeff[FIR][k];
+            for (k = 0; k < iir->order; k++)
+                params->iir_co[k][lane] = cp->coeff[IIR][k];
+        } else {
+            params->shift_e[ch >> 1] = fir->shift;
+            for (k = 0; k < fir->order; k++)
+                params->fir_ce[k][ch] = cp->coeff[FIR][k];
+            for (k = 0; k < iir->order; k++)
+                params->iir_ce[k][ch] = cp->coeff[IIR][k];
+        }
+        params->mask[ch] = MSB_MASK(s->quant_step_size[ch]);
+
+        if (s->blocksize < MAX_FIR_ORDER) {
+            for (k = 0; k < MAX_FIR_ORDER; k++)
+                fir_buf[MAX_BLOCKSIZE + k][ch] = fir->state[k];
+        } else {
+            for (k = 0; k < fir->order; k++)
+                fir_buf[MAX_BLOCKSIZE + k][ch] = fir->state[k];
+        }
+        if (max_iir || s->blocksize < MAX_IIR_ORDER) {
+            int init_iir = (s->blocksize < MAX_IIR_ORDER) ? MAX_IIR_ORDER : iir->order;
+            for (k = 0; k < init_iir; k++)
+                iir_buf[MAX_BLOCKSIZE + k][ch] = iir->state[k];
+        }
+    }
+
+    m->dsp.mlp_filter_channels(&fir_buf[MAX_BLOCKSIZE], &iir_buf[MAX_BLOCKSIZE],
+                               params, max_fir, max_iir, s->blocksize,
+                               &m->sample_buffer[s->blockpos]);
+
+    {
+        int32_t (*fir_out)[MAX_CHANNELS] = &fir_buf[MAX_BLOCKSIZE - s->blocksize];
+        int32_t (*iir_out)[MAX_CHANNELS] = &iir_buf[MAX_BLOCKSIZE - s->blocksize];
+        for (ch = s->min_channel; ch <= s->max_channel; ch++) {
+            FilterParams *fir = &s->channel_params[ch].filter_params[FIR];
+            FilterParams *iir = &s->channel_params[ch].filter_params[IIR];
+            for (int k = 0; k < MAX_FIR_ORDER; k++)
+                fir->state[k] = fir_out[k][ch];
+            for (int k = 0; k < MAX_IIR_ORDER; k++)
+                iir->state[k] = iir_out[k][ch];
+        }
+    }
+}
+
 /** Read a block of PCM residual data (or actual if no filtering active). */
 
 static int read_block_data(MLPDecodeContext *m, GetBitContext *gbp,
@@ -1018,12 +1112,57 @@ static int read_block_data(MLPDecodeContext *m, GetBitContext *gbp,
     memset(&m->bypassed_lsbs[s->blockpos][0], 0,
            s->blocksize * sizeof(m->bypassed_lsbs[0]));
 
-    for (i = 0; i < s->blocksize; i++)
+    i = 0;
+#if VLC_BITS == 9 && !CACHED_BITSTREAM_READER
+    if (m->dsp.mlp_read_huff_channels) {
+        int nb_bypass = 0;
+        for (unsigned int mat = 0; mat < s->num_primitive_matrices; mat++)
+            nb_bypass += s->lsb_bypass[mat] != 0;
+
+        if (!nb_bypass && s->min_channel <= s->max_channel) {
+            MLPHuffChParam ch_params[MAX_CHANNELS];
+            int nch = (int)s->max_channel - (int)s->min_channel + 1;
+            int max_sample_bits = 0;
+            for (int c = 0; c < nch; c++) {
+                unsigned int channel = s->min_channel + c;
+                ChannelParams *cp = &s->channel_params[channel];
+                int qstep = s->quant_step_size[channel];
+                int lsb_bits = cp->huff_lsbs - qstep;
+                if (lsb_bits < 0)
+                    lsb_bits = 0;
+                ch_params[c].vlc_tab          = cp->codebook ? &huff_vlc_lut[cp->codebook - 1][0][0] : NULL;
+                ch_params[c].sign_huff_offset = cp->sign_huff_offset;
+                ch_params[c].lsb_bits         = (uint8_t)lsb_bits;
+                ch_params[c].rshift           = (uint8_t)(63 - lsb_bits);
+                ch_params[c].qstep            = (uint8_t)qstep;
+                ch_params[c].pad              = 0;
+                max_sample_bits              += (cp->codebook ? 9 : 0) + lsb_bits;
+            }
+            int bitpos = gbp->index;
+            int safe_bit_limit = gbp->size_in_bits - max_sample_bits - 64;
+            int decoded = m->dsp.mlp_read_huff_channels(gbp->buffer, &bitpos,
+                                                        safe_bit_limit,
+                                                        ch_params, nch,
+                                                        s->blocksize,
+                                                        &m->sample_buffer[s->blockpos][s->min_channel]);
+            if (decoded < 0)
+                return AVERROR_INVALIDDATA;
+            gbp->index = bitpos;
+            i = (unsigned int)decoded;
+        }
+    }
+#endif
+
+    for (; i < s->blocksize; i++)
         if ((ret = read_huff_channels(m, gbp, substr, i)) < 0)
             return ret;
 
-    for (ch = s->min_channel; ch <= s->max_channel; ch++)
-        filter_channel(m, substr, ch);
+    if (m->dsp.mlp_filter_channels && (int)s->max_channel - (int)s->min_channel >= 2) {
+        filter_channels(m, substr);
+    } else {
+        for (ch = s->min_channel; ch <= s->max_channel; ch++)
+            filter_channel(m, substr, ch);
+    }
 
     s->blockpos += s->blocksize;
 

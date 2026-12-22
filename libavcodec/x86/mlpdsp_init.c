@@ -45,6 +45,71 @@ void ff_mlp_rematrix_channel_##opt(int32_t *samples, \
 REMATRIX_CHANNEL_FUNC(sse4)
 REMATRIX_CHANNEL_FUNC(avx2_bmi2)
 
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+void ff_mlp_filter_channels_avx2(int32_t (*fir_buf)[MAX_CHANNELS],
+                                 int32_t (*iir_buf)[MAX_CHANNELS],
+                                 const MLPFilterChannelsParams *params,
+                                 int max_fir, int max_iir,
+                                 int blocksize,
+                                 int32_t (*sample_buffer)[MAX_CHANNELS]);
+void ff_mlp_filter_channel_bmi2(int32_t *state, const int32_t *coeff,
+                                int firorder, int iirorder,
+                                unsigned int filter_shift, int32_t mask,
+                                int blocksize, int32_t *sample_buffer);
+int ff_mlp_read_huff_channels_bmi2(const uint8_t *buf,
+                                   int *bitpos_ptr,
+                                   int safe_bit_limit,
+                                   const MLPHuffChParam *ch_params,
+                                   int nch,
+                                   int blocksize,
+                                   int32_t *dst_row);
+#define PACK_OUTPUT_FUNC(ch, fmt) \
+int32_t ff_mlp_pack_output_##ch##ch_##fmt##_avx2(int32_t lossless_check_data, \
+                                                 uint16_t blockpos, \
+                                                 int32_t (*sample_buffer)[MAX_CHANNELS], \
+                                                 void *data, \
+                                                 uint8_t *ch_assign, \
+                                                 int8_t *output_shift, \
+                                                 uint8_t max_matrix_channel, \
+                                                 int is32);
+
+PACK_OUTPUT_FUNC(8, s32)
+PACK_OUTPUT_FUNC(6, s32)
+PACK_OUTPUT_FUNC(2, s32)
+PACK_OUTPUT_FUNC(8, s16)
+PACK_OUTPUT_FUNC(6, s16)
+PACK_OUTPUT_FUNC(2, s16)
+
+typedef int32_t (*mlp_pack_output_fn)(int32_t, uint16_t, int32_t (*)[], void *,
+                                      uint8_t *, int8_t *, uint8_t, int);
+
+static mlp_pack_output_fn mlp_select_pack_output_avx2(uint8_t *ch_assign,
+                                                      int8_t *output_shift,
+                                                      uint8_t max_matrix_channel,
+                                                      int is32)
+{
+    for (unsigned int i = 0; i <= max_matrix_channel; i++) {
+        if (ch_assign[i] >= MAX_CHANNELS || output_shift[ch_assign[i]] < 0 ||
+            output_shift[ch_assign[i]] > 15)
+            return (mlp_pack_output_fn)ff_mlp_pack_output;
+    }
+
+    switch (max_matrix_channel) {
+    case 7:
+        return (mlp_pack_output_fn)(is32 ? ff_mlp_pack_output_8ch_s32_avx2
+                                         : ff_mlp_pack_output_8ch_s16_avx2);
+    case 5:
+        return (mlp_pack_output_fn)(is32 ? ff_mlp_pack_output_6ch_s32_avx2
+                                         : ff_mlp_pack_output_6ch_s16_avx2);
+    case 1:
+        return (mlp_pack_output_fn)(is32 ? ff_mlp_pack_output_2ch_s32_avx2
+                                         : ff_mlp_pack_output_2ch_s16_avx2);
+    default:
+        return (mlp_pack_output_fn)ff_mlp_pack_output;
+    }
+}
+#endif
+
 #if HAVE_X86_7REGS && HAVE_INLINE_ASM && HAVE_INLINE_ASM_NONLOCAL_LABELS
 
 extern char ff_mlp_firorder_8;
@@ -203,7 +268,16 @@ av_cold void ff_mlpdsp_init_x86(MLPDSPContext *c)
 #if ARCH_X86_64
     if (EXTERNAL_SSE4(cpu_flags))
         c->mlp_rematrix_channel = ff_mlp_rematrix_channel_sse4;
-    if (EXTERNAL_AVX2_FAST(cpu_flags) && cpu_flags & AV_CPU_FLAG_BMI2)
-        c->mlp_rematrix_channel = ff_mlp_rematrix_channel_avx2_bmi2;
+#if HAVE_AVX2_EXTERNAL
+    if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+        c->mlp_filter_channels    = ff_mlp_filter_channels_avx2;
+        c->mlp_select_pack_output = mlp_select_pack_output_avx2;
+    }
+    if (EXTERNAL_AVX2_FAST(cpu_flags) && cpu_flags & AV_CPU_FLAG_BMI2) {
+        c->mlp_filter_channel     = ff_mlp_filter_channel_bmi2;
+        c->mlp_read_huff_channels = ff_mlp_read_huff_channels_bmi2;
+        c->mlp_rematrix_channel   = ff_mlp_rematrix_channel_avx2_bmi2;
+    }
+#endif
 #endif // ARCH_X86_64
 }

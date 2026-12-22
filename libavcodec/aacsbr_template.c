@@ -1396,8 +1396,15 @@ static void sbr_qmf_analysis(AVFloatDSPContext *dsp, AVTXContext *mdct,
     memcpy(x    , x+nb, (320-32)*sizeof(x[0]));
     memcpy(x+288, in,         nb*sizeof(x[0]));
     for (i = 0; i < numTimeSlots*2; i++) { // RATE*numTimeSlots = 2* 16 or 15
-        dsp->vector_fmul_reverse(z, sbr_qmf_window_ds, x, 320);
-        sbrdsp->sum64x5(z);
+#if !USE_FIXED
+        if (sbrdsp->qmf_ana_window) {
+            sbrdsp->qmf_ana_window(z, sbr_qmf_window_ds, x);
+        } else
+#endif
+        {
+            dsp->vector_fmul_reverse(z, sbr_qmf_window_ds, x, 320);
+            sbrdsp->sum64x5(z);
+        }
         sbrdsp->qmf_pre_shuffle(z);
 #if USE_FIXED
         for (j = 64; j < 128; j++) {
@@ -1457,11 +1464,25 @@ static void sbr_qmf_synthesis(AVTXContext *mdct, av_tx_fn mdct_fn,
             }
             mdct_fn(mdct, mdct_buf[0], X[0][i], sizeof(INTFLOAT));
             sbrdsp->qmf_deint_neg(v, mdct_buf[0]);
+#if !USE_FIXED
+            if (sbrdsp->qmf_window_ds) {
+                sbrdsp->qmf_window_ds(out, v, sbr_qmf_window);
+                out += 32;
+                continue;
+            }
+#endif
         } else {
             sbrdsp->neg_odd_64(X[1][i]);
             mdct_fn(mdct, mdct_buf[0], X[0][i], sizeof(INTFLOAT));
             mdct_fn(mdct, mdct_buf[1], X[1][i], sizeof(INTFLOAT));
             sbrdsp->qmf_deint_bfly(v, mdct_buf[1], mdct_buf[0]);
+#if !USE_FIXED
+            if (sbrdsp->qmf_window_us) {
+                sbrdsp->qmf_window_us(out, v, sbr_qmf_window);
+                out += 64;
+                continue;
+            }
+#endif
         }
         dsp->vector_fmul    (out, v                , sbr_qmf_window                       , 64 >> div);
         dsp->vector_fmul_add(out, v + ( 192 >> div), sbr_qmf_window + ( 64 >> div), out   , 64 >> div);
@@ -1486,20 +1507,31 @@ static int sbr_lf_gen(SpectralBandReplication *sbr,
     int i, k;
     const int t_HFGen = 8;
     const int i_f = numTimeSlots*2;
-    memset(X_low, 0, 32*sizeof(*X_low));
-    for (k = 0; k < sbr->kx[1]; k++) {
+    const int kx0 = sbr->kx[0];
+    const int kx1 = sbr->kx[1];
+    const int kmax = FFMAX(kx0, kx1);
+    for (k = 0; k < kx1; k++) {
         for (i = t_HFGen; i < i_f + t_HFGen; i++) {
             X_low[k][i][0] = W[buf_idx][i - t_HFGen][k][0];
             X_low[k][i][1] = W[buf_idx][i - t_HFGen][k][1];
         }
+        if (i_f + t_HFGen < 40)
+            memset(&X_low[k][i_f + t_HFGen][0], 0,
+                   (40 - i_f - t_HFGen) * 2 * sizeof(INTFLOAT));
     }
     buf_idx = 1-buf_idx;
-    for (k = 0; k < sbr->kx[0]; k++) {
+    for (k = 0; k < kx0; k++) {
         for (i = 0; i < t_HFGen; i++) {
             X_low[k][i][0] = W[buf_idx][i + i_f - t_HFGen][k][0];
             X_low[k][i][1] = W[buf_idx][i + i_f - t_HFGen][k][1];
         }
     }
+    for (k = kx0; k < kmax; k++)
+        memset(&X_low[k][0][0], 0, t_HFGen * 2 * sizeof(INTFLOAT));
+    for (k = kx1; k < kmax; k++)
+        memset(&X_low[k][t_HFGen][0], 0, (40 - t_HFGen) * 2 * sizeof(INTFLOAT));
+    if (kmax < 32)
+        memset(&X_low[kmax][0][0], 0, (32 - kmax) * sizeof(*X_low));
     return 0;
 }
 
@@ -1546,30 +1578,45 @@ static int sbr_x_gen(SpectralBandReplication *sbr, INTFLOAT X[2][38][64],
     int k, i;
     const int i_f = numTimeSlots*2;
     const int i_Temp = FFMAX(2*sbr->data[ch].t_env_num_env_old - i_f, 0);
-    memset(X, 0, 2*sizeof(*X));
-    for (k = 0; k < sbr->kx[0]; k++) {
-        for (i = 0; i < i_Temp; i++) {
+    const int kx0 = sbr->kx[0], km0 = kx0 + sbr->m[0];
+    const int kx1 = sbr->kx[1], km1 = kx1 + sbr->m[1];
+    const int i_tail = FFMAX(i_Temp, i_f);
+    for (i = 0; i < i_Temp; i++) {
+        for (k = 0; k < kx0; k++) {
             X[0][i][k] = X_low[k][i + ENVELOPE_ADJUSTMENT_OFFSET][0];
             X[1][i][k] = X_low[k][i + ENVELOPE_ADJUSTMENT_OFFSET][1];
         }
-    }
-    for (; k < sbr->kx[0] + sbr->m[0]; k++) {
-        for (i = 0; i < i_Temp; i++) {
+        for (; k < km0; k++) {
             X[0][i][k] = Y0[i + i_f][k][0];
             X[1][i][k] = Y0[i + i_f][k][1];
         }
+        if (km0 < 64) {
+            memset(&X[0][i][km0], 0, (64 - km0) * sizeof(INTFLOAT));
+            memset(&X[1][i][km0], 0, (64 - km0) * sizeof(INTFLOAT));
+        }
     }
-
-    for (k = 0; k < sbr->kx[1]; k++) {
-        for (i = i_Temp; i < 38; i++) {
+    for (i = i_Temp; i < i_f; i++) {
+        for (k = 0; k < kx1; k++) {
             X[0][i][k] = X_low[k][i + ENVELOPE_ADJUSTMENT_OFFSET][0];
             X[1][i][k] = X_low[k][i + ENVELOPE_ADJUSTMENT_OFFSET][1];
         }
-    }
-    for (; k < sbr->kx[1] + sbr->m[1]; k++) {
-        for (i = i_Temp; i < i_f; i++) {
+        for (; k < km1; k++) {
             X[0][i][k] = Y1[i][k][0];
             X[1][i][k] = Y1[i][k][1];
+        }
+        if (km1 < 64) {
+            memset(&X[0][i][km1], 0, (64 - km1) * sizeof(INTFLOAT));
+            memset(&X[1][i][km1], 0, (64 - km1) * sizeof(INTFLOAT));
+        }
+    }
+    for (i = i_tail; i < 38; i++) {
+        for (k = 0; k < kx1; k++) {
+            X[0][i][k] = X_low[k][i + ENVELOPE_ADJUSTMENT_OFFSET][0];
+            X[1][i][k] = X_low[k][i + ENVELOPE_ADJUSTMENT_OFFSET][1];
+        }
+        if (kx1 < 64) {
+            memset(&X[0][i][kx1], 0, (64 - kx1) * sizeof(INTFLOAT));
+            memset(&X[1][i][kx1], 0, (64 - kx1) * sizeof(INTFLOAT));
         }
     }
     return 0;

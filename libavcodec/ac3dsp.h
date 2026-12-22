@@ -31,6 +31,34 @@
  */
 extern const uint16_t ff_ac3_bap_bits[16];
 
+typedef struct AC3MantFloatTables {
+    float scale_factors[25];
+    float pad0[7];
+    float bap1[32][4];
+    float bap2[128][4];
+    float bap3[8];
+    float bap4[128][2];
+    float bap5[16];
+    uint8_t qbits[16];
+    uint32_t qmask[16];
+} AC3MantFloatTables;
+
+typedef struct AC3MantDecodeState {
+    const AC3MantFloatTables *tabs;
+    const uint8_t *buf;
+    uint32_t *dith_state;
+    int *dith_index;
+    float b1_mant[2];
+    float b2_mant[2];
+    float b4_mant;
+    int b1;
+    int b2;
+    int b4;
+    unsigned int bitpos;
+    unsigned int safe_limit;
+    int dither;
+} AC3MantDecodeState;
+
 typedef struct AC3DSPContext {
     /**
      * Set each encoded exponent in a block to the minimum of itself and the
@@ -104,6 +132,9 @@ typedef struct AC3DSPContext {
     int in_channels;
     void (*downmix)(float **samples, float **matrix, int len);
     void (*downmix_fixed)(int32_t **samples, int16_t **matrix, int len);
+    int (*decode_mantissas_float)(float *coeffs, const uint8_t *baps,
+                                  const int8_t *exps, int start_freq,
+                                  int end_freq, AC3MantDecodeState *st);
 } AC3DSPContext;
 
 void ff_ac3dsp_init(AC3DSPContext *c);

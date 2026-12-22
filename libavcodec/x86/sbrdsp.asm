@@ -21,7 +21,18 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA
+SECTION_RODATA 32
+pd_rev8:        dd 7, 6, 5, 4, 3, 2, 1, 0
+pd_dup_lo:      dd 0, 0, 1, 1, 2, 2, 3, 3
+pd_dup_hi:      dd 4, 4, 5, 5, 6, 6, 7, 7
+ps_neg8:        times 8 dd 1<<31
+ps_mask8:       times 4 dd 1<<31, 0
+ps_mask2_8:     times 4 dd 0, 1<<31
+ps_noise0_8:    times 4 dd  1.0,  0.0
+ps_noise2_8:    times 4 dd -1.0,  0.0
+ps_noise13_8:   times 2 dd  0.0,  1.0, 0.0, -1.0
+                times 2 dd  0.0, -1.0, 0.0,  1.0
+                times 2 dd  0.0,  1.0, 0.0, -1.0
 ; mask equivalent for multiply by -1.0 1.0
 ps_mask         times 2 dd 1<<31, 0
 ps_mask2        times 2 dd 0, 1<<31
@@ -532,3 +543,491 @@ INIT_XMM sse
 SBR_AUTOCORRELATE
 INIT_XMM sse3
 SBR_AUTOCORRELATE
+
+%if ARCH_X86_64 && HAVE_AVX_EXTERNAL
+
+INIT_YMM avx
+cglobal sbr_sum64x5, 1,2,4, z
+    lea    r1q, [zq + 256]
+.loop:
+    movu    m0, [zq +    0]
+    movu    m2, [zq +   32]
+    movu    m1, [zq +  256]
+    movu    m3, [zq +  288]
+    addps   m0, m0, [zq +  512]
+    addps   m2, m2, [zq +  544]
+    addps   m1, m1, [zq +  768]
+    addps   m3, m3, [zq +  800]
+    addps   m0, m0, [zq + 1024]
+    addps   m2, m2, [zq + 1056]
+    addps   m0, m0, m1
+    addps   m2, m2, m3
+    movu  [zq +  0], m0
+    movu  [zq + 32], m2
+    add     zq, 64
+    cmp     zq, r1q
+    jne  .loop
+    RET
+
+INIT_YMM avx
+cglobal sbr_neg_odd_64, 1,1,5, z
+    movaps  m4, [ps_mask2_8]
+    xorps   m0, m4, [zq +   0]
+    xorps   m1, m4, [zq +  32]
+    xorps   m2, m4, [zq +  64]
+    xorps   m3, m4, [zq +  96]
+    movu  [zq +   0], m0
+    movu  [zq +  32], m1
+    movu  [zq +  64], m2
+    movu  [zq +  96], m3
+    xorps   m0, m4, [zq + 128]
+    xorps   m1, m4, [zq + 160]
+    xorps   m2, m4, [zq + 192]
+    xorps   m3, m4, [zq + 224]
+    movu  [zq + 128], m0
+    movu  [zq + 160], m1
+    movu  [zq + 192], m2
+    movu  [zq + 224], m3
+    RET
+
+; void ff_sbr_hf_gen_avx(float (*X_high)[2], const float (*X_low)[2],
+;                        const float alpha0[2], const float alpha1[2],
+;                        float bw, int start, int end)
+INIT_YMM avx
+cglobal sbr_hf_gen, 4,4,8, X_high, X_low, alpha0, alpha1, BW, S, E
+%if WIN64
+    movss      xm0, BWm
+%endif
+    movlps     xm2, [alpha1q]
+    movlps     xm1, [alpha0q]
+    shufps     xm0, xm0, xm0, 0
+    mulps      xm2, xm2, xm0          ; (a1[0], a1[1]) * bw
+    mulps      xm1, xm1, xm0          ; (a0[0], a0[1]) * bw    = (a2, a3)
+    mulps      xm2, xm2, xm0          ; (a1[0], a1[1]) * bw*bw = (a0, a1)
+%if WIN64
+    mov        r2d, Sm
+    mov        r3d, Em
+    DEFINE_ARGS X_high, X_low, start, end
+%else
+    DEFINE_ARGS X_high, X_low, alpha0, alpha1, start, end
+    movsxd  startq, startd
+    movsxd    endq, endd
+%endif
+    sub     startq, endq
+    lea    X_highq, [X_highq + endq*8]
+    lea     X_lowq, [X_lowq  + endq*8 - 16]
+    shl     startq, 3
+    shufps     xm3, xm1, xm1, q1111
+    shufps     xm4, xm2, xm2, q1111
+    shufps     xm1, xm1, xm1, q0000
+    shufps     xm2, xm2, xm2, q0000
+    vinsertf128 m1, m1, xm1, 1
+    vinsertf128 m2, m2, xm2, 1
+    vinsertf128 m3, m3, xm3, 1
+    vinsertf128 m4, m4, xm4, 1
+    xorps       m3, m3, [ps_mask8]
+    xorps       m4, m4, [ps_mask8]
+    cmp     startq, -32
+    jg      .tail2
+ALIGN 16
+.loop4:
+    movu        m0, [X_lowq + startq]
+    movu        m7, [X_lowq + startq + 8]
+    mulps       m6, m0, m2
+    mulps       m5, m7, m1
+    shufps      m0, m0, m0, q2301
+    shufps      m7, m7, m7, q2301
+    mulps       m0, m0, m4
+    mulps       m7, m7, m3
+    addps       m7, m7, m0
+    addps       m7, m7, [X_lowq + startq + 16]
+    addps       m6, m6, m5
+    addps       m7, m7, m6
+    movu  [X_highq + startq], m7
+    add     startq, 32
+    cmp     startq, -32
+    jle     .loop4
+.tail2:
+    test    startq, startq
+    jge       .end
+    movu       xm0, [X_lowq + startq]
+    movu       xm7, [X_lowq + startq + 8]
+    mulps      xm6, xm0, xm2
+    mulps      xm5, xm7, xm1
+    shufps     xm0, xm0, xm0, q2301
+    shufps     xm7, xm7, xm7, q2301
+    mulps      xm0, xm0, xm4
+    mulps      xm7, xm7, xm3
+    addps      xm7, xm7, xm0
+    addps      xm7, xm7, [X_lowq + startq + 16]
+    addps      xm6, xm6, xm5
+    addps      xm7, xm7, xm6
+    movu  [X_highq + startq], xm7
+.end:
+    RET
+
+; Fused 10-tap synthesis QMF windowing:
+; void ff_sbr_qmf_window_us_{avx,fma3}(float *out, const float *v, const float *win)
+; void ff_sbr_qmf_window_ds_{avx,fma3}(float *out, const float *v, const float *win)
+%macro SBR_QMF_TAP 2 ; v_off, win_off
+%if cpuflag(fma3)
+    movu       m4, [vq + (%1) +  0]
+    movu       m5, [vq + (%1) + 32]
+    fmaddps    m0, m4, [winq + (%2) +  0], m0
+    fmaddps    m1, m5, [winq + (%2) + 32], m1
+    movu       m4, [vq + (%1) + 64]
+    movu       m5, [vq + (%1) + 96]
+    fmaddps    m2, m4, [winq + (%2) + 64], m2
+    fmaddps    m3, m5, [winq + (%2) + 96], m3
+%else
+    movu       m4, [vq + (%1) +  0]
+    movu       m5, [vq + (%1) + 32]
+    mulps      m4, m4, [winq + (%2) +  0]
+    mulps      m5, m5, [winq + (%2) + 32]
+    addps      m0, m0, m4
+    addps      m1, m1, m5
+    movu       m4, [vq + (%1) + 64]
+    movu       m5, [vq + (%1) + 96]
+    mulps      m4, m4, [winq + (%2) + 64]
+    mulps      m5, m5, [winq + (%2) + 96]
+    addps      m2, m2, m4
+    addps      m3, m3, m5
+%endif
+%endmacro
+
+%macro SBR_QMF_WINDOW 0
+cglobal sbr_qmf_window_us, 3,4,6, out, v, win, cnt
+    mov      cntd, 2
+.loop:
+    movu       m0, [vq +  0]
+    movu       m1, [vq + 32]
+    movu       m2, [vq + 64]
+    movu       m3, [vq + 96]
+    mulps      m0, m0, [winq +  0]
+    mulps      m1, m1, [winq + 32]
+    mulps      m2, m2, [winq + 64]
+    mulps      m3, m3, [winq + 96]
+    SBR_QMF_TAP  192*4,  64*4
+    SBR_QMF_TAP  256*4, 128*4
+    SBR_QMF_TAP  448*4, 192*4
+    SBR_QMF_TAP  512*4, 256*4
+    SBR_QMF_TAP  704*4, 320*4
+    SBR_QMF_TAP  768*4, 384*4
+    SBR_QMF_TAP  960*4, 448*4
+    SBR_QMF_TAP 1024*4, 512*4
+    SBR_QMF_TAP 1216*4, 576*4
+    movu  [outq +  0], m0
+    movu  [outq + 32], m1
+    movu  [outq + 64], m2
+    movu  [outq + 96], m3
+    add        vq, 128
+    add      winq, 128
+    add      outq, 128
+    dec      cntd
+    jnz     .loop
+    RET
+
+cglobal sbr_qmf_window_ds, 3,3,6, out, v, win
+    movu       m0, [vq +  0]
+    movu       m1, [vq + 32]
+    movu       m2, [vq + 64]
+    movu       m3, [vq + 96]
+    mulps      m0, m0, [winq +  0]
+    mulps      m1, m1, [winq + 32]
+    mulps      m2, m2, [winq + 64]
+    mulps      m3, m3, [winq + 96]
+    SBR_QMF_TAP  96*4,  32*4
+    SBR_QMF_TAP 128*4,  64*4
+    SBR_QMF_TAP 224*4,  96*4
+    SBR_QMF_TAP 256*4, 128*4
+    SBR_QMF_TAP 352*4, 160*4
+    SBR_QMF_TAP 384*4, 192*4
+    SBR_QMF_TAP 480*4, 224*4
+    SBR_QMF_TAP 512*4, 256*4
+    SBR_QMF_TAP 608*4, 288*4
+    movu  [outq +  0], m0
+    movu  [outq + 32], m1
+    movu  [outq + 64], m2
+    movu  [outq + 96], m3
+    RET
+%endmacro
+
+INIT_YMM avx
+SBR_QMF_WINDOW
+%if HAVE_FMA3_EXTERNAL
+INIT_YMM fma3
+SBR_QMF_WINDOW
+%endif
+
+%if HAVE_AVX2_EXTERNAL
+
+; void ff_sbr_qmf_ana_window_avx2(float *z, const float *win, const float *x)
+; Fused vector_fmul_reverse(z, win, x, 320) + sum64x5(z), exact order.
+INIT_YMM avx2
+cglobal sbr_qmf_ana_window, 3,5,6, z, win, x, k, rk
+    movaps     m5, [pd_rev8]
+    xor        kq, kq
+    mov       rkq, 56*4
+ALIGN 16
+.loop:
+    vpermps    m0, m5, [xq + rkq + 256*4]
+    vpermps    m2, m5, [xq + rkq + 128*4]
+    vpermps    m4, m5, [xq + rkq +   0*4]
+    vpermps    m1, m5, [xq + rkq + 192*4]
+    vpermps    m3, m5, [xq + rkq +  64*4]
+    mulps      m0, m0, [winq + kq +   0*4]
+    mulps      m2, m2, [winq + kq + 128*4]
+    mulps      m4, m4, [winq + kq + 256*4]
+    mulps      m1, m1, [winq + kq +  64*4]
+    mulps      m3, m3, [winq + kq + 192*4]
+    addps      m0, m0, m2
+    addps      m1, m1, m3
+    addps      m0, m0, m4
+    addps      m0, m0, m1
+    movu  [zq + kq], m0
+    add        kq, 32
+    sub       rkq, 32
+    jge     .loop
+    RET
+
+; void ff_sbr_qmf_deint_bfly_avx2(float *v, const float *src0, const float *src1)
+INIT_YMM avx2
+cglobal sbr_qmf_deint_bfly, 3,5,6, v, src0, src1, vrev, c
+    movaps     m5, [pd_rev8]
+    mov        cq, 64*4 - 32
+    lea     vrevq, [vq + 64*4]
+ALIGN 16
+.loop:
+    movu       m0, [src0q + cq]
+    movu       m1, [src1q]
+    vpermps    m2, m5, m0
+    vpermps    m3, m5, m1
+    subps      m4, m0, m3
+    addps      m1, m1, m2
+    movu  [vrevq], m1
+    movu  [vq + cq], m4
+    add     src1q, 32
+    add     vrevq, 32
+    sub        cq, 32
+    jge     .loop
+    RET
+
+; void ff_sbr_qmf_pre_shuffle_avx2(float *z)
+INIT_YMM avx2
+cglobal sbr_qmf_pre_shuffle, 1,4,6, z
+    movaps     m4, [pd_rev8]
+    movaps     m5, [ps_neg8]
+    mov       r3q, 24*4
+    lea       r1q, [zq + 33*4]
+    lea       r2q, [zq + 64*4]
+ALIGN 16
+.loop:
+    xorps      m0, m5, [r1q]
+    movu       m1, [zq + r3q + 4]
+    vpermps    m0, m4, m0
+    unpcklps   m2, m0, m1
+    unpckhps   m3, m0, m1
+    vperm2f128 m0, m2, m3, 0x20
+    vperm2f128 m1, m2, m3, 0x31
+    movu  [r2q + 2*r3q +  0], m0
+    movu  [r2q + 2*r3q + 32], m1
+    add       r1q, 32
+    sub       r3q, 32
+    jge     .loop
+    movq      xm0, [zq]
+    movq    [r2q], xm0
+    RET
+
+; void ff_sbr_qmf_post_shuffle_avx2(float W[32][2], const float *z)
+INIT_YMM avx2
+cglobal sbr_qmf_post_shuffle, 2,3,6, W, z
+    movaps     m4, [pd_rev8]
+    movaps     m5, [ps_neg8]
+    lea       r2q, [zq + (64-8)*4]
+ALIGN 16
+.loop:
+    movu       m1, [zq]
+    xorps      m0, m5, [r2q]
+    vpermps    m0, m4, m0
+    unpcklps   m2, m0, m1
+    unpckhps   m3, m0, m1
+    vperm2f128 m0, m2, m3, 0x20
+    vperm2f128 m1, m2, m3, 0x31
+    movu  [Wq +  0], m0
+    movu  [Wq + 32], m1
+    add        Wq, 64
+    sub       r2q, 32
+    add        zq, 32
+    cmp        zq, r2q
+    jl      .loop
+    RET
+
+; void ff_sbr_qmf_deint_neg_avx2(float *v, const float *src)
+INIT_YMM avx2
+cglobal sbr_qmf_deint_neg, 2,4,4, v, src, vrev, c
+    mov        cq, -32*4
+    lea     vrevq, [vq + 64*4]
+    add        vq, 32*4 - 32
+    add      srcq, 64*4
+    movaps     m3, [ps_neg8]
+ALIGN 16
+.loop:
+    movu       m0, [srcq + 2*cq +  0]
+    movu       m1, [srcq + 2*cq + 32]
+    shufps     m2, m0, m1, q2020
+    shufps     m1, m1, m0, q1313
+    vpermq     m2, m2, q3120
+    vpermq     m1, m1, q1302
+    xorps      m2, m2, m3
+    movu     [vq], m1
+    movu  [vrevq + cq], m2
+    sub        vq, 32
+    add        cq, 32
+    jl      .loop
+    RET
+
+; void ff_sbr_hf_g_filt_avx2(float (*Y)[2], const float (*X_high)[40][2],
+;                            const float *g_filt, int m_max, intptr_t ixh)
+INIT_YMM avx2
+cglobal sbr_hf_g_filt, 5,6,5
+    lea        r1, [r1 + 8*r4]
+    mov       r5d, r3d
+    test      r5d, r5d
+    jle      .end
+    and       r3d, ~3
+    lea        r2, [r2 + r3*4]
+    lea        r0, [r0 + r3*8]
+    neg        r3
+    jz      .loop1
+    movaps     m4, [pd_dup_lo]
+ALIGN 16
+.loop4:
+    movu      xm0, [r2 + 4*r3]
+    vpermps    m0, m4, m0
+    movsd     xm2, [r1 + 0*STEP]
+    movhps    xm2, [r1 + 1*STEP]
+    movsd     xm3, [r1 + 2*STEP]
+    movhps    xm3, [r1 + 3*STEP]
+    vinsertf128 m2, m2, xm3, 1
+    mulps      m0, m0, m2
+    movu  [r0 + 8*r3], m0
+    add        r1, 4*STEP
+    add        r3, 4
+    jnz     .loop4
+    and        r5, 3
+    jz       .end
+.loop1:
+    movss     xm0, [r2]
+    movsd     xm2, [r1]
+    unpcklps  xm0, xm0, xm0
+    mulps     xm2, xm2, xm0
+    movlps   [r0], xm2
+    add        r0, 8
+    add        r2, 4
+    add        r1, STEP
+    dec        r5
+    jnz     .loop1
+.end:
+    RET
+
+INIT_YMM avx2
+cglobal sbr_hf_apply_noise_0, 5,5+NREGS+UNIX64,10, Y,s_m,q_filt,noise,kx,m_max
+    movaps     m0, [ps_noise0_8]
+    jmp apply_noise_main_avx2
+
+cglobal sbr_hf_apply_noise_1, 5,5+NREGS+UNIX64,10, Y,s_m,q_filt,noise,kx,m_max
+    and       kxq, 1
+    shl       kxq, 5
+    LOAD_NST  ps_noise13_8
+    jmp apply_noise_main_avx2
+
+cglobal sbr_hf_apply_noise_2, 5,5+NREGS+UNIX64,10, Y,s_m,q_filt,noise,kx,m_max
+    movaps     m0, [ps_noise2_8]
+    jmp apply_noise_main_avx2
+
+cglobal sbr_hf_apply_noise_3, 5,5+NREGS+UNIX64,10, Y,s_m,q_filt,noise,kx,m_max
+    and       kxq, 1
+    shl       kxq, 5
+    LOAD_NST  ps_noise13_8+32
+
+apply_noise_main_avx2:
+%if WIN64
+    mov       kxd, m_maxm
+    DEFINE_ARGS Y, s_m, q_filt, noise, count
+%else
+    DEFINE_ARGS Y, s_m, q_filt, noise, kx, count
+%endif
+    test   countd, countd
+    jle      .end
+    and    noised, 0x1ff
+    shl    countd, 2
+%if PIC
+    lea NOISE_TABLE, [sbr_noise_table]
+%endif
+    lea        Yq, [Yq + 2*countq]
+    add      s_mq, countq
+    add   q_filtq, countq
+    shl    noiseq, 3
+    vxorps     m5, m5, m5
+    neg    countq
+    cmp    countq, -32
+    jg     .tail4
+    movaps     m8, [pd_dup_lo]
+    movaps     m9, [pd_dup_hi]
+ALIGN 16
+.loop8:
+    vpermps    m1, m8, [q_filtq + countq]
+    vpermps    m2, m9, [q_filtq + countq]
+    mulps      m1, m1, [noiseq + NOISE_TABLE +  8]
+    mulps      m2, m2, [noiseq + NOISE_TABLE + 40]
+    add    noiseq, 64
+    and    noiseq, 0x1ff << 3
+    vpermps    m3, m8, [s_mq + countq]
+    vpermps    m4, m9, [s_mq + countq]
+    vpcmpeqd   m6, m3, m5
+    vpcmpeqd   m7, m4, m5
+    mulps      m3, m3, m0
+    mulps      m4, m4, m0
+    vpand      m1, m1, m6
+    vpand      m2, m2, m7
+    addps      m3, m3, m1
+    addps      m4, m4, m2
+    addps      m3, m3, [Yq + 2*countq +  0]
+    addps      m4, m4, [Yq + 2*countq + 32]
+    movu  [Yq + 2*countq +  0], m3
+    movu  [Yq + 2*countq + 32], m4
+    add    countq, 32
+    cmp    countq, -32
+    jle    .loop8
+.tail4:
+    test   countq, countq
+    jge      .end
+    movu      xm1, [q_filtq + countq]
+    punpckhdq xm2, xm1, xm1
+    punpckldq xm1, xm1, xm1
+    mulps     xm1, xm1, [noiseq + NOISE_TABLE +  8]
+    mulps     xm2, xm2, [noiseq + NOISE_TABLE + 24]
+    add    noiseq, 32
+    and    noiseq, 0x1ff << 3
+    movu      xm3, [s_mq + countq]
+    punpckhdq xm4, xm3, xm3
+    punpckldq xm3, xm3, xm3
+    pcmpeqd   xm6, xm3, xm5
+    pcmpeqd   xm7, xm4, xm5
+    mulps     xm3, xm3, xm0
+    mulps     xm4, xm4, xm0
+    pand      xm1, xm1, xm6
+    pand      xm2, xm2, xm7
+    addps     xm3, xm3, xm1
+    addps     xm4, xm4, xm2
+    addps     xm3, xm3, [Yq + 2*countq +  0]
+    addps     xm4, xm4, [Yq + 2*countq + 16]
+    movu  [Yq + 2*countq +  0], xm3
+    movu  [Yq + 2*countq + 16], xm4
+    add    countq, 16
+    jl     .tail4
+.end:
+    RET
+
+%endif ; HAVE_AVX2_EXTERNAL
+%endif ; ARCH_X86_64 && HAVE_AVX_EXTERNAL

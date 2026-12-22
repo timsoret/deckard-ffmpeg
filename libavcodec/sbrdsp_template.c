@@ -94,6 +94,9 @@ av_cold void AAC_RENAME(ff_sbrdsp_init)(SBRDSPContext *s)
     s->hf_apply_noise[1] = sbr_hf_apply_noise_1;
     s->hf_apply_noise[2] = sbr_hf_apply_noise_2;
     s->hf_apply_noise[3] = sbr_hf_apply_noise_3;
+    s->qmf_window_us     = NULL;
+    s->qmf_window_ds     = NULL;
+    s->qmf_ana_window    = NULL;
 
 #if !USE_FIXED
 #if ARCH_ARM

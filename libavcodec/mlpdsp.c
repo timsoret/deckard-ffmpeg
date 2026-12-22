@@ -128,6 +128,8 @@ int32_t ff_mlp_pack_output(int32_t lossless_check_data,
 av_cold void ff_mlpdsp_init(MLPDSPContext *c)
 {
     c->mlp_filter_channel = mlp_filter_channel;
+    c->mlp_filter_channels = NULL;
+    c->mlp_read_huff_channels = NULL;
     c->mlp_rematrix_channel = ff_mlp_rematrix_channel;
     c->mlp_select_pack_output = mlp_select_pack_output;
 #if ARCH_ARM

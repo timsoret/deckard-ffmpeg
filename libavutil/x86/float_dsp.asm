@@ -184,6 +184,61 @@ cglobal vector_fmul_scalar, 4,4,3, dst, src, mul, len
 INIT_XMM sse
 VECTOR_FMUL_SCALAR
 
+%if HAVE_AVX_EXTERNAL
+INIT_YMM avx
+%if UNIX64
+cglobal vector_fmul_scalar, 3,3,3, dst, src, len
+%else
+cglobal vector_fmul_scalar, 4,4,3, dst, src, mul, len
+%endif
+%if ARCH_X86_32
+    vbroadcastss m0, mulm
+%else
+%if WIN64
+    SWAP 0, 2
+%endif
+    cmp        lend, 8
+    jl       .only4
+    shufps      xm0, xm0, 0
+    vinsertf128  m0, m0, xm0, 1
+%endif
+    shl        lend, 2
+    add        srcq, lenq
+    add        dstq, lenq
+    neg        lenq
+    cmp        lenq, -64
+    jg      .tail32
+ALIGN 16
+.loop64:
+    mulps        m1, m0, [srcq + lenq]
+    mulps        m2, m0, [srcq + lenq + 32]
+    movu  [dstq + lenq     ], m1
+    movu  [dstq + lenq + 32], m2
+    add        lenq, 64
+    cmp        lenq, -64
+    jle     .loop64
+.tail32:
+    cmp        lenq, -32
+    jg      .tail16
+    mulps        m1, m0, [srcq + lenq]
+    movu  [dstq + lenq], m1
+    add        lenq, 32
+.tail16:
+    test       lenq, lenq
+    jz         .end
+    mulps       xm1, xm0, [srcq + lenq]
+    mova  [dstq + lenq], xm1
+.end:
+    RET
+%if ARCH_X86_64
+.only4:
+    shufps      xm0, xm0, 0
+    mulps       xm1, xm0, [srcq]
+    mova      [dstq], xm1
+    RET
+%endif
+%endif
+
 ;------------------------------------------------------------------------------
 ; void ff_vector_dmac_scalar(double *dst, const double *src, double mul,
 ;                            int len)
@@ -324,6 +379,59 @@ cglobal vector_fmul_window, 5, 6, 6, dst, src0, src1, win, len, len1
     add       lenq,  mmsize
     jl .loop
     RET
+
+%if HAVE_AVX2_EXTERNAL
+INIT_YMM avx2
+cglobal vector_fmul_window, 5, 6, 7, dst, src0, src1, win, len, len1
+    shl     lend, 2
+    lea    len1q, [lenq - 32]
+    add    src0q, lenq
+    add     dstq, lenq
+    add     winq, lenq
+    neg     lenq
+    cmp     lenq, -32
+    jg    .tail4
+    movaps    m6, [pd_reverse]
+ALIGN 16
+.loop:
+    movu      m0, [winq  + lenq]
+    movu      m4, [src0q + lenq]
+    vpermps   m1, m6, [winq  + len1q]
+    vpermps   m5, m6, [src1q + len1q]
+    mulps     m2, m0, m4
+    mulps     m3, m1, m5
+    mulps     m1, m1, m4
+    mulps     m0, m0, m5
+    addps     m2, m2, m3
+    subps     m1, m1, m0
+    vpermps   m2, m6, m2
+    movu      [dstq + lenq],  m1
+    movu      [dstq + len1q], m2
+    sub    len1q, 32
+    add     lenq, 32
+    cmp     lenq, -32
+    jle    .loop
+.tail4:
+    test    lenq, lenq
+    jz      .end
+    mova     xm0, [winq  + lenq]
+    mova     xm4, [src0q + lenq]
+    mova     xm1, [winq]
+    mova     xm5, [src1q]
+    shufps   xm1, xm1, 0x1b
+    shufps   xm5, xm5, 0x1b
+    mulps    xm2, xm0, xm4
+    mulps    xm3, xm1, xm5
+    mulps    xm1, xm1, xm4
+    mulps    xm0, xm0, xm5
+    addps    xm2, xm2, xm3
+    subps    xm1, xm1, xm0
+    shufps   xm2, xm2, 0x1b
+    mova     [dstq + lenq], xm1
+    mova     [dstq],        xm2
+.end:
+    RET
+%endif
 
 ;-----------------------------------------------------------------------------
 ; vector_fmul_add(float *dst, const float *src0, const float *src1,
@@ -638,3 +746,62 @@ cglobal butterflies_float, 3,3,3, src0, src1, len
     add       lenq, mmsize
     jl .loop
     RET
+
+%if HAVE_AVX_EXTERNAL
+INIT_YMM avx
+cglobal butterflies_float, 3,3,6, src0, src1, len
+    cmp       lend, 8
+    jl      .only4
+    shl       lend, 2
+    add      src0q, lenq
+    add      src1q, lenq
+    neg       lenq
+    cmp       lenq, -64
+    jg     .tail32
+ALIGN 16
+.loop64:
+    movu        m0, [src0q + lenq]
+    movu        m1, [src1q + lenq]
+    movu        m3, [src0q + lenq + 32]
+    movu        m4, [src1q + lenq + 32]
+    subps       m2, m0, m1
+    addps       m0, m0, m1
+    subps       m5, m3, m4
+    addps       m3, m3, m4
+    movu        [src1q + lenq],      m2
+    movu        [src0q + lenq],      m0
+    movu        [src1q + lenq + 32], m5
+    movu        [src0q + lenq + 32], m3
+    add       lenq, 64
+    cmp       lenq, -64
+    jle    .loop64
+.tail32:
+    cmp       lenq, -32
+    jg     .tail16
+    movu        m0, [src0q + lenq]
+    movu        m1, [src1q + lenq]
+    subps       m2, m0, m1
+    addps       m0, m0, m1
+    movu        [src1q + lenq], m2
+    movu        [src0q + lenq], m0
+    add       lenq, 32
+.tail16:
+    test      lenq, lenq
+    jz        .end
+    mova       xm0, [src0q + lenq]
+    mova       xm1, [src1q + lenq]
+    subps      xm2, xm0, xm1
+    addps      xm0, xm0, xm1
+    mova        [src1q + lenq], xm2
+    mova        [src0q + lenq], xm0
+.end:
+    RET
+.only4:
+    mova       xm0, [src0q]
+    mova       xm1, [src1q]
+    subps      xm2, xm0, xm1
+    addps      xm0, xm0, xm1
+    mova    [src1q], xm2
+    mova    [src0q], xm0
+    RET
+%endif

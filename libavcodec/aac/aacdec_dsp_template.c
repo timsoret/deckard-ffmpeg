@@ -201,9 +201,34 @@ static void AAC_RENAME(apply_tns)(void *_coef_param, TemporalNoiseShaping *tns,
 
             if (decode) {
                 // ar filter
-                for (m = 0; m < size; m++, start += inc)
-                    for (i = 1; i <= FFMIN(m, order); i++)
-                        coef[start] -= AAC_MUL26((INTFLOAT)coef[start - i * inc], lpc[i - 1]);
+                const int warmup = FFMIN(size, order);
+                if (inc > 0) {
+                    for (m = 0; m < warmup; m++, start++) {
+                        UINTFLOAT c = coef[start];
+                        for (i = 1; i <= m; i++)
+                            c -= AAC_MUL26((INTFLOAT)coef[start - i], lpc[i - 1]);
+                        coef[start] = c;
+                    }
+                    for (; m < size; m++, start++) {
+                        UINTFLOAT c = coef[start];
+                        for (i = 1; i <= order; i++)
+                            c -= AAC_MUL26((INTFLOAT)coef[start - i], lpc[i - 1]);
+                        coef[start] = c;
+                    }
+                } else {
+                    for (m = 0; m < warmup; m++, start--) {
+                        UINTFLOAT c = coef[start];
+                        for (i = 1; i <= m; i++)
+                            c -= AAC_MUL26((INTFLOAT)coef[start + i], lpc[i - 1]);
+                        coef[start] = c;
+                    }
+                    for (; m < size; m++, start--) {
+                        UINTFLOAT c = coef[start];
+                        for (i = 1; i <= order; i++)
+                            c -= AAC_MUL26((INTFLOAT)coef[start + i], lpc[i - 1]);
+                        coef[start] = c;
+                    }
+                }
             } else {
                 // ma filter
                 for (m = 0; m < size; m++, start += inc) {

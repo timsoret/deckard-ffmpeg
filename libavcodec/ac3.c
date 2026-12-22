@@ -194,9 +194,11 @@ void ff_ac3_bit_alloc_calc_psd(int8_t *exp, int start, int end, int16_t *psd,
         int v = psd[bin++];
         int band_end = FFMIN(ff_ac3_band_start_tab[band+1], end);
         for (; bin < band_end; bin++) {
-            int max = FFMAX(v, psd[bin]);
-            /* logadd */
-            int adr = FFMIN(max - ((v + psd[bin] + 1) >> 1), 255);
+            int p = psd[bin];
+            int diff = v - p;
+            int max = diff >= 0 ? v : p;
+            int abs_diff = diff >= 0 ? diff : -diff;
+            int adr = FFMIN(abs_diff >> 1, 255);
             v = max + ac3_log_add_tab[adr];
         }
         band_psd[band++] = v;

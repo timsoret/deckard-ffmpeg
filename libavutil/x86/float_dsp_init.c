@@ -40,6 +40,8 @@ void ff_vector_fmac_scalar_fma3(float *dst, const float *src, float mul,
 
 void ff_vector_fmul_scalar_sse(float *dst, const float *src, float mul,
                                int len);
+void ff_vector_fmul_scalar_avx(float *dst, const float *src, float mul,
+                               int len);
 
 void ff_vector_dmac_scalar_sse2(double *dst, const double *src, double mul,
                                 int len);
@@ -55,6 +57,8 @@ void ff_vector_dmul_scalar_avx(double *dst, const double *src,
 
 void ff_vector_fmul_window_sse(float *dst, const float *src0,
                                const float *src1, const float *win, int len);
+void ff_vector_fmul_window_avx2(float *dst, const float *src0,
+                                const float *src1, const float *win, int len);
 
 void ff_vector_fmul_add_sse(float *dst, const float *src0, const float *src1,
                             const float *src2, int len);
@@ -77,6 +81,7 @@ double ff_scalarproduct_double_sse2(const double *v1, const double *v2, size_t o
 double ff_scalarproduct_double_avx(const double *v1, const double *v2, size_t order);
 
 void ff_butterflies_float_sse(float *restrict src0, float *restrict src1, int len);
+void ff_butterflies_float_avx(float *restrict src0, float *restrict src1, int len);
 
 av_cold void ff_float_dsp_init_x86(AVFloatDSPContext *fdsp)
 {
@@ -102,14 +107,17 @@ av_cold void ff_float_dsp_init_x86(AVFloatDSPContext *fdsp)
         fdsp->vector_fmul = ff_vector_fmul_avx;
         fdsp->vector_dmul = ff_vector_dmul_avx;
         fdsp->vector_fmac_scalar = ff_vector_fmac_scalar_avx;
+        fdsp->vector_fmul_scalar = ff_vector_fmul_scalar_avx;
         fdsp->vector_dmul_scalar = ff_vector_dmul_scalar_avx;
         fdsp->vector_dmac_scalar = ff_vector_dmac_scalar_avx;
         fdsp->vector_fmul_add    = ff_vector_fmul_add_avx;
         fdsp->vector_fmul_reverse = ff_vector_fmul_reverse_avx;
         fdsp->scalarproduct_double = ff_scalarproduct_double_avx;
+        fdsp->butterflies_float   = ff_butterflies_float_avx;
     }
     if (EXTERNAL_AVX2_FAST(cpu_flags)) {
         fdsp->vector_fmul_reverse = ff_vector_fmul_reverse_avx2;
+        fdsp->vector_fmul_window  = ff_vector_fmul_window_avx2;
     }
     if (EXTERNAL_FMA3_FAST(cpu_flags)) {
         fdsp->vector_fmac_scalar = ff_vector_fmac_scalar_fma3;

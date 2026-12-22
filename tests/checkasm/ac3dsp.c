@@ -26,6 +26,7 @@
 
 #include "libavcodec/ac3defs.h"
 #include "libavcodec/ac3dsp.h"
+#include "libavcodec/ac3tab.h"
 
 #include "checkasm.h"
 
@@ -213,6 +214,62 @@ static void check_ac3_sum_square_butterfly_float(AC3DSPContext *c) {
     report("ac3_sum_square_butterfly_float");
 }
 
+static void check_ac3_bit_alloc_calc_bap(AC3DSPContext *c) {
+    LOCAL_ALIGNED_16(int16_t, mask, [AC3_CRITICAL_BANDS]);
+    LOCAL_ALIGNED_16(int16_t, psd,  [AC3_MAX_COEFS]);
+    LOCAL_ALIGNED_16(uint8_t, bap1, [AC3_MAX_COEFS]);
+    LOCAL_ALIGNED_16(uint8_t, bap2, [AC3_MAX_COEFS]);
+    static const struct { int start, end, snr, floor; } cases[] = {
+        {   0, 253,    0,  0x2f0 },
+        {   0, 193, -240,  0x170 },
+        {   0,   7,  120,  -2048 },
+        {   0,  28,  -64,  0x0f0 },
+        {  10,  24,    0,  0x2f0 },
+        {  28,  30,    0,  0x2f0 },
+        {  37, 253,  320,  0x2b0 },
+        {  49, 157, -960,  0x2f0 },
+        {  25, 133, 1020,  -2048 },
+        {   0, 253, -956,  -2048 },
+        { 100, 100,    0,  0x2f0 },
+    };
+
+    declare_func(void, int16_t *, int16_t *, int, int, int, int,
+                 const uint8_t *, uint8_t *);
+
+    for (int i = 0; i < AC3_CRITICAL_BANDS; i++)
+        mask[i] = (int16_t)((int)(rnd() % 4096) - 512);
+    for (int i = 0; i < AC3_MAX_COEFS; i++)
+        psd[i] = (int16_t)((int)(rnd() % 4096) - 512);
+
+    if (check_func(c->bit_alloc_calc_bap, "ac3_bit_alloc_calc_bap")) {
+        for (size_t t = 0; t < FF_ARRAY_ELEMS(cases); t++) {
+            memset(bap1, 0xAA, AC3_MAX_COEFS);
+            memset(bap2, 0xAA, AC3_MAX_COEFS);
+            call_ref(mask, psd, cases[t].start, cases[t].end,
+                     cases[t].snr, cases[t].floor, ff_ac3_bap_tab, bap1);
+            call_new(mask, psd, cases[t].start, cases[t].end,
+                     cases[t].snr, cases[t].floor, ff_ac3_bap_tab, bap2);
+            if (memcmp(bap1, bap2, AC3_MAX_COEFS) != 0)
+                fail();
+        }
+        /* Extreme int16 range test */
+        for (int i = 0; i < AC3_CRITICAL_BANDS; i++)
+            mask[i] = (int16_t)rnd();
+        for (int i = 0; i < AC3_MAX_COEFS; i++)
+            psd[i] = (int16_t)rnd();
+        memset(bap1, 0x55, AC3_MAX_COEFS);
+        memset(bap2, 0x55, AC3_MAX_COEFS);
+        call_ref(mask, psd, 0, 253, -956, -2048, ff_ac3_bap_tab, bap1);
+        call_new(mask, psd, 0, 253, -956, -2048, ff_ac3_bap_tab, bap2);
+        if (memcmp(bap1, bap2, AC3_MAX_COEFS) != 0)
+            fail();
+
+        bench_new(mask, psd, 0, 253, 0, 0x2f0, ff_ac3_bap_tab, bap2);
+    }
+
+    report("ac3_bit_alloc_calc_bap");
+}
+
 void checkasm_check_ac3dsp(void)
 {
     AC3DSPContext c;
@@ -224,4 +281,5 @@ void checkasm_check_ac3dsp(void)
     check_compute_mantissa_size(&c);
     check_ac3_sum_square_butterfly_int32(&c);
     check_ac3_sum_square_butterfly_float(&c);
+    check_ac3_bit_alloc_calc_bap(&c);
 }
