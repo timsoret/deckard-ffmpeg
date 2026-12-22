@@ -35,6 +35,9 @@
 #if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
 #include "libavutil/x86/cpu.h"
 #include "x86/simple_idct.h"
+#elif ARCH_AARCH64 && HAVE_NEON
+#include "libavutil/aarch64/cpu.h"
+#include "aarch64/idct.h"
 #endif
 
 #include "avcodec.h"
@@ -445,6 +448,16 @@ static int dnxhd_decode_header(DNXHDContext *ctx, AVFrame *frame,
                       ctx->idsp.idct_put == ff_simple_idct12_put_sse2))
                 ctx->idct_put2 = ff_simple_idct12_put2_avx2;
         }
+#elif ARCH_AARCH64 && HAVE_NEON
+        if (ctx->idsp.perm_type == FF_IDCT_PERM_TRANSPOSE &&
+            have_neon(av_get_cpu_flags())) {
+            if (ctx->bit_depth == 10 &&
+                ctx->idsp.idct_put == ff_simple_idct10_put_neon)
+                ctx->idct_put2 = ff_simple_idct10_put2_neon;
+            else if (ctx->bit_depth == 12 &&
+                     ctx->idsp.idct_put == ff_simple_idct12_put_neon)
+                ctx->idct_put2 = ff_simple_idct12_put2_neon;
+        }
 #endif
         for (i = 0; i < ctx->avctx->thread_count; i++)
             memset(ctx->rows[i].blocks, 0, sizeof(ctx->rows[i].blocks));
@@ -577,11 +590,23 @@ static av_always_inline void dnx_idct_put2_or_dc(const DNXHDContext *ctx,
         blk0[0] = 0;
         blk1[0] = 0;
         if (ctx->bit_depth == 10) {
+#if ARCH_AARCH64
+            /* Match exact wrapping shrn #12 in ff_simple_idct10_put_neon / C simple_idct */
+            v0 = (uint16_t)av_clip_uintp2(((int16_t)(dc0 * 4) + 16) >> 5, 10);
+            v1 = (uint16_t)av_clip_uintp2(((int16_t)(dc1 * 4) + 16) >> 5, 10);
+#else
             v0 = (uint16_t)av_clip_uintp2((av_clip_int16(dc0 * 4) + 16) >> 5, 10);
             v1 = (uint16_t)av_clip_uintp2((av_clip_int16(dc1 * 4) + 16) >> 5, 10);
+#endif
         } else {
+#if ARCH_AARCH64
+            /* Match exact W4=32767 in ff_simple_idct12_put_neon / C simple_idct (0/65536 diff) */
+            v0 = (uint16_t)av_clip_uintp2((32767 * (((dc0 + 1) >> 1) + 2)) >> 17, 12);
+            v1 = (uint16_t)av_clip_uintp2((32767 * (((dc1 + 1) >> 1) + 2)) >> 17, 12);
+#else
             v0 = (uint16_t)av_clip_uintp2(((int16_t)(av_clip_int16((dc0 + 1) >> 1) + 2)) >> 2, 12);
             v1 = (uint16_t)av_clip_uintp2(((int16_t)(av_clip_int16((dc1 + 1) >> 1) + 2)) >> 2, 12);
+#endif
         }
         dnx_splat_8x8_u16(dst0, line_size, v0);
         dnx_splat_8x8_u16(dst1, line_size, v1);

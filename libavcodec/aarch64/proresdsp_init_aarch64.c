@@ -28,8 +28,20 @@
 
 void ff_prores_idct_put_10_neon(uint16_t *out, ptrdiff_t linesize,
                                 int16_t *block, const int16_t *qmat);
+void ff_prores_idct_put2_10_neon(uint16_t *out0, uint16_t *out1, ptrdiff_t linesize,
+                                 int16_t *block, const int16_t *qmat);
+void ff_prores_idct_put2h_10_neon(uint16_t *out, ptrdiff_t linesize,
+                                  int16_t *blk0, int16_t *blk1, const int16_t *qmat);
+void ff_prores_dc_splat2h_10_neon(uint16_t *out, ptrdiff_t linesize,
+                                  int16_t *blk0, int16_t *blk1, const int16_t *qmat);
 void ff_prores_idct_put_12_neon(uint16_t *out, ptrdiff_t linesize,
                                 int16_t *block, const int16_t *qmat);
+void ff_prores_idct_put2_12_neon(uint16_t *out0, uint16_t *out1, ptrdiff_t linesize,
+                                 int16_t *block, const int16_t *qmat);
+void ff_prores_idct_put2h_12_neon(uint16_t *out, ptrdiff_t linesize,
+                                  int16_t *blk0, int16_t *blk1, const int16_t *qmat);
+void ff_prores_dc_splat2h_12_neon(uint16_t *out, ptrdiff_t linesize,
+                                  int16_t *blk0, int16_t *blk1, const int16_t *qmat);
 
 av_cold void ff_proresdsp_init_aarch64(ProresDSPContext *dsp,
                                        int bits_per_raw_sample)
@@ -39,10 +51,16 @@ av_cold void ff_proresdsp_init_aarch64(ProresDSPContext *dsp,
     if (have_neon(cpu_flags)) {
         if (bits_per_raw_sample == 10) {
             dsp->idct_put              = ff_prores_idct_put_10_neon;
-            dsp->idct_permutation_type = FF_IDCT_PERM_NONE;
+            dsp->idct_put2             = ff_prores_idct_put2_10_neon;
+            dsp->idct_put2h            = ff_prores_idct_put2h_10_neon;
+            dsp->dc_splat2h            = ff_prores_dc_splat2h_10_neon;
+            dsp->idct_permutation_type = FF_IDCT_PERM_TRANSPOSE;
         } else if (bits_per_raw_sample == 12) {
             dsp->idct_put              = ff_prores_idct_put_12_neon;
-            dsp->idct_permutation_type = FF_IDCT_PERM_NONE;
+            dsp->idct_put2             = ff_prores_idct_put2_12_neon;
+            dsp->idct_put2h            = ff_prores_idct_put2h_12_neon;
+            dsp->dc_splat2h            = ff_prores_dc_splat2h_12_neon;
+            dsp->idct_permutation_type = FF_IDCT_PERM_TRANSPOSE;
         }
     }
 }

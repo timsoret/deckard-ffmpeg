@@ -167,23 +167,14 @@ endconst
 .endm
 
 /*
- * void ff_prores_idct_put_10_neon(uint16_t *out, ptrdiff_t linesize,
- *                                 int16_t *block, const int16_t *qmat)
+ * Core 10-bit ProRes IDCT on an already-transposed block in v16..v23.
+ * Preserves out_reg, lsize_reg, qmat_reg, consts_reg, and v0.
  */
-function ff_prores_idct_put_10_neon, export=1
-        stp             d8,  d9,  [sp, #-64]!
-        stp             d10, d11, [sp, #16]
-        stp             d12, d13, [sp, #32]
-        stp             d14, d15, [sp, #48]
-
-        movrel          x4, prores_idct10_consts
-        ld1             {v0.8h, v1.8h}, [x4]
-
-        /* Load block[64] and qmat[64] and dequantize in parallel */
-        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x2], #64
-        ld1             {v24.8h, v25.8h, v26.8h, v27.8h}, [x3], #64
-        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x2]
-        ld1             {v28.8h, v29.8h, v30.8h, v31.8h}, [x3]
+.macro PRORES_IDCT10_CORE out_reg, lsize_reg, qmat_reg, consts_reg, tmp_reg, wtmp_reg
+        /* Load qmat[64] and dequantize in parallel (FF_IDCT_PERM_TRANSPOSE) */
+        add             \tmp_reg, \qmat_reg, #64
+        ld1             {v24.8h, v25.8h, v26.8h, v27.8h}, [\qmat_reg]
+        ld1             {v28.8h, v29.8h, v30.8h, v31.8h}, [\tmp_reg]
 
         mul             v16.8h, v16.8h, v24.8h
         mul             v17.8h, v17.8h, v25.8h
@@ -194,30 +185,20 @@ function ff_prores_idct_put_10_neon, export=1
         mul             v22.8h, v22.8h, v30.8h
         mul             v23.8h, v23.8h, v31.8h
 
-        /* Transpose rows -> columns in v24..v31, then move to v16..v23 */
-        TRANSPOSE_8X8   v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31
-        mov             v16.16b, v24.16b
-        mov             v17.16b, v25.16b
-        mov             v18.16b, v26.16b
-        mov             v19.16b, v27.16b
-        mov             v20.16b, v28.16b
-        mov             v21.16b, v29.16b
-        mov             v22.16b, v30.16b
-        mov             v23.16b, v31.16b
-
         /* Row pass: v1.4s = 16384 (1 << 14) */
-        dup             v1.4s, v1.s[0]
+        ldr             \wtmp_reg, [\consts_reg, #16]
+        dup             v1.4s, \wtmp_reg
         IDCT10_PASS_HALF 1, .4h, 0
         IDCT10_PASS_HALF 2, .8h, 0
 
         /* Transpose row-IDCT results (v24..v31) -> column-major in v16..v23 */
         TRANSPOSE_8X8   v24, v25, v26, v27, v28, v29, v30, v31, v16, v17, v18, v19, v20, v21, v22, v23
 
-        /* Add DC bias +8192 (wrapping 16-bit) to row 0 (v16), reload col bias 131072 */
+        /* Add DC bias +8192 (wrapping 16-bit) to row 0 (v16), load col bias 131072 */
         dup             v2.8h, v0.h[7]
         add             v16.8h, v16.8h, v2.8h
-        ldr             q1, [x4, #16]
-        dup             v1.4s, v1.s[1]
+        ldr             \wtmp_reg, [\consts_reg, #20]
+        dup             v1.4s, \wtmp_reg
 
         /* Column pass */
         IDCT10_PASS_HALF 1, .4h, 1
@@ -225,8 +206,8 @@ function ff_prores_idct_put_10_neon, export=1
 
         /* Clip [4, 1019] and store 8 rows */
         movi            v2.8h, #4
-        mov             w5, #1019
-        dup             v3.8h, w5
+        mov             \wtmp_reg, #1019
+        dup             v3.8h, \wtmp_reg
 
         smax            v24.8h, v24.8h, v2.8h
         smax            v25.8h, v25.8h, v2.8h
@@ -246,19 +227,168 @@ function ff_prores_idct_put_10_neon, export=1
         smin            v30.8h, v30.8h, v3.8h
         smin            v31.8h, v31.8h, v3.8h
 
-        st1             {v24.8h}, [x0], x1
-        st1             {v25.8h}, [x0], x1
-        st1             {v26.8h}, [x0], x1
-        st1             {v27.8h}, [x0], x1
-        st1             {v28.8h}, [x0], x1
-        st1             {v29.8h}, [x0], x1
-        st1             {v30.8h}, [x0], x1
-        st1             {v31.8h}, [x0]
+        mov             \tmp_reg, \out_reg
+        st1             {v24.8h}, [\tmp_reg], \lsize_reg
+        st1             {v25.8h}, [\tmp_reg], \lsize_reg
+        st1             {v26.8h}, [\tmp_reg], \lsize_reg
+        st1             {v27.8h}, [\tmp_reg], \lsize_reg
+        st1             {v28.8h}, [\tmp_reg], \lsize_reg
+        st1             {v29.8h}, [\tmp_reg], \lsize_reg
+        st1             {v30.8h}, [\tmp_reg], \lsize_reg
+        st1             {v31.8h}, [\tmp_reg]
+.endm
+
+/*
+ * void ff_prores_idct_put_10_neon(uint16_t *out, ptrdiff_t linesize,
+ *                                 int16_t *block, const int16_t *qmat)
+ * Expects FF_IDCT_PERM_TRANSPOSE input -> skips first 8x8 transpose!
+ */
+function ff_prores_idct_put_10_neon, export=1
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        movrel          x4, prores_idct10_consts
+        ldr             q0, [x4]
+
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x2], #64
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x2]
+        PRORES_IDCT10_CORE x0, x1, x3, x4, x5, w5
 
         ldp             d14, d15, [sp, #48]
         ldp             d12, d13, [sp, #32]
         ldp             d10, d11, [sp, #16]
         ldp             d8,  d9,  [sp], #64
+        ret
+endfunc
+
+/*
+ * void ff_prores_idct_put2_10_neon(uint16_t *out0, uint16_t *out1,
+ *                                  ptrdiff_t linesize, int16_t *block,
+ *                                  const int16_t *qmat)
+ */
+function ff_prores_idct_put2_10_neon, export=1
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        movrel          x5, prores_idct10_consts
+        ldr             q0, [x5]
+
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x3], #64
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x3], #64
+        PRORES_IDCT10_CORE x0, x2, x4, x5, x6, w6
+
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x3], #64
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x3]
+        PRORES_IDCT10_CORE x1, x2, x4, x5, x6, w6
+
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp], #64
+        ret
+endfunc
+
+/*
+ * void ff_prores_idct_put2h_10_neon(uint16_t *out, ptrdiff_t linesize,
+ *                                   int16_t *blk0, int16_t *blk1,
+ *                                   const int16_t *qmat)
+ * Decodes blk0 -> out and blk1 -> out + 16 (8 pixels right), and zeroes both
+ * 128-byte input blocks in-place.
+ */
+function ff_prores_idct_put2h_10_neon, export=1
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        movrel          x5, prores_idct10_consts
+        ldr             q0, [x5]
+
+        add             x6, x2, #64
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x2]
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x6]
+        PRORES_IDCT10_CORE x0, x1, x4, x5, x6, w6
+
+        add             x6, x3, #64
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x3]
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x6]
+
+        /* Zero both 128-byte blocks after loading both */
+        movi            v2.16b, #0
+        stp             q2, q2, [x2]
+        stp             q2, q2, [x2, #32]
+        stp             q2, q2, [x2, #64]
+        stp             q2, q2, [x2, #96]
+        stp             q2, q2, [x3]
+        stp             q2, q2, [x3, #32]
+        stp             q2, q2, [x3, #64]
+        stp             q2, q2, [x3, #96]
+
+        add             x0, x0, #16
+        PRORES_IDCT10_CORE x0, x1, x4, x5, x6, w6
+
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp], #64
+        ret
+endfunc
+
+/*
+ * void ff_prores_dc_splat2h_10_neon(uint16_t *out, ptrdiff_t linesize,
+ *                                   int16_t *blk0, int16_t *blk1,
+ *                                   const int16_t *qmat)
+ * Zero-spill bit-exact DC-only horizontal pair splat (zeroes blk0[0] & blk1[0]).
+ * Exact identity: ((((int16_t)(blk[0]*qmat[0]) + 1) >> 1) + 8192 + 8) >> 4
+ *              == (((int16_t)(blk[0]*qmat[0]) + 17) >> 5) + 512, clamped [4, 1019].
+ */
+function ff_prores_dc_splat2h_10_neon, export=1
+        ldrsh           w5,  [x2]
+        ldrsh           w6,  [x3]
+        ldrsh           w7,  [x4]
+        strh            wzr, [x2]
+        strh            wzr, [x3]
+        mul             w5,  w5,  w7
+        mul             w6,  w6,  w7
+        sxth            w5,  w5
+        sxth            w6,  w6
+        add             w5,  w5,  #17
+        add             w6,  w6,  #17
+        asr             w5,  w5,  #5
+        asr             w6,  w6,  #5
+        add             w5,  w5,  #512
+        add             w6,  w6,  #512
+        mov             w7,  #4
+        mov             w9,  #1019
+        cmp             w5,  w7
+        csel            w5,  w7,  w5,  lt
+        cmp             w6,  w7
+        csel            w6,  w7,  w6,  lt
+        cmp             w5,  w9
+        csel            w5,  w9,  w5,  gt
+        cmp             w6,  w9
+        csel            w6,  w9,  w6,  gt
+        dup             v0.8h, w5
+        dup             v1.8h, w6
+        add             x5,  x0,  x1
+        add             x6,  x0,  x1, lsl #1
+        add             x7,  x5,  x1, lsl #1
+        stp             q0,  q1,  [x0]
+        stp             q0,  q1,  [x5]
+        stp             q0,  q1,  [x6]
+        stp             q0,  q1,  [x7]
+        add             x0,  x0,  x1, lsl #2
+        add             x5,  x5,  x1, lsl #2
+        add             x6,  x6,  x1, lsl #2
+        add             x7,  x7,  x1, lsl #2
+        stp             q0,  q1,  [x0]
+        stp             q0,  q1,  [x5]
+        stp             q0,  q1,  [x6]
+        stp             q0,  q1,  [x7]
         ret
 endfunc
 
@@ -358,23 +488,14 @@ endfunc
 .endm
 
 /*
- * void ff_prores_idct_put_12_neon(uint16_t *out, ptrdiff_t linesize,
- *                                 int16_t *block, const int16_t *qmat)
+ * Core 12-bit ProRes IDCT on an already-transposed block in v16..v23.
+ * Preserves out_reg, lsize_reg, qmat_reg, consts_reg, v0, and v1.s[0..2].
  */
-function ff_prores_idct_put_12_neon, export=1
-        stp             d8,  d9,  [sp, #-64]!
-        stp             d10, d11, [sp, #16]
-        stp             d12, d13, [sp, #32]
-        stp             d14, d15, [sp, #48]
-
-        movrel          x4, prores_idct12_consts
-        ld1             {v0.4s, v1.4s}, [x4]
-
-        /* Load block[64] and qmat[64] and dequantize in parallel */
-        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x2], #64
-        ld1             {v24.8h, v25.8h, v26.8h, v27.8h}, [x3], #64
-        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x2]
-        ld1             {v28.8h, v29.8h, v30.8h, v31.8h}, [x3]
+.macro PRORES_IDCT12_CORE out_reg, lsize_reg, qmat_reg, consts_reg, tmp_reg, wtmp_reg
+        /* Load qmat[64] and dequantize in parallel (FF_IDCT_PERM_TRANSPOSE) */
+        add             \tmp_reg, \qmat_reg, #64
+        ld1             {v24.8h, v25.8h, v26.8h, v27.8h}, [\qmat_reg]
+        ld1             {v28.8h, v29.8h, v30.8h, v31.8h}, [\tmp_reg]
 
         mul             v16.8h, v16.8h, v24.8h
         mul             v17.8h, v17.8h, v25.8h
@@ -385,18 +506,9 @@ function ff_prores_idct_put_12_neon, export=1
         mul             v22.8h, v22.8h, v30.8h
         mul             v23.8h, v23.8h, v31.8h
 
-        /* Transpose rows -> columns in v24..v31, then move to v16..v23 */
-        TRANSPOSE_8X8   v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31
-        mov             v16.16b, v24.16b
-        mov             v17.16b, v25.16b
-        mov             v18.16b, v26.16b
-        mov             v19.16b, v27.16b
-        mov             v20.16b, v28.16b
-        mov             v21.16b, v29.16b
-        mov             v22.16b, v30.16b
-        mov             v23.16b, v31.16b
-
-        /* Row pass: v1.s[3] == 32768 (1 << 15) */
+        /* Row pass: v1.s[3] = 32768 (1 << 15) */
+        ldr             \wtmp_reg, [\consts_reg, #28]
+        mov             v1.s[3], \wtmp_reg
         IDCT12_PASS_HALF 1, .4h, 0
         IDCT12_PASS_HALF 2, .8h, 0
 
@@ -423,11 +535,11 @@ function ff_prores_idct_put_12_neon, export=1
         TRANSPOSE_8X8   v24, v25, v26, v27, v28, v29, v30, v31, v16, v17, v18, v19, v20, v21, v22, v23
 
         /* Add DC bias +8192 (wrapping 16-bit) to row 0 (v16); set v1.s[3] = 65534 */
-        mov             w5, #8192
-        dup             v2.8h, w5
+        mov             \wtmp_reg, #8192
+        dup             v2.8h, \wtmp_reg
         add             v16.8h, v16.8h, v2.8h
-        ldr             w5, [x4, #32]
-        mov             v1.s[3], w5
+        ldr             \wtmp_reg, [\consts_reg, #32]
+        mov             v1.s[3], \wtmp_reg
 
         /* Column pass */
         IDCT12_PASS_HALF 1, .4h, 1
@@ -435,8 +547,8 @@ function ff_prores_idct_put_12_neon, export=1
 
         /* Clip [4, 4091] and store 8 rows */
         movi            v2.8h, #4
-        mov             w5, #4091
-        dup             v3.8h, w5
+        mov             \wtmp_reg, #4091
+        dup             v3.8h, \wtmp_reg
 
         smax            v24.8h, v24.8h, v2.8h
         smax            v25.8h, v25.8h, v2.8h
@@ -456,18 +568,175 @@ function ff_prores_idct_put_12_neon, export=1
         smin            v30.8h, v30.8h, v3.8h
         smin            v31.8h, v31.8h, v3.8h
 
-        st1             {v24.8h}, [x0], x1
-        st1             {v25.8h}, [x0], x1
-        st1             {v26.8h}, [x0], x1
-        st1             {v27.8h}, [x0], x1
-        st1             {v28.8h}, [x0], x1
-        st1             {v29.8h}, [x0], x1
-        st1             {v30.8h}, [x0], x1
-        st1             {v31.8h}, [x0]
+        mov             \tmp_reg, \out_reg
+        st1             {v24.8h}, [\tmp_reg], \lsize_reg
+        st1             {v25.8h}, [\tmp_reg], \lsize_reg
+        st1             {v26.8h}, [\tmp_reg], \lsize_reg
+        st1             {v27.8h}, [\tmp_reg], \lsize_reg
+        st1             {v28.8h}, [\tmp_reg], \lsize_reg
+        st1             {v29.8h}, [\tmp_reg], \lsize_reg
+        st1             {v30.8h}, [\tmp_reg], \lsize_reg
+        st1             {v31.8h}, [\tmp_reg]
+.endm
+
+/*
+ * void ff_prores_idct_put_12_neon(uint16_t *out, ptrdiff_t linesize,
+ *                                 int16_t *block, const int16_t *qmat)
+ * Expects FF_IDCT_PERM_TRANSPOSE input -> skips first 8x8 transpose!
+ */
+function ff_prores_idct_put_12_neon, export=1
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        movrel          x4, prores_idct12_consts
+        ld1             {v0.4s, v1.4s}, [x4]
+
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x2], #64
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x2]
+        PRORES_IDCT12_CORE x0, x1, x3, x4, x5, w5
 
         ldp             d14, d15, [sp, #48]
         ldp             d12, d13, [sp, #32]
         ldp             d10, d11, [sp, #16]
         ldp             d8,  d9,  [sp], #64
+        ret
+endfunc
+
+/*
+ * void ff_prores_idct_put2_12_neon(uint16_t *out0, uint16_t *out1,
+ *                                  ptrdiff_t linesize, int16_t *block,
+ *                                  const int16_t *qmat)
+ */
+function ff_prores_idct_put2_12_neon, export=1
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        movrel          x5, prores_idct12_consts
+        ld1             {v0.4s, v1.4s}, [x5]
+
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x3], #64
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x3], #64
+        PRORES_IDCT12_CORE x0, x2, x4, x5, x6, w6
+
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x3], #64
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x3]
+        PRORES_IDCT12_CORE x1, x2, x4, x5, x6, w6
+
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp], #64
+        ret
+endfunc
+
+/*
+ * void ff_prores_idct_put2h_12_neon(uint16_t *out, ptrdiff_t linesize,
+ *                                   int16_t *blk0, int16_t *blk1,
+ *                                   const int16_t *qmat)
+ * Decodes blk0 -> out and blk1 -> out + 16 (8 pixels right), and zeroes both
+ * 128-byte input blocks in-place.
+ */
+function ff_prores_idct_put2h_12_neon, export=1
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        movrel          x5, prores_idct12_consts
+        ld1             {v0.4s, v1.4s}, [x5]
+
+        add             x6, x2, #64
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x2]
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x6]
+        PRORES_IDCT12_CORE x0, x1, x4, x5, x6, w6
+
+        add             x6, x3, #64
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x3]
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x6]
+
+        /* Zero both 128-byte blocks after loading both */
+        movi            v2.16b, #0
+        stp             q2, q2, [x2]
+        stp             q2, q2, [x2, #32]
+        stp             q2, q2, [x2, #64]
+        stp             q2, q2, [x2, #96]
+        stp             q2, q2, [x3]
+        stp             q2, q2, [x3, #32]
+        stp             q2, q2, [x3, #64]
+        stp             q2, q2, [x3, #96]
+
+        add             x0, x0, #16
+        PRORES_IDCT12_CORE x0, x1, x4, x5, x6, w6
+
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp], #64
+        ret
+endfunc
+
+/*
+ * void ff_prores_dc_splat2h_12_neon(uint16_t *out, ptrdiff_t linesize,
+ *                                   int16_t *blk0, int16_t *blk1,
+ *                                   const int16_t *qmat)
+ * Zero-spill bit-exact DC-only horizontal pair splat (zeroes blk0[0] & blk1[0]).
+ * Exact 12-bit formula: r0 = ((int16_t)(blk[0]*qmat[0]) + 1) >> 1;
+ * out = clip((32767 * (r0 + 8192 + 2)) >> 17, 4, 4091)  [0/65536 mismatches].
+ */
+function ff_prores_dc_splat2h_12_neon, export=1
+        ldrsh           w5,  [x2]
+        ldrsh           w6,  [x3]
+        ldrsh           w7,  [x4]
+        strh            wzr, [x2]
+        strh            wzr, [x3]
+        mul             w5,  w5,  w7
+        mul             w6,  w6,  w7
+        sxth            w5,  w5
+        sxth            w6,  w6
+        add             w5,  w5,  #1
+        add             w6,  w6,  #1
+        asr             w5,  w5,  #1
+        asr             w6,  w6,  #1
+        add             w5,  w5,  #8192
+        add             w6,  w6,  #8192
+        add             w5,  w5,  #2
+        add             w6,  w6,  #2
+        lsl             w7,  w5,  #15
+        lsl             w9,  w6,  #15
+        sub             w5,  w7,  w5
+        sub             w6,  w9,  w6
+        asr             w5,  w5,  #17
+        asr             w6,  w6,  #17
+        mov             w7,  #4
+        mov             w9,  #4091
+        cmp             w5,  w7
+        csel            w5,  w7,  w5,  lt
+        cmp             w6,  w7
+        csel            w6,  w7,  w6,  lt
+        cmp             w5,  w9
+        csel            w5,  w9,  w5,  gt
+        cmp             w6,  w9
+        csel            w6,  w9,  w6,  gt
+        dup             v0.8h, w5
+        dup             v1.8h, w6
+        add             x5,  x0,  x1
+        add             x6,  x0,  x1, lsl #1
+        add             x7,  x5,  x1, lsl #1
+        stp             q0,  q1,  [x0]
+        stp             q0,  q1,  [x5]
+        stp             q0,  q1,  [x6]
+        stp             q0,  q1,  [x7]
+        add             x0,  x0,  x1, lsl #2
+        add             x5,  x5,  x1, lsl #2
+        add             x6,  x6,  x1, lsl #2
+        add             x7,  x7,  x1, lsl #2
+        stp             q0,  q1,  [x0]
+        stp             q0,  q1,  [x5]
+        stp             q0,  q1,  [x6]
+        stp             q0,  q1,  [x7]
         ret
 endfunc

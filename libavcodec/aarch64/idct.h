@@ -27,7 +27,11 @@ void ff_simple_idct_put_neon(uint8_t *dest, ptrdiff_t line_size, int16_t *data);
 void ff_simple_idct_add_neon(uint8_t *dest, ptrdiff_t line_size, int16_t *data);
 void ff_simple_idct10_neon(int16_t *data);
 void ff_simple_idct10_put_neon(uint8_t *dest, ptrdiff_t line_size, int16_t *data);
+void ff_simple_idct10_put2_neon(uint8_t *dest0, uint8_t *dest1, ptrdiff_t line_size,
+                                int16_t *blk0, int16_t *blk1);
 void ff_simple_idct12_neon(int16_t *data);
 void ff_simple_idct12_put_neon(uint8_t *dest, ptrdiff_t line_size, int16_t *data);
+void ff_simple_idct12_put2_neon(uint8_t *dest0, uint8_t *dest1, ptrdiff_t line_size,
+                                int16_t *blk0, int16_t *blk1);
 
 #endif /* AVCODEC_AARCH64_IDCT_H */

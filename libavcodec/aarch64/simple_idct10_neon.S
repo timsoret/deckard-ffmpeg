@@ -191,6 +191,49 @@ endconst
 .endm
 
 /*
+ * Core 10-bit Simple IDCT put on an already-transposed block in v16..v23.
+ * Preserves out_reg, lsize_reg, consts_reg, and v0.
+ */
+.macro SIDCT10_PUT_CORE out_reg, lsize_reg, consts_reg, tmp_reg, wtmp_reg
+        /* Row pass: v1.4s = 2048 (1 << 11) */
+        ldr             \wtmp_reg, [\consts_reg, #16]
+        dup             v1.4s, \wtmp_reg
+        SIDCT10_PASS_HALF 1, .4h, 0
+        SIDCT10_PASS_HALF 2, .8h, 0
+
+        /* Transpose row results (v24..v31) -> column-major in v16..v23 */
+        TRANSPOSE_8X8   v24, v25, v26, v27, v28, v29, v30, v31, v16, v17, v18, v19, v20, v21, v22, v23
+
+        /* Column pass: v1.4s = 262144 (1 << 18) */
+        ldr             \wtmp_reg, [\consts_reg, #20]
+        dup             v1.4s, \wtmp_reg
+        SIDCT10_PASS_HALF 1, .4h, 1
+        SIDCT10_PASS_HALF 2, .8h, 1
+
+        /* Upper clip to 1023 and store 8 rows */
+        mov             \wtmp_reg, #1023
+        dup             v2.8h, \wtmp_reg
+        umin            v24.8h, v24.8h, v2.8h
+        umin            v25.8h, v25.8h, v2.8h
+        umin            v26.8h, v26.8h, v2.8h
+        umin            v27.8h, v27.8h, v2.8h
+        umin            v28.8h, v28.8h, v2.8h
+        umin            v29.8h, v29.8h, v2.8h
+        umin            v30.8h, v30.8h, v2.8h
+        umin            v31.8h, v31.8h, v2.8h
+
+        mov             \tmp_reg, \out_reg
+        st1             {v24.8h}, [\tmp_reg], \lsize_reg
+        st1             {v25.8h}, [\tmp_reg], \lsize_reg
+        st1             {v26.8h}, [\tmp_reg], \lsize_reg
+        st1             {v27.8h}, [\tmp_reg], \lsize_reg
+        st1             {v28.8h}, [\tmp_reg], \lsize_reg
+        st1             {v29.8h}, [\tmp_reg], \lsize_reg
+        st1             {v30.8h}, [\tmp_reg], \lsize_reg
+        st1             {v31.8h}, [\tmp_reg]
+.endm
+
+/*
  * void ff_simple_idct10_put_neon(uint8_t *dest, ptrdiff_t line_size, int16_t *block)
  * Expects FF_IDCT_PERM_TRANSPOSE input -> skips first 8x8 transpose!
  */
@@ -201,46 +244,57 @@ function ff_simple_idct10_put_neon, export=1
         stp             d14, d15, [sp, #48]
 
         movrel          x3, simple_idct10_consts
-        ld1             {v0.8h, v1.8h}, [x3]
+        ldr             q0, [x3]
 
         /* Load already-transposed block[64] directly into v16..v23 */
         ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x2], #64
         ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x2]
+        SIDCT10_PUT_CORE x0, x1, x3, x4, w4
 
-        /* Row pass: v1.4s = 2048 (1 << 11) */
-        dup             v1.4s, v1.s[0]
-        SIDCT10_PASS_HALF 1, .4h, 0
-        SIDCT10_PASS_HALF 2, .8h, 0
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp], #64
+        ret
+endfunc
 
-        /* Transpose row results (v24..v31) -> column-major in v16..v23 */
-        TRANSPOSE_8X8   v24, v25, v26, v27, v28, v29, v30, v31, v16, v17, v18, v19, v20, v21, v22, v23
+/*
+ * void ff_simple_idct10_put2_neon(uint8_t *dest0, uint8_t *dest1,
+ *                                 ptrdiff_t line_size, int16_t *blk0,
+ *                                 int16_t *blk1)
+ * Decodes blk0 -> dest0 and blk1 -> dest1 (horizontal, vertical, or interlaced),
+ * and zeroes both 128-byte input blocks in-place.
+ */
+function ff_simple_idct10_put2_neon, export=1
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
 
-        /* Column pass: v1.4s = 262144 (1 << 18) */
-        ldr             q1, [x3, #16]
-        dup             v1.4s, v1.s[1]
-        SIDCT10_PASS_HALF 1, .4h, 1
-        SIDCT10_PASS_HALF 2, .8h, 1
+        movrel          x5, simple_idct10_consts
+        ldr             q0, [x5]
 
-        /* Upper clip to 1023 and store 8 rows */
-        mov             w4, #1023
-        dup             v2.8h, w4
-        umin            v24.8h, v24.8h, v2.8h
-        umin            v25.8h, v25.8h, v2.8h
-        umin            v26.8h, v26.8h, v2.8h
-        umin            v27.8h, v27.8h, v2.8h
-        umin            v28.8h, v28.8h, v2.8h
-        umin            v29.8h, v29.8h, v2.8h
-        umin            v30.8h, v30.8h, v2.8h
-        umin            v31.8h, v31.8h, v2.8h
+        add             x6, x3, #64
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x3]
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x6]
+        SIDCT10_PUT_CORE x0, x2, x5, x6, w6
 
-        st1             {v24.8h}, [x0], x1
-        st1             {v25.8h}, [x0], x1
-        st1             {v26.8h}, [x0], x1
-        st1             {v27.8h}, [x0], x1
-        st1             {v28.8h}, [x0], x1
-        st1             {v29.8h}, [x0], x1
-        st1             {v30.8h}, [x0], x1
-        st1             {v31.8h}, [x0]
+        add             x6, x4, #64
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x4]
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x6]
+
+        /* Zero both 128-byte blocks after loading both */
+        movi            v2.16b, #0
+        stp             q2, q2, [x3]
+        stp             q2, q2, [x3, #32]
+        stp             q2, q2, [x3, #64]
+        stp             q2, q2, [x3, #96]
+        stp             q2, q2, [x4]
+        stp             q2, q2, [x4, #32]
+        stp             q2, q2, [x4, #64]
+        stp             q2, q2, [x4, #96]
+
+        SIDCT10_PUT_CORE x1, x2, x5, x6, w6
 
         ldp             d14, d15, [sp, #48]
         ldp             d12, d13, [sp, #32]
@@ -398,22 +452,13 @@ endfunc
 .endm
 
 /*
- * void ff_simple_idct12_put_neon(uint8_t *dest, ptrdiff_t line_size, int16_t *block)
- * Expects FF_IDCT_PERM_TRANSPOSE input -> skips first 8x8 transpose!
+ * Core 12-bit Simple IDCT put on an already-transposed block in v16..v23.
+ * Preserves out_reg, lsize_reg, consts_reg, v0, and v1.s[0..2].
  */
-function ff_simple_idct12_put_neon, export=1
-        stp             d8,  d9,  [sp, #-64]!
-        stp             d10, d11, [sp, #16]
-        stp             d12, d13, [sp, #32]
-        stp             d14, d15, [sp, #48]
-
-        movrel          x3, simple_idct12_consts
-        ld1             {v0.4s, v1.4s}, [x3]
-
-        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x2], #64
-        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x2]
-
+.macro SIDCT12_PUT_CORE out_reg, lsize_reg, consts_reg, tmp_reg, wtmp_reg
         /* Row pass: v1.s[3] = 32768 (1 << 15) */
+        ldr             \wtmp_reg, [\consts_reg, #28]
+        mov             v1.s[3], \wtmp_reg
         SIDCT12_PASS_HALF 1, .4h, 0
         SIDCT12_PASS_HALF 2, .8h, 0
 
@@ -438,14 +483,14 @@ function ff_simple_idct12_put_neon, export=1
         TRANSPOSE_8X8   v24, v25, v26, v27, v28, v29, v30, v31, v16, v17, v18, v19, v20, v21, v22, v23
 
         /* Column pass: v1.s[3] = 65534 (32767 * ((1 << 16) / 32767)) */
-        ldr             w4, [x3, #32]
-        mov             v1.s[3], w4
+        ldr             \wtmp_reg, [\consts_reg, #32]
+        mov             v1.s[3], \wtmp_reg
         SIDCT12_PASS_HALF 1, .4h, 1
         SIDCT12_PASS_HALF 2, .8h, 1
 
         /* Upper clip to 4095 and store 8 rows */
-        mov             w4, #4095
-        dup             v2.8h, w4
+        mov             \wtmp_reg, #4095
+        dup             v2.8h, \wtmp_reg
         umin            v24.8h, v24.8h, v2.8h
         umin            v25.8h, v25.8h, v2.8h
         umin            v26.8h, v26.8h, v2.8h
@@ -455,14 +500,78 @@ function ff_simple_idct12_put_neon, export=1
         umin            v30.8h, v30.8h, v2.8h
         umin            v31.8h, v31.8h, v2.8h
 
-        st1             {v24.8h}, [x0], x1
-        st1             {v25.8h}, [x0], x1
-        st1             {v26.8h}, [x0], x1
-        st1             {v27.8h}, [x0], x1
-        st1             {v28.8h}, [x0], x1
-        st1             {v29.8h}, [x0], x1
-        st1             {v30.8h}, [x0], x1
-        st1             {v31.8h}, [x0]
+        mov             \tmp_reg, \out_reg
+        st1             {v24.8h}, [\tmp_reg], \lsize_reg
+        st1             {v25.8h}, [\tmp_reg], \lsize_reg
+        st1             {v26.8h}, [\tmp_reg], \lsize_reg
+        st1             {v27.8h}, [\tmp_reg], \lsize_reg
+        st1             {v28.8h}, [\tmp_reg], \lsize_reg
+        st1             {v29.8h}, [\tmp_reg], \lsize_reg
+        st1             {v30.8h}, [\tmp_reg], \lsize_reg
+        st1             {v31.8h}, [\tmp_reg]
+.endm
+
+/*
+ * void ff_simple_idct12_put_neon(uint8_t *dest, ptrdiff_t line_size, int16_t *block)
+ * Expects FF_IDCT_PERM_TRANSPOSE input -> skips first 8x8 transpose!
+ */
+function ff_simple_idct12_put_neon, export=1
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        movrel          x3, simple_idct12_consts
+        ld1             {v0.4s, v1.4s}, [x3]
+
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x2], #64
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x2]
+        SIDCT12_PUT_CORE x0, x1, x3, x4, w4
+
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp], #64
+        ret
+endfunc
+
+/*
+ * void ff_simple_idct12_put2_neon(uint8_t *dest0, uint8_t *dest1,
+ *                                 ptrdiff_t line_size, int16_t *blk0,
+ *                                 int16_t *blk1)
+ * Decodes blk0 -> dest0 and blk1 -> dest1 (horizontal, vertical, or interlaced),
+ * and zeroes both 128-byte input blocks in-place.
+ */
+function ff_simple_idct12_put2_neon, export=1
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        movrel          x5, simple_idct12_consts
+        ld1             {v0.4s, v1.4s}, [x5]
+
+        add             x6, x3, #64
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x3]
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x6]
+        SIDCT12_PUT_CORE x0, x2, x5, x6, w6
+
+        add             x6, x4, #64
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x4]
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x6]
+
+        /* Zero both 128-byte blocks after loading both */
+        movi            v2.16b, #0
+        stp             q2, q2, [x3]
+        stp             q2, q2, [x3, #32]
+        stp             q2, q2, [x3, #64]
+        stp             q2, q2, [x3, #96]
+        stp             q2, q2, [x4]
+        stp             q2, q2, [x4, #32]
+        stp             q2, q2, [x4, #64]
+        stp             q2, q2, [x4, #96]
+
+        SIDCT12_PUT_CORE x1, x2, x5, x6, w6
 
         ldp             d14, d15, [sp, #48]
         ldp             d12, d13, [sp, #32]
