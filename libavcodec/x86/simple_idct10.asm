@@ -370,7 +370,21 @@ cglobal simple_idct%1_put2, 5, 6, 15, 384, out0, out1, lsize, blk0, blk1, lsize3
     pminsw  m9,  m5
     pminsw  m10, m5
 
+    vpxor   m14, m14, m14
+    vmovdqa [blk0q +  0], m14
+    vmovdqa [blk0q + 32], m14
+    vmovdqa [blk0q + 64], m14
+    vmovdqa [blk0q + 96], m14
+    vmovdqa [blk1q +  0], m14
+    vmovdqa [blk1q + 32], m14
+    vmovdqa [blk1q + 64], m14
+    vmovdqa [blk1q + 96], m14
+
     lea          lsize3q, [lsizeq * 3]
+    lea          blk0q,   [out0q + 16]
+    cmp          blk0q,   out1q
+    je           .horiz
+
     vmovdqu      [out0q],              xm8
     vmovdqu      [out0q + lsizeq],     xm0
     vmovdqu      [out0q + lsizeq * 2], xm1
@@ -390,16 +404,18 @@ cglobal simple_idct%1_put2, 5, 6, 15, 384, out0, out1, lsize, blk0, blk1, lsize3
     vextracti128 [out1q + lsizeq],     m11, 1
     vextracti128 [out1q + lsizeq * 2], m9, 1
     vextracti128 [out1q + lsize3q],    m10, 1
+    RET
 
-    vpxor   m14, m14, m14
-    vmovdqa [blk0q +  0], m14
-    vmovdqa [blk0q + 32], m14
-    vmovdqa [blk0q + 64], m14
-    vmovdqa [blk0q + 96], m14
-    vmovdqa [blk1q +  0], m14
-    vmovdqa [blk1q + 32], m14
-    vmovdqa [blk1q + 64], m14
-    vmovdqa [blk1q + 96], m14
+.horiz:
+    vmovdqu      [out0q],              m8
+    vmovdqu      [out0q + lsizeq],     m0
+    vmovdqu      [out0q + lsizeq * 2], m1
+    vmovdqu      [out0q + lsize3q],    m2
+    lea          out0q, [out0q + lsizeq * 4]
+    vmovdqu      [out0q],              m4
+    vmovdqu      [out0q + lsizeq],     m11
+    vmovdqu      [out0q + lsizeq * 2], m9
+    vmovdqu      [out0q + lsize3q],    m10
     RET
 %endmacro
 

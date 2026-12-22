@@ -24,6 +24,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <stddef.h>
 #include "config.h"
 #include "libavutil/avassert.h"
 #include "libavutil/cpu.h"
@@ -80,6 +81,49 @@ typedef struct DNXBitReader {
     const uint8_t *end;
 } DNXBitReader;
 
+typedef struct DNXLutBlock {
+    uint8_t  permutated_scantable[64];  /* -2368 from ac_lut */
+    uint16_t dc_lut[128];               /* -2304 from ac_lut: bits[3:0] | len[7:4] | (bits+len)[12:8] */
+    uint16_t run_lut[1024];             /* -2048 from ac_lut: (run << 8) | bits */
+    uint16_t ac_lut[2048];              /*     0 from ac_lut */
+    uint16_t ac_sub_lut[64 * 32];       /* +4096 from ac_lut */
+} DNXLutBlock;
+
+typedef struct DNXRowRunState {
+    const uint8_t  *p;
+    const uint8_t  *end_safe;
+    const uint16_t *ac_lut;
+    RowContext     *row;
+    void (*idct_put2)(uint8_t *dst0, uint8_t *dst1, ptrdiff_t line_size,
+                      int16_t *blk0, int16_t *blk1);
+    uint8_t        *dest_y;
+    uint8_t        *dest_u;
+    uint8_t        *dest_v;
+    ptrdiff_t       ls_y;
+    ptrdiff_t       ls_c;
+    uint32_t        bitpos;
+    uint32_t        expected_hdr12;
+    uint32_t        x_rem;
+    int32_t         err_blk;
+    int32_t         err_idx;
+} DNXRowRunState;
+
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+int ff_dnxhd_decode_run_10_hqx_avx2_bmi2(DNXRowRunState *st);
+int ff_dnxhd_decode_run_10_444_avx2_bmi2(DNXRowRunState *st);
+int ff_dnxhd_decode_run_10_std_avx2_bmi2(DNXRowRunState *st);
+
+_Static_assert(offsetof(RowContext, luma_q)   == 0x600, "RowContext.luma_q offset");
+_Static_assert(offsetof(RowContext, chroma_q) == 0x800, "RowContext.chroma_q offset");
+_Static_assert(offsetof(RowContext, last_dc)  == 0xA00, "RowContext.last_dc offset");
+_Static_assert(offsetof(DNXLutBlock, ac_lut) - offsetof(DNXLutBlock, permutated_scantable) == 2368, "scantable offset");
+_Static_assert(offsetof(DNXLutBlock, ac_lut) - offsetof(DNXLutBlock, dc_lut)  == 2304, "dc_lut offset");
+_Static_assert(offsetof(DNXLutBlock, ac_lut) - offsetof(DNXLutBlock, run_lut) == 2048, "run_lut offset");
+_Static_assert(offsetof(DNXLutBlock, ac_sub_lut) - offsetof(DNXLutBlock, ac_lut) == 4096, "ac_sub_lut offset");
+_Static_assert(offsetof(DNXRowRunState, bitpos)  == 80, "DNXRowRunState.bitpos offset");
+_Static_assert(offsetof(DNXRowRunState, err_idx) == 96, "DNXRowRunState.err_idx offset");
+#endif
+
 typedef struct DNXHDContext {
     AVCodecContext *avctx;
     void *rows_alloc;
@@ -94,20 +138,12 @@ typedef struct DNXHDContext {
     uint32_t mb_scan_index[512];
     int data_offset;                    // End of mb_scan_index, where macroblocks start
     int cur_field;                      ///< current interlaced field
-    /* Flat L1-resident VLC tables (~10 KiB total): zero indirection on hot path.
-     * - dc_lut[128]:       (len << 4) | bits  (0 = invalid)
-     * - run_lut[1024]:     (bits << 8) | run  (0 = invalid)
-     * - ac_lut[2048]:      bits in [3:0] (0 -> subtable if !(entry & 0x80)),
-     *                      flags in [5:4], eob in bit 6, level in [15:8]
-     * - ac_sub_lut[64*32]: suffix table for 12..16-bit AC codes */
-    uint8_t  dc_lut[128];
-    uint16_t run_lut[1024];
-    uint16_t ac_lut[2048];
-    uint16_t ac_sub_lut[64 * 32];
+    /* Flat L1-resident contiguous LUT block (~10.3 KiB): reached via one base ptr. */
+    DECLARE_ALIGNED(64, DNXLutBlock, luts);
     IDCTDSPContext idsp;
     void (*idct_put2)(uint8_t *dst0, uint8_t *dst1, ptrdiff_t line_size,
                       int16_t *blk0, int16_t *blk1);
-    uint8_t permutated_scantable[64];
+    int (*decode_row_run)(DNXRowRunState *st);
     const CIDEntry *cid_table;
     int bit_depth; // 8, 10, 12 or 0 if not initialized at all.
     int level_bias;
@@ -116,6 +152,7 @@ typedef struct DNXHDContext {
     int lla;
     int mbaff;
     int act;
+    int eob_is_4b_0xb;
     int (*decode_mb_blocks)(const struct DNXHDContext *ctx, RowContext *row,
                             DNXBitReader *br, unsigned *ac_mask_out);
 } DNXHDContext;
@@ -173,8 +210,8 @@ static int dnxhd_init_vlc(DNXHDContext *ctx, uint32_t cid, int bitdepth)
         ctx->cid_table = cid_table;
         av_log(ctx->avctx, AV_LOG_VERBOSE, "Profile cid %"PRIu32".\n", cid);
 
-        /* 1. Flat 7-bit DC LUT (128 bytes) */
-        memset(ctx->dc_lut, 0, sizeof(ctx->dc_lut));
+        /* 1. Flat 7-bit DC LUT (256 bytes): bits[3:0] | len[7:4] | (bits+len)[12:8] */
+        memset(ctx->luts.dc_lut, 0, sizeof(ctx->luts.dc_lut));
         dc_count = bitdepth > 8 ? 14 : 12;
         for (k = 0; k < dc_count; k++) {
             unsigned bits = cid_table->dc_bits[k];
@@ -182,30 +219,33 @@ static int dnxhd_init_vlc(DNXHDContext *ctx, uint32_t cid, int bitdepth)
             unsigned shift = 7u - bits;
             unsigned start = code << shift;
             unsigned end   = (code + 1u) << shift;
-            uint8_t  val   = (uint8_t)((k << 4) | bits);
+            uint16_t val   = (uint16_t)(((bits + (unsigned)k) << 8) | ((unsigned)k << 4) | bits);
             av_assert0(bits >= 1 && bits <= 7 && end <= 128u);
             for (unsigned idx = start; idx < end; idx++)
-                ctx->dc_lut[idx] = val;
+                ctx->luts.dc_lut[idx] = val;
         }
 
-        /* 2. Flat 10-bit Run LUT (2 KiB): all DNxHD/DNxHR run_bits <= 10 */
-        memset(ctx->run_lut, 0, sizeof(ctx->run_lut));
+        /* 2. Flat 10-bit Run LUT (2 KiB): (run << 8) | bits */
+        memset(ctx->luts.run_lut, 0, sizeof(ctx->luts.run_lut));
         for (k = 0; k < 62; k++) {
             unsigned bits = cid_table->run_bits[k];
             unsigned code = cid_table->run_codes[k];
             unsigned shift = 10u - bits;
             unsigned start = code << shift;
             unsigned end   = (code + 1u) << shift;
-            uint16_t val   = (uint16_t)((bits << 8) | cid_table->run[k]);
+            uint16_t val   = (uint16_t)(((unsigned)cid_table->run[k] << 8) | bits);
             av_assert0(bits >= 1 && bits <= 10 && end <= 1024u);
             for (unsigned idx = start; idx < end; idx++)
-                ctx->run_lut[idx] = val;
+                ctx->luts.run_lut[idx] = val;
         }
 
         /* 3. Fused 11-bit + 5-bit AC LUTs (4 KiB + 4 KiB) embedding (level, flags, eob, bits) */
         for (k = 0; k < 2048; k++)
-            ctx->ac_lut[k] = 0x0080u;
-        memset(ctx->ac_sub_lut, 0, sizeof(ctx->ac_sub_lut));
+            ctx->luts.ac_lut[k] = 0x0080u;
+        memset(ctx->luts.ac_sub_lut, 0, sizeof(ctx->luts.ac_sub_lut));
+
+        ctx->eob_is_4b_0xb = (cid_table->ac_bits[cid_table->eob_index] == 4 &&
+                              cid_table->ac_codes[cid_table->eob_index] == 0xBu);
 
         for (k = 0; k < 257; k++) {
             unsigned bits  = cid_table->ac_bits[k];
@@ -220,26 +260,26 @@ static int dnxhd_init_vlc(DNXHDContext *ctx, uint32_t cid, int bitdepth)
                 uint16_t val   = (uint16_t)((level << 8) | is_eob | (flags << 4) | bits);
                 av_assert0(bits >= 1 && end <= 2048u);
                 for (unsigned idx = start; idx < end; idx++)
-                    ctx->ac_lut[idx] = val;
+                    ctx->luts.ac_lut[idx] = val;
             } else {
                 unsigned sbits  = bits - 11u;
                 unsigned prefix = code >> sbits;
                 unsigned suffix = code & ((1u << sbits) - 1u);
                 unsigned sub_idx;
                 av_assert0(bits <= 16u && prefix < 2048u);
-                if (ctx->ac_lut[prefix] == 0x0080u) {
+                if (ctx->luts.ac_lut[prefix] == 0x0080u) {
                     av_assert0(sub_count < 64);
                     sub_idx = (unsigned)sub_count++;
-                    ctx->ac_lut[prefix] = (uint16_t)(sub_idx << 8);
+                    ctx->luts.ac_lut[prefix] = (uint16_t)(sub_idx << 8);
                 } else {
-                    sub_idx = ctx->ac_lut[prefix] >> 8;
+                    sub_idx = ctx->luts.ac_lut[prefix] >> 8;
                 }
                 {
                     unsigned shift = 5u - sbits;
                     unsigned start = suffix << shift;
                     unsigned end   = (suffix + 1u) << shift;
                     uint16_t val   = (uint16_t)((level << 8) | is_eob | (flags << 4) | sbits);
-                    uint16_t *sub  = ctx->ac_sub_lut + sub_idx * 32u;
+                    uint16_t *sub  = ctx->luts.ac_sub_lut + sub_idx * 32u;
                     for (unsigned idx = start; idx < end; idx++)
                         sub[idx] = val;
                 }
@@ -390,7 +430,7 @@ static int dnxhd_decode_header(DNXHDContext *ctx, AVFrame *frame,
     if (ctx->bit_depth != old_bit_depth) {
         ff_blockdsp_init(&ctx->bdsp);
         ff_idctdsp_init(&ctx->idsp, ctx->avctx);
-        ff_permute_scantable(ctx->permutated_scantable, ff_zigzag_direct,
+        ff_permute_scantable(ctx->luts.permutated_scantable, ff_zigzag_direct,
                              ctx->idsp.idct_permutation);
         ctx->idct_put2 = NULL;
 #if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
@@ -409,6 +449,22 @@ static int dnxhd_decode_header(DNXHDContext *ctx, AVFrame *frame,
         for (i = 0; i < ctx->avctx->thread_count; i++)
             memset(ctx->rows[i].blocks, 0, sizeof(ctx->rows[i].blocks));
     }
+
+    ctx->decode_row_run = NULL;
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+    if (ctx->bit_depth == 10 && ctx->idct_put2 && !ctx->mbaff &&
+        ctx->eob_is_4b_0xb && ctx->cid_table->index_bits == 6) {
+        int cpu_flags = av_get_cpu_flags();
+        if (EXTERNAL_AVX2_FAST(cpu_flags) && (cpu_flags & AV_CPU_FLAG_BMI2)) {
+            if (ctx->is_444)
+                ctx->decode_row_run = ff_dnxhd_decode_run_10_444_avx2_bmi2;
+            else if (ctx->avctx->profile == AV_PROFILE_DNXHR_HQX)
+                ctx->decode_row_run = ff_dnxhd_decode_run_10_hqx_avx2_bmi2;
+            else
+                ctx->decode_row_run = ff_dnxhd_decode_run_10_std_avx2_bmi2;
+        }
+    }
+#endif
 
     // make sure profile size constraints are respected
     // DNx100 allows 1920->1440 and 1280->960 subsampling
@@ -543,11 +599,11 @@ static av_always_inline int dnxhd_decode_mb_blocks_tmpl(const DNXHDContext *ctx,
                                                         int dc_shift,
                                                         int is_444)
 {
-    const uint8_t  *restrict dc_lut     = ctx->dc_lut;
-    const uint16_t *restrict ac_lut     = ctx->ac_lut;
-    const uint16_t *restrict ac_sub_lut = ctx->ac_sub_lut;
-    const uint16_t *restrict run_lut    = ctx->run_lut;
-    const uint8_t  *restrict scantable  = ctx->permutated_scantable;
+    const uint16_t *restrict dc_lut     = ctx->luts.dc_lut;
+    const uint16_t *restrict ac_lut     = ctx->luts.ac_lut;
+    const uint16_t *restrict ac_sub_lut = ctx->luts.ac_sub_lut;
+    const uint16_t *restrict run_lut    = ctx->luts.run_lut;
+    const uint8_t  *restrict scantable  = ctx->luts.permutated_scantable;
     const int need_clear = !ctx->idct_put2 || (ctx->avctx->flags & AV_CODEC_FLAG_GRAY);
     const int nblocks    = is_444 ? 12 : 8;
     uint64_t bb          = br->bb;
@@ -574,7 +630,7 @@ static av_always_inline int dnxhd_decode_mb_blocks_tmpl(const DNXHDContext *ctx,
             br->bb = bb; br->valid = valid; br->p = p;
             return -1;
         }
-        len = dc_ent >> 4;
+        len = (dc_ent >> 4) & 0xFu;
         bb <<= bits;
         valid -= (int)bits;
         if (len) {
@@ -629,14 +685,14 @@ static av_always_inline int dnxhd_decode_mb_blocks_tmpl(const DNXHDContext *ctx,
 
             if (flags & 2) {
                 uint32_t re    = run_lut[bb >> 54];
-                unsigned rbits = re >> 8;
+                unsigned rbits = re & 0xFFu;
                 if (DNX_UNLIKELY(!rbits)) {
                     br->bb = bb; br->valid = valid; br->p = p;
                     return -1;
                 }
                 bb <<= rbits;
                 valid -= (int)rbits;
-                i += (int)(re & 0xFFu);
+                i += (int)(re >> 8);
             }
 
             if (DNX_UNLIKELY(++i > 63)) {
@@ -726,7 +782,10 @@ static int dnxhd_decode_row(AVCodecContext *avctx, void *data,
         return AVERROR_INVALIDDATA;
     }
 
-    br.p   = ctx->buf + offset;
+    const uint8_t *row_start = ctx->buf + offset;
+    const int use_row_asm = use_idct2 && ctx->decode_row_run != NULL;
+
+    br.p   = row_start;
     br.end = ctx->buf + ctx->buf_size;
     if (br.p + 8 <= br.end) {
         br.bb    = AV_RB64(br.p);
@@ -749,9 +808,53 @@ static int dnxhd_decode_row(AVCodecContext *avctx, void *data,
         ptrdiff_t dct_linesize_luma   = base_ls_luma;
         ptrdiff_t dct_linesize_chroma = base_ls_chroma;
         ptrdiff_t dct_y_offset;
-        uint8_t *dest_y = row_y + (size_t)x * (size_t)y_step;
-        uint8_t *dest_u = row_u + (size_t)x * (size_t)c_step;
-        uint8_t *dest_v = row_v + (size_t)x * (size_t)c_step;
+        uint8_t *dest_y;
+        uint8_t *dest_u;
+        uint8_t *dest_v;
+
+        if (use_row_asm && row->last_qscale > 0) {
+            int64_t bit_off = ((int64_t)(br.p - row_start) << 3) - br.valid;
+            if (bit_off >= 0 && row_start + (bit_off >> 3) + 3200 < br.end) {
+                DNXRowRunState st;
+                int run_ret;
+                st.p              = row_start + (bit_off >> 3);
+                st.end_safe       = br.end - 3200;
+                st.ac_lut         = ctx->luts.ac_lut;
+                st.row            = row;
+                st.idct_put2      = ctx->idct_put2;
+                st.dest_y         = row_y + (size_t)x * (size_t)y_step;
+                st.dest_u         = row_u + (size_t)x * (size_t)c_step;
+                st.dest_v         = row_v + (size_t)x * (size_t)c_step;
+                st.ls_y           = base_ls_luma;
+                st.ls_c           = base_ls_chroma;
+                st.bitpos         = (uint32_t)(bit_off & 7);
+                st.expected_hdr12 = ((uint32_t)row->last_qscale << 1) |
+                                    (uint32_t)(ctx->act && row->format == 1 ? 1u : 0u);
+                st.x_rem          = ctx->mb_width - x;
+                st.err_blk        = -1;
+                st.err_idx        = 0;
+
+                run_ret = ctx->decode_row_run(&st);
+                if (DNX_UNLIKELY(run_ret < 0)) {
+                    if (st.err_idx > 63)
+                        av_log(ctx->avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n",
+                               st.err_blk, st.err_idx);
+                    memset(row->blocks, 0, sizeof(row->blocks));
+                    row->errors++;
+                    return AVERROR_INVALIDDATA;
+                }
+                x = ctx->mb_width - st.x_rem;
+                br.p     = st.p + 8;
+                br.bb    = AV_RB64(st.p) << st.bitpos;
+                br.valid = 64 - (int)st.bitpos;
+                if (x >= ctx->mb_width)
+                    break;
+            }
+        }
+
+        dest_y = row_y + (size_t)x * (size_t)y_step;
+        dest_u = row_u + (size_t)x * (size_t)c_step;
+        dest_v = row_v + (size_t)x * (size_t)c_step;
 
         dnx_refill(&br.bb, &br.valid, &br.p, br.end);
         if (ctx->mbaff) {
@@ -938,8 +1041,12 @@ decode_coding_unit:
         for (i = 1; i < avctx->thread_count; i++) {
             if (ctx->rows[i].format != format &&
                 ctx->rows[i].format != -1 /* not run */) {
-                format = 2;
-                break;
+                if (format == -1) {
+                    format = ctx->rows[i].format;
+                } else {
+                    format = 2;
+                    break;
+                }
             }
         }
         switch (format) {
