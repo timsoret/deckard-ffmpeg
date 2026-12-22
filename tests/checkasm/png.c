@@ -104,6 +104,163 @@ static void check_add_paeth_prediction(const PNGDSPContext *c)
     }
 }
 
+static void check_add_sub_prediction(const PNGDSPContext *c)
+{
+    LOCAL_ALIGNED_16(uint8_t, dst0, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, dst1, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, src,  [BUF_SIZE]);
+
+    declare_func(void, uint8_t *dst, const uint8_t *src, int w, int bpp);
+
+    randomize_buf(src, BUF_SIZE);
+
+    const int bpps[] = {1, 2, 3, 4, 6, 8};
+    const int widths[] = {1, 3, 7, 15, 27, 28, 29, 31, 32, 33, 2043, BUF_SIZE};
+    for (int i = 0; i < FF_ARRAY_ELEMS(bpps); i++) {
+        int bpp = bpps[i];
+        if (check_func(c->add_sub_prediction, "add_sub_prediction_%d", bpp)) {
+            for (int k = 0; k < FF_ARRAY_ELEMS(widths); k++) {
+                int w = (widths[k] / bpp) * bpp;
+                if (w == 0)
+                    w = widths[k];
+                randomize_buf(dst0, BUF_SIZE);
+                memcpy(dst1, dst0, BUF_SIZE);
+                call_ref(dst0, src, w, bpp);
+                call_new(dst1, src, w, bpp);
+                checkasm_check(uint8_t, dst0, BUF_SIZE, dst1, BUF_SIZE, BUF_SIZE, 1, "dst");
+            }
+            int bw = (BUF_SIZE / bpp) * bpp;
+            bench_new(dst1, src, bw, bpp);
+        }
+    }
+}
+
+static void check_add_avg_prediction(const PNGDSPContext *c)
+{
+    LOCAL_ALIGNED_16(uint8_t, dst0, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, dst1, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, src,  [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, top,  [BUF_SIZE]);
+
+    declare_func(void, uint8_t *dst, const uint8_t *src,
+                       const uint8_t *top, int w, int bpp);
+
+    randomize_buf(src, BUF_SIZE);
+    randomize_buf(top, BUF_SIZE);
+
+    const int bpps[] = {1, 2, 3, 4, 6, 8};
+    const int widths[] = {1, 3, 7, 15, 16, 17, 27, 31, 32, 33, 2043, BUF_SIZE};
+    for (int i = 0; i < FF_ARRAY_ELEMS(bpps); i++) {
+        int bpp = bpps[i];
+        if (check_func(c->add_avg_prediction, "add_avg_prediction_%d", bpp)) {
+            for (int k = 0; k < FF_ARRAY_ELEMS(widths); k++) {
+                int w = (widths[k] / bpp) * bpp;
+                if (w == 0)
+                    w = widths[k];
+                randomize_buf(dst0, BUF_SIZE);
+                memcpy(dst1, dst0, BUF_SIZE);
+                call_ref(dst0, src, top, w, bpp);
+                call_new(dst1, src, top, w, bpp);
+                checkasm_check(uint8_t, dst0, BUF_SIZE, dst1, BUF_SIZE, BUF_SIZE, 1, "dst");
+                /* Also verify dst == top aliasing safety! */
+                memcpy(dst0, top, BUF_SIZE);
+                memcpy(dst1, top, BUF_SIZE);
+                call_ref(dst0, src, dst0, w, bpp);
+                call_new(dst1, src, dst1, w, bpp);
+                checkasm_check(uint8_t, dst0, BUF_SIZE, dst1, BUF_SIZE, BUF_SIZE, 1, "dst_alias");
+            }
+            int bw = (BUF_SIZE / bpp) * bpp;
+            bench_new(dst1, src, top, bw, bpp);
+        }
+    }
+}
+
+static void check_sub_avg_prediction(const PNGDSPContext *c)
+{
+    LOCAL_ALIGNED_16(uint8_t, dst0, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, dst1, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, src_buf, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, top_buf, [BUF_SIZE]);
+
+    declare_func(void, uint8_t *dst, const uint8_t *src,
+                       const uint8_t *top, int w, int bpp);
+
+    randomize_buf(src_buf, BUF_SIZE);
+    randomize_buf(top_buf, BUF_SIZE);
+
+    const int bpps[] = {1, 2, 3, 4, 6, 8};
+    const int widths[] = {1, 15, 31, 32, 33, 2043, BUF_SIZE - 8};
+    for (int i = 0; i < FF_ARRAY_ELEMS(bpps); i++) {
+        int bpp = bpps[i];
+        if (check_func(c->sub_avg_prediction, "sub_avg_prediction_%d", bpp)) {
+            for (int k = 0; k < FF_ARRAY_ELEMS(widths); k++) {
+                int w = widths[k];
+                randomize_buf(dst0, BUF_SIZE);
+                memcpy(dst1, dst0, BUF_SIZE);
+                call_ref(dst0, src_buf + bpp, top_buf + bpp, w, bpp);
+                call_new(dst1, src_buf + bpp, top_buf + bpp, w, bpp);
+                checkasm_check(uint8_t, dst0, BUF_SIZE, dst1, BUF_SIZE, BUF_SIZE, 1, "dst");
+            }
+            bench_new(dst1, src_buf + bpp, top_buf + bpp, BUF_SIZE - bpp, bpp);
+        }
+    }
+}
+
+static void check_sub_paeth_prediction(const PNGDSPContext *c)
+{
+    LOCAL_ALIGNED_16(uint8_t, dst0, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, dst1, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, src_buf, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, top_buf, [BUF_SIZE]);
+
+    declare_func(void, uint8_t *dst, const uint8_t *src,
+                       const uint8_t *top, int w, int bpp);
+
+    randomize_buf(src_buf, BUF_SIZE);
+    randomize_buf(top_buf, BUF_SIZE);
+
+    const int bpps[] = {1, 2, 3, 4, 6, 8};
+    const int widths[] = {1, 15, 16, 17, 33, 2043, BUF_SIZE - 8};
+    for (int i = 0; i < FF_ARRAY_ELEMS(bpps); i++) {
+        int bpp = bpps[i];
+        if (check_func(c->sub_paeth_prediction, "sub_paeth_prediction_%d", bpp)) {
+            for (int k = 0; k < FF_ARRAY_ELEMS(widths); k++) {
+                int w = widths[k];
+                randomize_buf(dst0, BUF_SIZE);
+                memcpy(dst1, dst0, BUF_SIZE);
+                call_ref(dst0, src_buf + bpp, top_buf + bpp, w, bpp);
+                call_new(dst1, src_buf + bpp, top_buf + bpp, w, bpp);
+                checkasm_check(uint8_t, dst0, BUF_SIZE, dst1, BUF_SIZE, BUF_SIZE, 1, "dst");
+            }
+            bench_new(dst1, src_buf + bpp, top_buf + bpp, BUF_SIZE - bpp, bpp);
+        }
+    }
+}
+
+static void check_filter_cost(const PNGDSPContext *c)
+{
+    LOCAL_ALIGNED_16(uint8_t, buf, [BUF_SIZE]);
+    declare_func(int, const uint8_t *buf, int len);
+
+    randomize_buf(buf, BUF_SIZE);
+    /* Force -128 (0x80) edge values into buffer! */
+    buf[0] = 0x80;
+    buf[17] = 0x80;
+    buf[63] = 0x80;
+    buf[BUF_SIZE - 1] = 0x80;
+
+    const int lens[] = {1, 15, 31, 32, 33, 63, 64, 65, 2043, BUF_SIZE};
+    if (check_func(c->filter_cost, "filter_cost")) {
+        for (int k = 0; k < FF_ARRAY_ELEMS(lens); k++) {
+            int r0 = call_ref(buf, lens[k]);
+            int r1 = call_new(buf, lens[k]);
+            if (r0 != r1)
+                fail();
+        }
+        bench_new(buf, BUF_SIZE);
+    }
+}
+
 void checkasm_check_png(void)
 {
     PNGDSPContext c;
@@ -114,4 +271,14 @@ void checkasm_check_png(void)
     report("add_bytes_l2");
     check_add_paeth_prediction(&c);
     report("add_paeth_prediction");
+    check_add_sub_prediction(&c);
+    report("add_sub_prediction");
+    check_add_avg_prediction(&c);
+    report("add_avg_prediction");
+    check_sub_avg_prediction(&c);
+    report("sub_avg_prediction");
+    check_sub_paeth_prediction(&c);
+    report("sub_paeth_prediction");
+    check_filter_cost(&c);
+    report("filter_cost");
 }

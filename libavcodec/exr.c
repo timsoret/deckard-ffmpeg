@@ -41,6 +41,7 @@
 #include "libavutil/avstring.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
+#include "libavutil/intmath.h"
 #include "libavutil/float2half.h"
 #include "libavutil/half2float.h"
 
@@ -142,6 +143,9 @@ typedef struct EXRThreadData {
     HuffEntry *he;
     uint64_t *freq;
     VLC vlc;
+
+    z_stream zstream;
+    int zstream_init;
 } EXRThreadData;
 
 typedef struct EXRContext {
@@ -195,14 +199,43 @@ typedef struct EXRContext {
 
     Float2HalfTables f2h_tables;
     Half2FloatTables h2f_tables;
+
+    uint16_t *dwa_lin_lut;
+    float dwa_log_base;
 } EXRContext;
+
+static int exr_zlib_uncompress(EXRThreadData *td, uint8_t *dst,
+                               unsigned long *dest_len,
+                               const uint8_t *src, int compressed_size)
+{
+    int ret;
+
+    if (!td->zstream_init) {
+        memset(&td->zstream, 0, sizeof(td->zstream));
+        if (inflateInit(&td->zstream) != Z_OK)
+            return Z_MEM_ERROR;
+        td->zstream_init = 1;
+    } else {
+        if (inflateReset(&td->zstream) != Z_OK)
+            return Z_STREAM_ERROR;
+    }
+
+    td->zstream.next_in   = src;
+    td->zstream.avail_in  = compressed_size;
+    td->zstream.next_out  = dst;
+    td->zstream.avail_out = *dest_len;
+
+    ret = inflate(&td->zstream, Z_FINISH);
+    *dest_len = td->zstream.total_out;
+    return (ret == Z_STREAM_END) ? Z_OK : (ret == Z_OK ? Z_BUF_ERROR : ret);
+}
 
 static int zip_uncompress(const EXRContext *s, const uint8_t *src, int compressed_size,
                           int uncompressed_size, EXRThreadData *td)
 {
     unsigned long dest_len = uncompressed_size;
 
-    if (uncompress(td->tmp, &dest_len, src, compressed_size) != Z_OK ||
+    if (exr_zlib_uncompress(td, td->tmp, &dest_len, src, compressed_size) != Z_OK ||
         dest_len != uncompressed_size)
         return AVERROR_INVALIDDATA;
 
@@ -234,8 +267,9 @@ static int rle(uint8_t *dst, const uint8_t *src,
                 (ssize -= count + 1) < 0)
                 return AVERROR_INVALIDDATA;
 
-            while (count--)
-                *d++ = *s++;
+            memcpy(d, s, count);
+            d += count;
+            s += count;
         } else {
             count++;
 
@@ -243,10 +277,8 @@ static int rle(uint8_t *dst, const uint8_t *src,
                 (ssize -= 2) < 0)
                 return AVERROR_INVALIDDATA;
 
-            while (count--)
-                *d++ = *s;
-
-            s++;
+            memset(d, (uint8_t)*s++, count);
+            d += count;
         }
     }
 
@@ -276,19 +308,28 @@ static int rle_uncompress(const EXRContext *ctx, const uint8_t *src, int compres
 
 static uint16_t reverse_lut(const uint8_t *bitmap, uint16_t *lut)
 {
-    int i, k = 0;
+    int k = 0;
 
-    for (i = 0; i < USHORT_RANGE; i++)
-        if ((i == 0) || (bitmap[i >> 3] & (1 << (i & 7))))
-            lut[k++] = i;
-
-    i = k - 1;
+    lut[k++] = 0;
+    for (int i = 0; i < BITMAP_SIZE / 8; i++) {
+        uint64_t w = AV_RL64(bitmap + i * 8);
+        if (i == 0)
+            w &= ~1ULL;
+        if (!w)
+            continue;
+        int base = i * 64;
+        do {
+            lut[k++] = base + ff_ctzll(w);
+            w &= w - 1;
+        } while (w);
+    }
 
     memset(lut + k, 0, (USHORT_RANGE - k) * 2);
 
-    return i;
+    return k - 1;
 }
 
+#if HAVE_BIGENDIAN
 static void apply_lut(const uint16_t *lut, uint16_t *dst, int dsize)
 {
     int i;
@@ -296,16 +337,17 @@ static void apply_lut(const uint16_t *lut, uint16_t *dst, int dsize)
     for (i = 0; i < dsize; ++i)
         dst[i] = lut[dst[i]];
 }
+#endif
 
 #define HUF_ENCBITS 16  // literal (value) bit length
 #define HUF_ENCSIZE ((1 << HUF_ENCBITS) + 1)  // encoding table size
 
-static void huf_canonical_code_table(uint64_t *freq)
+static void huf_canonical_code_table(uint64_t *freq, int32_t im, int32_t iM)
 {
     uint64_t c, n[59] = { 0 };
     int i;
 
-    for (i = 0; i < HUF_ENCSIZE; i++)
+    for (i = im; i <= iM; i++)
         n[freq[i]] += 1;
 
     c = 0;
@@ -315,7 +357,7 @@ static void huf_canonical_code_table(uint64_t *freq)
         c    = nc;
     }
 
-    for (i = 0; i < HUF_ENCSIZE; ++i) {
+    for (i = im; i <= iM; ++i) {
         int l = freq[i];
 
         if (l > 0)
@@ -332,6 +374,7 @@ static int huf_unpack_enc_table(GetByteContext *gb,
                                 int32_t im, int32_t iM, uint64_t *freq)
 {
     GetBitContext gbit;
+    const int32_t im_orig = im;
     int ret = init_get_bits8(&gbit, gb->buffer, bytestream2_get_bytes_left(gb));
     if (ret < 0)
         return ret;
@@ -348,25 +391,21 @@ static int huf_unpack_enc_table(GetByteContext *gb,
             if (im + zerun > iM + 1)
                 return AVERROR_INVALIDDATA;
 
-            while (zerun--)
-                freq[im++] = 0;
-
-            im--;
+            memset(freq + im, 0, zerun * sizeof(*freq));
+            im += zerun - 1;
         } else if (l >= SHORT_ZEROCODE_RUN) {
             int zerun = l - SHORT_ZEROCODE_RUN + 2;
 
             if (im + zerun > iM + 1)
                 return AVERROR_INVALIDDATA;
 
-            while (zerun--)
-                freq[im++] = 0;
-
-            im--;
+            memset(freq + im, 0, zerun * sizeof(*freq));
+            im += zerun - 1;
         }
     }
 
     bytestream2_skip(gb, (get_bits_count(&gbit) + 7) / 8);
-    huf_canonical_code_table(freq);
+    huf_canonical_code_table(freq, im_orig, iM);
 
     return 0;
 }
@@ -420,26 +459,106 @@ static int huf_build_dec_table(const EXRContext *s,
 static int huf_decode(VLC *vlc, GetByteContext *gb, int nbits, int run_sym,
                       int no, uint16_t *out)
 {
-    GetBitContext gbit;
+    const VLCElem *const table = vlc->table;
+    const uint8_t *const buf = gb->buffer;
+    const int byte_limit = (nbits >> 3) - 8;
+    int bit_pos = 0;
     int oe = 0;
 
-    init_get_bits(&gbit, gb->buffer, nbits);
-    while (get_bits_left(&gbit) > 0 && oe < no) {
-        uint16_t x = get_vlc2(&gbit, vlc->table, 12, 3);
+    if (byte_limit > 0 && no > 0) {
+        int byte_pos = 0;
+        uint64_t bitbuf = AV_RB64(buf);
+        int bits_left = 64;
 
-        if (x == run_sym) {
-            int run = get_bits(&gbit, 8);
-            uint16_t fill;
+        while (oe < no) {
+            if (bits_left < 40) {
+                int used = 64 - bits_left;
+                int adv  = used >> 3;
+                int rem  = used & 7;
+                if (byte_pos + adv > byte_limit) {
+                    bit_pos = byte_pos * 8 + used;
+                    goto tail;
+                }
+                byte_pos += adv;
+                bitbuf    = AV_RB64(buf + byte_pos) << rem;
+                bits_left = 64 - rem;
+            }
 
-            if (oe == 0 || oe + run > no)
-                return AVERROR_INVALIDDATA;
+            unsigned idx = (unsigned)(bitbuf >> 52);
+            int code = table[idx].sym;
+            int n    = table[idx].len;
 
-            fill = out[oe - 1];
+            if (n > 0) {
+                bitbuf    <<= n;
+                bits_left  -= n;
+            } else if (n < 0) {
+                bitbuf    <<= 12;
+                bits_left  -= 12;
+                int nb      = -n;
+                idx         = (unsigned)(bitbuf >> (64 - nb)) + code;
+                code        = table[idx].sym;
+                n           = table[idx].len;
+                if (n < 0) {
+                    bitbuf    <<= nb;
+                    bits_left  -= nb;
+                    nb          = -n;
+                    idx         = (unsigned)(bitbuf >> (64 - nb)) + code;
+                    code        = table[idx].sym;
+                    n           = table[idx].len;
+                }
+                if (n <= 0) {
+                    bit_pos = byte_pos * 8 + (64 - bits_left);
+                    goto tail;
+                }
+                bitbuf    <<= n;
+                bits_left  -= n;
+            } else {
+                bit_pos = byte_pos * 8 + (64 - bits_left);
+                goto tail;
+            }
 
-            while (run-- > 0)
-                out[oe++] = fill;
-        } else {
-            out[oe++] = x;
+            uint16_t x = (uint16_t)code;
+            if (x == run_sym) {
+                int run = (int)(bitbuf >> 56);
+                bitbuf    <<= 8;
+                bits_left  -= 8;
+
+                if (oe == 0 || oe + run > no)
+                    return AVERROR_INVALIDDATA;
+
+                uint16_t fill = out[oe - 1];
+                while (run-- > 0)
+                    out[oe++] = fill;
+            } else {
+                out[oe++] = x;
+            }
+        }
+        return 0;
+    }
+
+tail:
+    if (oe < no && bit_pos < nbits) {
+        GetBitContext gbit;
+        init_get_bits(&gbit, buf, nbits);
+        if (bit_pos > 0)
+            skip_bits_long(&gbit, bit_pos);
+        while (get_bits_left(&gbit) > 0 && oe < no) {
+            uint16_t x = get_vlc2(&gbit, table, 12, 3);
+
+            if (x == run_sym) {
+                int run = get_bits(&gbit, 8);
+                uint16_t fill;
+
+                if (oe == 0 || oe + run > no)
+                    return AVERROR_INVALIDDATA;
+
+                fill = out[oe - 1];
+
+                while (run-- > 0)
+                    out[oe++] = fill;
+            } else {
+                out[oe++] = x;
+            }
         }
     }
 
@@ -460,7 +579,7 @@ static int huf_uncompress(const EXRContext *s,
     bytestream2_skip(gb, 4);
     nBits = bytestream2_get_le32(gb);
     if (im < 0 || im >= HUF_ENCSIZE ||
-        iM < 0 || iM >= HUF_ENCSIZE)
+        iM < 0 || iM >= HUF_ENCSIZE || im > iM)
         return AVERROR_INVALIDDATA;
 
     bytestream2_skip(gb, 4);
@@ -474,7 +593,7 @@ static int huf_uncompress(const EXRContext *s,
         return ret;
     }
 
-    memset(td->freq, 0, sizeof(*td->freq) * HUF_ENCSIZE);
+    memset(td->freq + im, 0, sizeof(*td->freq) * (iM - im + 1));
     if ((ret = huf_unpack_enc_table(gb, im, iM, td->freq)) < 0)
         return ret;
 
@@ -515,7 +634,7 @@ static inline void wdec16(uint16_t l, uint16_t h, uint16_t *a, uint16_t *b)
     *a = aa;
 }
 
-static void wav_decode(uint16_t *in, int nx, int ox,
+static void wav_decode(const EXRContext *s, uint16_t *in, int nx, int ox,
                        int ny, int oy, uint16_t mx)
 {
     int w14 = (mx < (1 << 14));
@@ -539,37 +658,59 @@ static void wav_decode(uint16_t *in, int nx, int ox,
         int ox1 = ox * p;
         int ox2 = ox * p2;
 
-        for (; py <= ey; py += oy2) {
-            uint16_t *px = py;
-            uint16_t *ex = py + ox * (nx - p2);
+        if (p == 1 && ox == 1) {
+            if (w14) {
+                for (; py <= ey; py += oy2)
+                    s->dsp.wav_decode_14_p1(py, py + oy1, nx);
+            } else {
+                for (; py <= ey; py += oy2)
+                    s->dsp.wav_decode_16_p1(py, py + oy1, nx);
+            }
+        } else if (w14) {
+            for (; py <= ey; py += oy2) {
+                uint16_t *px = py;
+                uint16_t *ex = py + ox * (nx - p2);
 
-            for (; px <= ex; px += ox2) {
-                uint16_t *p01 = px + ox1;
-                uint16_t *p10 = px + oy1;
-                uint16_t *p11 = p10 + ox1;
+                for (; px <= ex; px += ox2) {
+                    uint16_t *p01 = px + ox1;
+                    uint16_t *p10 = px + oy1;
+                    uint16_t *p11 = p10 + ox1;
 
-                if (w14) {
                     wdec14(*px, *p10, &i00, &i10);
                     wdec14(*p01, *p11, &i01, &i11);
                     wdec14(i00, i01, px, p01);
                     wdec14(i10, i11, p10, p11);
-                } else {
+                }
+
+                if (nx & p) {
+                    uint16_t *p10 = px + oy1;
+
+                    wdec14(*px, *p10, &i00, p10);
+                    *px = i00;
+                }
+            }
+        } else {
+            for (; py <= ey; py += oy2) {
+                uint16_t *px = py;
+                uint16_t *ex = py + ox * (nx - p2);
+
+                for (; px <= ex; px += ox2) {
+                    uint16_t *p01 = px + ox1;
+                    uint16_t *p10 = px + oy1;
+                    uint16_t *p11 = p10 + ox1;
+
                     wdec16(*px, *p10, &i00, &i10);
                     wdec16(*p01, *p11, &i01, &i11);
                     wdec16(i00, i01, px, p01);
                     wdec16(i10, i11, p10, p11);
                 }
-            }
 
-            if (nx & p) {
-                uint16_t *p10 = px + oy1;
+                if (nx & p) {
+                    uint16_t *p10 = px + oy1;
 
-                if (w14)
-                    wdec14(*px, *p10, &i00, p10);
-                else
                     wdec16(*px, *p10, &i00, p10);
-
-                *px = i00;
+                    *px = i00;
+                }
             }
         }
 
@@ -577,15 +718,20 @@ static void wav_decode(uint16_t *in, int nx, int ox,
             uint16_t *px = py;
             uint16_t *ex = py + ox * (nx - p2);
 
-            for (; px <= ex; px += ox2) {
-                uint16_t *p01 = px + ox1;
+            if (w14) {
+                for (; px <= ex; px += ox2) {
+                    uint16_t *p01 = px + ox1;
 
-                if (w14)
                     wdec14(*px, *p01, &i00, p01);
-                else
-                    wdec16(*px, *p01, &i00, p01);
+                    *px = i00;
+                }
+            } else {
+                for (; px <= ex; px += ox2) {
+                    uint16_t *p01 = px + ox1;
 
-                *px = i00;
+                    wdec16(*px, *p01, &i00, p01);
+                    *px = i00;
+                }
             }
         }
 
@@ -651,17 +797,20 @@ static int piz_uncompress(const EXRContext *s, const uint8_t *src, int ssize,
             pixel_half_size = 2;
 
         for (j = 0; j < pixel_half_size; j++)
-            wav_decode(ptr + j, td->xsize, pixel_half_size, td->ysize,
+            wav_decode(s, ptr + j, td->xsize, pixel_half_size, td->ysize,
                        td->xsize * pixel_half_size, maxval);
         ptr += td->xsize * td->ysize * pixel_half_size;
     }
 
+#if HAVE_BIGENDIAN
     apply_lut(td->lut, tmp, dsize / sizeof(uint16_t));
+#endif
 
     out = (uint16_t *)td->uncompressed_data;
     for (i = 0; i < td->ysize; i++) {
         tmp_offset = 0;
         for (j = 0; j < s->nb_channels; j++) {
+            int count;
             channel = &s->channels[j];
             if (channel->pixel_type == EXR_HALF)
                 pixel_half_size = 1;
@@ -670,13 +819,25 @@ static int piz_uncompress(const EXRContext *s, const uint8_t *src, int ssize,
 
             in = tmp + tmp_offset * td->xsize * td->ysize + i * td->xsize * pixel_half_size;
             tmp_offset += pixel_half_size;
+            count = td->xsize * pixel_half_size;
 
 #if HAVE_BIGENDIAN
-            s->bbdsp.bswap16_buf(out, in, td->xsize * pixel_half_size);
+            s->bbdsp.bswap16_buf(out, in, count);
 #else
-            memcpy(out, in, td->xsize * 2 * pixel_half_size);
+            {
+                const uint16_t *const lut = td->lut;
+                int k = 0;
+                for (; k <= count - 4; k += 4) {
+                    out[k + 0] = lut[in[k + 0]];
+                    out[k + 1] = lut[in[k + 1]];
+                    out[k + 2] = lut[in[k + 2]];
+                    out[k + 3] = lut[in[k + 3]];
+                }
+                for (; k < count; k++)
+                    out[k] = lut[in[k]];
+            }
 #endif
-            out += td->xsize * pixel_half_size;
+            out += count;
         }
     }
 
@@ -704,7 +865,7 @@ static int pxr24_uncompress(const EXRContext *s, const uint8_t *src,
 
     dest_len = expected_len;
 
-    if (uncompress(td->tmp, &dest_len, src, compressed_size) != Z_OK) {
+    if (exr_zlib_uncompress(td, td->tmp, &dest_len, src, compressed_size) != Z_OK) {
         return AVERROR_INVALIDDATA;
     } else if (dest_len != expected_len) {
         return AVERROR_INVALIDDATA;
@@ -736,12 +897,8 @@ static int pxr24_uncompress(const EXRContext *s, const uint8_t *src,
                 ptr[0] = in;
                 ptr[1] = ptr[0] + td->xsize;
                 in     = ptr[1] + td->xsize;
-                for (j = 0; j < td->xsize; j++) {
-                    uint32_t diff = (*(ptr[0]++) << 8) | *(ptr[1]++);
-
-                    pixel += diff;
-                    bytestream_put_le16(&out, pixel);
-                }
+                s->dsp.pxr24_half(out, ptr[0], ptr[1], td->xsize);
+                out += (ptrdiff_t)td->xsize * 2;
                 break;
             case EXR_UINT:
                 ptr[0] = in;
@@ -767,105 +924,109 @@ static int pxr24_uncompress(const EXRContext *s, const uint8_t *src,
     return 0;
 }
 
-static void unpack_14(const uint8_t b[14], uint16_t s[16])
+static inline uint16_t unpack_3_val(const uint8_t b[3])
 {
-    uint16_t shift = (b[ 2] >> 2) & 15;
-    uint16_t bias = (0x20 << shift);
-    int i;
+    uint16_t v = ((uint16_t)b[0] << 8) | b[1];
 
-    s[ 0] = (b[0] << 8) | b[1];
-
-    s[ 4] = s[ 0] + ((((b[ 2] << 4) | (b[ 3] >> 4)) & 0x3f) << shift) - bias;
-    s[ 8] = s[ 4] + ((((b[ 3] << 2) | (b[ 4] >> 6)) & 0x3f) << shift) - bias;
-    s[12] = s[ 8] +   ((b[ 4]                       & 0x3f) << shift) - bias;
-
-    s[ 1] = s[ 0] +   ((b[ 5] >> 2)                         << shift) - bias;
-    s[ 5] = s[ 4] + ((((b[ 5] << 4) | (b[ 6] >> 4)) & 0x3f) << shift) - bias;
-    s[ 9] = s[ 8] + ((((b[ 6] << 2) | (b[ 7] >> 6)) & 0x3f) << shift) - bias;
-    s[13] = s[12] +   ((b[ 7]                       & 0x3f) << shift) - bias;
-
-    s[ 2] = s[ 1] +   ((b[ 8] >> 2)                         << shift) - bias;
-    s[ 6] = s[ 5] + ((((b[ 8] << 4) | (b[ 9] >> 4)) & 0x3f) << shift) - bias;
-    s[10] = s[ 9] + ((((b[ 9] << 2) | (b[10] >> 6)) & 0x3f) << shift) - bias;
-    s[14] = s[13] +   ((b[10]                       & 0x3f) << shift) - bias;
-
-    s[ 3] = s[ 2] +   ((b[11] >> 2)                         << shift) - bias;
-    s[ 7] = s[ 6] + ((((b[11] << 4) | (b[12] >> 4)) & 0x3f) << shift) - bias;
-    s[11] = s[10] + ((((b[12] << 2) | (b[13] >> 6)) & 0x3f) << shift) - bias;
-    s[15] = s[14] +   ((b[13]                       & 0x3f) << shift) - bias;
-
-    for (i = 0; i < 16; ++i) {
-        if (s[i] & 0x8000)
-            s[i] &= 0x7fff;
-        else
-            s[i] = ~s[i];
-    }
-}
-
-static void unpack_3(const uint8_t b[3], uint16_t s[16])
-{
-    int i;
-
-    s[0] = (b[0] << 8) | b[1];
-
-    if (s[0] & 0x8000)
-        s[0] &= 0x7fff;
+    if (v & 0x8000)
+        return v & 0x7fff;
     else
-        s[0] = ~s[0];
-
-    for (i = 1; i < 16; i++)
-        s[i] = s[0];
+        return ~v;
 }
-
 
 static int b44_uncompress(const EXRContext *s, const uint8_t *src, int compressed_size,
                           int uncompressed_size, EXRThreadData *td) {
-    const int8_t *sr = src;
+    const uint8_t *sr = src;
     int stay_to_uncompress = compressed_size;
     int nb_b44_block_w, nb_b44_block_h;
-    int index_tl_x, index_tl_y, index_out, index_tmp;
-    uint16_t tmp_buffer[16]; /* B44 use 4x4 half float pixel */
     int c, iY, iX, y, x;
     int target_channel_offset = 0;
+    const ptrdiff_t line_stride = td->channel_line_size;
 
     /* calc B44 block count */
-    nb_b44_block_w = td->xsize / 4;
-    if ((td->xsize % 4) != 0)
-        nb_b44_block_w++;
-
-    nb_b44_block_h = td->ysize / 4;
-    if ((td->ysize % 4) != 0)
-        nb_b44_block_h++;
+    nb_b44_block_w = (td->xsize + 3) >> 2;
+    nb_b44_block_h = (td->ysize + 3) >> 2;
 
     for (c = 0; c < s->nb_channels; c++) {
         if (s->channels[c].pixel_type == EXR_HALF) {/* B44 only compress half float data */
+            uint8_t *ch_base = td->uncompressed_data + target_channel_offset * td->xsize;
+            const int nb_full_w = td->xsize >> 2;
+            const int has_tail_w = td->xsize & 3;
+            void (*const unpack_blk)(uint8_t *, ptrdiff_t, const uint8_t[14]) = s->dsp.b44_unpack_block;
+
             for (iY = 0; iY < nb_b44_block_h; iY++) {
-                for (iX = 0; iX < nb_b44_block_w; iX++) {/* For each B44 block */
-                    if (stay_to_uncompress < 3)
-                        return AVERROR_INVALIDDATA;
+                int index_tl_y = iY * 4;
+                int bh = FFMIN(4, td->ysize - index_tl_y);
+                uint8_t *dst_blk = ch_base + index_tl_y * line_stride;
 
-                    if (src[compressed_size - stay_to_uncompress + 2] == 0xfc) { /* B44A block */
-                        unpack_3(sr, tmp_buffer);
-                        sr += 3;
-                        stay_to_uncompress -= 3;
-                    }  else {/* B44 Block */
-                        if (stay_to_uncompress < 14)
+                if (bh == 4) {
+                    for (iX = 0; iX < nb_full_w; iX++, dst_blk += 8) {
+                        if (stay_to_uncompress < 3)
                             return AVERROR_INVALIDDATA;
-                        unpack_14(sr, tmp_buffer);
-                        sr += 14;
-                        stay_to_uncompress -= 14;
+                        if (sr[2] == 0xfc) {
+                            uint16_t v = unpack_3_val(sr);
+                            uint64_t v4 = (uint64_t)v * 0x0001000100010001ULL;
+                            AV_WL64(dst_blk + 0 * line_stride, v4);
+                            AV_WL64(dst_blk + 1 * line_stride, v4);
+                            AV_WL64(dst_blk + 2 * line_stride, v4);
+                            AV_WL64(dst_blk + 3 * line_stride, v4);
+                            sr += 3;
+                            stay_to_uncompress -= 3;
+                        } else {
+                            if (stay_to_uncompress < 14)
+                                return AVERROR_INVALIDDATA;
+                            unpack_blk(dst_blk, line_stride, sr);
+                            sr += 14;
+                            stay_to_uncompress -= 14;
+                        }
                     }
-
-                    /* copy data to uncompress buffer (B44 block can exceed target resolution)*/
-                    index_tl_x = iX * 4;
-                    index_tl_y = iY * 4;
-
-                    for (y = index_tl_y; y < FFMIN(index_tl_y + 4, td->ysize); y++) {
-                        for (x = index_tl_x; x < FFMIN(index_tl_x + 4, td->xsize); x++) {
-                            index_out = target_channel_offset * td->xsize + y * td->channel_line_size + 2 * x;
-                            index_tmp = (y-index_tl_y) * 4 + (x-index_tl_x);
-                            td->uncompressed_data[index_out] = tmp_buffer[index_tmp] & 0xff;
-                            td->uncompressed_data[index_out + 1] = tmp_buffer[index_tmp] >> 8;
+                    if (has_tail_w) {
+                        int bw = has_tail_w;
+                        if (stay_to_uncompress < 3)
+                            return AVERROR_INVALIDDATA;
+                        if (sr[2] == 0xfc) {
+                            uint16_t v = unpack_3_val(sr);
+                            sr += 3;
+                            stay_to_uncompress -= 3;
+                            for (y = 0; y < 4; y++) {
+                                uint8_t *out = dst_blk + y * line_stride;
+                                for (x = 0; x < bw; x++)
+                                    AV_WL16(out + 2 * x, v);
+                            }
+                        } else {
+                            uint8_t tmp_bytes[32];
+                            if (stay_to_uncompress < 14)
+                                return AVERROR_INVALIDDATA;
+                            unpack_blk(tmp_bytes, 8, sr);
+                            sr += 14;
+                            stay_to_uncompress -= 14;
+                            for (y = 0; y < 4; y++)
+                                memcpy(dst_blk + y * line_stride, tmp_bytes + y * 8, bw * 2);
+                        }
+                    }
+                } else {
+                    for (iX = 0; iX < nb_b44_block_w; iX++, dst_blk += 8) {
+                        int bw = FFMIN(4, td->xsize - iX * 4);
+                        if (stay_to_uncompress < 3)
+                            return AVERROR_INVALIDDATA;
+                        if (sr[2] == 0xfc) {
+                            uint16_t v = unpack_3_val(sr);
+                            sr += 3;
+                            stay_to_uncompress -= 3;
+                            for (y = 0; y < bh; y++) {
+                                uint8_t *out = dst_blk + y * line_stride;
+                                for (x = 0; x < bw; x++)
+                                    AV_WL16(out + 2 * x, v);
+                            }
+                        } else {
+                            uint8_t tmp_bytes[32];
+                            if (stay_to_uncompress < 14)
+                                return AVERROR_INVALIDDATA;
+                            unpack_blk(tmp_bytes, 8, sr);
+                            sr += 14;
+                            stay_to_uncompress -= 14;
+                            for (y = 0; y < bh; y++)
+                                memcpy(dst_blk + y * line_stride, tmp_bytes + y * 8, bw * 2);
                         }
                     }
                 }
@@ -876,7 +1037,7 @@ static int b44_uncompress(const EXRContext *s, const uint8_t *src, int compresse
                 return AVERROR_INVALIDDATA;
 
             for (y = 0; y < td->ysize; y++) {
-                index_out = target_channel_offset * td->xsize + y * td->channel_line_size;
+                int index_out = target_channel_offset * td->xsize + y * td->channel_line_size;
                 memcpy(&td->uncompressed_data[index_out], sr, td->xsize * 4);
                 sr += td->xsize * 4;
             }
@@ -910,61 +1071,6 @@ static int ac_uncompress(const EXRContext *s, GetByteContext *gb, float *block)
     return ret;
 }
 
-static void idct_1d(float *blk, int step)
-{
-    const float a = .5f * cosf(    M_PI / 4.f);
-    const float b = .5f * cosf(    M_PI / 16.f);
-    const float c = .5f * cosf(    M_PI / 8.f);
-    const float d = .5f * cosf(3.f*M_PI / 16.f);
-    const float e = .5f * cosf(5.f*M_PI / 16.f);
-    const float f = .5f * cosf(3.f*M_PI / 8.f);
-    const float g = .5f * cosf(7.f*M_PI / 16.f);
-
-    float alpha[4], beta[4], theta[4], gamma[4];
-
-    alpha[0] = c * blk[2 * step];
-    alpha[1] = f * blk[2 * step];
-    alpha[2] = c * blk[6 * step];
-    alpha[3] = f * blk[6 * step];
-
-    beta[0] = b * blk[1 * step] + d * blk[3 * step] + e * blk[5 * step] + g * blk[7 * step];
-    beta[1] = d * blk[1 * step] - g * blk[3 * step] - b * blk[5 * step] - e * blk[7 * step];
-    beta[2] = e * blk[1 * step] - b * blk[3 * step] + g * blk[5 * step] + d * blk[7 * step];
-    beta[3] = g * blk[1 * step] - e * blk[3 * step] + d * blk[5 * step] - b * blk[7 * step];
-
-    theta[0] = a * (blk[0 * step] + blk[4 * step]);
-    theta[3] = a * (blk[0 * step] - blk[4 * step]);
-
-    theta[1] = alpha[0] + alpha[3];
-    theta[2] = alpha[1] - alpha[2];
-
-    gamma[0] = theta[0] + theta[1];
-    gamma[1] = theta[3] + theta[2];
-    gamma[2] = theta[3] - theta[2];
-    gamma[3] = theta[0] - theta[1];
-
-    blk[0 * step] = gamma[0] + beta[0];
-    blk[1 * step] = gamma[1] + beta[1];
-    blk[2 * step] = gamma[2] + beta[2];
-    blk[3 * step] = gamma[3] + beta[3];
-
-    blk[4 * step] = gamma[3] - beta[3];
-    blk[5 * step] = gamma[2] - beta[2];
-    blk[6 * step] = gamma[1] - beta[1];
-    blk[7 * step] = gamma[0] - beta[0];
-}
-
-static void dct_inverse(float *block)
-{
-    for (int i = 0; i < 8; i++)
-        idct_1d(block + i, 8);
-
-    for (int i = 0; i < 8; i++) {
-        idct_1d(block, 1);
-        block += 8;
-    }
-}
-
 static void convert(float y, float u, float v,
                     float *b, float *g, float *r)
 {
@@ -973,17 +1079,57 @@ static void convert(float y, float u, float v,
     *b = y + 1.8556f * u;
 }
 
-static float to_linear(float x, float scale)
+#define DWA_LUT_SHIFT 9
+#define DWA_LUT_MIN   0x39000000U
+#define DWA_LUT_MAX   0x40c80000U
+#define DWA_LUT_SIZE  ((DWA_LUT_MAX - DWA_LUT_MIN) >> DWA_LUT_SHIFT)
+
+static inline float to_linear_pos(float ax, float log_base)
 {
-    float ax = fabsf(x);
+    if (ax <= 1.f)
+        return powf(ax, 2.2f);
+    else
+        return powf(log_base, ax - 1.f);
+}
 
-    if (ax <= 1.f) {
-        return FFSIGN(x) * powf(ax, 2.2f * scale);
-    } else {
-        const float log_base = expf(2.2f * scale);
+static inline float to_linear(float x, float log_base)
+{
+    return FFSIGN(x) * to_linear_pos(fabsf(x), log_base);
+}
 
-        return FFSIGN(x) * powf(log_base, ax - 1.f);
+static int dwa_init_lin_lut(EXRContext *s)
+{
+    uint16_t *lut = av_malloc_array(DWA_LUT_SIZE, sizeof(*lut));
+    if (!lut)
+        return AVERROR(ENOMEM);
+
+    uint16_t prev = float2half(av_float2int(to_linear_pos(av_int2float(DWA_LUT_MIN),
+                                                          s->dwa_log_base)),
+                               &s->f2h_tables);
+    for (uint32_t k = 0; k < DWA_LUT_SIZE; k++) {
+        uint32_t u_next = DWA_LUT_MIN + ((k + 1) << DWA_LUT_SHIFT);
+        uint16_t next = float2half(av_float2int(to_linear_pos(av_int2float(u_next),
+                                                              s->dwa_log_base)),
+                                   &s->f2h_tables);
+        lut[k] = (prev == next) ? prev : 0xFFFF;
+        prev = next;
     }
+
+    s->dwa_lin_lut = lut;
+    return 0;
+}
+
+static inline uint16_t dwa_to_linear_half(const EXRContext *s, float x)
+{
+    uint32_t u = av_float2int(x) & 0x7fffffffU;
+    if (u < DWA_LUT_MIN)
+        return (x > 0.f) ? 0 : 0x8000;
+    if (u < DWA_LUT_MAX && s->dwa_lin_lut) {
+        uint16_t h = s->dwa_lin_lut[(u - DWA_LUT_MIN) >> DWA_LUT_SHIFT];
+        if (h != 0xFFFF)
+            return h | ((x > 0.f) ? 0 : 0x8000);
+    }
+    return float2half(av_float2int(to_linear(x, s->dwa_log_base)), &s->f2h_tables);
 }
 
 static int dwa_uncompress(const EXRContext *s, const uint8_t *src, int compressed_size,
@@ -1073,7 +1219,7 @@ static int dwa_uncompress(const EXRContext *s, const uint8_t *src, int compresse
                 return ret;
             break;
         case 1:
-            if (uncompress(td->ac_data, &dest_len, agb.buffer, ac_size) != Z_OK ||
+            if (exr_zlib_uncompress(td, td->ac_data, &dest_len, agb.buffer, ac_size) != Z_OK ||
                 dest_len != ac_count * 2LL)
                 return AVERROR_INVALIDDATA;
             break;
@@ -1097,7 +1243,7 @@ static int dwa_uncompress(const EXRContext *s, const uint8_t *src, int compresse
         if (!td->dc_data)
             return AVERROR(ENOMEM);
 
-        if (uncompress(td->dc_data + FFALIGN(dest_len, 64), &dest_len, agb.buffer, dc_size) != Z_OK ||
+        if (exr_zlib_uncompress(td, td->dc_data + FFALIGN(dest_len, 64), &dest_len, agb.buffer, dc_size) != Z_OK ||
             (dest_len != dc_count * 2LL))
             return AVERROR_INVALIDDATA;
 
@@ -1121,7 +1267,7 @@ static int dwa_uncompress(const EXRContext *s, const uint8_t *src, int compresse
         if (!td->rle_raw_data)
             return AVERROR(ENOMEM);
 
-        if (uncompress(td->rle_data, &dest_len, gb.buffer, rle_csize) != Z_OK ||
+        if (exr_zlib_uncompress(td, td->rle_data, &dest_len, gb.buffer, rle_csize) != Z_OK ||
             (dest_len != rle_usize))
             return AVERROR_INVALIDDATA;
 
@@ -1151,12 +1297,20 @@ static int dwa_uncompress(const EXRContext *s, const uint8_t *src, int compresse
                 const int idx = (x >> 3) + (y >> 3) * dc_w + dc_w * dc_h * j;
                 uint16_t *dc = (uint16_t *)td->dc_data;
                 union av_intfloat32 dc_val;
+                int last_ac;
 
                 dc_val.i = half2float(dc[idx], &s->h2f_tables);
 
                 block[0] = dc_val.f;
-                ac_uncompress(s, &agb, block);
-                dct_inverse(block);
+                last_ac = ac_uncompress(s, &agb, block);
+                if (!last_ac && dc_val.f != 0.f) {
+                    const float a = s->dsp.dwa_idct_coefs[0];
+                    float dc_out = a * (a * dc_val.f);
+                    for (int k = 0; k < 64; k++)
+                        block[k] = dc_out;
+                } else {
+                    s->dsp.dwa_idct_8x8(block, s->dsp.dwa_idct_coefs);
+                }
             }
 
             if (s->pixel_type == EXR_HALF) {
@@ -1174,9 +1328,9 @@ static int dwa_uncompress(const EXRContext *s, const uint8_t *src, int compresse
 
                         convert(yb[idx], ub[idx], vb[idx], &b, &g, &r);
 
-                        bo[xx] = float2half(av_float2int(to_linear(b, 1.f)), &s->f2h_tables);
-                        go[xx] = float2half(av_float2int(to_linear(g, 1.f)), &s->f2h_tables);
-                        ro[xx] = float2half(av_float2int(to_linear(r, 1.f)), &s->f2h_tables);
+                        bo[xx] = dwa_to_linear_half(s, b);
+                        go[xx] = dwa_to_linear_half(s, g);
+                        ro[xx] = dwa_to_linear_half(s, r);
                     }
 
                     bo += td->xsize * s->nb_channels;
@@ -1197,9 +1351,9 @@ static int dwa_uncompress(const EXRContext *s, const uint8_t *src, int compresse
 
                         convert(yb[idx], ub[idx], vb[idx], &bo[xx], &go[xx], &ro[xx]);
 
-                        bo[xx] = to_linear(bo[xx], 1.f);
-                        go[xx] = to_linear(go[xx], 1.f);
-                        ro[xx] = to_linear(ro[xx], 1.f);
+                        bo[xx] = to_linear(bo[xx], s->dwa_log_base);
+                        go[xx] = to_linear(go[xx], s->dwa_log_base);
+                        ro[xx] = to_linear(ro[xx], s->dwa_log_base);
                     }
 
                     bo += td->xsize * s->nb_channels;
@@ -1434,6 +1588,7 @@ static int decode_block(AVCodecContext *avctx, void *tdata,
     }
 
     if (s->desc->flags & AV_PIX_FMT_FLAG_FLOAT) {
+        const int is_planar = !!(s->desc->flags & AV_PIX_FMT_FLAG_PLANAR);
         for (c = 0; c < s->desc->nb_components; c++) {
             int plane = s->desc->comp[c].plane;
             ptr = p->data[plane] + window_ymin * p->linesize[plane] + (window_xmin * step) + s->desc->comp[c].offset;
@@ -1443,21 +1598,29 @@ static int decode_block(AVCodecContext *avctx, void *tdata,
                 uint8_t *ptr_x = ptr + window_xoffset * step;
 
                 // Zero out the start if xmin is not 0
-                if (s->desc->flags & AV_PIX_FMT_FLAG_PLANAR || !c)
+                if (bxmin && (is_planar || !c))
                     memset(ptr, 0, bxmin);
 
                 if (s->pixel_type == EXR_FLOAT) {
-                    // 32-bit
-                    for (int x = 0; x < xsize; x++, ptr_x += step)
-                        AV_WN32A(ptr_x, bytestream_get_le32(&src));
+                    if (!HAVE_BIGENDIAN && step == 4) {
+                        memcpy(ptr_x, src, (size_t)xsize * 4);
+                        ptr_x += (size_t)xsize * 4;
+                    } else {
+                        for (int x = 0; x < xsize; x++, ptr_x += step)
+                            AV_WN32A(ptr_x, bytestream_get_le32(&src));
+                    }
                 } else if (s->pixel_type == EXR_HALF) {
-                    // 16-bit
-                    for (int x = 0; x < xsize; x++, ptr_x += step)
-                        AV_WN16A(ptr_x, bytestream_get_le16(&src));
+                    if (!HAVE_BIGENDIAN && step == 2) {
+                        memcpy(ptr_x, src, (size_t)xsize * 2);
+                        ptr_x += (size_t)xsize * 2;
+                    } else {
+                        for (int x = 0; x < xsize; x++, ptr_x += step)
+                            AV_WN16A(ptr_x, bytestream_get_le16(&src));
+                    }
                 }
 
                 // Zero out the end if xmax+1 is not w
-                if (s->desc->flags & AV_PIX_FMT_FLAG_PLANAR || !c)
+                if (axmax && (is_planar || !c))
                     memset(ptr_x, 0, axmax);
                 channel_buffer[c] += td->channel_line_size;
             }
@@ -2108,6 +2271,10 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *picture,
                 return AVERROR_PATCHWELCOME;
             }
         }
+        if (s->pixel_type == EXR_HALF && !s->dwa_lin_lut) {
+            if ((ret = dwa_init_lin_lut(s)) < 0)
+                return ret;
+        }
     }
 
     switch (s->pixel_type) {
@@ -2304,6 +2471,7 @@ static av_cold int decode_init(AVCodecContext *avctx)
 
     ff_init_float2half_tables(&s->f2h_tables);
     ff_init_half2float_tables(&s->h2f_tables);
+    s->dwa_log_base = expf(2.2f);
 
     s->avctx              = avctx;
 
@@ -2338,8 +2506,13 @@ static av_cold int decode_end(AVCodecContext *avctx)
         av_freep(&td->rle_data);
         av_freep(&td->rle_raw_data);
         ff_vlc_free(&td->vlc);
+        if (td->zstream_init) {
+            inflateEnd(&td->zstream);
+            td->zstream_init = 0;
+        }
     }
 
+    av_freep(&s->dwa_lin_lut);
     av_freep(&s->thread_data);
     av_freep(&s->channels);
     av_freep(&s->offset_table);

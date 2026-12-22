@@ -32,6 +32,17 @@ void ff_predictor_avx(uint8_t *src, ptrdiff_t size);
 
 void ff_predictor_avx2(uint8_t *src, ptrdiff_t size);
 
+#if ARCH_X86_64 && HAVE_AVX_EXTERNAL
+void ff_dwa_idct_8x8_avx(float *block, const float coef[7]);
+#endif
+
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+void ff_b44_unpack_block_avx2(uint8_t *dst, ptrdiff_t stride, const uint8_t src[14]);
+void ff_wav_decode_14_p1_avx2(uint16_t *r0, uint16_t *r1, int nx);
+void ff_wav_decode_16_p1_avx2(uint16_t *r0, uint16_t *r1, int nx);
+void ff_pxr24_half_avx2(uint8_t *dst, const uint8_t *hi, const uint8_t *lo, ptrdiff_t width);
+#endif
+
 av_cold void ff_exrdsp_init_x86(ExrDSPContext *dsp)
 {
     int cpu_flags = av_get_cpu_flags();
@@ -44,9 +55,18 @@ av_cold void ff_exrdsp_init_x86(ExrDSPContext *dsp)
     }
     if (EXTERNAL_AVX(cpu_flags)) {
         dsp->predictor = ff_predictor_avx;
+#if ARCH_X86_64 && HAVE_AVX_EXTERNAL
+        dsp->dwa_idct_8x8 = ff_dwa_idct_8x8_avx;
+#endif
     }
     if (EXTERNAL_AVX2_FAST(cpu_flags)) {
         dsp->reorder_pixels = ff_reorder_pixels_avx2;
         dsp->predictor      = ff_predictor_avx2;
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+        dsp->b44_unpack_block = ff_b44_unpack_block_avx2;
+        dsp->wav_decode_14_p1 = ff_wav_decode_14_p1_avx2;
+        dsp->wav_decode_16_p1 = ff_wav_decode_16_p1_avx2;
+        dsp->pxr24_half       = ff_pxr24_half_avx2;
+#endif
     }
 }

@@ -29,6 +29,22 @@ void ff_png_add_paeth_prediction_ssse3(uint8_t *dst, const uint8_t *src,
 void ff_add_bytes_l2_sse2(uint8_t *dst, const uint8_t *src1,
                           const uint8_t *src2, int w);
 
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+void ff_add_bytes_l2_avx2(uint8_t *dst, const uint8_t *src1,
+                          const uint8_t *src2, int w);
+void ff_png_add_paeth_prediction_avx2(uint8_t *dst, const uint8_t *src,
+                                      const uint8_t *top, int w, int bpp);
+void ff_png_add_sub_prediction_avx2(uint8_t *dst, const uint8_t *src,
+                                    int w, int bpp);
+void ff_png_add_avg_prediction_avx2(uint8_t *dst, const uint8_t *src,
+                                    const uint8_t *top, int w, int bpp);
+void ff_png_sub_avg_prediction_avx2(uint8_t *dst, const uint8_t *src,
+                                    const uint8_t *top, int w, int bpp);
+void ff_png_sub_paeth_prediction_avx2(uint8_t *dst, const uint8_t *src,
+                                      const uint8_t *top, int w, int bpp);
+int  ff_png_filter_cost_avx2(const uint8_t *buf, int len);
+#endif
+
 av_cold void ff_pngdsp_init_x86(PNGDSPContext *dsp)
 {
     int cpu_flags = av_get_cpu_flags();
@@ -37,4 +53,15 @@ av_cold void ff_pngdsp_init_x86(PNGDSPContext *dsp)
         dsp->add_bytes_l2         = ff_add_bytes_l2_sse2;
     if (EXTERNAL_SSSE3(cpu_flags))
         dsp->add_paeth_prediction = ff_png_add_paeth_prediction_ssse3;
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+    if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+        dsp->add_bytes_l2         = ff_add_bytes_l2_avx2;
+        dsp->add_paeth_prediction = ff_png_add_paeth_prediction_avx2;
+        dsp->add_sub_prediction   = ff_png_add_sub_prediction_avx2;
+        dsp->add_avg_prediction   = ff_png_add_avg_prediction_avx2;
+        dsp->sub_avg_prediction   = ff_png_sub_avg_prediction_avx2;
+        dsp->sub_paeth_prediction = ff_png_sub_paeth_prediction_avx2;
+        dsp->filter_cost          = ff_png_filter_cost_avx2;
+    }
+#endif
 }

@@ -34,11 +34,34 @@ typedef struct PNGDSPContext {
     /* this might write to dst[w] */
     void (*add_paeth_prediction)(uint8_t *dst, const uint8_t *src,
                                  const uint8_t *top, int w, int bpp);
+
+    void (*add_sub_prediction)(uint8_t *dst, const uint8_t *src,
+                               int w, int bpp);
+
+    /* NOTE: 'dst' can be equal to 'top' */
+    void (*add_avg_prediction)(uint8_t *dst, const uint8_t *src,
+                               const uint8_t *top, int w, int bpp);
+
+    /* Encoder filter kernels (operate on w bytes starting at offset bpp) */
+    void (*sub_avg_prediction)(uint8_t *dst, const uint8_t *src,
+                               const uint8_t *top, int w, int bpp);
+    void (*sub_paeth_prediction)(uint8_t *dst, const uint8_t *src,
+                                 const uint8_t *top, int w, int bpp);
+    int  (*filter_cost)(const uint8_t *buf, int len);
 } PNGDSPContext;
 
 FF_VISIBILITY_PUSH_HIDDEN
 void ff_png_add_paeth_prediction(uint8_t *dst, const uint8_t *src,
                                  const uint8_t *top, int w, int bpp);
+void ff_png_add_sub_prediction(uint8_t *dst, const uint8_t *src,
+                               int w, int bpp);
+void ff_png_add_avg_prediction(uint8_t *dst, const uint8_t *src,
+                               const uint8_t *top, int w, int bpp);
+void ff_png_sub_avg_prediction(uint8_t *dst, const uint8_t *src,
+                               const uint8_t *top, int w, int bpp);
+void ff_png_sub_paeth_prediction(uint8_t *dst, const uint8_t *src,
+                                 const uint8_t *top, int w, int bpp);
+int  ff_png_filter_cost(const uint8_t *buf, int len);
 
 void ff_pngdsp_init(PNGDSPContext *dsp);
 void ff_pngdsp_init_aarch64(PNGDSPContext *dsp);

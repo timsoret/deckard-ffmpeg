@@ -25,6 +25,12 @@
 typedef struct ExrDSPContext {
     void (*reorder_pixels)(uint8_t *dst, const uint8_t *src, ptrdiff_t size);
     void (*predictor)(uint8_t *src, ptrdiff_t size);
+    void (*b44_unpack_block)(uint8_t *dst, ptrdiff_t stride, const uint8_t src[14]);
+    void (*wav_decode_14_p1)(uint16_t *r0, uint16_t *r1, int nx);
+    void (*wav_decode_16_p1)(uint16_t *r0, uint16_t *r1, int nx);
+    void (*pxr24_half)(uint8_t *dst, const uint8_t *hi, const uint8_t *lo, ptrdiff_t width);
+    void (*dwa_idct_8x8)(float *block, const float coef[7]);
+    float dwa_idct_coefs[7];
 } ExrDSPContext;
 
 void ff_exrdsp_init(ExrDSPContext *c);

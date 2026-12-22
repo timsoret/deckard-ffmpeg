@@ -121,6 +121,10 @@ typedef struct PNGDecContext {
     unsigned int tmp_row_size;
     uint8_t *buffer;
     int buffer_size;
+    uint8_t *idat_buf;
+    unsigned int idat_buf_size;
+    int batch_rows;
+    int batch_size;
     int pass;
     int crow_size; /* compressed row size (include filter type) */
     int row_size; /* decompressed row size */
@@ -222,78 +226,27 @@ static void png_put_interlaced_row(uint8_t *dst, int width,
     }
 }
 
-#define UNROLL1(bpp, op)                                                      \
-    {                                                                         \
-        r = dst[0];                                                           \
-        if (bpp >= 2)                                                         \
-            g = dst[1];                                                       \
-        if (bpp >= 3)                                                         \
-            b = dst[2];                                                       \
-        if (bpp >= 4)                                                         \
-            a = dst[3];                                                       \
-        for (; i <= size - bpp; i += bpp) {                                   \
-            dst[i + 0] = r = op(r, src[i + 0], last[i + 0]);                  \
-            if (bpp == 1)                                                     \
-                continue;                                                     \
-            dst[i + 1] = g = op(g, src[i + 1], last[i + 1]);                  \
-            if (bpp == 2)                                                     \
-                continue;                                                     \
-            dst[i + 2] = b = op(b, src[i + 2], last[i + 2]);                  \
-            if (bpp == 3)                                                     \
-                continue;                                                     \
-            dst[i + 3] = a = op(a, src[i + 3], last[i + 3]);                  \
-        }                                                                     \
-    }
-
-#define UNROLL_FILTER(op)                                                     \
-    if (bpp == 1) {                                                           \
-        UNROLL1(1, op)                                                        \
-    } else if (bpp == 2) {                                                    \
-        UNROLL1(2, op)                                                        \
-    } else if (bpp == 3) {                                                    \
-        UNROLL1(3, op)                                                        \
-    } else if (bpp == 4) {                                                    \
-        UNROLL1(4, op)                                                        \
-    }                                                                         \
-    for (; i < size; i++) {                                                   \
-        dst[i] = op(dst[i - bpp], src[i], last[i]);                           \
-    }
-
 /* NOTE: 'dst' can be equal to 'last' */
 void ff_png_filter_row(PNGDSPContext *dsp, uint8_t *dst, int filter_type,
                        const uint8_t *src, const uint8_t *last, int size, int bpp)
 {
-    int i, p, r, g, b, a;
+    int i, p;
 
     switch (filter_type) {
     case PNG_FILTER_VALUE_NONE:
         memcpy(dst, src, size);
         break;
     case PNG_FILTER_VALUE_SUB:
-        for (i = 0; i < bpp; i++)
-            dst[i] = src[i];
-        if (bpp == 4) {
-            p = *(int *)dst;
-            for (; i < size; i += bpp) {
-                unsigned s = *(const int *)(src + i);
-                p = ((s & 0x7f7f7f7f) + (p & 0x7f7f7f7f)) ^ ((s ^ p) & 0x80808080);
-                *(int *)(dst + i) = p;
-            }
-        } else {
-#define OP_SUB(x, s, l) ((x) + (s))
-            UNROLL_FILTER(OP_SUB);
-        }
+        dsp->add_sub_prediction(dst, src, size, bpp);
         break;
     case PNG_FILTER_VALUE_UP:
-        dsp->add_bytes_l2(dst, src, last, size);
+        if (!((uintptr_t)src & 15))
+            dsp->add_bytes_l2(dst, src, last, size);
+        else
+            dsp->add_bytes_l2(dst, last, src, size);
         break;
     case PNG_FILTER_VALUE_AVG:
-        for (i = 0; i < bpp; i++) {
-            p      = (last[i] >> 1);
-            dst[i] = p + src[i];
-        }
-#define OP_AVG(x, s, l) (((((x) + (l)) >> 1) + (s)) & 0xff)
-        UNROLL_FILTER(OP_AVG);
+        dsp->add_avg_prediction(dst, src, last, size, bpp);
         break;
     case PNG_FILTER_VALUE_PAETH:
         for (i = 0; i < bpp; i++) {
@@ -431,23 +384,71 @@ static int png_decode_idat(PNGDecContext *s, GetByteContext *gb,
     zstream->avail_in = bytestream2_get_bytes_left(gb);
     zstream->next_in  = gb->buffer;
 
-    /* decode one line if possible */
+    if (s->batch_rows <= 1) {
+        /* decode one line if possible */
+        while (zstream->avail_in > 0) {
+            ret = inflate(zstream, Z_PARTIAL_FLUSH);
+            if (ret != Z_OK && ret != Z_STREAM_END) {
+                av_log(s->avctx, AV_LOG_ERROR, "inflate returned error %d\n", ret);
+                return AVERROR_EXTERNAL;
+            }
+            if (zstream->avail_out == 0) {
+                if (!(s->pic_state & PNG_ALLIMAGE)) {
+                    png_handle_row(s, dst, dst_stride);
+                }
+                zstream->avail_out = s->crow_size;
+                zstream->next_out  = s->crow_buf;
+            }
+            if (ret == Z_STREAM_END && zstream->avail_in > 0) {
+                av_log(s->avctx, AV_LOG_WARNING,
+                       "%d undecompressed bytes left in buffer\n", zstream->avail_in);
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    /* Batch-row inflate for non-interlaced PNG/APNG to reduce inflate/updatewindow
+     * round-trips and keep zlib state and frame scanlines warm in L1/L2 cache. */
     while (zstream->avail_in > 0) {
-        ret = inflate(zstream, Z_PARTIAL_FLUSH);
+        ret = inflate(zstream, Z_NO_FLUSH);
         if (ret != Z_OK && ret != Z_STREAM_END) {
             av_log(s->avctx, AV_LOG_ERROR, "inflate returned error %d\n", ret);
             return AVERROR_EXTERNAL;
         }
-        if (zstream->avail_out == 0) {
-            if (!(s->pic_state & PNG_ALLIMAGE)) {
-                png_handle_row(s, dst, dst_stride);
+        if (zstream->avail_out == 0 || ret == Z_STREAM_END || zstream->avail_in == 0) {
+            size_t produced = (size_t)(zstream->next_out - s->crow_buf);
+            size_t nrows    = produced / s->crow_size;
+            if (nrows > 0) {
+                uint8_t *saved_crow = s->crow_buf;
+                size_t rem_bytes;
+                int rem_rows, next_rows;
+
+                for (size_t r = 0; r < nrows; r++) {
+                    if (!(s->pic_state & PNG_ALLIMAGE)) {
+                        s->crow_buf = saved_crow + r * s->crow_size;
+                        png_handle_row(s, dst, dst_stride);
+                    }
+                }
+                s->crow_buf = saved_crow;
+                rem_bytes = produced - nrows * s->crow_size;
+                if (rem_bytes)
+                    memmove(s->crow_buf, s->crow_buf + nrows * s->crow_size, rem_bytes);
+
+                rem_rows  = s->cur_h - s->y;
+                next_rows = (rem_rows > 0) ? FFMIN(s->batch_rows, rem_rows) : 1;
+                s->batch_size = next_rows * s->crow_size;
+                zstream->next_out  = s->crow_buf + rem_bytes;
+                zstream->avail_out = s->batch_size - (uInt)rem_bytes;
+            } else if (zstream->avail_out == 0) {
+                zstream->next_out  = s->crow_buf;
+                zstream->avail_out = s->batch_size;
             }
-            zstream->avail_out = s->crow_size;
-            zstream->next_out  = s->crow_buf;
         }
-        if (ret == Z_STREAM_END && zstream->avail_in > 0) {
-            av_log(s->avctx, AV_LOG_WARNING,
-                   "%d undecompressed bytes left in buffer\n", zstream->avail_in);
+        if (ret == Z_STREAM_END) {
+            if (zstream->avail_in > 0)
+                av_log(s->avctx, AV_LOG_WARNING,
+                       "%d undecompressed bytes left in buffer\n", zstream->avail_in);
             return 0;
         }
     }
@@ -1057,14 +1058,23 @@ static int decode_idat_chunk(AVCodecContext *avctx, PNGDecContext *s,
             if (!s->tmp_row)
                 return AVERROR_INVALIDDATA;
         }
-        /* compressed row */
-        av_fast_padded_malloc(&s->buffer, &s->buffer_size, s->row_size + 16);
+        /* compressed row(s) */
+        if (!s->interlace_type && s->crow_size > 0 && !s->x_offset &&
+            !((uintptr_t)p->data[0] & 15) && !(p->linesize[0] & 15)) {
+            int max_rows = (256 * 1024) / s->crow_size;
+            s->batch_rows = av_clip(max_rows, 1, FFMIN(32, s->cur_h));
+        } else {
+            s->batch_rows = 1;
+        }
+        s->batch_size = s->batch_rows * s->crow_size;
+        av_fast_padded_malloc(&s->buffer, &s->buffer_size,
+                              FFMAX(s->batch_size, s->row_size + 1) + 16);
         if (!s->buffer)
             return AVERROR(ENOMEM);
 
         /* we want crow_buf+1 to be 16-byte aligned */
         s->crow_buf          = s->buffer + 15;
-        s->zstream.zstream.avail_out = s->crow_size;
+        s->zstream.zstream.avail_out = s->batch_size;
         s->zstream.zstream.next_out  = s->crow_buf;
     }
 
@@ -1628,6 +1638,43 @@ static int decode_frame_common(AVCodecContext *avctx, PNGDecContext *s,
         case MKTAG('I', 'D', 'A', 'T'):
             if (CONFIG_APNG_DECODER && avctx->codec_id == AV_CODEC_ID_APNG && !decode_next_dat)
                 continue;
+            if (avctx->codec_id == AV_CODEC_ID_PNG &&
+                !(avctx->err_recognition & (AV_EF_CRCCHECK | AV_EF_IGNORE_ERR)) &&
+                !(avctx->debug & FF_DEBUG_STARTCODE) &&
+                bytestream2_get_bytes_left(&s->gb) >= 12 &&
+                AV_RL32(s->gb.buffer + 4) == MKTAG('I', 'D', 'A', 'T')) {
+                size_t total_len = length;
+                const uint8_t *scan = s->gb.buffer;
+                int rem = bytestream2_get_bytes_left(&s->gb);
+                int n_extra = 0;
+
+                while (rem >= 12 && AV_RL32(scan + 4) == MKTAG('I', 'D', 'A', 'T')) {
+                    uint32_t clen = AV_RB32(scan);
+                    if (clen > 0x7fffffff || (int64_t)clen + 12 > rem ||
+                        total_len > INT_MAX - clen)
+                        break;
+                    total_len += clen;
+                    scan += 12 + clen;
+                    rem  -= 12 + clen;
+                    n_extra++;
+                }
+                if (n_extra > 0) {
+                    av_fast_padded_malloc(&s->idat_buf, &s->idat_buf_size, total_len);
+                    if (s->idat_buf) {
+                        uint8_t *dst_idat = s->idat_buf;
+                        memcpy(dst_idat, gb_chunk.buffer, length);
+                        dst_idat += length;
+                        for (int k = 0; k < n_extra; k++) {
+                            uint32_t clen = bytestream2_get_be32(&s->gb);
+                            bytestream2_skip(&s->gb, 4); /* 'IDAT' */
+                            bytestream2_get_bufferu(&s->gb, dst_idat, clen);
+                            dst_idat += clen;
+                            bytestream2_skip(&s->gb, 4); /* CRC */
+                        }
+                        bytestream2_init(&gb_chunk, s->idat_buf, (int)total_len);
+                    }
+                }
+            }
             if ((ret = decode_idat_chunk(avctx, s, &gb_chunk, p)) < 0)
                 goto fail;
             break;
@@ -2073,6 +2120,8 @@ static av_cold int png_dec_end(AVCodecContext *avctx)
     ff_progress_frame_unref(&s->picture);
     av_freep(&s->buffer);
     s->buffer_size = 0;
+    av_freep(&s->idat_buf);
+    s->idat_buf_size = 0;
     av_freep(&s->last_row);
     s->last_row_size = 0;
     av_freep(&s->tmp_row);

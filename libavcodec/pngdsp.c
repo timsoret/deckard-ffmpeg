@@ -82,10 +82,143 @@ void ff_png_add_paeth_prediction(uint8_t *dst, const uint8_t *src,
     }
 }
 
+void ff_png_add_sub_prediction(uint8_t *dst, const uint8_t *src,
+                               int w, int bpp)
+{
+    int i, r, g, b;
+    int first = FFMIN(bpp, w);
+
+    for (i = 0; i < first; i++)
+        dst[i] = src[i];
+
+    if (bpp == 4 && w >= 4) {
+        uint32_t p = AV_RN32(dst);
+        for (; i <= w - 4; i += 4) {
+            uint32_t s = AV_RN32(src + i);
+            p = ((s & 0x7f7f7f7fU) + (p & 0x7f7f7f7fU)) ^ ((s ^ p) & 0x80808080U);
+            AV_WN32(dst + i, p);
+        }
+    } else if (bpp == 1 && w >= 1) {
+        r = dst[0];
+        for (; i < w; i++)
+            dst[i] = r = (uint8_t)(r + src[i]);
+    } else if (bpp == 2 && w >= 2) {
+        r = dst[0];
+        g = dst[1];
+        for (; i <= w - 2; i += 2) {
+            dst[i + 0] = r = (uint8_t)(r + src[i + 0]);
+            dst[i + 1] = g = (uint8_t)(g + src[i + 1]);
+        }
+    } else if (bpp == 3 && w >= 3) {
+        r = dst[0];
+        g = dst[1];
+        b = dst[2];
+        for (; i <= w - 3; i += 3) {
+            dst[i + 0] = r = (uint8_t)(r + src[i + 0]);
+            dst[i + 1] = g = (uint8_t)(g + src[i + 1]);
+            dst[i + 2] = b = (uint8_t)(b + src[i + 2]);
+        }
+    }
+    for (; i < w; i++)
+        dst[i] = (uint8_t)(dst[i - bpp] + src[i]);
+}
+
+void ff_png_add_avg_prediction(uint8_t *dst, const uint8_t *src,
+                               const uint8_t *top, int w, int bpp)
+{
+    int i, r, g, b, a;
+    int first = FFMIN(bpp, w);
+
+    for (i = 0; i < first; i++)
+        dst[i] = (uint8_t)((top[i] >> 1) + src[i]);
+
+    if (bpp == 1 && w >= 1) {
+        r = dst[0];
+        for (; i < w; i++)
+            dst[i] = r = (((r + top[i]) >> 1) + src[i]) & 0xff;
+    } else if (bpp == 2 && w >= 2) {
+        r = dst[0];
+        g = dst[1];
+        for (; i <= w - 2; i += 2) {
+            dst[i + 0] = r = (((r + top[i + 0]) >> 1) + src[i + 0]) & 0xff;
+            dst[i + 1] = g = (((g + top[i + 1]) >> 1) + src[i + 1]) & 0xff;
+        }
+    } else if (bpp == 3 && w >= 3) {
+        r = dst[0];
+        g = dst[1];
+        b = dst[2];
+        for (; i <= w - 3; i += 3) {
+            dst[i + 0] = r = (((r + top[i + 0]) >> 1) + src[i + 0]) & 0xff;
+            dst[i + 1] = g = (((g + top[i + 1]) >> 1) + src[i + 1]) & 0xff;
+            dst[i + 2] = b = (((b + top[i + 2]) >> 1) + src[i + 2]) & 0xff;
+        }
+    } else if (bpp == 4 && w >= 4) {
+        r = dst[0];
+        g = dst[1];
+        b = dst[2];
+        a = dst[3];
+        for (; i <= w - 4; i += 4) {
+            dst[i + 0] = r = (((r + top[i + 0]) >> 1) + src[i + 0]) & 0xff;
+            dst[i + 1] = g = (((g + top[i + 1]) >> 1) + src[i + 1]) & 0xff;
+            dst[i + 2] = b = (((b + top[i + 2]) >> 1) + src[i + 2]) & 0xff;
+            dst[i + 3] = a = (((a + top[i + 3]) >> 1) + src[i + 3]) & 0xff;
+        }
+    }
+    for (; i < w; i++)
+        dst[i] = (((dst[i - bpp] + top[i]) >> 1) + src[i]) & 0xff;
+}
+
+void ff_png_sub_avg_prediction(uint8_t *dst, const uint8_t *src,
+                               const uint8_t *top, int w, int bpp)
+{
+    for (int i = 0; i < w; i++)
+        dst[i] = src[i] - ((src[i - bpp] + top[i]) >> 1);
+}
+
+void ff_png_sub_paeth_prediction(uint8_t *dst, const uint8_t *src,
+                                 const uint8_t *top, int w, int bpp)
+{
+    for (int i = 0; i < w; i++) {
+        int a, b, c, p, pa, pb, pc;
+
+        a = src[i - bpp];
+        b = top[i];
+        c = top[i - bpp];
+
+        p  = b - c;
+        pc = a - c;
+
+        pa = abs(p);
+        pb = abs(pc);
+        pc = abs(p + pc);
+
+        if (pa <= pb && pa <= pc)
+            p = a;
+        else if (pb <= pc)
+            p = b;
+        else
+            p = c;
+        dst[i] = src[i] - p;
+    }
+}
+
+int ff_png_filter_cost(const uint8_t *buf, int len)
+{
+    int cost = 0;
+    for (int i = 0; i < len; i++)
+        cost += abs((int8_t)buf[i]);
+    return cost;
+}
+
 av_cold void ff_pngdsp_init(PNGDSPContext *dsp)
 {
     dsp->add_bytes_l2         = add_bytes_l2_c;
     dsp->add_paeth_prediction = ff_png_add_paeth_prediction;
+    dsp->add_sub_prediction   = ff_png_add_sub_prediction;
+    dsp->add_avg_prediction   = ff_png_add_avg_prediction;
+    dsp->sub_avg_prediction   = ff_png_sub_avg_prediction;
+    dsp->sub_paeth_prediction = ff_png_sub_paeth_prediction;
+    dsp->filter_cost          = ff_png_filter_cost;
 
 #if ARCH_AARCH64
     ff_pngdsp_init_aarch64(dsp);
