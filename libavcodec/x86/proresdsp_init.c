@@ -33,14 +33,21 @@ void ff_prores_idct_put2_10_avx2(uint16_t *dst0, uint16_t *dst1, ptrdiff_t lines
                                  int16_t *block, const int16_t *qmat);
 void ff_prores_idct_put2h_10_avx2(uint16_t *dst, ptrdiff_t linesize,
                                   int16_t *blk0, int16_t *blk1, const int16_t *qmat);
+void ff_prores_dc_splat2h_10_avx2(uint16_t *dst, ptrdiff_t linesize,
+                                  int16_t *blk0, int16_t *blk1, const int16_t *qmat);
 void ff_prores_idct_put_12_avx2(uint16_t *dst, ptrdiff_t linesize,
                                 int16_t *block, const int16_t *qmat);
 void ff_prores_idct_put2_12_avx2(uint16_t *dst0, uint16_t *dst1, ptrdiff_t linesize,
                                  int16_t *block, const int16_t *qmat);
 void ff_prores_idct_put2h_12_avx2(uint16_t *dst, ptrdiff_t linesize,
                                   int16_t *blk0, int16_t *blk1, const int16_t *qmat);
+void ff_prores_dc_splat2h_12_avx2(uint16_t *dst, ptrdiff_t linesize,
+                                  int16_t *blk0, int16_t *blk1, const int16_t *qmat);
+int  ff_prores_decode_dc_dual_avx2_bmi2(ProresDcDualState *st);
 int  ff_prores_decode_ac_dual5_avx2_bmi2(ProresAcDualState *st);
 int  ff_prores_decode_ac_dual4_avx2_bmi2(ProresAcDualState *st);
+int  ff_prores_decode_ac_single5_avx2_bmi2(ProresAcSingleState *st);
+int  ff_prores_decode_ac_single4_avx2_bmi2(ProresAcSingleState *st);
 
 av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sample)
 {
@@ -61,6 +68,7 @@ av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sampl
             dsp->idct_permutation_type = FF_IDCT_PERM_TRANSPOSE;
             dsp->idct_put2 = ff_prores_idct_put2_10_avx2;
             dsp->idct_put2h = ff_prores_idct_put2h_10_avx2;
+            dsp->dc_splat2h = ff_prores_dc_splat2h_10_avx2;
         }
     } else if (bits_per_raw_sample == 12) {
         if (EXTERNAL_AVX2(cpu_flags)) {
@@ -68,12 +76,16 @@ av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sampl
             dsp->idct_put = ff_prores_idct_put_12_avx2;
             dsp->idct_put2 = ff_prores_idct_put2_12_avx2;
             dsp->idct_put2h = ff_prores_idct_put2h_12_avx2;
+            dsp->dc_splat2h = ff_prores_dc_splat2h_12_avx2;
         }
     }
 
     if (EXTERNAL_AVX2_FAST(cpu_flags) && (cpu_flags & AV_CPU_FLAG_BMI2)) {
-        dsp->decode_ac_dual5 = ff_prores_decode_ac_dual5_avx2_bmi2;
-        dsp->decode_ac_dual4 = ff_prores_decode_ac_dual4_avx2_bmi2;
+        dsp->decode_dc_dual    = ff_prores_decode_dc_dual_avx2_bmi2;
+        dsp->decode_ac_dual5   = ff_prores_decode_ac_dual5_avx2_bmi2;
+        dsp->decode_ac_dual4   = ff_prores_decode_ac_dual4_avx2_bmi2;
+        dsp->decode_ac_single5 = ff_prores_decode_ac_single5_avx2_bmi2;
+        dsp->decode_ac_single4 = ff_prores_decode_ac_single4_avx2_bmi2;
     }
 #endif /* ARCH_X86_64 */
 }

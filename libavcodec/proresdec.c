@@ -47,6 +47,12 @@
 #include "proresdata.h"
 #include "thread.h"
 
+#if ARCH_X86_64
+_Static_assert(offsetof(ProresAcDualState,   ac_mask_b) == 140, "ProresAcDualState layout mismatch");
+_Static_assert(offsetof(ProresAcSingleState, ac_mask)   == 76,  "ProresAcSingleState layout mismatch");
+_Static_assert(offsetof(ProresDcDualState,   count)     == 112, "ProresDcDualState layout mismatch");
+#endif
+
 #define ALPHA_SHIFT_16_TO_10(alpha_val) (alpha_val >> 6)
 #define ALPHA_SHIFT_8_TO_10(alpha_val)  ((alpha_val << 2) | (alpha_val >> 6))
 #define ALPHA_SHIFT_16_TO_12(alpha_val) (alpha_val >> 4)
@@ -482,16 +488,17 @@ static const uint8_t ac_cb_code[7]    = { 0x04, 0x05, 0x06, 0x0A, 0x28, 0x29, 0x
 static const uint8_t run_to_cb_idx[16] = { 2, 2, 1, 1, 0, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 6 };
 static const uint8_t lev_to_cb_idx[10] = { 0, 3, 1, 2, 0, 4, 4, 4, 4, 6 };
 
-/* L1-resident lookup tables (~18 KB active working set):
- * - prores_ac_run_lut[cb][byte]:  bits[3:0] | next_cb[7:4] | (run + 1)[15:8] (0 -> q-lut)
+/* L1-resident lookup tables (~22 KB active working set):
+ * - prores_ac_run_lut[cb][9bit]:  bits[3:0] | next_cb[7:4] | (run + 1)[15:8] (0 -> q-lut)
  * - prores_ac_lev_lut[cb][10bit]: (bits+1)[3:0] | next_cb[7:4] | (int8_t)signed_level[15:8] (0 -> q-lut)
  * - prores_dc_lut[cb][byte]:      bits[3:0] | next_cb[7:4] | code[15:8]      (0 -> slow)
  * - prores_run_q_lut[cb][idx]:    bits[7:0] | (int8_t)bias[15:8], indexed by av_log2(hi32)
  * - prores_lev_q_lut[cb][idx]:    bits[7:0] | (int8_t)(bias+1)[15:8], indexed by av_log2(hi32)
  */
-static uint16_t prores_ac_run_lut[7][256];
+static uint16_t prores_ac_run_lut[7][512];
 static uint16_t prores_ac_lev_lut[7][1024];
 static uint16_t prores_dc_lut[4][256];
+static uint16_t prores_dc_q_lut[4][32];
 static uint16_t prores_run_q_lut[7][32];
 static uint16_t prores_lev_q_lut[7][32];
 static uint16_t prores_scatter5[2][2][2048];
@@ -536,14 +543,14 @@ static av_cold void prores_init_luts(void)
         unsigned rice_order  = cb >> 5;
         unsigned exp_order   = (cb >> 2) & 7;
 
-        for (b = 0; b < 256; b++) {
+        for (b = 0; b < 512; b++) {
             unsigned val, bits;
             prores_ac_run_lut[c][b] = 0;
             if (!b)
                 continue;
-            if (prores_decode_cw_slow((uint32_t)b << 24, cb, &val, &bits) < 0)
+            if (prores_decode_cw_slow((uint32_t)b << 23, cb, &val, &bits) < 0)
                 continue;
-            if (bits <= 8) {
+            if (bits <= 9) {
                 unsigned next_run_cb = run_to_cb_idx[FFMIN(val, 15U)];
                 prores_ac_run_lut[c][b] =
                     (uint16_t)(bits | (next_run_cb << 4) | ((val + 1) << 8));
@@ -592,7 +599,10 @@ static av_cold void prores_init_luts(void)
     }
 
     for (c = 0; c < 4; c++) {
-        unsigned cb = dc_cb_code[c];
+        unsigned cb          = dc_cb_code[c];
+        unsigned switch_bits = cb & 3;
+        unsigned rice_order  = cb >> 5;
+        unsigned exp_order   = (cb >> 2) & 7;
         for (b = 0; b < 256; b++) {
             unsigned val, bits;
             prores_dc_lut[c][b] = 0;
@@ -605,6 +615,20 @@ static av_cold void prores_init_luts(void)
                 prores_dc_lut[c][b] =
                     (uint16_t)(bits | (next_dc_cb << 4) | (val << 8));
             }
+        }
+        for (idx = 0; idx < 32; idx++) {
+            unsigned q = 31 - idx;
+            unsigned bits;
+            int bias;
+            if (q > switch_bits) {
+                bits = exp_order - switch_bits + (q << 1);
+                bias = (int)((switch_bits + 1) << rice_order) - (int)(1U << exp_order);
+            } else {
+                bits = q + 1 + rice_order;
+                bias = ((int)q - 1) << rice_order;
+            }
+            prores_dc_q_lut[c][idx] = (bits > 31) ? 0 :
+                (uint16_t)(bits | ((uint16_t)(uint8_t)(int8_t)bias << 8));
         }
     }
 
@@ -727,12 +751,141 @@ static av_always_inline int decode_dc_coeffs(const uint8_t *buf, unsigned buf_si
     return 0;
 }
 
+static av_always_inline int decode_dc_coeffs_tail(const uint8_t *buf, unsigned buf_size,
+                                                  int16_t *out, int rem_blocks,
+                                                  unsigned bit_idx, uint64_t bitbuf,
+                                                  unsigned bits_valid,
+                                                  int16_t prev_dc, int sign, unsigned dc_cb,
+                                                  unsigned *pbit_idx, uint64_t *pbitbuf,
+                                                  unsigned *pbits_valid)
+{
+    const unsigned total_bits = buf_size << 3;
+    const unsigned safe_limit = total_bits > 64 ? total_bits - 64 : 0;
+    unsigned bits, code;
+
+    for (int i = 0; i < rem_blocks; i++, out += 64) {
+        if (bit_idx < safe_limit) {
+            uint16_t e;
+            if (bits_valid < 8) {
+                bitbuf     = AV_RB64(buf + (bit_idx >> 3)) << (bit_idx & 7);
+                bits_valid = 64 - (bit_idx & 7);
+            }
+            e = prores_dc_lut[dc_cb][bitbuf >> 56];
+            if (e) {
+                bits        = e & 0xF;
+                dc_cb       = (e >> 4) & 0xF;
+                code        = e >> 8;
+                bitbuf    <<= bits;
+                bits_valid -= bits;
+                bit_idx    += bits;
+            } else {
+                bitbuf     = AV_RB64(buf + (bit_idx >> 3)) << (bit_idx & 7);
+                bits_valid = 64 - (bit_idx & 7);
+                if (prores_decode_cw_slow((uint32_t)(bitbuf >> 32), dc_cb_code[dc_cb], &code, &bits) < 0)
+                    return AVERROR_INVALIDDATA;
+                dc_cb       = dc_to_cb_idx[FFMIN(code, 6U)];
+                bitbuf    <<= bits;
+                bits_valid -= bits;
+                bit_idx    += bits;
+            }
+        } else {
+            if (prores_decode_cw_slow(prores_peek32_safe(buf, buf_size, bit_idx),
+                                      dc_cb_code[dc_cb], &code, &bits) < 0)
+                return AVERROR_INVALIDDATA;
+            dc_cb      = dc_to_cb_idx[FFMIN(code, 6U)];
+            bit_idx   += bits;
+            bits_valid = 0;
+        }
+
+        if (code) sign ^= -(int)(code & 1);
+        else      sign  = 0;
+        prev_dc += (int16_t)((((int)(code + 1) >> 1) ^ sign) - sign);
+        out[0]   = prev_dc;
+    }
+
+    *pbit_idx    = bit_idx;
+    *pbitbuf     = bitbuf;
+    *pbits_valid = bits_valid;
+    return 0;
+}
+
+static av_always_inline int decode_dc_coeffs_dual(const ProresContext *ctx,
+                                                  const uint8_t *buf_a, unsigned size_a, int16_t *out_a,
+                                                  unsigned *pbit_idx_a,
+                                                  const uint8_t *buf_b, unsigned size_b, int16_t *out_b,
+                                                  unsigned *pbit_idx_b,
+                                                  int blocks_per_slice)
+{
+    uint64_t bb_a, bb_b;
+    unsigned va, vb;
+
+    if (ctx->prodsp.decode_dc_dual && blocks_per_slice > 1 && size_a > 16 && size_b > 16) {
+        ProresDcDualState st;
+        unsigned code_a, bits_a, code_b, bits_b;
+        const uint8_t *pa, *pb;
+
+        bb_a = AV_RB64(buf_a);
+        bb_b = AV_RB64(buf_b);
+        if (prores_decode_cw_slow((uint32_t)(bb_a >> 32), FIRST_DC_CB, &code_a, &bits_a) < 0 ||
+            prores_decode_cw_slow((uint32_t)(bb_b >> 32), FIRST_DC_CB, &code_b, &bits_b) < 0)
+            return AVERROR_INVALIDDATA;
+
+        st.prev_a = (int16_t)TOSIGNED(code_a);
+        st.prev_b = (int16_t)TOSIGNED(code_b);
+        out_a[0]  = (int16_t)st.prev_a;
+        out_b[0]  = (int16_t)st.prev_b;
+
+        if ((bits_a >> 3) + 16 < size_a && (bits_b >> 3) + 16 < size_b) {
+            pa           = buf_a + (bits_a >> 3);
+            pb           = buf_b + (bits_b >> 3);
+            st.ptr_a     = pa + 8;
+            st.safe_a    = buf_a + size_a - 8;
+            st.ptr_b     = pb + 8;
+            st.safe_b    = buf_b + size_b - 8;
+            st.bb_a      = AV_RB64(pa) << (bits_a & 7);
+            st.bb_b      = AV_RB64(pb) << (bits_b & 7);
+            st.out_a     = out_a + 64;
+            st.out_b     = out_b + 64;
+            st.dc_lut    = &prores_dc_lut[0][0];
+            st.dc_q_lut  = &prores_dc_q_lut[0][0];
+            st.va        = 64 - (bits_a & 7);
+            st.vb        = 64 - (bits_b & 7);
+            st.sign_a    = 0;
+            st.sign_b    = 0;
+            st.dc_cb_a   = 3;
+            st.dc_cb_b   = 3;
+            st.count     = (unsigned)(blocks_per_slice - 1);
+
+            if (ctx->prodsp.decode_dc_dual(&st) < 0)
+                return AVERROR_INVALIDDATA;
+
+            *pbit_idx_a = (unsigned)((st.ptr_a - buf_a) << 3) - st.va;
+            *pbit_idx_b = (unsigned)((st.ptr_b - buf_b) << 3) - st.vb;
+            if (!st.count)
+                return 0;
+
+            if (decode_dc_coeffs_tail(buf_a, size_a, st.out_a, (int)st.count,
+                                      *pbit_idx_a, 0, 0, (int16_t)st.prev_a, st.sign_a, st.dc_cb_a,
+                                      pbit_idx_a, &bb_a, &va) < 0)
+                return AVERROR_INVALIDDATA;
+            return decode_dc_coeffs_tail(buf_b, size_b, st.out_b, (int)st.count,
+                                         *pbit_idx_b, 0, 0, (int16_t)st.prev_b, st.sign_b, st.dc_cb_b,
+                                         pbit_idx_b, &bb_b, &vb);
+        }
+    }
+
+    if (decode_dc_coeffs(buf_a, size_a, out_a, blocks_per_slice, pbit_idx_a, &bb_a, &va) < 0)
+        return AVERROR_INVALIDDATA;
+    return decode_dc_coeffs(buf_b, size_b, out_b, blocks_per_slice, pbit_idx_b, &bb_b, &vb);
+}
+
 static av_always_inline int decode_ac_coeffs_resume(AVCodecContext *avctx,
                                                     const uint8_t *buf, unsigned buf_size,
                                                     unsigned bit_idx, uint64_t bitbuf,
                                                     unsigned bits_valid,
                                                     unsigned pos, unsigned run_cb, unsigned lev_cb,
-                                                    int16_t *out, int log2_block_count)
+                                                    int16_t *out, int log2_block_count,
+                                                    uint32_t *pac_mask)
 {
     const ProresContext *ctx = avctx->priv_data;
     const uint8_t *const scan = ctx->scan;
@@ -742,7 +895,52 @@ static av_always_inline int decode_ac_coeffs_resume(AVCodecContext *avctx,
     const unsigned total_bits       = buf_size << 3;
     const uint8_t *const safe_ptr   = buf_size > 14 ? buf + buf_size - 14 : buf;
     const uint8_t *ptr;
+    uint32_t ac_mask = pac_mask ? *pac_mask : 0;
     int sign;
+
+    /* Fast zero-AC / trailing-zero early exit (skips ASM call on DC-only slices) */
+    {
+        int left_bits = (int)total_bits - (int)bit_idx;
+        if (left_bits <= 0)
+            return 0;
+        if ((bit_idx >> 3) + 1 == buf_size) {
+            if (!(uint8_t)(buf[bit_idx >> 3] << (bit_idx & 7)))
+                return 0;
+        } else if (left_bits < 32 &&
+                   !(prores_peek32_safe(buf, buf_size, bit_idx) >> (32 - left_bits))) {
+            return 0;
+        }
+    }
+
+    if (log2_block_count == 5 || log2_block_count == 4) {
+        int (*single_fn)(ProresAcSingleState *st) =
+            (log2_block_count == 5) ? ctx->prodsp.decode_ac_single5 : ctx->prodsp.decode_ac_single4;
+        int perm_idx = ctx->prodsp.idct_permutation_type == FF_IDCT_PERM_TRANSPOSE ? 1 :
+                       ctx->prodsp.idct_permutation_type == FF_IDCT_PERM_NONE      ? 0 : -1;
+        if (single_fn && perm_idx >= 0) {
+            ProresAcSingleState st;
+            int inter = ctx->frame_type != 0;
+            st.buf       = buf;
+            st.scatter   = (log2_block_count == 5) ? prores_scatter5[perm_idx][inter]
+                                                   : prores_scatter4[perm_idx][inter];
+            st.run_lut   = &prores_ac_run_lut[0][0];
+            st.lev_lut   = &prores_ac_lev_lut[0][0];
+            st.run_q_lut = &prores_run_q_lut[0][0];
+            st.lev_q_lut = &prores_lev_q_lut[0][0];
+            st.out       = out;
+            st.buf_size  = buf_size;
+            st.bit_idx   = bit_idx;
+            st.pos       = pos;
+            st.run_cb    = run_cb;
+            st.lev_cb    = lev_cb;
+            st.ac_mask   = ac_mask;
+            if (single_fn(&st) < 0)
+                return AVERROR_INVALIDDATA;
+            if (pac_mask)
+                *pac_mask = st.ac_mask;
+            return 0;
+        }
+    }
 
     if ((bit_idx >> 3) + 14 < buf_size) {
         ptr        = buf + (bit_idx >> 3);
@@ -754,13 +952,13 @@ static av_always_inline int decode_ac_coeffs_resume(AVCodecContext *avctx,
             uint16_t re, le;
             unsigned bits_r, bits_l;
 
-            if (bits_valid < 18) {
+            if (bits_valid < 19) {
                 bitbuf     |= (AV_RB64(ptr) >> 24) << (24 - bits_valid);
                 ptr        += 5;
                 bits_valid += 40;
             }
 
-            re = prores_ac_run_lut[run_cb][bitbuf >> 56];
+            re = prores_ac_run_lut[run_cb][bitbuf >> 55];
             if (re) {
                 bits_r      = re & 0xF;
                 run_cb      = (re >> 4) & 0xF;
@@ -803,6 +1001,7 @@ static av_always_inline int decode_ac_coeffs_resume(AVCodecContext *avctx,
                 bitbuf    <<= bits_l;
                 bits_valid -= bits_l;
                 out[((pos & block_mask) << 6) + scan[pos >> log2_block_count]] = (int8_t)(le >> 8);
+                ac_mask |= 1U << (pos & block_mask);
             } else {
                 uint16_t qe;
                 uint32_t raw;
@@ -824,6 +1023,7 @@ static av_always_inline int decode_ac_coeffs_resume(AVCodecContext *avctx,
                 lev_cb      = lev_to_cb_idx[FFMIN(lev_val, 9U)];
                 out[((pos & block_mask) << 6) + scan[pos >> log2_block_count]] =
                     (int16_t)((lev_val ^ sign) - sign);
+                ac_mask |= 1U << (pos & block_mask);
             }
         }
 
@@ -867,22 +1067,25 @@ static av_always_inline int decode_ac_coeffs_resume(AVCodecContext *avctx,
 
         out[((pos & block_mask) << 6) + scan[pos >> log2_block_count]] =
             (int16_t)((val ^ sign) - sign);
+        ac_mask |= 1U << (pos & block_mask);
     }
 
+    if (pac_mask)
+        *pac_mask = ac_mask;
     return 0;
 }
 
 static int decode_ac_coeffs(AVCodecContext *avctx, const uint8_t *buf, unsigned buf_size,
                             unsigned bit_idx, uint64_t bitbuf, unsigned bits_valid,
-                            int16_t *out, int blocks_per_slice)
+                            int16_t *out, int blocks_per_slice, uint32_t *pac_mask)
 {
     int log2_block_count = av_log2(blocks_per_slice);
     unsigned pos = (unsigned)blocks_per_slice - 1;
     if (log2_block_count == 5)
-        return decode_ac_coeffs_resume(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid, pos, 0, 1, out, 5);
+        return decode_ac_coeffs_resume(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid, pos, 0, 1, out, 5, pac_mask);
     if (log2_block_count == 4)
-        return decode_ac_coeffs_resume(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid, pos, 0, 1, out, 4);
-    return decode_ac_coeffs_resume(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid, pos, 0, 1, out, log2_block_count);
+        return decode_ac_coeffs_resume(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid, pos, 0, 1, out, 4, pac_mask);
+    return decode_ac_coeffs_resume(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid, pos, 0, 1, out, log2_block_count, pac_mask);
 }
 
 /* Interleaved dual-stream AC decoder: dispatches zero-spill BMI2 NASM kernel
@@ -893,7 +1096,8 @@ static int decode_ac_coeffs_dual(AVCodecContext *avctx,
                                  unsigned bit_idx_a, int16_t *out_a,
                                  const uint8_t *buf_b, unsigned buf_size_b,
                                  unsigned bit_idx_b, int16_t *out_b,
-                                 int blocks_per_slice)
+                                 int blocks_per_slice,
+                                 uint32_t *pac_mask_a, uint32_t *pac_mask_b)
 {
     const ProresContext *ctx = avctx->priv_data;
     int log2_block_count = av_log2(blocks_per_slice);
@@ -914,14 +1118,14 @@ static int decode_ac_coeffs_dual(AVCodecContext *avctx,
         }
     }
 
-    if (dual_fn && (bit_idx_a >> 3) + 14 < buf_size_a && (bit_idx_b >> 3) + 14 < buf_size_b) {
+    if (dual_fn && (bit_idx_a >> 3) + 18 < buf_size_a && (bit_idx_b >> 3) + 18 < buf_size_b) {
         ProresAcDualState st;
         const uint8_t *pa = buf_a + (bit_idx_a >> 3);
         const uint8_t *pb = buf_b + (bit_idx_b >> 3);
         st.ptr_a     = pa + 8;
-        st.safe_a    = buf_a + buf_size_a - 14;
+        st.safe_a    = buf_a + buf_size_a - 10;
         st.ptr_b     = pb + 8;
-        st.safe_b    = buf_b + buf_size_b - 14;
+        st.safe_b    = buf_b + buf_size_b - 10;
         st.bb_a      = AV_RB64(pa) << (bit_idx_a & 7);
         st.bb_b      = AV_RB64(pb) << (bit_idx_b & 7);
         st.out_a     = out_a;
@@ -939,46 +1143,72 @@ static int decode_ac_coeffs_dual(AVCodecContext *avctx,
         st.lev_cb_a  = 1;
         st.run_cb_b  = 0;
         st.lev_cb_b  = 1;
+        st.ac_mask_a = 0;
+        st.ac_mask_b = 0;
 
         if (dual_fn(&st) < 0)
             return AVERROR_INVALIDDATA;
 
+        *pac_mask_a = st.ac_mask_a;
+        *pac_mask_b = st.ac_mask_b;
         bit_idx_a = (unsigned)((st.ptr_a - buf_a) << 3) - st.va;
         bit_idx_b = (unsigned)((st.ptr_b - buf_b) << 3) - st.vb;
 
         if (log2_block_count == 5) {
             if ((ret = decode_ac_coeffs_resume(avctx, buf_a, buf_size_a, bit_idx_a, 0, 0,
-                                               st.pos_a, st.run_cb_a, st.lev_cb_a, out_a, 5)) < 0)
+                                               st.pos_a, st.run_cb_a, st.lev_cb_a, out_a, 5, pac_mask_a)) < 0)
                 return ret;
             return decode_ac_coeffs_resume(avctx, buf_b, buf_size_b, bit_idx_b, 0, 0,
-                                           st.pos_b, st.run_cb_b, st.lev_cb_b, out_b, 5);
+                                           st.pos_b, st.run_cb_b, st.lev_cb_b, out_b, 5, pac_mask_b);
         }
         if ((ret = decode_ac_coeffs_resume(avctx, buf_a, buf_size_a, bit_idx_a, 0, 0,
-                                           st.pos_a, st.run_cb_a, st.lev_cb_a, out_a, 4)) < 0)
+                                           st.pos_a, st.run_cb_a, st.lev_cb_a, out_a, 4, pac_mask_a)) < 0)
             return ret;
         return decode_ac_coeffs_resume(avctx, buf_b, buf_size_b, bit_idx_b, 0, 0,
-                                       st.pos_b, st.run_cb_b, st.lev_cb_b, out_b, 4);
+                                       st.pos_b, st.run_cb_b, st.lev_cb_b, out_b, 4, pac_mask_b);
     }
 
-    if ((ret = decode_ac_coeffs(avctx, buf_a, buf_size_a, bit_idx_a, 0, 0, out_a, blocks_per_slice)) < 0)
+    *pac_mask_a = 0;
+    *pac_mask_b = 0;
+    if ((ret = decode_ac_coeffs(avctx, buf_a, buf_size_a, bit_idx_a, 0, 0, out_a, blocks_per_slice, pac_mask_a)) < 0)
         return ret;
-    return decode_ac_coeffs(avctx, buf_b, buf_size_b, bit_idx_b, 0, 0, out_b, blocks_per_slice);
+    return decode_ac_coeffs(avctx, buf_b, buf_size_b, bit_idx_b, 0, 0, out_b, blocks_per_slice, pac_mask_b);
 }
 
 static void put_luma_blocks(const ProresContext *ctx, int mb_count,
                             uint16_t *dst, int dst_stride,
-                            int16_t *block, const int16_t *qmat)
+                            int16_t *block, const int16_t *qmat,
+                            uint32_t ac_mask)
 {
     int i;
     if (ctx->prodsp.idct_put2h) {
-        /* 2 contiguous 8-row strips + in-place consume-and-zero of block[] */
+        /* 2 contiguous 8-row strips + DC-only AVX2 fast splat + in-place consume-and-zero */
         uint16_t *dst_bot = dst + 4 * dst_stride;
-        for (i = 0; i < mb_count; i++)
-            ctx->prodsp.idct_put2h(dst + (i << 4), dst_stride,
-                                   block + (i << 8), block + (i << 8) + 64, qmat);
-        for (i = 0; i < mb_count; i++)
-            ctx->prodsp.idct_put2h(dst_bot + (i << 4), dst_stride,
-                                   block + (i << 8) + 128, block + (i << 8) + 192, qmat);
+        if (ctx->prodsp.dc_splat2h) {
+            for (i = 0; i < mb_count; i++) {
+                if (!(ac_mask & (3U << (i << 2))))
+                    ctx->prodsp.dc_splat2h(dst + (i << 4), dst_stride,
+                                           block + (i << 8), block + (i << 8) + 64, qmat);
+                else
+                    ctx->prodsp.idct_put2h(dst + (i << 4), dst_stride,
+                                           block + (i << 8), block + (i << 8) + 64, qmat);
+            }
+            for (i = 0; i < mb_count; i++) {
+                if (!(ac_mask & (0xCU << (i << 2))))
+                    ctx->prodsp.dc_splat2h(dst_bot + (i << 4), dst_stride,
+                                           block + (i << 8) + 128, block + (i << 8) + 192, qmat);
+                else
+                    ctx->prodsp.idct_put2h(dst_bot + (i << 4), dst_stride,
+                                           block + (i << 8) + 128, block + (i << 8) + 192, qmat);
+            }
+        } else {
+            for (i = 0; i < mb_count; i++)
+                ctx->prodsp.idct_put2h(dst + (i << 4), dst_stride,
+                                       block + (i << 8), block + (i << 8) + 64, qmat);
+            for (i = 0; i < mb_count; i++)
+                ctx->prodsp.idct_put2h(dst_bot + (i << 4), dst_stride,
+                                       block + (i << 8) + 128, block + (i << 8) + 192, qmat);
+        }
     } else if (ctx->prodsp.idct_put2) {
         for (i = 0; i < mb_count; i++) {
             ctx->prodsp.idct_put2(dst,                dst + 8,                dst_stride, block + (0 << 6), qmat);
@@ -1001,25 +1231,63 @@ static void put_luma_blocks(const ProresContext *ctx, int mb_count,
 static void put_chroma_blocks(const ProresContext *ctx, int mb_count,
                               uint16_t *dst, int dst_stride,
                               int16_t *block, const int16_t *qmat,
-                              int log2_blocks_per_mb)
+                              int log2_blocks_per_mb, uint32_t ac_mask)
 {
     int i, j;
     if (ctx->prodsp.idct_put2h) {
         uint16_t *dst_bot = dst + 4 * dst_stride;
         if (log2_blocks_per_mb == 2) {
-            for (i = 0; i < mb_count; i++)
-                ctx->prodsp.idct_put2h(dst + (i << 4), dst_stride,
-                                       block + (i << 8), block + (i << 8) + 128, qmat);
-            for (i = 0; i < mb_count; i++)
-                ctx->prodsp.idct_put2h(dst_bot + (i << 4), dst_stride,
-                                       block + (i << 8) + 64, block + (i << 8) + 192, qmat);
+            if (ctx->prodsp.dc_splat2h) {
+                for (i = 0; i < mb_count; i++) {
+                    if (!(ac_mask & (5U << (i << 2))))
+                        ctx->prodsp.dc_splat2h(dst + (i << 4), dst_stride,
+                                               block + (i << 8), block + (i << 8) + 128, qmat);
+                    else
+                        ctx->prodsp.idct_put2h(dst + (i << 4), dst_stride,
+                                               block + (i << 8), block + (i << 8) + 128, qmat);
+                }
+                for (i = 0; i < mb_count; i++) {
+                    if (!(ac_mask & (0xAU << (i << 2))))
+                        ctx->prodsp.dc_splat2h(dst_bot + (i << 4), dst_stride,
+                                               block + (i << 8) + 64, block + (i << 8) + 192, qmat);
+                    else
+                        ctx->prodsp.idct_put2h(dst_bot + (i << 4), dst_stride,
+                                               block + (i << 8) + 64, block + (i << 8) + 192, qmat);
+                }
+            } else {
+                for (i = 0; i < mb_count; i++)
+                    ctx->prodsp.idct_put2h(dst + (i << 4), dst_stride,
+                                           block + (i << 8), block + (i << 8) + 128, qmat);
+                for (i = 0; i < mb_count; i++)
+                    ctx->prodsp.idct_put2h(dst_bot + (i << 4), dst_stride,
+                                           block + (i << 8) + 64, block + (i << 8) + 192, qmat);
+            }
         } else {
-            for (i = 0; i + 1 < mb_count; i += 2)
-                ctx->prodsp.idct_put2h(dst + (i << 3), dst_stride,
-                                       block + (i << 7), block + ((i + 1) << 7), qmat);
-            for (i = 0; i + 1 < mb_count; i += 2)
-                ctx->prodsp.idct_put2h(dst_bot + (i << 3), dst_stride,
-                                       block + (i << 7) + 64, block + ((i + 1) << 7) + 64, qmat);
+            if (ctx->prodsp.dc_splat2h) {
+                for (i = 0; i + 1 < mb_count; i += 2) {
+                    if (!(ac_mask & (5U << (i << 1))))
+                        ctx->prodsp.dc_splat2h(dst + (i << 3), dst_stride,
+                                               block + (i << 7), block + ((i + 1) << 7), qmat);
+                    else
+                        ctx->prodsp.idct_put2h(dst + (i << 3), dst_stride,
+                                               block + (i << 7), block + ((i + 1) << 7), qmat);
+                }
+                for (i = 0; i + 1 < mb_count; i += 2) {
+                    if (!(ac_mask & (0xAU << (i << 1))))
+                        ctx->prodsp.dc_splat2h(dst_bot + (i << 3), dst_stride,
+                                               block + (i << 7) + 64, block + ((i + 1) << 7) + 64, qmat);
+                    else
+                        ctx->prodsp.idct_put2h(dst_bot + (i << 3), dst_stride,
+                                               block + (i << 7) + 64, block + ((i + 1) << 7) + 64, qmat);
+                }
+            } else {
+                for (i = 0; i + 1 < mb_count; i += 2)
+                    ctx->prodsp.idct_put2h(dst + (i << 3), dst_stride,
+                                           block + (i << 7), block + ((i + 1) << 7), qmat);
+                for (i = 0; i + 1 < mb_count; i += 2)
+                    ctx->prodsp.idct_put2h(dst_bot + (i << 3), dst_stride,
+                                           block + (i << 7) + 64, block + ((i + 1) << 7) + 64, qmat);
+            }
             if (mb_count & 1) {
                 i = mb_count - 1;
                 ctx->prodsp.idct_put2(dst + (i << 3), dst_bot + (i << 3),
@@ -1057,6 +1325,7 @@ static int decode_slice_luma(AVCodecContext *avctx, const SliceContext *slice,
     int blocks_per_slice = slice->mb_count<<2;
     unsigned bit_idx, bits_valid;
     uint64_t bitbuf;
+    uint32_t ac_mask = 0;
     int ret;
 
     memset(blocks, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
@@ -1065,10 +1334,10 @@ static int decode_slice_luma(AVCodecContext *avctx, const SliceContext *slice,
                                 &bit_idx, &bitbuf, &bits_valid)) < 0)
         return ret;
     if ((ret = decode_ac_coeffs(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid,
-                                blocks, blocks_per_slice)) < 0)
+                                blocks, blocks_per_slice, &ac_mask)) < 0)
         return ret;
 
-    put_luma_blocks(ctx, slice->mb_count, dst, dst_stride, blocks, qmat);
+    put_luma_blocks(ctx, slice->mb_count, dst, dst_stride, blocks, qmat, ac_mask);
     return 0;
 }
 
@@ -1080,6 +1349,7 @@ static int decode_slice_chroma(AVCodecContext *avctx, const SliceContext *slice,
     const ProresContext *ctx = avctx->priv_data;
     LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
     int blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
+    uint32_t ac_mask = 0;
     int ret;
 
     memset(blocks, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
@@ -1093,11 +1363,11 @@ static int decode_slice_chroma(AVCodecContext *avctx, const SliceContext *slice,
                                     &bit_idx, &bitbuf, &bits_valid)) < 0)
             return ret;
         if ((ret = decode_ac_coeffs(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid,
-                                    blocks, blocks_per_slice)) < 0)
+                                    blocks, blocks_per_slice, &ac_mask)) < 0)
             return ret;
     }
 
-    put_chroma_blocks(ctx, slice->mb_count, dst, dst_stride, blocks, qmat, log2_blocks_per_mb);
+    put_chroma_blocks(ctx, slice->mb_count, dst, dst_stride, blocks, qmat, log2_blocks_per_mb, ac_mask);
     return 0;
 }
 
@@ -1110,8 +1380,8 @@ static int decode_slice_chroma_dual_buf(AVCodecContext *avctx, const SliceContex
 {
     const ProresContext *ctx = avctx->priv_data;
     int blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
-    unsigned bit_idx_u, bit_idx_v, valid_u, valid_v;
-    uint64_t bb_u, bb_v;
+    unsigned bit_idx_u, bit_idx_v;
+    uint32_t ac_mask_u = 0, ac_mask_v = 0;
     int ret;
 
     if (!u_size || !v_size) {
@@ -1125,10 +1395,11 @@ static int decode_slice_chroma_dual_buf(AVCodecContext *avctx, const SliceContex
         memset(blocks_v, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
     }
 
-    if (decode_dc_coeffs(buf_u, u_size, blocks_u, blocks_per_slice, &bit_idx_u, &bb_u, &valid_u) < 0 ||
-        decode_dc_coeffs(buf_v, v_size, blocks_v, blocks_per_slice, &bit_idx_v, &bb_v, &valid_v) < 0 ||
+    if (decode_dc_coeffs_dual(ctx, buf_u, u_size, blocks_u, &bit_idx_u,
+                              buf_v, v_size, blocks_v, &bit_idx_v, blocks_per_slice) < 0 ||
         decode_ac_coeffs_dual(avctx, buf_u, u_size, bit_idx_u, blocks_u,
-                              buf_v, v_size, bit_idx_v, blocks_v, blocks_per_slice) < 0) {
+                              buf_v, v_size, bit_idx_v, blocks_v, blocks_per_slice,
+                              &ac_mask_u, &ac_mask_v) < 0) {
         if (ctx->prodsp.idct_put2h) {
             memset(blocks_u, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
             memset(blocks_v, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
@@ -1139,8 +1410,8 @@ static int decode_slice_chroma_dual_buf(AVCodecContext *avctx, const SliceContex
         return decode_slice_chroma(avctx, slice, dst_v, dst_stride, buf_v, v_size, qmat, log2_blocks_per_mb);
     }
 
-    put_chroma_blocks(ctx, slice->mb_count, dst_u, dst_stride, blocks_u, qmat, log2_blocks_per_mb);
-    put_chroma_blocks(ctx, slice->mb_count, dst_v, dst_stride, blocks_v, qmat, log2_blocks_per_mb);
+    put_chroma_blocks(ctx, slice->mb_count, dst_u, dst_stride, blocks_u, qmat, log2_blocks_per_mb, ac_mask_u);
+    put_chroma_blocks(ctx, slice->mb_count, dst_v, dst_stride, blocks_v, qmat, log2_blocks_per_mb, ac_mask_v);
     return 0;
 }
 
@@ -1345,8 +1616,7 @@ static int decode_row_strip_thread(AVCodecContext *avctx, void *arg, int jobnr, 
                 int off0, off1, blocks_per_slice;
                 uint8_t *dy0, *du0, *dv0, *dy1, *du1, *dv1;
                 const int16_t *p_qm_l1, *p_qm_c1;
-                unsigned bit_idx0, bit_idx1, valid0, valid1;
-                uint64_t bb0, bb1;
+                unsigned bit_idx0, bit_idx1;
 
                 if (s0->mb_count != s1->mb_count) {
                     int r0 = decode_slice_one(avctx, s0, luma_stride, chroma_stride,
@@ -1423,25 +1693,29 @@ static int decode_row_strip_thread(AVCodecContext *avctx, void *arg, int jobnr, 
                 }
 
                 blocks_per_slice = s0->mb_count << 2;
-                if (decode_dc_coeffs(b0, y0, by0, blocks_per_slice, &bit_idx0, &bb0, &valid0) < 0 ||
-                    decode_dc_coeffs(b1, y1, by1, blocks_per_slice, &bit_idx1, &bb1, &valid1) < 0 ||
-                    decode_ac_coeffs_dual(avctx, b0, y0, bit_idx0, by0,
-                                          b1, y1, bit_idx1, by1, blocks_per_slice) < 0) {
-                    memset(by0, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
-                    memset(by1, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
-                    int r0 = decode_slice_one(avctx, s0, luma_stride, chroma_stride,
-                                              mb_x_shift, log2_chroma_blocks_per_mb,
-                                              field_shift, &last_q, qm_l0, qm_c0);
-                    int r1 = decode_slice_one(avctx, s1, luma_stride, chroma_stride,
-                                              mb_x_shift, log2_chroma_blocks_per_mb,
-                                              field_shift, &last_q, qm_l0, qm_c0);
-                    if (r0 < 0) prores_record_err(terr, r0);
-                    if (r1 < 0) prores_record_err(terr, r1);
-                    continue;
-                }
+                {
+                    uint32_t ac_mask0 = 0, ac_mask1 = 0;
+                    if (decode_dc_coeffs_dual(ctx, b0, y0, by0, &bit_idx0,
+                                              b1, y1, by1, &bit_idx1, blocks_per_slice) < 0 ||
+                        decode_ac_coeffs_dual(avctx, b0, y0, bit_idx0, by0,
+                                              b1, y1, bit_idx1, by1, blocks_per_slice,
+                                              &ac_mask0, &ac_mask1) < 0) {
+                        memset(by0, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+                        memset(by1, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+                        int r0 = decode_slice_one(avctx, s0, luma_stride, chroma_stride,
+                                                  mb_x_shift, log2_chroma_blocks_per_mb,
+                                                  field_shift, &last_q, qm_l0, qm_c0);
+                        int r1 = decode_slice_one(avctx, s1, luma_stride, chroma_stride,
+                                                  mb_x_shift, log2_chroma_blocks_per_mb,
+                                                  field_shift, &last_q, qm_l0, qm_c0);
+                        if (r0 < 0) prores_record_err(terr, r0);
+                        if (r1 < 0) prores_record_err(terr, r1);
+                        continue;
+                    }
 
-                put_luma_blocks(ctx, s0->mb_count, (uint16_t *)dy0, luma_stride, by0, qm_l0);
-                put_luma_blocks(ctx, s1->mb_count, (uint16_t *)dy1, luma_stride, by1, p_qm_l1);
+                    put_luma_blocks(ctx, s0->mb_count, (uint16_t *)dy0, luma_stride, by0, qm_l0, ac_mask0);
+                    put_luma_blocks(ctx, s1->mb_count, (uint16_t *)dy1, luma_stride, by1, p_qm_l1, ac_mask1);
+                }
 
                 if (!is_gray) {
                     int rc0 = decode_slice_chroma_dual_buf(avctx, s0, (uint16_t *)du0, (uint16_t *)dv0, chroma_stride,
@@ -1613,13 +1887,13 @@ static int decode_ac_coeffs_lowres(const uint8_t *buf, unsigned buf_size,
             unsigned bits_r, bits_l, raw_idx, dst_idx;
             int16_t coeff;
 
-            if (bits_valid < 18) {
+            if (bits_valid < 19) {
                 bitbuf     |= (AV_RB64(ptr) >> 24) << (24 - bits_valid);
                 ptr        += 5;
                 bits_valid += 40;
             }
 
-            re = prores_ac_run_lut[run_cb][bitbuf >> 56];
+            re = prores_ac_run_lut[run_cb][bitbuf >> 55];
             if (re) {
                 bits_r      = re & 0xF;
                 run_cb      = (re >> 4) & 0xF;
@@ -2022,7 +2296,7 @@ static int decode_picture(AVCodecContext *avctx)
             ctx->thread_blocks_cap = cap;
     }
 
-    ctx->rows_per_job = (avctx->thread_count == 1) ? (int)ctx->mb_height : ((ctx->mb_height >= 128) ? 2 : 1);
+    ctx->rows_per_job = (avctx->thread_count == 1) ? (int)ctx->mb_height : ((ctx->mb_height >= 240) ? 2 : 1);
     nb_jobs = ((int)ctx->mb_height + ctx->rows_per_job - 1) / ctx->rows_per_job;
 
     avctx->execute2(avctx, avctx->lowres ? decode_row_strip_lowres_thread : decode_row_strip_thread,

@@ -101,8 +101,11 @@ w5_plus_w7_12:      times 8 dw  25746,   9041
 w1m_min_w5_12:      times 8 dw  20085, -25746
 w7_plus_w3m_12:     times 8 dw   9041, -27005
 w3m_plus_w1m_12:    times 8 dw -27005,  20085
-prores_run_cb_tbl:  dw 2<<8, 2<<8, 1<<8, 1<<8, 0<<8, 5<<8, 5<<8, 5<<8, 5<<8, 4<<8, 4<<8, 4<<8, 4<<8, 4<<8, 4<<8, 6<<8
+prores_run_cb_tbl:  dw 2<<9, 2<<9, 1<<9, 1<<9, 0<<9, 5<<9, 5<<9, 5<<9, 5<<9, 4<<9, 4<<9, 4<<9, 4<<9, 4<<9, 4<<9, 6<<9
 prores_lev_cb_tbl:  dw 0<<10, 3<<10, 1<<10, 2<<10, 0<<10, 4<<10, 4<<10, 4<<10, 4<<10, 6<<10
+prores_dc_cb_tbl:   dw 0<<8, 1<<8, 1<<8, 2<<8, 2<<8, 3<<8, 3<<8
+align 16
+prores_zero_pad:    times 64 db 0
 %endif
 
 SECTION .text
@@ -711,6 +714,77 @@ cglobal prores_idct_put2h_12, 5, 6, 16, 384, out, lsize, blk0, blk1, qmat, lsize
     movu           [outq + lsizeq*2], m9
     movu           [outq + lsize3q ], m10
     RET
+
+;-----------------------------------------------------------------------------
+; Bit-exact DC-only horizontal pair splat (zeros blk0[0] & blk1[0], 0 pushes)
+;-----------------------------------------------------------------------------
+INIT_YMM avx2
+cglobal prores_dc_splat2h_10, 5, 6, 3, out, lsize, blk0, blk1, qmat, lsize3
+    movzx        lsize3d, word [blk0q]
+    vmovd        xm0, lsize3d
+    movzx        lsize3d, word [blk1q]
+    vpinsrw      xm0, xm0, lsize3d, 1
+    mov          word [blk0q], 0
+    mov          word [blk1q], 0
+    vpbroadcastw xm1, [qmatq]
+    vpmullw      xm0, xm0, xm1
+    vpaddw       xm0, xm0, [pw_1]
+    vpsraw       xm0, xm0, 1
+    vpaddw       xm0, xm0, [pw_88]
+    vpsraw       xm0, xm0, 4
+    vpmaxsw      xm0, xm0, [pw_4]
+    vpminsw      xm0, xm0, [pw_1019]
+    vpsrldq      xm1, xm0, 2
+    vpbroadcastw xm0, xm0
+    vpbroadcastw xm1, xm1
+    vinserti128  ymm0, ymm0, xm1, 1
+    lea          lsize3q, [lsizeq * 3]
+    vmovdqu      [outq           ], ymm0
+    vmovdqu      [outq + lsizeq  ], ymm0
+    vmovdqu      [outq + lsizeq*2], ymm0
+    vmovdqu      [outq + lsize3q ], ymm0
+    lea          outq, [outq + lsizeq * 4]
+    vmovdqu      [outq           ], ymm0
+    vmovdqu      [outq + lsizeq  ], ymm0
+    vmovdqu      [outq + lsizeq*2], ymm0
+    vmovdqu      [outq + lsize3q ], ymm0
+    RET
+
+INIT_YMM avx2
+cglobal prores_dc_splat2h_12, 5, 6, 3, out, lsize, blk0, blk1, qmat, lsize3
+    movzx        lsize3d, word [blk0q]
+    vmovd        xm0, lsize3d
+    movzx        lsize3d, word [blk1q]
+    vpinsrw      xm0, xm0, lsize3d, 1
+    mov          word [blk0q], 0
+    mov          word [blk1q], 0
+    vpbroadcastw xm1, [qmatq]
+    vpmullw      xm0, xm0, xm1
+    vpaddw       xm0, xm0, [pw_1]
+    vpsraw       xm0, xm0, 1
+    vpaddw       xm0, xm0, [pw_col_bias_12]
+    vpmovsxwd    xm0, xm0
+    vpmulld      xm0, xm0, [pd_w4_12]
+    vpaddd       xm0, xm0, [pd_col_round12_w4]
+    vpsrad       xm0, xm0, 17
+    vpackssdw    xm0, xm0, xm0
+    vpmaxsw      xm0, xm0, [pw_4]
+    vpminsw      xm0, xm0, [pw_4091]
+    vpsrldq      xm1, xm0, 2
+    vpbroadcastw xm0, xm0
+    vpbroadcastw xm1, xm1
+    vinserti128  ymm0, ymm0, xm1, 1
+    lea          lsize3q, [lsizeq * 3]
+    vmovdqu      [outq           ], ymm0
+    vmovdqu      [outq + lsizeq  ], ymm0
+    vmovdqu      [outq + lsizeq*2], ymm0
+    vmovdqu      [outq + lsize3q ], ymm0
+    lea          outq, [outq + lsizeq * 4]
+    vmovdqu      [outq           ], ymm0
+    vmovdqu      [outq + lsizeq  ], ymm0
+    vmovdqu      [outq + lsizeq*2], ymm0
+    vmovdqu      [outq + lsize3q ], ymm0
+    RET
 %endif
 
 %if HAVE_AVX2_EXTERNAL
@@ -951,13 +1025,14 @@ cglobal prores_idct_put_12, 4, 5, 16, 32, pixels, lsize, block, qmat
 
 ;-----------------------------------------------------------------------------
 ; int ff_prores_decode_ac_dual{5,4}_avx2_bmi2(ProresAcDualState *st)
-; Zero-spill dual-stream interleaved AC decoder using 1-uop BMI2 shlx/shrx.
+; Dual-stream interleaved AC decoder using 1-uop BMI2 shlx/shrx, L1d-resident
+; 9-bit run + 10-bit level LUTs, XMM slev_a register, & per-block ac_mask.
 ;-----------------------------------------------------------------------------
 %macro PRORES_AC_DUAL_FN 1 ; log2_blocks (4 or 5)
 %assign BLOCK_MASK  (1 << %1) - 1
 %assign MAX_COEFFS  64 << %1
 INIT_XMM avx2, bmi2
-cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb, va, vb, posa, posb, rcba, lcba, rcbb, lcbb
+cglobal prores_decode_ac_dual%1, 1, 15, 1, 96, t0, t1, t2, bba, bbb, ptra, ptrb, va, vb, posa, posb, rcba, lcba, rcbb, lcbb
     mov     [rsp + 0], t0q
     mov     t1q, [t0q + 8]
     mov     [rsp + 8], t1q             ; safe_a
@@ -977,6 +1052,8 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     mov     [rsp + 64], t1q            ; run_q_lut
     mov     t1q, [t0q + 96]
     mov     [rsp + 72], t1q            ; lev_q_lut
+    mov     dword [rsp + 80], 0        ; ac_mask_a
+    mov     dword [rsp + 84], 0        ; ac_mask_b
 
     mov     bbaq,  [t0q + 32]          ; bb_a
     mov     bbbq,  [t0q + 40]          ; bb_b
@@ -987,11 +1064,11 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     mov     posad, [t0q + 112]         ; pos_a
     mov     posbd, [t0q + 116]         ; pos_b
     mov     rcbad, [t0q + 120]         ; run_cb_a
-    shl     rcbad, 8
+    shl     rcbad, 9
     mov     lcbad, [t0q + 124]         ; lev_cb_a
     shl     lcbad, 10
     mov     rcbbd, [t0q + 128]         ; run_cb_b
-    shl     rcbbd, 8
+    shl     rcbbd, 9
     mov     lcbbd, [t0q + 132]         ; lev_cb_b
     shl     lcbbd, 10
 
@@ -1001,18 +1078,18 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     cmp     ptrbq, [rsp + 16]
     jae     .done
 
-    cmp     vad, 18
+    cmp     vad, 19
     jb      .refill_a
 .after_refill_a:
-    cmp     vbd, 18
+    cmp     vbd, 19
     jb      .refill_b
 .after_refill_b:
 
-    ; Parallel 8-bit run LUT lookups for stream A and B
+    ; Parallel 9-bit run LUT lookups for stream A and B (L1d-resident 7 KB)
     mov     t0q, bbaq
-    shr     t0q, 56
+    shr     t0q, 55
     mov     t2q, bbbq
-    shr     t2q, 56
+    shr     t2q, 55
     mov     t1q, [rsp + 24]            ; run_lut
     add     t0q, rcbaq
     add     t2q, rcbbq
@@ -1027,7 +1104,7 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     sub     vad, t1d
     mov     rcbad, t0d
     and     rcbad, 0xF0
-    shl     rcbad, 4                   ; next_run_cb_a << 8
+    shl     rcbad, 5                   ; next_run_cb_a << 9
     shr     t0d, 8
     add     posad, t0d
 .after_run_a:
@@ -1040,7 +1117,7 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     sub     vbd, t1d
     mov     rcbbd, t2d
     and     rcbbd, 0xF0
-    shl     rcbbd, 4                   ; next_run_cb_b << 8
+    shl     rcbbd, 5                   ; next_run_cb_b << 9
     shr     t2d, 8
     add     posbd, t2d
 .after_run_b:
@@ -1072,7 +1149,7 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     shl     lcbad, 6                   ; next_lev_cb_a << 10
     shr     t0d, 8
     movsx   t0d, t0b
-    mov     [rsp + 80], t0w            ; slev_a
+    vmovd   xm0, t0d                   ; slev_a (register, 0 STLF)
 .after_lev_a:
 
     test    t2d, t2d
@@ -1087,17 +1164,23 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     shr     t2d, 8
     movsx   t2d, t2b                   ; slev_b in t2w
 .do_stores:
-    ; Store B & A via precomputed scatter table (uint16_t scatter[pos])
-    mov     t1q, [rsp + 56]            ; scatter (uint16_t*)
+    ; Store B & A via precomputed scatter table + track ac_mask_{a,b}
+    mov     t1q, [rsp + 56]            ; scatter
     movzx   t0d, word [t1q + posbq*2]
     mov     t1q, [rsp + 48]            ; out_b
     mov     [t1q + t0q*2], t2w
+    mov     t0d, 1
+    shlx    t0d, t0d, posbd
+    or      [rsp + 84], t0d
 
-    mov     t1q, [rsp + 56]            ; scatter (uint16_t*)
+    mov     t1q, [rsp + 56]            ; scatter
     movzx   t0d, word [t1q + posaq*2]
     mov     t1q, [rsp + 40]            ; out_a
-    movzx   t2d, word [rsp + 80]
+    vmovd   t2d, xm0                   ; slev_a
     mov     [t1q + t0q*2], t2w
+    mov     t0d, 1
+    shlx    t0d, t0d, posad
+    or      [rsp + 80], t0d
     jmp     .loop
 
 .refill_a:
@@ -1125,7 +1208,7 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     jmp     .after_refill_b
 
 .esc_run_a:
-    mov     [rsp + 84], t2d
+    mov     [rsp + 88], t2d
     cmp     vad, 32
     jae     .esc_run_a_ok
     mov     t0d, [ptraq]
@@ -1142,7 +1225,7 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     or      t0d, 1
     bsr     t0d, t0d
     mov     t1d, rcbad
-    shr     t1d, 3                     ; run_cb_a << 5
+    shr     t1d, 4                     ; run_cb_a << 5
     add     t0d, t1d
     mov     t1q, [rsp + 64]            ; run_q_lut
     movzx   t0d, word [t1q + t0q*2]
@@ -1175,7 +1258,7 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     add     ptraq, 4
     add     vad, 32
 .esc_run_a_ret:
-    mov     t2d, [rsp + 84]
+    mov     t2d, [rsp + 88]
     jmp     .after_run_a
 
 .esc_run_b:
@@ -1195,7 +1278,7 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     or      t0d, 1
     bsr     t0d, t0d
     mov     t1d, rcbbd
-    shr     t1d, 3                     ; run_cb_b << 5
+    shr     t1d, 4                     ; run_cb_b << 5
     add     t0d, t1d
     mov     t1q, [rsp + 64]            ; run_q_lut
     movzx   t0d, word [t1q + t0q*2]
@@ -1230,7 +1313,7 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     jmp     .after_run_b
 
 .esc_lev_a:
-    mov     [rsp + 84], t2d
+    mov     [rsp + 88], t2d
     cmp     vad, 32
     jae     .esc_lev_a_ok
     mov     t0d, [ptraq]
@@ -1271,13 +1354,13 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     mov     t0d, t1d
     xor     t0d, t2d
     sub     t0d, t2d
-    mov     [rsp + 80], t0w            ; slev_a
+    vmovd   xm0, t0d                   ; slev_a
     cmp     t1d, 9
     mov     t0d, 9
     cmova   t1d, t0d
     lea     t0q, [rel prores_lev_cb_tbl]
     movzx   lcbad, word [t0q + t1q*2]
-    mov     t2d, [rsp + 84]
+    mov     t2d, [rsp + 88]
     jmp     .after_lev_a
 
 .esc_lev_b:
@@ -1339,14 +1422,28 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
     mov     [t0q + 108], vbd
     mov     [t0q + 112], posad
     mov     [t0q + 116], posbd
-    shr     rcbad, 8
+    shr     rcbad, 9
     shr     lcbad, 10
-    shr     rcbbd, 8
+    shr     rcbbd, 9
     shr     lcbbd, 10
     mov     [t0q + 120], rcbad
     mov     [t0q + 124], lcbad
     mov     [t0q + 128], rcbbd
     mov     [t0q + 132], lcbbd
+    mov     t1d, [rsp + 80]
+    mov     t2d, [rsp + 84]
+%if %1 == 4
+    mov     posad, t1d
+    shr     posad, 16
+    or      t1d, posad
+    and     t1d, 0xFFFF
+    mov     posbd, t2d
+    shr     posbd, 16
+    or      t2d, posbd
+    and     t2d, 0xFFFF
+%endif
+    mov     [t0q + 136], t1d
+    mov     [t0q + 140], t2d
     xor     eax, eax
     RET
 
@@ -1357,6 +1454,772 @@ cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb,
 
 PRORES_AC_DUAL_FN 5
 PRORES_AC_DUAL_FN 4
+
+;-----------------------------------------------------------------------------
+; int ff_prores_decode_dc_dual_avx2_bmi2(ProresDcDualState *st)
+; Dual-stream interleaved BMI2 DC decoder (0 stack reloads, branchless delta)
+;-----------------------------------------------------------------------------
+INIT_XMM avx2, bmi2
+cglobal prores_decode_dc_dual, 1, 15, 4, 48, t0, t1, t2, bba, bbb, ptra, ptrb, va, vb, dcba, dcbb, preva, prevb, signa, signb
+    mov     [rsp + 0], t0q
+    mov     t1q, [t0q + 8]
+    mov     [rsp + 8], t1q             ; safe_a
+    mov     t1q, [t0q + 24]
+    mov     [rsp + 16], t1q            ; safe_b
+    mov     t1d, [t0q + 112]
+    mov     [rsp + 24], t1d            ; count
+    vmovq   xm0, [t0q + 64]            ; dc_lut
+    vmovq   xm1, [t0q + 72]            ; dc_q_lut
+    vmovq   xm2, [t0q + 48]            ; out_a
+    vmovq   xm3, [t0q + 56]            ; out_b
+
+    mov     ptraq,  [t0q + 0]
+    mov     ptrbq,  [t0q + 16]
+    mov     bbaq,   [t0q + 32]
+    mov     bbbq,   [t0q + 40]
+    mov     vad,    [t0q + 80]
+    mov     vbd,    [t0q + 84]
+    mov     prevad, [t0q + 88]
+    mov     prevbd, [t0q + 92]
+    mov     signad, [t0q + 96]
+    mov     signbd, [t0q + 100]
+    mov     dcbad,  [t0q + 104]
+    shl     dcbad,  8
+    mov     dcbbd,  [t0q + 108]
+    shl     dcbbd,  8
+
+.loop:
+    cmp     dword [rsp + 24], 0
+    je      .done
+    cmp     ptraq, [rsp + 8]
+    jae     .done
+    cmp     ptrbq, [rsp + 16]
+    jae     .done
+
+    cmp     vad, 8
+    jb      .refill_a
+.after_refill_a:
+    cmp     vbd, 8
+    jb      .refill_b
+.after_refill_b:
+
+    ; Parallel 8-bit DC LUT lookups for stream A and B
+    mov     t0q, bbaq
+    shr     t0q, 56
+    mov     t2q, bbbq
+    shr     t2q, 56
+    vmovq   t1q, xm0                   ; dc_lut
+    add     t0q, dcbaq
+    add     t2q, dcbbq
+    movzx   t0d, word [t1q + t0q*2]
+    movzx   t2d, word [t1q + t2q*2]
+
+    test    t0d, t0d
+    jz      .esc_a
+    mov     t1d, t0d
+    and     t1d, 0xF
+    shlx    bbaq, bbaq, t1q
+    sub     vad, t1d
+    mov     dcbad, t0d
+    and     dcbad, 0xF0
+    shl     dcbad, 4                   ; next_dc_cb_a << 8
+    shr     t0d, 8                     ; code_a
+.after_a:
+    ; Branchless ProRes DC diff update for A
+    mov     t1d, t0d
+    and     t1d, 1
+    neg     t1d
+    xor     signad, t1d
+    xor     t1d, t1d
+    test    t0d, t0d
+    cmovz   signad, t1d
+    lea     t1d, [t0q + 1]
+    shr     t1d, 1
+    xor     t1d, signad
+    sub     t1d, signad
+    add     prevad, t1d
+    vmovq   t1q, xm2
+    mov     [t1q], prevaw
+    add     t1q, 128
+    vmovq   xm2, t1q
+
+    test    t2d, t2d
+    jz      .esc_b
+    mov     t1d, t2d
+    and     t1d, 0xF
+    shlx    bbbq, bbbq, t1q
+    sub     vbd, t1d
+    mov     dcbbd, t2d
+    and     dcbbd, 0xF0
+    shl     dcbbd, 4                   ; next_dc_cb_b << 8
+    shr     t2d, 8                     ; code_b
+.after_b:
+    ; Branchless ProRes DC diff update for B
+    mov     t1d, t2d
+    and     t1d, 1
+    neg     t1d
+    xor     signbd, t1d
+    xor     t1d, t1d
+    test    t2d, t2d
+    cmovz   signbd, t1d
+    lea     t1d, [t2q + 1]
+    shr     t1d, 1
+    xor     t1d, signbd
+    sub     t1d, signbd
+    add     prevbd, t1d
+    vmovq   t1q, xm3
+    mov     [t1q], prevbw
+    add     t1q, 128
+    vmovq   xm3, t1q
+
+    dec     dword [rsp + 24]
+    jmp     .loop
+
+.refill_a:
+    mov     t0q, [ptraq]
+    bswap   t0q
+    shr     t0q, 24
+    mov     t1d, 24
+    sub     t1d, vad
+    shlx    t0q, t0q, t1q
+    or      bbaq, t0q
+    add     ptraq, 5
+    add     vad, 40
+    jmp     .after_refill_a
+
+.refill_b:
+    mov     t0q, [ptrbq]
+    bswap   t0q
+    shr     t0q, 24
+    mov     t1d, 24
+    sub     t1d, vbd
+    shlx    t0q, t0q, t1q
+    or      bbbq, t0q
+    add     ptrbq, 5
+    add     vbd, 40
+    jmp     .after_refill_b
+
+.esc_a:
+    mov     [rsp + 32], t2d
+    cmp     vad, 32
+    jae     .esc_a_ok
+    mov     t0d, [ptraq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vad
+    shlx    t0q, t0q, t1q
+    or      bbaq, t0q
+    add     ptraq, 4
+    add     vad, 32
+.esc_a_ok:
+    mov     t0q, bbaq
+    shr     t0q, 32
+    or      t0d, 1
+    bsr     t0d, t0d
+    mov     t1d, dcbad
+    shr     t1d, 3                     ; dc_cb_a << 5
+    add     t0d, t1d
+    vmovq   t1q, xm1                   ; dc_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .error
+    mov     t2d, 64
+    sub     t2d, t1d
+    shrx    t2q, bbaq, t2q
+    shlx    bbaq, bbaq, t1q
+    sub     vad, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b
+    add     t0d, t2d                   ; code_a
+    mov     t2d, t0d
+    cmp     t2d, 6
+    mov     t1d, 6
+    cmova   t2d, t1d
+    lea     t1q, [rel prores_dc_cb_tbl]
+    movzx   dcbad, word [t1q + t2q*2]
+    mov     t2d, [rsp + 32]
+    jmp     .after_a
+
+.esc_b:
+    cmp     vbd, 32
+    jae     .esc_b_ok
+    mov     t0d, [ptrbq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vbd
+    shlx    t0q, t0q, t1q
+    or      bbbq, t0q
+    add     ptrbq, 4
+    add     vbd, 32
+.esc_b_ok:
+    mov     t0q, bbbq
+    shr     t0q, 32
+    or      t0d, 1
+    bsr     t0d, t0d
+    mov     t1d, dcbbd
+    shr     t1d, 3                     ; dc_cb_b << 5
+    add     t0d, t1d
+    vmovq   t1q, xm1                   ; dc_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .error
+    mov     t2d, 64
+    sub     t2d, t1d
+    shrx    t2q, bbbq, t2q
+    shlx    bbbq, bbbq, t1q
+    sub     vbd, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b
+    add     t2d, t0d                   ; code_b
+    mov     t0d, t2d
+    cmp     t0d, 6
+    mov     t1d, 6
+    cmova   t0d, t1d
+    lea     t1q, [rel prores_dc_cb_tbl]
+    movzx   dcbbd, word [t1q + t0q*2]
+    jmp     .after_b
+
+.done:
+    mov     t0q, [rsp + 0]
+    mov     [t0q + 0], ptraq
+    mov     [t0q + 16], ptrbq
+    mov     [t0q + 32], bbaq
+    mov     [t0q + 40], bbbq
+    vmovq   [t0q + 48], xm2
+    vmovq   [t0q + 56], xm3
+    mov     [t0q + 80], vad
+    mov     [t0q + 84], vbd
+    mov     [t0q + 88], prevad
+    mov     [t0q + 92], prevbd
+    mov     [t0q + 96], signad
+    mov     [t0q + 100], signbd
+    shr     dcbad, 8
+    shr     dcbbd, 8
+    mov     [t0q + 104], dcbad
+    mov     [t0q + 108], dcbbd
+    mov     t1d, [rsp + 24]
+    mov     [t0q + 112], t1d
+    xor     eax, eax
+    RET
+
+.error:
+    mov     eax, -1
+    RET
+
+;-----------------------------------------------------------------------------
+; int ff_prores_decode_ac_single{5,4}_avx2_bmi2(ProresAcSingleState *st)
+; Zero-spill 15-GPR BMI2 single-stream AC decoder with 64B zero-padded stack
+; tail buffer so the final <=18 bytes run at full LUT + BMI2 speed (bit-exact).
+;-----------------------------------------------------------------------------
+%macro PRORES_AC_SINGLE_FN 1 ; log2_blocks (4 or 5)
+%assign MAX_COEFFS  64 << %1
+INIT_XMM avx2, bmi2
+cglobal prores_decode_ac_single%1, 1, 15, 1, 112, t0, t1, t2, bb, ptr, safe, v, pos, rcb, lcb, acmask, runlut, levlut, out, scat
+    mov     [rsp + 64], t0q            ; saved st
+    mov     t1q, [t0q + 32]
+    mov     [rsp + 72], t1q            ; run_q_lut
+    mov     t1q, [t0q + 40]
+    mov     [rsp + 80], t1q            ; lev_q_lut
+    mov     ptrq, [t0q + 0]            ; buf
+    mov     [rsp + 88], ptrq           ; saved buf
+    mov     scatq,   [t0q + 8]         ; scatter
+    mov     runlutq, [t0q + 16]        ; run_lut
+    mov     levlutq, [t0q + 24]        ; lev_lut
+    mov     outq,    [t0q + 48]        ; out
+    mov     safed,   [t0q + 56]        ; buf_size
+    mov     [rsp + 96], safed          ; saved buf_size
+    mov     t1d,     [t0q + 60]        ; bit_idx
+    mov     posd,    [t0q + 64]        ; pos
+    mov     rcbd,    [t0q + 68]        ; run_cb
+    shl     rcbd,    9
+    mov     lcbd,    [t0q + 72]        ; lev_cb
+    shl     lcbd,    10
+    mov     acmaskd, [t0q + 76]        ; ac_mask
+
+    mov     t0d, t1d                   ; bit_idx
+    mov     t2d, t1d
+    shr     t2d, 3                     ; byte_idx
+    lea     vd, [t2q + 18]
+    cmp     vd, safed
+    jae     .enter_tail
+
+    lea     safeq, [ptrq + safeq - 10] ; safe_ptr = buf + buf_size - 10
+    add     ptrq, t2q                  ; pa = buf + byte_idx
+    mov     bbq, [ptrq]
+    bswap   bbq
+    and     t1d, 7                     ; bit_off
+    shlx    bbq, bbq, t1q
+    add     ptrq, 8
+    mov     vd, 64
+    sub     vd, t1d
+
+.fast_loop:
+    cmp     ptrq, safeq
+    jae     .fast_to_tail
+
+    cmp     vd, 19
+    jb      .fast_refill
+.after_fast_refill:
+
+    mov     t0q, bbq
+    shr     t0q, 55
+    add     t0q, rcbq
+    movzx   t0d, word [runlutq + t0q*2]
+    test    t0d, t0d
+    jz      .fast_esc_run
+    mov     t1d, t0d
+    and     t1d, 0xF
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    mov     rcbd, t0d
+    and     rcbd, 0xF0
+    shl     rcbd, 5
+    shr     t0d, 8
+    add     posd, t0d
+.after_fast_run:
+    cmp     posd, MAX_COEFFS
+    jae     .error
+
+    mov     t0q, bbq
+    shr     t0q, 54
+    add     t0q, lcbq
+    movzx   t0d, word [levlutq + t0q*2]
+    test    t0d, t0d
+    jz      .fast_esc_lev
+    mov     t1d, t0d
+    and     t1d, 0xF
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    mov     lcbd, t0d
+    and     lcbd, 0xF0
+    shl     lcbd, 6
+    shr     t0d, 8
+    movsx   t0d, t0b
+.fast_store:
+    movzx   t1d, word [scatq + posq*2]
+    mov     [outq + t1q*2], t0w
+    bts     acmaskd, posd
+    jmp     .fast_loop
+
+.fast_refill:
+    mov     t0q, [ptrq]
+    bswap   t0q
+    shr     t0q, 24
+    mov     t1d, 24
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 5
+    add     vd, 40
+    jmp     .after_fast_refill
+
+.fast_esc_run:
+    cmp     vd, 32
+    jae     .fast_esc_run_ok
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+.fast_esc_run_ok:
+    mov     t0q, bbq
+    shr     t0q, 32
+    or      t0d, 1
+    bsr     t0d, t0d
+    mov     t1d, rcbd
+    shr     t1d, 4
+    add     t0d, t1d
+    mov     t1q, [rsp + 72]            ; run_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .error
+    mov     t2d, 64
+    sub     t2d, t1d
+    shrx    t2q, bbq, t2q
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b
+    add     t0d, t2d
+    lea     posd, [posq + t0q + 1]
+    cmp     t0d, 15
+    mov     t1d, 15
+    cmova   t0d, t1d
+    lea     t1q, [rel prores_run_cb_tbl]
+    movzx   rcbd, word [t1q + t0q*2]
+    cmp     vd, 10
+    jae     .after_fast_run
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+    jmp     .after_fast_run
+
+.fast_esc_lev:
+    cmp     vd, 32
+    jae     .fast_esc_lev_ok
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+.fast_esc_lev_ok:
+    mov     t0q, bbq
+    shr     t0q, 32
+    or      t0d, 1
+    bsr     t0d, t0d
+    mov     t1d, lcbd
+    shr     t1d, 5
+    add     t0d, t1d
+    mov     t1q, [rsp + 80]            ; lev_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .error
+    mov     t2d, 63
+    sub     t2d, t1d
+    shrx    t2q, bbq, t2q
+    inc     t1d
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b
+    mov     t1d, t2d
+    shr     t1d, 1
+    add     t1d, t0d
+    and     t2d, 1
+    neg     t2d
+    mov     t0d, t1d
+    xor     t0d, t2d
+    sub     t0d, t2d
+    cmp     t1d, 9
+    mov     t2d, 9
+    cmova   t1d, t2d
+    lea     t2q, [rel prores_lev_cb_tbl]
+    movzx   lcbd, word [t2q + t1q*2]
+    jmp     .fast_store
+
+.fast_to_tail:
+    sub     ptrq, [rsp + 88]
+    shl     ptrq, 3
+    sub     ptrq, vq
+    mov     t0d, ptrd
+
+.enter_tail:
+    mov     safed, [rsp + 96]          ; buf_size
+    mov     t2d, safed
+    shl     safed, 3                   ; total_bits
+    sub     safed, t0d                 ; safed = left_bits (signed!)
+    jle     .done
+
+    mov     t1d, t0d
+    shr     t1d, 3                     ; byte_idx
+    sub     t2d, t1d                   ; rem_bytes (1..18)
+    add     t1q, [rsp + 88]            ; src = buf + byte_idx
+    and     t0d, 7                     ; bit_off (0..7)
+
+    cmp     t2d, 8
+    ja      .tail_gt8                  ; 9..18 bytes -> direct bbq + aligned tail_buf
+    je      .tail_eq8
+
+    ; Zero-stack fast path for rem_bytes = 1..7 (0 stack writes, 0 STLF)
+    cmp     t2d, 4
+    jae     .tail_4to7
+    movzx   bbq, byte [t1q]
+    shl     bbq, 56
+    cmp     t2d, 1
+    je      .tail_short_ready
+    movzx   ptrq, byte [t1q + 1]
+    shl     ptrq, 48
+    or      bbq, ptrq
+    cmp     t2d, 2
+    je      .tail_short_ready
+    movzx   ptrq, byte [t1q + 2]
+    shl     ptrq, 40
+    or      bbq, ptrq
+    jmp     .tail_short_ready
+.tail_4to7:
+    mov     bbd, [t1q]
+    bswap   bbd
+    shl     bbq, 32
+    mov     ptrd, [t1q + t2q - 4]
+    bswap   ptrd
+    mov     t1d, 8
+    sub     t1d, t2d
+    shl     t1d, 3                     ; (8 - rem_bytes) * 8
+    shlx    ptrq, ptrq, t1q
+    or      bbq, ptrq
+    jmp     .tail_short_ready
+.tail_eq8:
+    mov     bbq, [t1q]
+    bswap   bbq
+.tail_short_ready:
+    shlx    bbq, bbq, t0q
+    mov     vd, 64
+    sub     vd, t0d
+    lea     ptrq, [rel prores_zero_pad]
+    jmp     .tail_loop
+
+.tail_gt8:
+    ; Load first 8 bytes directly into bbq (never reloads from stack -> 0 STLF!)
+    mov     bbq, [t1q]
+    bswap   bbq
+    shlx    bbq, bbq, t0q
+    mov     vd, 64
+    sub     vd, t0d
+
+    ; Copy remaining 1..10 bytes from [t1q+8 ..] into zeroed [rsp+0..47]
+    pxor    xm0, xm0
+    movu    [rsp + 0],  xm0
+    movu    [rsp + 16], xm0
+    movu    [rsp + 32], xm0
+    add     t1q, 8
+    sub     t2d, 8                     ; rem_tail (1..10)
+    cmp     t2d, 8
+    jae     .copy_t_ge8
+    cmp     t2d, 4
+    jae     .copy_t_4to7
+    ; 1..3 bytes: pack into one 32-bit store to [rsp] (0 STLF on 4B refill)
+    movzx   ptrd, byte [t1q]
+    cmp     t2d, 1
+    je      .copy_t_st4
+    movzx   t0d, byte [t1q + 1]
+    shl     t0d, 8
+    or      ptrd, t0d
+    cmp     t2d, 2
+    je      .copy_t_st4
+    movzx   t0d, byte [t1q + 2]
+    shl     t0d, 16
+    or      ptrd, t0d
+.copy_t_st4:
+    mov     [rsp], ptrd
+    lea     ptrq, [rsp]
+    jmp     .tail_loop
+.copy_t_4to7:
+    mov     ptrd, [t1q]
+    mov     [rsp], ptrd
+    cmp     t2d, 4
+    je      .copy_t_done
+    movzx   ptrd, byte [t1q + 4]
+    cmp     t2d, 5
+    je      .copy_t_st4b
+    movzx   t0d, byte [t1q + 5]
+    shl     t0d, 8
+    or      ptrd, t0d
+    cmp     t2d, 6
+    je      .copy_t_st4b
+    movzx   t0d, byte [t1q + 6]
+    shl     t0d, 16
+    or      ptrd, t0d
+.copy_t_st4b:
+    mov     [rsp + 4], ptrd
+    lea     ptrq, [rsp]
+    jmp     .tail_loop
+.copy_t_ge8:
+    mov     ptrq, [t1q]
+    mov     [rsp], ptrq
+    cmp     t2d, 8
+    je      .copy_t_done
+    movzx   ptrd, byte [t1q + 8]
+    cmp     t2d, 9
+    je      .copy_t_st8b
+    movzx   t0d, byte [t1q + 9]
+    shl     t0d, 8
+    or      ptrd, t0d
+.copy_t_st8b:
+    mov     [rsp + 8], ptrd
+.copy_t_done:
+    lea     ptrq, [rsp]
+
+.tail_loop:
+    test    safed, safed
+    jle     .done
+
+    cmp     vd, 32
+    jae     .tail_v_ok
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+.tail_v_ok:
+    cmp     safed, 32
+    jge     .tail_run
+    test    bbq, bbq
+    jz      .done
+
+.tail_run:
+    mov     t0q, bbq
+    shr     t0q, 55
+    add     t0q, rcbq
+    movzx   t0d, word [runlutq + t0q*2]
+    test    t0d, t0d
+    jz      .tail_esc_run
+    mov     t1d, t0d
+    and     t1d, 0xF
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    sub     safed, t1d
+    mov     rcbd, t0d
+    and     rcbd, 0xF0
+    shl     rcbd, 5
+    shr     t0d, 8
+    add     posd, t0d
+.after_tail_run:
+    cmp     posd, MAX_COEFFS
+    jae     .error
+
+    mov     t0q, bbq
+    shr     t0q, 54
+    add     t0q, lcbq
+    movzx   t0d, word [levlutq + t0q*2]
+    test    t0d, t0d
+    jz      .tail_esc_lev
+    mov     t1d, t0d
+    and     t1d, 0xF
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    sub     safed, t1d
+    mov     lcbd, t0d
+    and     lcbd, 0xF0
+    shl     lcbd, 6
+    shr     t0d, 8
+    movsx   t0d, t0b
+.tail_store:
+    movzx   t1d, word [scatq + posq*2]
+    mov     [outq + t1q*2], t0w
+    bts     acmaskd, posd
+    jmp     .tail_loop
+
+.tail_esc_run:
+    mov     t0q, bbq
+    shr     t0q, 32
+    or      t0d, 1
+    bsr     t0d, t0d
+    mov     t1d, rcbd
+    shr     t1d, 4
+    add     t0d, t1d
+    mov     t1q, [rsp + 72]            ; run_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .error
+    mov     t2d, 64
+    sub     t2d, t1d
+    shrx    t2q, bbq, t2q
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    sub     safed, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b
+    add     t0d, t2d
+    lea     posd, [posq + t0q + 1]
+    cmp     t0d, 15
+    mov     t1d, 15
+    cmova   t0d, t1d
+    lea     t1q, [rel prores_run_cb_tbl]
+    movzx   rcbd, word [t1q + t0q*2]
+    cmp     vd, 10
+    jae     .after_tail_run
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+    jmp     .after_tail_run
+
+.tail_esc_lev:
+    cmp     vd, 32
+    jae     .tail_esc_lev_ok
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+.tail_esc_lev_ok:
+    mov     t0q, bbq
+    shr     t0q, 32
+    or      t0d, 1
+    bsr     t0d, t0d
+    mov     t1d, lcbd
+    shr     t1d, 5
+    add     t0d, t1d
+    mov     t1q, [rsp + 80]            ; lev_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .error
+    mov     t2d, 63
+    sub     t2d, t1d
+    shrx    t2q, bbq, t2q
+    inc     t1d
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    sub     safed, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b
+    mov     t1d, t2d
+    shr     t1d, 1
+    add     t1d, t0d
+    and     t2d, 1
+    neg     t2d
+    mov     t0d, t1d
+    xor     t0d, t2d
+    sub     t0d, t2d
+    cmp     t1d, 9
+    mov     t2d, 9
+    cmova   t1d, t2d
+    lea     t2q, [rel prores_lev_cb_tbl]
+    movzx   lcbd, word [t2q + t1q*2]
+    jmp     .tail_store
+
+.done:
+    mov     t0q, [rsp + 64]
+%if %1 == 4
+    mov     t1d, acmaskd
+    shr     t1d, 16
+    or      acmaskd, t1d
+    and     acmaskd, 0xFFFF
+%endif
+    mov     [t0q + 76], acmaskd
+    xor     eax, eax
+    RET
+
+.error:
+    mov     eax, -1
+    RET
+%endmacro
+
+PRORES_AC_SINGLE_FN 5
+PRORES_AC_SINGLE_FN 4
 %endif
 
 %endif
