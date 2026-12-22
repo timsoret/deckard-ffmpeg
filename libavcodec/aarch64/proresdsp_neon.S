@@ -33,6 +33,12 @@ const prores_idct12_consts, align=4
         .word  65534,  8192,     4,  4091
 endconst
 
+const prores_bayer_consts, align=4
+        .short 22725, 21407, 19265, 16384, 12873, 8867, 4520, 4096
+        .word  22725, 21407, 19265, 16384
+        .word  12873,  8867,  4520,     1
+endconst
+
 .macro smull1 a, b, c
         smull           \a, \b, \c
 .endm
@@ -738,5 +744,437 @@ function ff_prores_dc_splat2h_12_neon, export=1
         stp             q0,  q1,  [x5]
         stp             q0,  q1,  [x6]
         stp             q0,  q1,  [x7]
+        ret
+endfunc
+
+/* ==========================================================================
+ * ProRes RAW 16-bit Bayer IDCT + 8-point linearization curve (AArch64 NEON)
+ * Bit-exact with C prores_idct_bayer_16 + put_pixel_bayer_lin_curve_12.
+ * ========================================================================== */
+
+.macro TRANSPOSE_4X4_S a0, a1, a2, a3, d0, d1, d2, d3, t0, t1, t2, t3
+        trn1            \t0\().4s, \a0\().4s, \a1\().4s
+        trn2            \t1\().4s, \a0\().4s, \a1\().4s
+        trn1            \t2\().4s, \a2\().4s, \a3\().4s
+        trn2            \t3\().4s, \a2\().4s, \a3\().4s
+        trn1            \d0\().2d, \t0\().2d, \t2\().2d
+        trn2            \d2\().2d, \t0\().2d, \t2\().2d
+        trn1            \d1\().2d, \t1\().2d, \t3\().2d
+        trn2            \d3\().2d, \t1\().2d, \t3\().2d
+.endm
+
+.macro BAYER_DEQUANT_ROW idx, dst, zero_blk
+        ldp             q2, q3, [x6]
+.if \zero_blk
+        stp             q15, q15, [x6]
+.endif
+        add             x6, x6, #32
+        ldr             q4, [x4, #(\idx * 16)]
+        sxtl            v5.4s, v4.4h
+        sxtl2           v6.4s, v4.8h
+        mul             v2.4s, v2.4s, v5.4s
+        mul             v3.4s, v3.4s, v6.4s
+        sqxtn           \dst\().4h, v2.4s
+        sqxtn2          \dst\().8h, v3.4s
+.endm
+
+/* Row half-pass: v16..v23 int16 cols -> v24..v31 int32 rows (>> 13) */
+.macro BAYER_ROW_HALF m_suf, lane
+        mov             v2.16b, v1.16b
+        smlal\m_suf     v2.4s,  v16\lane, v0.h[3]
+        smull\m_suf     v3.4s,  v18\lane, v0.h[1]
+        smull\m_suf     v4.4s,  v18\lane, v0.h[5]
+        add             v8.4s,  v2.4s,  v3.4s
+        add             v9.4s,  v2.4s,  v4.4s
+        sub             v10.4s, v2.4s,  v4.4s
+        sub             v11.4s, v2.4s,  v3.4s
+
+        smull\m_suf     v2.4s,  v20\lane, v0.h[3]
+        smull\m_suf     v3.4s,  v22\lane, v0.h[5]
+        smull\m_suf     v4.4s,  v22\lane, v0.h[1]
+        add             v5.4s,  v2.4s,  v3.4s
+        sub             v6.4s,  v2.4s,  v3.4s
+        add             v7.4s,  v2.4s,  v4.4s
+        sub             v2.4s,  v2.4s,  v4.4s
+        add             v8.4s,  v8.4s,  v5.4s
+        sub             v9.4s,  v9.4s,  v7.4s
+        sub             v10.4s, v10.4s, v2.4s
+        add             v11.4s, v11.4s, v6.4s
+
+        smull\m_suf     v12.4s, v17\lane, v0.h[0]
+        smull\m_suf     v13.4s, v17\lane, v0.h[2]
+        smull\m_suf     v14.4s, v17\lane, v0.h[4]
+        smull\m_suf     v15.4s, v17\lane, v0.h[6]
+
+        smlal\m_suf     v12.4s, v19\lane, v0.h[2]
+        smlsl\m_suf     v13.4s, v19\lane, v0.h[6]
+        smlsl\m_suf     v14.4s, v19\lane, v0.h[0]
+        smlsl\m_suf     v15.4s, v19\lane, v0.h[4]
+
+        smlal\m_suf     v12.4s, v21\lane, v0.h[4]
+        smlsl\m_suf     v13.4s, v21\lane, v0.h[0]
+        smlal\m_suf     v14.4s, v21\lane, v0.h[6]
+        smlal\m_suf     v15.4s, v21\lane, v0.h[2]
+
+        smlal\m_suf     v12.4s, v23\lane, v0.h[6]
+        smlsl\m_suf     v13.4s, v23\lane, v0.h[4]
+        smlal\m_suf     v14.4s, v23\lane, v0.h[2]
+        smlsl\m_suf     v15.4s, v23\lane, v0.h[0]
+
+        add             v24.4s, v8.4s,  v12.4s
+        sub             v31.4s, v8.4s,  v12.4s
+        add             v25.4s, v9.4s,  v13.4s
+        sub             v30.4s, v9.4s,  v13.4s
+        add             v26.4s, v10.4s, v14.4s
+        sub             v29.4s, v10.4s, v14.4s
+        add             v27.4s, v11.4s, v15.4s
+        sub             v28.4s, v11.4s, v15.4s
+
+        sshr            v24.4s, v24.4s, #13
+        sshr            v25.4s, v25.4s, #13
+        sshr            v26.4s, v26.4s, #13
+        sshr            v27.4s, v27.4s, #13
+        sshr            v28.4s, v28.4s, #13
+        sshr            v29.4s, v29.4s, #13
+        sshr            v30.4s, v30.4s, #13
+        sshr            v31.4s, v31.4s, #13
+.endm
+
+/* Column half-pass: v16..v23 int32 rows -> v2..v9 = [out0, out7, out1, out6, out2, out5, out3, out4] */
+.macro BAYER_COL_HALF
+        dup             v2.4s,  v1.s[3]
+        add             v2.4s,  v16.4s, v2.4s
+        shl             v2.4s,  v2.4s,  #14
+        shl             v3.4s,  v20.4s, #14
+        add             v4.4s,  v2.4s,  v3.4s
+        sub             v5.4s,  v2.4s,  v3.4s
+        mul             v6.4s,  v18.4s, v0.s[1]
+        mla             v6.4s,  v22.4s, v1.s[1]
+        mul             v7.4s,  v18.4s, v1.s[1]
+        mls             v7.4s,  v22.4s, v0.s[1]
+        add             v8.4s,  v4.4s,  v6.4s
+        sub             v11.4s, v4.4s,  v6.4s
+        add             v9.4s,  v5.4s,  v7.4s
+        sub             v10.4s, v5.4s,  v7.4s
+
+        mul             v12.4s, v17.4s, v0.s[0]
+        mul             v13.4s, v17.4s, v0.s[2]
+        mul             v14.4s, v17.4s, v1.s[0]
+        mul             v15.4s, v17.4s, v1.s[2]
+
+        mla             v12.4s, v19.4s, v0.s[2]
+        mls             v13.4s, v19.4s, v1.s[2]
+        mls             v14.4s, v19.4s, v0.s[0]
+        mls             v15.4s, v19.4s, v1.s[0]
+
+        mla             v12.4s, v21.4s, v1.s[0]
+        mls             v13.4s, v21.4s, v0.s[0]
+        mla             v14.4s, v21.4s, v1.s[2]
+        mla             v15.4s, v21.4s, v0.s[2]
+
+        mla             v12.4s, v23.4s, v1.s[2]
+        mls             v13.4s, v23.4s, v1.s[0]
+        mla             v14.4s, v23.4s, v0.s[2]
+        mls             v15.4s, v23.4s, v0.s[0]
+
+        add             v2.4s,  v8.4s,  v12.4s
+        sub             v3.4s,  v8.4s,  v12.4s
+        add             v4.4s,  v9.4s,  v13.4s
+        sub             v5.4s,  v9.4s,  v13.4s
+        add             v6.4s,  v10.4s, v14.4s
+        sub             v7.4s,  v10.4s, v14.4s
+        add             v8.4s,  v11.4s, v15.4s
+        sub             v9.4s,  v11.4s, v15.4s
+        sshr            v2.4s,  v2.4s,  #15
+        sshr            v3.4s,  v3.4s,  #15
+        sshr            v4.4s,  v4.4s,  #15
+        sshr            v5.4s,  v5.4s,  #15
+        sshr            v6.4s,  v6.4s,  #15
+        sshr            v7.4s,  v7.4s,  #15
+        sshr            v8.4s,  v8.4s,  #15
+        sshr            v9.4s,  v9.4s,  #15
+.endm
+
+.macro BAYER_LIN_SETUP
+        ldr             q10, [x5]
+        movi            v11.16b, #0
+        ext             v11.16b, v10.16b, v11.16b, #2
+        sub             v11.8h,  v11.8h,  v10.8h
+        movi            v12.4s,  #0x80, lsl #8
+        movi            v13.8h,  #1, lsl #8
+        movi            v14.4s,  #0x10, lsl #8
+.endm
+
+.macro BAYER_LIN_PAIR srcA, srcB, dstA, dstB, half
+        add             v15.4s, \srcA\().4s, v12.4s
+        add             v16.4s, \srcB\().4s, v12.4s
+        sqxtun          v15.4h, v15.4s
+        sqxtun2         v15.8h, v16.4s
+        ushr            v16.8h, v15.8h, #13
+        bic             v15.8h, #0xe0, lsl #8
+        shl             v16.8h, v16.8h, #1
+        shl             v17.8h, v16.8h, #8
+        orr             v16.16b, v16.16b, v17.16b
+        add             v16.8h, v16.8h, v13.8h
+        tbl             v17.16b, {v10.16b}, v16.16b
+        tbl             v18.16b, {v11.16b}, v16.16b
+        uxtl            v19.4s, v17.4h
+        uxtl2           v20.4s, v17.8h
+        shl             v19.4s, v19.4s, #13
+        shl             v20.4s, v20.4s, #13
+        add             v19.4s, v19.4s, v14.4s
+        add             v20.4s, v20.4s, v14.4s
+        umlal           v19.4s, v18.4h, v15.4h
+        umlal2          v20.4s, v18.8h, v15.8h
+        ushr            v19.4s, v19.4s, #13
+        ushr            v20.4s, v20.4s, #13
+        uqxtn           v19.4h, v19.4s
+        uqxtn2          v19.8h, v20.4s
+        mov             \dstA\().d[\half], v19.d[0]
+        mov             \dstB\().d[\half], v19.d[1]
+.endm
+
+/* Full 8x8 Bayer IDCT + linearization: x6=block, x4=qmat, x5=lin, x7=consts -> v24.8h..v31.8h */
+.macro BAYER_IDCT_BLOCK zero_blk
+.if \zero_blk
+        movi            v15.16b, #0
+.endif
+        BAYER_DEQUANT_ROW 0, v16, \zero_blk
+        BAYER_DEQUANT_ROW 1, v17, \zero_blk
+        BAYER_DEQUANT_ROW 2, v18, \zero_blk
+        BAYER_DEQUANT_ROW 3, v19, \zero_blk
+        BAYER_DEQUANT_ROW 4, v20, \zero_blk
+        BAYER_DEQUANT_ROW 5, v21, \zero_blk
+        BAYER_DEQUANT_ROW 6, v22, \zero_blk
+        BAYER_DEQUANT_ROW 7, v23, \zero_blk
+
+        TRANSPOSE_8X8   v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31
+        mov             v16.16b, v24.16b
+        mov             v17.16b, v25.16b
+        mov             v18.16b, v26.16b
+        mov             v19.16b, v27.16b
+        mov             v20.16b, v28.16b
+        mov             v21.16b, v29.16b
+        mov             v22.16b, v30.16b
+        mov             v23.16b, v31.16b
+
+        ldr             q0, [x7]
+        movi            v1.4s, #0x10, lsl #8
+
+        BAYER_ROW_HALF  1, .4h
+        TRANSPOSE_4X4_S v24, v25, v26, v27, v2, v3, v4, v5, v6, v7, v8, v9
+        stp             q2, q3, [sp, #64]
+        stp             q4, q5, [sp, #96]
+        TRANSPOSE_4X4_S v28, v29, v30, v31, v2, v3, v4, v5, v6, v7, v8, v9
+        stp             q2, q3, [sp, #128]
+        stp             q4, q5, [sp, #160]
+
+        BAYER_ROW_HALF  2, .8h
+        TRANSPOSE_4X4_S v28, v29, v30, v31, v2, v3, v4, v5, v6, v7, v8, v9
+        stp             q2, q3, [sp, #192]
+        stp             q4, q5, [sp, #224]
+        TRANSPOSE_4X4_S v24, v25, v26, v27, v20, v21, v22, v23, v6, v7, v8, v9
+
+        ldp             q16, q17, [sp, #64]
+        ldp             q18, q19, [sp, #96]
+        ldp             q0,  q1,  [x7, #16]
+        BAYER_COL_HALF
+        BAYER_LIN_SETUP
+        BAYER_LIN_PAIR  v2, v3, v24, v31, 0
+        BAYER_LIN_PAIR  v4, v5, v25, v30, 0
+        BAYER_LIN_PAIR  v6, v7, v26, v29, 0
+        BAYER_LIN_PAIR  v8, v9, v27, v28, 0
+
+        ldp             q16, q17, [sp, #128]
+        ldp             q18, q19, [sp, #160]
+        ldp             q20, q21, [sp, #192]
+        ldp             q22, q23, [sp, #224]
+        BAYER_COL_HALF
+        BAYER_LIN_SETUP
+        BAYER_LIN_PAIR  v2, v3, v24, v31, 1
+        BAYER_LIN_PAIR  v4, v5, v25, v30, 1
+        BAYER_LIN_PAIR  v6, v7, v26, v29, 1
+        BAYER_LIN_PAIR  v8, v9, v27, v28, 1
+.endm
+
+.macro BAYER_STORE_SINGLE_ROW vreg, advance
+        umov            x8, \vreg\().d[0]
+        umov            x9, \vreg\().d[1]
+        strh            w8, [x0, #0]
+        lsr             x8, x8, #16
+        strh            w8, [x0, #4]
+        lsr             x8, x8, #16
+        strh            w8, [x0, #8]
+        lsr             x8, x8, #16
+        strh            w8, [x0, #12]
+        strh            w9, [x0, #16]
+        lsr             x9, x9, #16
+        strh            w9, [x0, #20]
+        lsr             x9, x9, #16
+        strh            w9, [x0, #24]
+        lsr             x9, x9, #16
+        strh            w9, [x0, #28]
+.if \advance
+        add             x0, x0, x1
+.endif
+.endm
+
+.macro BAYER_STORE_PAIR_ROW veven, vodd, advance
+        zip1            v0.8h, \veven\().8h, \vodd\().8h
+        zip2            v1.8h, \veven\().8h, \vodd\().8h
+        stp             q0, q1, [x0]
+.if \advance
+        add             x0, x0, x1
+.endif
+.endm
+
+/*
+ * void ff_prores_idct_put_bayer_neon(uint16_t *out, ptrdiff_t linesize,
+ *                                    int32_t *block, const int16_t *qmat,
+ *                                    const uint16_t *lin_curve)
+ */
+function ff_prores_idct_put_bayer_neon, export=1
+        sub             sp,  sp,  #256
+        stp             d8,  d9,  [sp, #0]
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        mov             x5, x4
+        mov             x4, x3
+        mov             x6, x2
+        movrel          x7, prores_bayer_consts
+
+        BAYER_IDCT_BLOCK 0
+
+        lsl             x1, x1, #2
+        BAYER_STORE_SINGLE_ROW v24, 1
+        BAYER_STORE_SINGLE_ROW v25, 1
+        BAYER_STORE_SINGLE_ROW v26, 1
+        BAYER_STORE_SINGLE_ROW v27, 1
+        BAYER_STORE_SINGLE_ROW v28, 1
+        BAYER_STORE_SINGLE_ROW v29, 1
+        BAYER_STORE_SINGLE_ROW v30, 1
+        BAYER_STORE_SINGLE_ROW v31, 0
+
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp, #0]
+        add             sp,  sp,  #256
+        ret
+endfunc
+
+/*
+ * void ff_prores_idct_put_bayer_pair_neon(uint16_t *out, ptrdiff_t linesize,
+ *                                         int32_t *blk0, int32_t *blk1,
+ *                                         const int16_t *qmat,
+ *                                         const uint16_t *lin_curve)
+ */
+function ff_prores_idct_put_bayer_pair_neon, export=1
+        sub             sp,  sp,  #384
+        stp             d8,  d9,  [sp, #0]
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+
+        movrel          x7, prores_bayer_consts
+
+        mov             x6, x2
+        BAYER_IDCT_BLOCK 1
+        stp             q24, q25, [sp, #256]
+        stp             q26, q27, [sp, #288]
+        stp             q28, q29, [sp, #320]
+        stp             q30, q31, [sp, #352]
+
+        mov             x6, x3
+        BAYER_IDCT_BLOCK 1
+
+        ldp             q16, q17, [sp, #256]
+        ldp             q18, q19, [sp, #288]
+        ldp             q20, q21, [sp, #320]
+        ldp             q22, q23, [sp, #352]
+
+        lsl             x1, x1, #2
+        BAYER_STORE_PAIR_ROW v16, v24, 1
+        BAYER_STORE_PAIR_ROW v17, v25, 1
+        BAYER_STORE_PAIR_ROW v18, v26, 1
+        BAYER_STORE_PAIR_ROW v19, v27, 1
+        BAYER_STORE_PAIR_ROW v20, v28, 1
+        BAYER_STORE_PAIR_ROW v21, v29, 1
+        BAYER_STORE_PAIR_ROW v22, v30, 1
+        BAYER_STORE_PAIR_ROW v23, v31, 0
+
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp, #0]
+        add             sp,  sp,  #384
+        ret
+endfunc
+
+/*
+ * void ff_prores_dc_splat_bayer_pair_neon(uint16_t *out, ptrdiff_t linesize,
+ *                                         int32_t *blk0, int32_t *blk1,
+ *                                         const int16_t *qmat,
+ *                                         const uint16_t *lin_curve)
+ * Bit-exact DC-only paired Bayer splat (zeros blk0[0] & blk1[0], 0 stack).
+ */
+function ff_prores_dc_splat_bayer_pair_neon, export=1
+        ldr             w6,  [x2]
+        ldr             w7,  [x3]
+        str             wzr, [x2]
+        str             wzr, [x3]
+        ldrsh           w8,  [x4]
+        mul             w6,  w6, w8
+        mul             w7,  w7, w8
+        movi            v0.4s, #0
+        ins             v0.s[0], w6
+        ins             v0.s[1], w7
+        sqxtn           v0.4h, v0.4s
+        sxtl            v0.4s, v0.4h
+        movi            v1.4s, #0x80, lsl #8
+        add             v0.4s, v0.4s, v1.4s
+        sqxtun          v0.4h, v0.4s
+
+        ldr             q2, [x5]
+        movi            v3.16b, #0
+        ext             v3.16b, v2.16b, v3.16b, #2
+        sub             v3.8h,  v3.8h,  v2.8h
+
+        ushr            v4.8h, v0.8h, #13
+        bic             v0.8h, #0xe0, lsl #8
+        shl             v4.8h, v4.8h, #1
+        shl             v5.8h, v4.8h, #8
+        orr             v4.16b, v4.16b, v5.16b
+        movi            v5.8h, #1, lsl #8
+        add             v4.8h, v4.8h, v5.8h
+        tbl             v6.16b, {v2.16b}, v4.16b
+        tbl             v7.16b, {v3.16b}, v4.16b
+        uxtl            v2.4s, v6.4h
+        shl             v2.4s, v2.4s, #13
+        movi            v3.4s, #0x10, lsl #8
+        add             v2.4s, v2.4s, v3.4s
+        umlal           v2.4s, v7.4h, v0.4h
+        ushr            v2.4s, v2.4s, #13
+        uqxtn           v2.4h, v2.4s
+        dup             v0.4s, v2.s[0]
+
+        lsl             x1, x1, #2
+        stp             q0, q0, [x0]
+        add             x0, x0, x1
+        stp             q0, q0, [x0]
+        add             x0, x0, x1
+        stp             q0, q0, [x0]
+        add             x0, x0, x1
+        stp             q0, q0, [x0]
+        add             x0, x0, x1
+        stp             q0, q0, [x0]
+        add             x0, x0, x1
+        stp             q0, q0, [x0]
+        add             x0, x0, x1
+        stp             q0, q0, [x0]
+        add             x0, x0, x1
+        stp             q0, q0, [x0]
         ret
 endfunc

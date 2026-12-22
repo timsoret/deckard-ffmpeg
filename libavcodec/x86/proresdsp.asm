@@ -106,6 +106,30 @@ prores_lev_cb_tbl:  dw 0<<10, 3<<10, 1<<10, 2<<10, 0<<10, 4<<10, 4<<10, 4<<10, 4
 prores_dc_cb_tbl:   dw 0<<8, 1<<8, 1<<8, 2<<8, 2<<8, 3<<8, 3<<8
 align 16
 prores_zero_pad:    times 64 db 0
+align 32
+pd_w1_16:           times 8 dd 22725
+pd_w2_16:           times 8 dd 21407
+pd_w3_16:           times 8 dd 19265
+pd_w5_16:           times 8 dd 12873
+pd_w6_16:           times 8 dd  8867
+pd_w7_16:           times 8 dd  4520
+pd_1_256:           times 8 dd 1
+pd_4096:            times 8 dd 4096
+pd_0x1fff:          times 8 dd 0x1FFF
+pd_32768:           times 8 dd 32768
+pd_65535:           times 8 dd 65535
+pd_neg32768:        times 8 dd -32768
+pd_32767:           times 8 dd 32767
+prraw_ac_to_ln_tbl: dw 0<<9, 1<<9, 2<<9, 2<<9, 3<<9, 3<<9, 4<<9, 4<<9, 5<<9, 5<<9, 5<<9, 5<<9, 5<<9, 5<<9, 6<<9
+prraw_rn_to_cb_tbl: dw 0<<8, 1<<8, 2<<8, 2<<8, 3<<8, 3<<8, 4<<8, 4<<8, 5<<8, 5<<8, 6<<8, 6<<8, 7<<8
+                    times 12 dw 8<<8
+                    dw 9<<8, 9<<8, 10<<8
+prraw_ac_to_cb_tbl: dw 0<<9, 1<<9, 2<<9, 2<<9, 3<<9, 3<<9, 3<<9, 4<<9, 4<<9, 4<<9
+                    times 8  dw 5<<9
+                    dw 6<<9, 6<<9
+                    times 22 dw 7<<9
+                    times 52 dw 8<<9
+                    dw 9<<9
 %endif
 
 SECTION .text
@@ -2220,6 +2244,977 @@ cglobal prores_decode_ac_single%1, 1, 15, 1, 112, t0, t1, t2, bb, ptr, safe, v, 
 
 PRORES_AC_SINGLE_FN 5
 PRORES_AC_SINGLE_FN 4
+
+;-----------------------------------------------------------------------------
+; ProRes RAW 16-bit Bayer IDCT + 8-point linearization curve (AVX2)
+; Bit-exact to C prores_idct_put_bayer_12_c for all int32_t block inputs,
+; int16_t qmat, and uint16_t lin_curve[8].
+;-----------------------------------------------------------------------------
+%macro TRANSPOSE8x8W_XMM 0
+    vpunpcklwd  xm8,  xm0,  xm1
+    vpunpckhwd  xm9,  xm0,  xm1
+    vpunpcklwd  xm10, xm2,  xm3
+    vpunpckhwd  xm11, xm2,  xm3
+    vpunpcklwd  xm0,  xm4,  xm5
+    vpunpckhwd  xm1,  xm4,  xm5
+    vpunpcklwd  xm2,  xm6,  xm7
+    vpunpckhwd  xm3,  xm6,  xm7
+
+    vpunpckldq  xm4,  xm8,  xm10
+    vpunpckhdq  xm5,  xm8,  xm10
+    vpunpckldq  xm6,  xm9,  xm11
+    vpunpckhdq  xm7,  xm9,  xm11
+    vpunpckldq  xm8,  xm0,  xm2
+    vpunpckhdq  xm9,  xm0,  xm2
+    vpunpckldq  xm10, xm1,  xm3
+    vpunpckhdq  xm11, xm1,  xm3
+
+    vpunpcklqdq xm0,  xm4,  xm8
+    vpunpckhqdq xm1,  xm4,  xm8
+    vpunpcklqdq xm2,  xm5,  xm9
+    vpunpckhqdq xm3,  xm5,  xm9
+    vpunpcklqdq xm4,  xm6,  xm10
+    vpunpckhqdq xm5,  xm6,  xm10
+    vpunpcklqdq xm6,  xm7,  xm11
+    vpunpckhqdq xm7,  xm7,  xm11
+%endmacro
+
+%macro TRANSPOSE8x8W_YMM2 0
+    vpunpcklwd  m8,  m0,  m1
+    vpunpckhwd  m9,  m0,  m1
+    vpunpcklwd  m10, m2,  m3
+    vpunpckhwd  m11, m2,  m3
+    vpunpcklwd  m0,  m4,  m5
+    vpunpckhwd  m1,  m4,  m5
+    vpunpcklwd  m2,  m6,  m7
+    vpunpckhwd  m3,  m6,  m7
+
+    vpunpckldq  m4,  m8,  m10
+    vpunpckhdq  m5,  m8,  m10
+    vpunpckldq  m6,  m9,  m11
+    vpunpckhdq  m7,  m9,  m11
+    vpunpckldq  m8,  m0,  m2
+    vpunpckhdq  m9,  m0,  m2
+    vpunpckldq  m10, m1,  m3
+    vpunpckhdq  m11, m1,  m3
+
+    vpunpcklqdq m0,  m4,  m8
+    vpunpckhqdq m1,  m4,  m8
+    vpunpcklqdq m2,  m5,  m9
+    vpunpckhqdq m3,  m5,  m9
+    vpunpcklqdq m4,  m6,  m10
+    vpunpckhqdq m5,  m6,  m10
+    vpunpcklqdq m6,  m7,  m11
+    vpunpckhqdq m7,  m7,  m11
+%endmacro
+
+; Row + int32 transpose + Column pass starting from transposed int16 cols xm0..xm7
+%macro PRORES_BAYER_IDCT_FROM_XMM 0
+    ; Pack column pairs (0,4), (2,6), (1,3), (5,7) into YMM for 8-row parallel pmaddwd
+    vpunpcklwd   xm8,  xm0, xm4
+    vpunpckhwd   xm12, xm0, xm4
+    vinserti128  m8,   m8,  xm12, 1
+    vpunpcklwd   xm9,  xm2, xm6
+    vpunpckhwd   xm12, xm2, xm6
+    vinserti128  m9,   m9,  xm12, 1
+    vpunpcklwd   xm10, xm1, xm3
+    vpunpckhwd   xm12, xm1, xm3
+    vinserti128  m10,  m10, xm12, 1
+    vpunpcklwd   xm11, xm5, xm7
+    vpunpckhwd   xm12, xm5, xm7
+    vinserti128  m11,  m11, xm12, 1
+
+    ; Row pass even terms (a0..a3 in m0..m3)
+    vpmaddwd     m12, m8,  [w4_plus_w4_10]
+    vpmaddwd     m13, m8,  [w4_min_w4_10]
+    vpaddd       m12, m12, [pd_4096]
+    vpaddd       m13, m13, [pd_4096]
+    vpmaddwd     m14, m9,  [w2_plus_w6_10]
+    vpmaddwd     m15, m9,  [w6_min_w2_10]
+    vpaddd       m0,  m12, m14
+    vpsubd       m3,  m12, m14
+    vpaddd       m1,  m13, m15
+    vpsubd       m2,  m13, m15
+
+    ; Row pass odd terms (b0..b3 in m4..m7)
+    vpmaddwd     m4,  m10, [w1_plus_w3_256]
+    vpmaddwd     m12, m11, [w5_plus_w7_256]
+    vpaddd       m4,  m4,  m12
+    vpmaddwd     m5,  m10, [w3_min_w7_256]
+    vpmaddwd     m13, m11, [w1_plus_w5_256]
+    vpsubd       m5,  m5,  m13
+    vpmaddwd     m6,  m10, [w5_min_w1_256]
+    vpmaddwd     m14, m11, [w7_plus_w3_256]
+    vpaddd       m6,  m6,  m14
+    vpmaddwd     m7,  m10, [w7_min_w5_256]
+    vpmaddwd     m15, m11, [w3_min_w1_256]
+    vpaddd       m7,  m7,  m15
+
+    ; Row butterfly + >> 13 into m8..m15 (columns 0..7 across rows 0..7)
+    vpaddd       m8,  m0,  m4
+    vpsubd       m15, m0,  m4
+    vpsrad       m8,  m8,  13
+    vpsrad       m15, m15, 13
+    vpaddd       m9,  m1,  m5
+    vpsubd       m14, m1,  m5
+    vpsrad       m9,  m9,  13
+    vpsrad       m14, m14, 13
+    vpaddd       m10, m2,  m6
+    vpsubd       m13, m2,  m6
+    vpsrad       m10, m10, 13
+    vpsrad       m13, m13, 13
+    vpaddd       m11, m3,  m7
+    vpsubd       m12, m3,  m7
+    vpsrad       m11, m11, 13
+    vpsrad       m12, m12, 13
+
+    ; 8x8 int32 transpose m8..m15 -> m0..m7 (rows 0..7 across cols 0..7)
+    vpunpckldq   m0,  m8,  m9
+    vpunpckhdq   m1,  m8,  m9
+    vpunpckldq   m2,  m10, m11
+    vpunpckhdq   m3,  m10, m11
+    vpunpckldq   m4,  m12, m13
+    vpunpckhdq   m5,  m12, m13
+    vpunpckldq   m6,  m14, m15
+    vpunpckhdq   m7,  m14, m15
+
+    vpunpcklqdq  m8,  m0,  m2
+    vpunpckhqdq  m9,  m0,  m2
+    vpunpcklqdq  m10, m1,  m3
+    vpunpckhqdq  m11, m1,  m3
+    vpunpcklqdq  m12, m4,  m6
+    vpunpckhqdq  m13, m4,  m6
+    vpunpcklqdq  m14, m5,  m7
+    vpunpckhqdq  m15, m5,  m7
+
+    vperm2i128   m0,  m8,  m12, 0x20
+    vperm2i128   m1,  m9,  m13, 0x20
+    vperm2i128   m2,  m10, m14, 0x20
+    vperm2i128   m3,  m11, m15, 0x20
+    vperm2i128   m4,  m8,  m12, 0x31
+    vperm2i128   m5,  m9,  m13, 0x31
+    vperm2i128   m6,  m10, m14, 0x31
+    vperm2i128   m7,  m11, m15, 0x31
+
+    ; Column pass even terms (a0..a3 in m8..m11)
+    vpaddd       m8,  m0,  [pd_1_256]
+    vpslld       m8,  m8,  14
+    vpslld       m9,  m4,  14
+    vpaddd       m12, m8,  m9
+    vpsubd       m13, m8,  m9
+    vpmulld      m14, m2,  [pd_w2_16]
+    vpmulld      m15, m6,  [pd_w6_16]
+    vpaddd       m14, m14, m15
+    vpmulld      m15, m2,  [pd_w6_16]
+    vpmulld      m0,  m6,  [pd_w2_16]
+    vpsubd       m15, m15, m0
+    vpaddd       m8,  m12, m14
+    vpsubd       m11, m12, m14
+    vpaddd       m9,  m13, m15
+    vpsubd       m10, m13, m15
+
+    ; Column pass odd terms (b0..b3 in m12..m15, m0/m2/m4/m6 scratch)
+    vpmulld      m12, m1,  [pd_w1_16]
+    vpmulld      m13, m1,  [pd_w3_16]
+    vpmulld      m14, m1,  [pd_w5_16]
+    vpmulld      m15, m1,  [pd_w7_16]
+
+    vpmulld      m0,  m3,  [pd_w3_16]
+    vpmulld      m2,  m3,  [pd_w7_16]
+    vpmulld      m4,  m3,  [pd_w1_16]
+    vpmulld      m6,  m3,  [pd_w5_16]
+    vpaddd       m12, m12, m0
+    vpsubd       m13, m13, m2
+    vpsubd       m14, m14, m4
+    vpsubd       m15, m15, m6
+
+    vpmulld      m0,  m5,  [pd_w5_16]
+    vpmulld      m2,  m5,  [pd_w1_16]
+    vpmulld      m4,  m5,  [pd_w7_16]
+    vpmulld      m6,  m5,  [pd_w3_16]
+    vpaddd       m12, m12, m0
+    vpsubd       m13, m13, m2
+    vpaddd       m14, m14, m4
+    vpaddd       m15, m15, m6
+
+    vpmulld      m0,  m7,  [pd_w7_16]
+    vpmulld      m2,  m7,  [pd_w5_16]
+    vpmulld      m4,  m7,  [pd_w3_16]
+    vpmulld      m6,  m7,  [pd_w1_16]
+    vpaddd       m12, m12, m0
+    vpsubd       m13, m13, m2
+    vpaddd       m14, m14, m4
+    vpsubd       m15, m15, m6
+
+    ; Final butterfly + >> 15 into m0..m7
+    vpaddd       m0,  m8,  m12
+    vpsubd       m7,  m8,  m12
+    vpsrad       m0,  m0,  15
+    vpsrad       m7,  m7,  15
+    vpaddd       m1,  m9,  m13
+    vpsubd       m6,  m9,  m13
+    vpsrad       m1,  m1,  15
+    vpsrad       m6,  m6,  15
+    vpaddd       m2,  m10, m14
+    vpsubd       m5,  m10, m14
+    vpsrad       m2,  m2,  15
+    vpsrad       m5,  m5,  15
+    vpaddd       m3,  m11, m15
+    vpsubd       m4,  m11, m15
+    vpsrad       m3,  m3,  15
+    vpsrad       m4,  m4,  15
+%endmacro
+
+; Single-vpermd packed linearization curve: m12[seg] = (delta[seg] << 16) | cp0[seg]
+%macro PRORES_BAYER_LIN_SETUP 0
+    vmovdqu      xm12, [linq]          ; cp0[0..7] uint16
+    vpsrldq      xm13, xm12, 2         ; cp1[0..7] (cp1[7] = 0)
+    vpsubw       xm13, xm13, xm12      ; delta[0..7] = (cp1 - cp0) & 0xFFFF
+    vpunpcklwd   xm8,  xm12, xm13
+    vpunpckhwd   xm9,  xm12, xm13
+    vinserti128  m12,  m8,   xm9, 1    ; packed (delta << 16) | cp0
+    vmovdqa      m13,  [pd_4096]
+    vpxor        m10,  m10,  m10
+    vmovdqa      m11,  [pd_0x1fff]
+    vmovdqa      m14,  [pd_32768]
+    vmovdqa      m15,  [pd_65535]
+%endmacro
+
+%macro PRORES_BAYER_LIN_ROW 1 ; reg (m0..m7)
+    vpaddd       %1,  %1,  m14         ; in + 32768
+    vpmaxsd      %1,  %1,  m10         ; max(0, ...)
+    vpminsd      %1,  %1,  m15         ; u = av_clip_uint16(in + 32768)
+    vpsrld       m8,  %1,  13          ; seg = u >> 13
+    vpand        %1,  %1,  m11         ; frac = u & 0x1FFF
+    vpermd       m8,  m8,  m12         ; ONE vpermd -> (delta << 16) | cp0
+    vpand        m9,  m8,  m15         ; cp0 (m15 = 0xFFFF)
+    vpsrld       m8,  m8,  16          ; delta
+    vpslld       m9,  m9,  13          ; cp0 * 8192
+    vpmulld      m8,  m8,  %1          ; delta * frac
+    vpaddd       m9,  m9,  m13         ; cp0 * 8192 + 4096
+    vpaddd       %1,  m9,  m8          ; base + delta * frac
+    vpsrld       %1,  %1,  13          ; o = (...) >> 13
+    vpminsd      %1,  %1,  m15         ; FFMIN(o, 0xFFFF)
+%endmacro
+
+%macro PRORES_BAYER_STORE_SINGLE_ROW 1 ; reg_num (0..7)
+    vextracti128 xm8,  m%1,  1
+    vpackusdw    xm%1, xm%1, xm8
+    vmovq        t0q,  xm%1
+    vpextrq      t1q,  xm%1, 1
+    mov          [outq +  0], t0w
+    shr          t0q,  16
+    mov          [outq +  4], t0w
+    shr          t0q,  16
+    mov          [outq +  8], t0w
+    shr          t0q,  16
+    mov          [outq + 12], t0w
+    mov          [outq + 16], t1w
+    shr          t1q,  16
+    mov          [outq + 20], t1w
+    shr          t1q,  16
+    mov          [outq + 24], t1w
+    shr          t1q,  16
+    mov          [outq + 28], t1w
+%endmacro
+
+INIT_YMM avx2
+cglobal prores_idct_put_bayer, 5, 7, 16, 0, out, lsize, block, qmat, lin, t0, t1
+    vpmovsxwd    m9,  [qmatq + 0*16]
+    vpmulld      m8,  m9,  [blockq + 0*32]
+    vpmovsxwd    m11, [qmatq + 1*16]
+    vpmulld      m10, m11, [blockq + 1*32]
+    vpackssdw    m0,  m8,  m10
+    vpermq       m0,  m0,  0xD8
+    vextracti128 xm1, m0,  1
+
+    vpmovsxwd    m9,  [qmatq + 2*16]
+    vpmulld      m8,  m9,  [blockq + 2*32]
+    vpmovsxwd    m11, [qmatq + 3*16]
+    vpmulld      m10, m11, [blockq + 3*32]
+    vpackssdw    m2,  m8,  m10
+    vpermq       m2,  m2,  0xD8
+    vextracti128 xm3, m2,  1
+
+    vpmovsxwd    m9,  [qmatq + 4*16]
+    vpmulld      m8,  m9,  [blockq + 4*32]
+    vpmovsxwd    m11, [qmatq + 5*16]
+    vpmulld      m10, m11, [blockq + 5*32]
+    vpackssdw    m4,  m8,  m10
+    vpermq       m4,  m4,  0xD8
+    vextracti128 xm5, m4,  1
+
+    vpmovsxwd    m9,  [qmatq + 6*16]
+    vpmulld      m8,  m9,  [blockq + 6*32]
+    vpmovsxwd    m11, [qmatq + 7*16]
+    vpmulld      m10, m11, [blockq + 7*32]
+    vpackssdw    m6,  m8,  m10
+    vpermq       m6,  m6,  0xD8
+    vextracti128 xm7, m6,  1
+
+    TRANSPOSE8x8W_XMM
+    PRORES_BAYER_IDCT_FROM_XMM
+    PRORES_BAYER_LIN_SETUP
+    PRORES_BAYER_LIN_ROW m0
+    PRORES_BAYER_LIN_ROW m1
+    PRORES_BAYER_LIN_ROW m2
+    PRORES_BAYER_LIN_ROW m3
+    PRORES_BAYER_LIN_ROW m4
+    PRORES_BAYER_LIN_ROW m5
+    PRORES_BAYER_LIN_ROW m6
+    PRORES_BAYER_LIN_ROW m7
+
+    shl          lsizeq, 2             ; 2 * frame->linesize[0] bytes
+    PRORES_BAYER_STORE_SINGLE_ROW 0
+    add          outq, lsizeq
+    PRORES_BAYER_STORE_SINGLE_ROW 1
+    add          outq, lsizeq
+    PRORES_BAYER_STORE_SINGLE_ROW 2
+    add          outq, lsizeq
+    PRORES_BAYER_STORE_SINGLE_ROW 3
+    add          outq, lsizeq
+    PRORES_BAYER_STORE_SINGLE_ROW 4
+    add          outq, lsizeq
+    PRORES_BAYER_STORE_SINGLE_ROW 5
+    add          outq, lsizeq
+    PRORES_BAYER_STORE_SINGLE_ROW 6
+    add          outq, lsizeq
+    PRORES_BAYER_STORE_SINGLE_ROW 7
+    RET
+
+%macro LOAD_DEQUANT_PAIR_ROW 2 ; dst_ymm_num, row_idx
+    vpmovsxwd    m9,  [qmatq + %2*16]
+    vpmulld      m8,  m9, [blk0q + %2*32]
+    vpmulld      m10, m9, [blk1q + %2*32]
+    vmovdqu      [blk0q + %2*32], m15
+    vmovdqu      [blk1q + %2*32], m15
+    vpackssdw    m%1, m8, m10
+    vpermq       m%1, m%1, 0xD8
+%endmacro
+
+INIT_YMM avx2
+cglobal prores_idct_put_bayer_pair, 6, 7, 16, 384, out, lsize, blk0, blk1, qmat, lin, lsize3
+    ; Simultaneously dequantize, clip16, zero, and 8x8 transpose BOTH blk0 (lo128) & blk1 (hi128)
+    vpxor        m15, m15, m15
+    LOAD_DEQUANT_PAIR_ROW 0, 0
+    LOAD_DEQUANT_PAIR_ROW 1, 1
+    LOAD_DEQUANT_PAIR_ROW 2, 2
+    LOAD_DEQUANT_PAIR_ROW 3, 3
+    LOAD_DEQUANT_PAIR_ROW 4, 4
+    LOAD_DEQUANT_PAIR_ROW 5, 5
+    LOAD_DEQUANT_PAIR_ROW 6, 6
+    LOAD_DEQUANT_PAIR_ROW 7, 7
+
+    TRANSPOSE8x8W_YMM2
+
+    ; Save blk1's 8 already-transposed int16 columns (hi128 -> [rsp + 256..368])
+    vextracti128 [rsp + 256], m0, 1
+    vextracti128 [rsp + 272], m1, 1
+    vextracti128 [rsp + 288], m2, 1
+    vextracti128 [rsp + 304], m3, 1
+    vextracti128 [rsp + 320], m4, 1
+    vextracti128 [rsp + 336], m5, 1
+    vextracti128 [rsp + 352], m6, 1
+    vextracti128 [rsp + 368], m7, 1
+
+    ; Finish blk0 (already in xm0..xm7!) -> linearized uint32 in [rsp + 0..224]
+    PRORES_BAYER_IDCT_FROM_XMM
+    PRORES_BAYER_LIN_SETUP
+    PRORES_BAYER_LIN_ROW m0
+    PRORES_BAYER_LIN_ROW m1
+    PRORES_BAYER_LIN_ROW m2
+    PRORES_BAYER_LIN_ROW m3
+    PRORES_BAYER_LIN_ROW m4
+    PRORES_BAYER_LIN_ROW m5
+    PRORES_BAYER_LIN_ROW m6
+    PRORES_BAYER_LIN_ROW m7
+    vmovdqa      [rsp +   0], m0
+    vmovdqa      [rsp +  32], m1
+    vmovdqa      [rsp +  64], m2
+    vmovdqa      [rsp +  96], m3
+    vmovdqa      [rsp + 128], m4
+    vmovdqa      [rsp + 160], m5
+    vmovdqa      [rsp + 192], m6
+    vmovdqa      [rsp + 224], m7
+
+    ; Reload blk1's already-transposed int16 columns -> IDCT + lin_curve
+    vmovdqa      xm0, [rsp + 256]
+    vmovdqa      xm1, [rsp + 272]
+    vmovdqa      xm2, [rsp + 288]
+    vmovdqa      xm3, [rsp + 304]
+    vmovdqa      xm4, [rsp + 320]
+    vmovdqa      xm5, [rsp + 336]
+    vmovdqa      xm6, [rsp + 352]
+    vmovdqa      xm7, [rsp + 368]
+    PRORES_BAYER_IDCT_FROM_XMM
+    PRORES_BAYER_LIN_SETUP
+    PRORES_BAYER_LIN_ROW m0
+    PRORES_BAYER_LIN_ROW m1
+    PRORES_BAYER_LIN_ROW m2
+    PRORES_BAYER_LIN_ROW m3
+    PRORES_BAYER_LIN_ROW m4
+    PRORES_BAYER_LIN_ROW m5
+    PRORES_BAYER_LIN_ROW m6
+    PRORES_BAYER_LIN_ROW m7
+
+    ; Interleave [even, odd] into 16 uint16 pixels/row and write 32B contiguous
+    shl          lsizeq, 2             ; 2 * frame->linesize[0] bytes
+    lea          lsize3q, [lsizeq * 3]
+    vpslld       m0, m0, 16
+    vpslld       m1, m1, 16
+    vpslld       m2, m2, 16
+    vpslld       m3, m3, 16
+    vpor         m0, m0, [rsp +   0]
+    vpor         m1, m1, [rsp +  32]
+    vpor         m2, m2, [rsp +  64]
+    vpor         m3, m3, [rsp +  96]
+    vmovdqu      [outq           ], m0
+    vmovdqu      [outq + lsizeq  ], m1
+    vmovdqu      [outq + lsizeq*2], m2
+    vmovdqu      [outq + lsize3q ], m3
+    lea          outq, [outq + lsizeq * 4]
+    vpslld       m4, m4, 16
+    vpslld       m5, m5, 16
+    vpslld       m6, m6, 16
+    vpslld       m7, m7, 16
+    vpor         m4, m4, [rsp + 128]
+    vpor         m5, m5, [rsp + 160]
+    vpor         m6, m6, [rsp + 192]
+    vpor         m7, m7, [rsp + 224]
+    vmovdqu      [outq           ], m4
+    vmovdqu      [outq + lsizeq  ], m5
+    vmovdqu      [outq + lsizeq*2], m6
+    vmovdqu      [outq + lsize3q ], m7
+    RET
+
+;-----------------------------------------------------------------------------
+; Bit-exact DC-only paired Bayer splat (zeros blk0[0] & blk1[0], 0 XMM saves)
+;-----------------------------------------------------------------------------
+INIT_YMM avx2
+cglobal prores_dc_splat_bayer_pair, 6, 7, 5, 0, out, lsize, blk0, blk1, qmat, lin, lsize3
+    vmovd        xm0, [blk0q]
+    vpinsrd      xm0, xm0, [blk1q], 1
+    mov          dword [blk0q], 0
+    mov          dword [blk1q], 0
+    movsx        lsize3d, word [qmatq]
+    vmovd        xm1, lsize3d
+    vpbroadcastd xm1, xm1
+    vpmulld      xm0, xm0, xm1         ; [dc0*q0, dc1*q0]
+    vpmaxsd      xm0, xm0, [pd_neg32768]
+    vpminsd      xm0, xm0, [pd_32767]  ; av_clip_int16
+    vpaddd       xm0, xm0, [pd_32768]  ; u in [0, 65535]
+
+    vmovdqu      xm2, [linq]
+    vpsrldq      xm3, xm2, 2
+    vpsubw       xm3, xm3, xm2
+    vpmovzxwd    m2,  xm2
+    vpmovzxwd    m3,  xm3
+    vpslld       m2,  m2, 13
+    vpaddd       m2,  m2, [pd_4096]    ; m2 = base[0..7], m3 = delta[0..7]
+
+    vpsrld       m1,  m0, 13           ; seg
+    vpand        m0,  m0, [pd_0x1fff]  ; frac
+    vpermd       m4,  m1, m2           ; base[seg]
+    vpermd       m1,  m1, m3           ; delta[seg]
+    vpmulld      m1,  m1, m0
+    vpaddd       m0,  m4, m1
+    vpsrld       m0,  m0, 13
+    vpminsd      m0,  m0, [pd_65535]   ; [px_even, px_odd] as uint32
+    vpackusdw    xm0, xm0, xm0         ; dword 0 = (px_odd << 16) | px_even
+    vpbroadcastd m0,  xm0
+
+    shl          lsizeq, 2
+    lea          lsize3q, [lsizeq * 3]
+    vmovdqu      [outq           ], m0
+    vmovdqu      [outq + lsizeq  ], m0
+    vmovdqu      [outq + lsizeq*2], m0
+    vmovdqu      [outq + lsize3q ], m0
+    lea          outq, [outq + lsizeq * 4]
+    vmovdqu      [outq           ], m0
+    vmovdqu      [outq + lsizeq  ], m0
+    vmovdqu      [outq + lsizeq*2], m0
+    vmovdqu      [outq + lsize3q ], m0
+    RET
+
+;-----------------------------------------------------------------------------
+; void ff_prores_raw_decode_ac_avx2_bmi2(ProresRawAcState *st)
+; Zero-spill 15-GPR BMI2 ProRes RAW AC/RN/LN decoder using a single unified
+; 9-bit AC + fused AC+LN lookup table (acln_lut, ~14 KB active L1d set),
+; rn_lut in GPR, zero-AND shlx bit shifts, pre-shifted next_ac_cb<<9, and
+; 56-bit/48-bit refills. Hands off final <= 10 bytes to C tail via st->phase.
+;-----------------------------------------------------------------------------
+INIT_XMM avx2, bmi2
+cglobal prores_raw_decode_ac, 1, 15, 1, 64, t0, t1, t2, bb, ptr, v, n, accb, rncb, lnrem, acmask, acln, rnlut, out, scat
+    mov     [rsp + 0], t0q             ; saved st
+    mov     t1d, [t0q + 96]
+    mov     [rsp + 8], t1d             ; nb_codes
+    mov     t1d, [t0q + 108]
+    shl     t1d, 9
+    mov     [rsp + 12], t1d            ; ln_cb << 9
+    mov     t1q, [t0q + 64]
+    mov     [rsp + 16], t1q            ; ac_q_lut
+    mov     t1q, [t0q + 72]
+    mov     [rsp + 24], t1q            ; rn_q_lut
+    mov     t1q, [t0q + 80]
+    mov     [rsp + 32], t1q            ; ln_q_lut
+    mov     t1q, [t0q + 8]
+    mov     [rsp + 40], t1q            ; safe_end
+    vmovq   xm0, [t0q + 56]            ; ln_lut (cold: only on component start / acln 1-sym)
+
+    mov     ptrq,    [t0q + 0]
+    mov     bbq,     [t0q + 16]
+    mov     outq,    [t0q + 24]
+    mov     scatq,   [t0q + 32]
+    mov     aclnq,   [t0q + 40]        ; unified AC + fused AC+LN table
+    mov     rnlutq,  [t0q + 48]        ; rn_lut in GPR
+    mov     vd,      [t0q + 88]
+    mov     nd,      [t0q + 92]
+    mov     accbd,   [t0q + 100]
+    shl     accbd,   9
+    mov     rncbd,   [t0q + 104]
+    shl     rncbd,   8
+    mov     lnremd,  [t0q + 112]
+    mov     t1d,     [t0q + 116]       ; resume phase (0..3)
+    mov     acmaskd, [t0q + 120]
+
+    cmp     t1d, 1
+    je      .after_ln
+    cmp     t1d, 2
+    je      .decode_rn
+    cmp     t1d, 3
+    je      .decode_ac_after_rn
+
+.outer_loop:
+    cmp     nd, [rsp + 8]
+    jae     .done_eof
+
+    ; --- Decode LN standalone (9-bit LUT; cold: component start or acln 1-sym/esc) ---
+    cmp     vd, 9
+    jb      .refill_ln
+.after_refill_ln:
+    mov     t0q, bbq
+    shr     t0q, 55
+    mov     t1d, [rsp + 12]            ; ln_cb << 9
+    add     t0q, t1q
+    vmovq   t1q, xm0                   ; ln_lut
+    movzx   t0d, word [t1q + t0q*2]
+    test    t0d, t0d
+    jz      .esc_ln
+    mov     t1d, t0d
+    and     t1d, 0xF
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    mov     lnremd, t0d
+    shr     lnremd, 4                  ; lnremd = ln
+.after_ln:
+    test    lnremd, lnremd
+    jz      .decode_rn
+.after_ln_nonzero:
+    mov     t0d, [rsp + 8]             ; nb_codes
+    sub     t0d, nd
+    cmp     lnremd, t0d
+    cmova   lnremd, t0d                ; cap lnremd to nb_codes - n
+
+    ; --- Inner LN loop: unified acln_lut, zero-AND shlx, pre-shifted next_ac_cb<<9 ---
+.ln_loop:
+    cmp     vd, 9
+    jb      .refill_in_ln
+.after_refill_in_ln:
+    mov     t0q, bbq
+    shr     t0q, 55
+    add     t0q, accbq
+    mov     t0d, [aclnq + t0q*4]
+    test    t0d, 0xF
+    jz      .esc_ac_in_ln
+    shlx    bbq, bbq, t0q              ; bits [5:4] == 0 -> shifts by bits1
+    mov     accbd, t0d
+    and     accbd, 0x1E00              ; next_ac_cb << 9
+    mov     t1d, t0d
+    and     t1d, 0xF
+    sub     vd, t1d
+    shl     t0d, 8
+    sar     t0d, 24                    ; signed int32 slev
+.store_in_ln:
+    movzx   t1d, word [scatq + nq*2]
+    mov     [outq + t1q*4], t0d
+    bts     acmaskd, nd
+    inc     nd
+    dec     lnremd
+    jnz     .ln_loop
+    cmp     nd, [rsp + 8]
+    jae     .done_eof
+
+    ; --- Decode RN (8-bit LUT in GPR; vd >= 17 guarantees vd >= 9 for following acln) ---
+.decode_rn:
+    cmp     vd, 17
+    jb      .refill_rn
+.after_refill_rn:
+    mov     t0q, bbq
+    shr     t0q, 56
+    add     t0q, rncbq
+    movzx   t0d, word [rnlutq + t0q*2]
+    test    t0d, t0d
+    jz      .esc_rn
+    mov     t1d, t0d
+    and     t1d, 0xF
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    mov     rncbd, t0d
+    and     rncbd, 0xF0
+    shl     rncbd, 4                   ; next_rn_cb << 8
+    shr     t0d, 8
+    add     nd, t0d                    ; n += rn + 1
+    cmp     nd, [rsp + 8]
+    jae     .done_eof
+
+    ; --- Fused AC_after_rn + LN (unified acln_lut; vd >= 9 guaranteed from .decode_rn) ---
+.after_refill_ac_after_rn:
+    mov     t0q, bbq
+    shr     t0q, 55
+    add     t0q, accbq
+    mov     t0d, [aclnq + t0q*4]
+    mov     lnremd, t0d
+    sar     lnremd, 24                 ; ln (>= 0) if fused, else < 0
+    js      .acln_slow
+    shlx    bbq, bbq, t0q              ; shift by bits1 (bits [5:4] == 0)
+    mov     accbd, t0d
+    and     accbd, 0x1E00              ; next_ac_cb << 9
+    mov     t1d, t0d
+    shr     t1d, 6
+    and     t1d, 7                     ; bits_ln (1..7)
+    shlx    bbq, bbq, t1q              ; shift by bits_ln
+    mov     t2d, t0d
+    and     t2d, 0xF                   ; bits1
+    add     t1d, t2d                   ; total_bits = bits1 + bits_ln
+    sub     vd, t1d
+    shl     t0d, 8
+    sar     t0d, 24                    ; signed int32 slev
+    movzx   t1d, word [scatq + nq*2]
+    mov     [outq + t1q*4], t0d
+    bts     acmaskd, nd
+    inc     nd
+    cmp     nd, [rsp + 8]
+    jae     .done_eof
+    test    lnremd, lnremd
+    jz      .decode_rn
+    jmp     .after_ln_nonzero
+
+.decode_ac_after_rn:
+    cmp     nd, [rsp + 8]
+    jae     .done_eof
+    cmp     vd, 9
+    jb      .refill_ac_after_rn
+    jmp     .after_refill_ac_after_rn
+
+; --- Cold 1-symbol fallback when acln LN exceeded remaining bits ---
+.acln_slow:
+    test    t0d, 0xF
+    jz      .esc_ac_after_rn
+    shlx    bbq, bbq, t0q
+    mov     accbd, t0d
+    and     accbd, 0x1E00              ; next_ac_cb << 9
+    mov     t1d, t0d
+    and     t1d, 0xE000
+    shr     t1d, 4                     ; next_ln_cb << 9
+    mov     [rsp + 12], t1d
+    mov     t1d, t0d
+    and     t1d, 0xF
+    sub     vd, t1d
+    shl     t0d, 8
+    sar     t0d, 24                    ; slev
+.store_after_rn_slow:
+    movzx   t1d, word [scatq + nq*2]
+    mov     [outq + t1q*4], t0d
+    bts     acmaskd, nd
+    inc     nd
+    jmp     .outer_loop
+
+; --- 56-bit (7-byte) & 48-bit (6-byte) refills (cold: ~1 per 15-17 symbols) ---
+.refill_ln:
+    cmp     ptrq, [rsp + 40]
+    jae     .exit_phase0
+    mov     t0q, [ptrq]
+    bswap   t0q
+    shr     t0q, 8
+    mov     t1d, 8
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 7
+    add     vd, 56
+    jmp     .after_refill_ln
+
+.refill_in_ln:
+    cmp     ptrq, [rsp + 40]
+    jae     .exit_phase1
+    mov     t0q, [ptrq]
+    bswap   t0q
+    shr     t0q, 8
+    mov     t1d, 8
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 7
+    add     vd, 56
+    jmp     .after_refill_in_ln
+
+.refill_rn:
+    cmp     ptrq, [rsp + 40]
+    jae     .exit_phase2
+    mov     t0q, [ptrq]
+    bswap   t0q
+    shr     t0q, 16
+    mov     t1d, 16
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 6
+    add     vd, 48
+    jmp     .after_refill_rn
+
+.refill_ac_after_rn:
+    cmp     ptrq, [rsp + 40]
+    jae     .exit_phase3
+    mov     t0q, [ptrq]
+    bswap   t0q
+    shr     t0q, 8
+    mov     t1d, 8
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 7
+    add     vd, 56
+    jmp     .after_refill_ac_after_rn
+
+; --- Escape paths (cold: ~1% of symbols, exact up to 32+1 bits) ---
+.esc_ln:
+    cmp     vd, 32
+    jae     .esc_ln_ok
+    cmp     ptrq, [rsp + 40]
+    jae     .exit_phase0
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+.esc_ln_ok:
+    mov     t0q, bbq
+    shr     t0q, 32
+    test    t0d, t0d
+    jz      .done_eof
+    bsr     t0d, t0d
+    mov     t1d, [rsp + 12]            ; ln_cb << 9
+    shr     t1d, 4                     ; ln_cb << 5
+    add     t0d, t1d
+    mov     t1q, [rsp + 32]            ; ln_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .done_eof
+    mov     t2d, 64
+    sub     t2d, t1d
+    shrx    lnremq, bbq, t2q
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b
+    add     lnremd, t0d                ; ln
+    jmp     .after_ln
+
+.esc_ac_in_ln:
+    cmp     vd, 33
+    jae     .esc_ac_in_ln_ok
+    cmp     ptrq, [rsp + 40]
+    jae     .exit_phase1
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+.esc_ac_in_ln_ok:
+    mov     t0q, bbq
+    shr     t0q, 32
+    test    t0d, t0d
+    jz      .done_eof
+    bsr     t0d, t0d
+    mov     t1d, accbd
+    shr     t1d, 4                     ; ac_cb << 5
+    add     t0d, t1d
+    mov     t1q, [rsp + 16]            ; ac_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .done_eof
+    mov     t2d, 63
+    sub     t2d, t1d
+    shrx    t2q, bbq, t2q              ; raw = [cw | sign]
+    inc     t1d
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b                   ; bias + 1
+    mov     t1q, t2q
+    shr     t1q, 1                     ; 64-bit shift (safe for eb == 32)
+    add     t1d, t0d                   ; lev = ac + 1
+    and     t2d, 1
+    neg     t2d
+    mov     t0d, t1d
+    xor     t0d, t2d
+    sub     t0d, t2d                   ; slev
+    dec     t1d                        ; ac
+    cmp     t1d, 94
+    mov     t2d, 94
+    cmova   t1d, t2d
+    lea     t2q, [rel prraw_ac_to_cb_tbl]
+    movzx   accbd, word [t2q + t1q*2]
+    jmp     .store_in_ln
+
+.esc_rn:
+    cmp     vd, 32
+    jae     .esc_rn_ok
+    cmp     ptrq, [rsp + 40]
+    jae     .exit_phase2
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+.esc_rn_ok:
+    mov     t0q, bbq
+    shr     t0q, 32
+    test    t0d, t0d
+    jz      .done_eof
+    bsr     t0d, t0d
+    mov     t1d, rncbd
+    shr     t1d, 3                     ; rn_cb << 5
+    add     t0d, t1d
+    mov     t1q, [rsp + 24]            ; rn_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .done_eof
+    mov     t2d, 64
+    sub     t2d, t1d
+    shrx    t2q, bbq, t2q
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b
+    add     t0d, t2d                   ; rn
+    lea     nd, [nq + t0q + 1]         ; n += rn + 1
+    cmp     t0d, 27
+    mov     t1d, 27
+    cmova   t0d, t1d
+    lea     t1q, [rel prraw_rn_to_cb_tbl]
+    movzx   rncbd, word [t1q + t0q*2]  ; next_rn_cb << 8
+    jmp     .decode_ac_after_rn
+
+.esc_ac_after_rn:
+    cmp     vd, 33
+    jae     .esc_ac_after_rn_ok
+    cmp     ptrq, [rsp + 40]
+    jae     .exit_phase3
+    mov     t0d, [ptrq]
+    bswap   t0d
+    mov     t1d, 32
+    sub     t1d, vd
+    shlx    t0q, t0q, t1q
+    or      bbq, t0q
+    add     ptrq, 4
+    add     vd, 32
+.esc_ac_after_rn_ok:
+    mov     t0q, bbq
+    shr     t0q, 32
+    test    t0d, t0d
+    jz      .done_eof
+    bsr     t0d, t0d
+    mov     t1d, accbd
+    shr     t1d, 4                     ; ac_cb << 5
+    add     t0d, t1d
+    mov     t1q, [rsp + 16]            ; ac_q_lut
+    movzx   t0d, word [t1q + t0q*2]
+    mov     t1d, t0d
+    and     t1d, 0xFF
+    test    t1d, t1d
+    jz      .done_eof
+    mov     t2d, 63
+    sub     t2d, t1d
+    shrx    t2q, bbq, t2q
+    inc     t1d
+    shlx    bbq, bbq, t1q
+    sub     vd, t1d
+    shr     t0d, 8
+    movsx   t0d, t0b                   ; bias + 1
+    mov     t1q, t2q
+    shr     t1q, 1
+    add     t1d, t0d                   ; lev = ac + 1
+    and     t2d, 1
+    neg     t2d
+    mov     t0d, t1d
+    xor     t0d, t2d
+    sub     t0d, t2d                   ; slev
+    dec     t1d                        ; ac
+    mov     t2d, t1d
+    cmp     t1d, 94
+    mov     t1d, 94
+    cmova   t2d, t1d
+    lea     t1q, [rel prraw_ac_to_cb_tbl]
+    movzx   accbd, word [t1q + t2q*2]
+    cmp     t2d, 14
+    mov     t1d, 14
+    cmova   t2d, t1d
+    lea     t1q, [rel prraw_ac_to_ln_tbl]
+    movzx   t1d, word [t1q + t2q*2]
+    mov     [rsp + 12], t1d            ; next_ln_cb << 9
+    jmp     .store_after_rn_slow
+
+.exit_phase0:
+    mov     t1d, 0
+    xor     lnremd, lnremd
+    jmp     .save_state
+.exit_phase1:
+    mov     t1d, 1
+    jmp     .save_state
+.exit_phase2:
+    mov     t1d, 2
+    xor     lnremd, lnremd
+    jmp     .save_state
+.exit_phase3:
+    mov     t1d, 3
+    xor     lnremd, lnremd
+    jmp     .save_state
+.done_eof:
+    mov     t1d, 4
+    xor     lnremd, lnremd
+.save_state:
+    mov     t0q, [rsp + 0]
+    mov     [t0q + 0],   ptrq
+    mov     [t0q + 16],  bbq
+    mov     [t0q + 88],  vd
+    mov     [t0q + 92],  nd
+    shr     accbd, 9
+    shr     rncbd, 8
+    mov     t2d, [rsp + 12]
+    shr     t2d, 9
+    mov     [t0q + 100], accbd
+    mov     [t0q + 104], rncbd
+    mov     [t0q + 108], t2d
+    mov     [t0q + 112], lnremd
+    mov     [t0q + 116], t1d
+    mov     [t0q + 120], acmaskd
+    RET
 %endif
 
 %endif

@@ -90,6 +90,29 @@ typedef struct ProresDcDualState {
     uint32_t        count;       /* +112 */
 } ProresDcDualState;
 
+typedef struct ProresRawAcState {
+    const uint8_t  *ptr;         /* +0   */
+    const uint8_t  *safe_end;    /* +8   */
+    uint64_t        bb;          /* +16  */
+    int32_t        *out;         /* +24  */
+    const uint16_t *scatter;     /* +32  */
+    const uint32_t *acln_lut;    /* +40  */
+    const uint16_t *rn_lut;      /* +48  */
+    const uint16_t *ln_lut;      /* +56  */
+    const uint16_t *ac_q_lut;    /* +64  */
+    const uint16_t *rn_q_lut;    /* +72  */
+    const uint16_t *ln_q_lut;    /* +80  */
+    uint32_t        v;           /* +88  */
+    uint32_t        n;           /* +92  */
+    uint32_t        nb_codes;    /* +96  */
+    uint32_t        ac_cb;       /* +100 */
+    uint32_t        rn_cb;       /* +104 */
+    uint32_t        ln_cb;       /* +108 */
+    uint32_t        ln_rem;      /* +112 */
+    uint32_t        phase;       /* +116 */
+    uint32_t        ac_mask;     /* +120 */
+} ProresRawAcState;
+
 typedef struct ProresDSPContext {
     int idct_permutation_type;
     uint8_t idct_permutation[64];
@@ -99,11 +122,16 @@ typedef struct ProresDSPContext {
     void (*dc_splat2h)(uint16_t *out, ptrdiff_t linesize, int16_t *blk0, int16_t *blk1, const int16_t *qmat);
     void (*idct_put_bayer)(uint16_t *out, ptrdiff_t linesize, int32_t *block, const int16_t *qmat,
                            const uint16_t *lin_curve);
+    void (*idct_put_bayer_pair)(uint16_t *out, ptrdiff_t linesize, int32_t *blk0, int32_t *blk1,
+                                const int16_t *qmat, const uint16_t *lin_curve);
+    void (*dc_splat_bayer_pair)(uint16_t *out, ptrdiff_t linesize, int32_t *blk0, int32_t *blk1,
+                                const int16_t *qmat, const uint16_t *lin_curve);
     int  (*decode_dc_dual)(ProresDcDualState *st);
     int  (*decode_ac_dual5)(ProresAcDualState *st);
     int  (*decode_ac_dual4)(ProresAcDualState *st);
     int  (*decode_ac_single5)(ProresAcSingleState *st);
     int  (*decode_ac_single4)(ProresAcSingleState *st);
+    void (*decode_raw_ac)(ProresRawAcState *st);
 } ProresDSPContext;
 
 void ff_proresdsp_init(ProresDSPContext *dsp, int bits_per_raw_sample);

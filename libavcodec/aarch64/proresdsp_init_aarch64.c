@@ -42,6 +42,17 @@ void ff_prores_idct_put2h_12_neon(uint16_t *out, ptrdiff_t linesize,
                                   int16_t *blk0, int16_t *blk1, const int16_t *qmat);
 void ff_prores_dc_splat2h_12_neon(uint16_t *out, ptrdiff_t linesize,
                                   int16_t *blk0, int16_t *blk1, const int16_t *qmat);
+void ff_prores_idct_put_bayer_neon(uint16_t *out, ptrdiff_t linesize,
+                                   int32_t *block, const int16_t *qmat,
+                                   const uint16_t *lin_curve);
+void ff_prores_idct_put_bayer_pair_neon(uint16_t *out, ptrdiff_t linesize,
+                                        int32_t *blk0, int32_t *blk1,
+                                        const int16_t *qmat,
+                                        const uint16_t *lin_curve);
+void ff_prores_dc_splat_bayer_pair_neon(uint16_t *out, ptrdiff_t linesize,
+                                        int32_t *blk0, int32_t *blk1,
+                                        const int16_t *qmat,
+                                        const uint16_t *lin_curve);
 
 av_cold void ff_proresdsp_init_aarch64(ProresDSPContext *dsp,
                                        int bits_per_raw_sample)
@@ -60,6 +71,9 @@ av_cold void ff_proresdsp_init_aarch64(ProresDSPContext *dsp,
             dsp->idct_put2             = ff_prores_idct_put2_12_neon;
             dsp->idct_put2h            = ff_prores_idct_put2h_12_neon;
             dsp->dc_splat2h            = ff_prores_dc_splat2h_12_neon;
+            dsp->idct_put_bayer        = ff_prores_idct_put_bayer_neon;
+            dsp->idct_put_bayer_pair   = ff_prores_idct_put_bayer_pair_neon;
+            dsp->dc_splat_bayer_pair   = ff_prores_dc_splat_bayer_pair_neon;
             dsp->idct_permutation_type = FF_IDCT_PERM_TRANSPOSE;
         }
     }

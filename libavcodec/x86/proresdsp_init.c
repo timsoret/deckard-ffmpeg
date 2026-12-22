@@ -49,6 +49,21 @@ int  ff_prores_decode_ac_dual4_avx2_bmi2(ProresAcDualState *st);
 int  ff_prores_decode_ac_single5_avx2_bmi2(ProresAcSingleState *st);
 int  ff_prores_decode_ac_single4_avx2_bmi2(ProresAcSingleState *st);
 
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+void ff_prores_idct_put_bayer_avx2(uint16_t *dst, ptrdiff_t linesize,
+                                   int32_t *block, const int16_t *qmat,
+                                   const uint16_t *lin_curve);
+void ff_prores_idct_put_bayer_pair_avx2(uint16_t *dst, ptrdiff_t linesize,
+                                        int32_t *blk0, int32_t *blk1,
+                                        const int16_t *qmat,
+                                        const uint16_t *lin_curve);
+void ff_prores_dc_splat_bayer_pair_avx2(uint16_t *dst, ptrdiff_t linesize,
+                                        int32_t *blk0, int32_t *blk1,
+                                        const int16_t *qmat,
+                                        const uint16_t *lin_curve);
+void ff_prores_raw_decode_ac_avx2_bmi2(ProresRawAcState *st);
+#endif
+
 av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sample)
 {
 #if ARCH_X86_64
@@ -77,6 +92,11 @@ av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sampl
             dsp->idct_put2 = ff_prores_idct_put2_12_avx2;
             dsp->idct_put2h = ff_prores_idct_put2h_12_avx2;
             dsp->dc_splat2h = ff_prores_dc_splat2h_12_avx2;
+#if HAVE_AVX2_EXTERNAL
+            dsp->idct_put_bayer = ff_prores_idct_put_bayer_avx2;
+            dsp->idct_put_bayer_pair = ff_prores_idct_put_bayer_pair_avx2;
+            dsp->dc_splat_bayer_pair = ff_prores_dc_splat_bayer_pair_avx2;
+#endif
         }
     }
 
@@ -86,6 +106,9 @@ av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sampl
         dsp->decode_ac_dual4   = ff_prores_decode_ac_dual4_avx2_bmi2;
         dsp->decode_ac_single5 = ff_prores_decode_ac_single5_avx2_bmi2;
         dsp->decode_ac_single4 = ff_prores_decode_ac_single4_avx2_bmi2;
+#if HAVE_AVX2_EXTERNAL
+        dsp->decode_raw_ac      = ff_prores_raw_decode_ac_avx2_bmi2;
+#endif
     }
 #endif /* ARCH_X86_64 */
 }
