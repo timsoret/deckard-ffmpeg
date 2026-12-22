@@ -31,8 +31,43 @@
 
 #define MAX_SLICES 256
 
+/* Self-contained 1-byte-packed HEVC Range Extension picture parameter structs
+ * so builds targeting older Windows SDKs (< 10.0.26100) or MinGW still match
+ * both Microsoft's DXVA_PicParams_HEVC_RangeExt and Intel's legacy RExt ABI. */
+#pragma pack(push, 1)
+typedef struct FF_DXVA_PicParams_HEVC_RangeExt {
+    DXVA_PicParams_HEVC params;
+    USHORT dwRangeExtensionFlags;
+    UCHAR  diff_cu_chroma_qp_offset_depth;
+    UCHAR  log2_sao_offset_scale_luma;
+    UCHAR  log2_sao_offset_scale_chroma;
+    UCHAR  log2_max_transform_skip_block_size_minus2;
+    CHAR   cb_qp_offset_list[6];
+    CHAR   cr_qp_offset_list[6];
+    UCHAR  chroma_qp_offset_list_len_minus1;
+    USHORT ReservedBits9;
+} FF_DXVA_PicParams_HEVC_RangeExt;
+
+typedef struct FF_DXVA_PicParams_HEVC_Rext_Intel {
+    DXVA_PicParams_HEVC params;
+    UINT32 dwRangeExtensionFlags;
+    UCHAR  diff_cu_chroma_qp_offset_depth;
+    UCHAR  chroma_qp_offset_list_len_minus1;
+    UCHAR  log2_sao_offset_scale_luma;
+    UCHAR  log2_sao_offset_scale_chroma;
+    UCHAR  log2_max_transform_skip_block_size_minus2;
+    CHAR   cb_qp_offset_list[6];
+    CHAR   cr_qp_offset_list[6];
+} FF_DXVA_PicParams_HEVC_Rext_Intel;
+#pragma pack(pop)
+
 struct hevc_dxva2_picture_context {
-    DXVA_PicParams_HEVC   pp;
+    union {
+        DXVA_PicParams_HEVC               pp;
+        FF_DXVA_PicParams_HEVC_RangeExt   pp_rext;
+        FF_DXVA_PicParams_HEVC_Rext_Intel pp_rext_intel;
+    };
+    unsigned              pp_size;
     DXVA_Qmatrix_HEVC     qm;
     unsigned              slice_count;
     DXVA_Slice_HEVC_Short slice_short[MAX_SLICES];
@@ -75,7 +110,7 @@ int ff_dxva2_hevc_fill_picture_parameters(const AVCodecContext *avctx, AVDXVACon
     pp->wFormatAndSequenceInfoFlags = (sps->chroma_format_idc             <<  0) |
                                       (sps->separate_colour_plane         <<  2) |
                                       ((sps->bit_depth - 8)               <<  3) |
-                                      ((sps->bit_depth - 8)               <<  6) |
+                                      ((sps->bit_depth_chroma - 8)        <<  6) |
                                       ((sps->log2_max_poc_lsb - 4)        <<  9) |
                                       (0                                  << 13) |
                                       (0                                  << 14) |
@@ -369,6 +404,90 @@ static int commit_bitstream_and_slice_buffer(AVCodecContext *avctx,
 }
 
 
+static void dxva2_hevc_fill_rext_parameters(const AVCodecContext *avctx,
+                                            struct hevc_dxva2_picture_context *ctx_pic,
+                                            int rext_mode)
+{
+    const HEVCContext *h   = avctx->priv_data;
+    const HEVCPPS     *pps = h->pps;
+    const HEVCSPS     *sps = pps->sps;
+    int i;
+
+    if (rext_mode == FF_DXVA2_HEVC_REXT_PUBLIC) {
+        FF_DXVA_PicParams_HEVC_RangeExt *ext = &ctx_pic->pp_rext;
+        memset((uint8_t *)ext + sizeof(ext->params), 0, sizeof(*ext) - sizeof(ext->params));
+
+        if (sps->range_extension) {
+            ext->dwRangeExtensionFlags |=
+                ((USHORT)!!sps->transform_skip_rotation_enabled    << 0) |
+                ((USHORT)!!sps->transform_skip_context_enabled     << 1) |
+                ((USHORT)!!sps->implicit_rdpcm_enabled             << 2) |
+                ((USHORT)!!sps->explicit_rdpcm_enabled             << 3) |
+                ((USHORT)!!sps->extended_precision_processing      << 4) |
+                ((USHORT)!!sps->intra_smoothing_disabled           << 5) |
+                ((USHORT)!!sps->persistent_rice_adaptation_enabled << 6) |
+                ((USHORT)!!sps->high_precision_offsets_enabled     << 7) |
+                ((USHORT)!!sps->cabac_bypass_alignment_enabled     << 8);
+        }
+        if (pps->pps_range_extensions_flag) {
+            ext->dwRangeExtensionFlags |=
+                ((USHORT)!!pps->cross_component_prediction_enabled_flag <<  9) |
+                ((USHORT)!!pps->chroma_qp_offset_list_enabled_flag      << 10);
+            if (pps->chroma_qp_offset_list_enabled_flag) {
+                ext->diff_cu_chroma_qp_offset_depth   = pps->diff_cu_chroma_qp_offset_depth;
+                ext->chroma_qp_offset_list_len_minus1 = pps->chroma_qp_offset_list_len_minus1;
+                for (i = 0; i <= pps->chroma_qp_offset_list_len_minus1 && i < 6; i++) {
+                    ext->cb_qp_offset_list[i] = pps->cb_qp_offset_list[i];
+                    ext->cr_qp_offset_list[i] = pps->cr_qp_offset_list[i];
+                }
+            }
+            ext->log2_sao_offset_scale_luma   = pps->log2_sao_offset_scale_luma;
+            ext->log2_sao_offset_scale_chroma = pps->log2_sao_offset_scale_chroma;
+            if (pps->transform_skip_enabled_flag)
+                ext->log2_max_transform_skip_block_size_minus2 =
+                    pps->log2_max_transform_skip_block_size - 2;
+        }
+        ctx_pic->pp_size = sizeof(*ext);
+    } else if (rext_mode == FF_DXVA2_HEVC_REXT_INTEL) {
+        FF_DXVA_PicParams_HEVC_Rext_Intel *ext = &ctx_pic->pp_rext_intel;
+        memset((uint8_t *)ext + sizeof(ext->params), 0, sizeof(*ext) - sizeof(ext->params));
+
+        if (sps->range_extension) {
+            ext->dwRangeExtensionFlags |=
+                ((UINT32)!!sps->transform_skip_rotation_enabled    << 0) |
+                ((UINT32)!!sps->transform_skip_context_enabled     << 1) |
+                ((UINT32)!!sps->implicit_rdpcm_enabled             << 2) |
+                ((UINT32)!!sps->explicit_rdpcm_enabled             << 3) |
+                ((UINT32)!!sps->extended_precision_processing      << 4) |
+                ((UINT32)!!sps->intra_smoothing_disabled           << 5) |
+                ((UINT32)!!sps->high_precision_offsets_enabled     << 6) |
+                ((UINT32)!!sps->persistent_rice_adaptation_enabled << 7) |
+                ((UINT32)!!sps->cabac_bypass_alignment_enabled     << 8);
+        }
+        if (pps->pps_range_extensions_flag) {
+            ext->dwRangeExtensionFlags |=
+                ((UINT32)!!pps->cross_component_prediction_enabled_flag <<  9) |
+                ((UINT32)!!pps->chroma_qp_offset_list_enabled_flag      << 10);
+            if (pps->chroma_qp_offset_list_enabled_flag) {
+                ext->diff_cu_chroma_qp_offset_depth   = pps->diff_cu_chroma_qp_offset_depth;
+                ext->chroma_qp_offset_list_len_minus1 = pps->chroma_qp_offset_list_len_minus1;
+                for (i = 0; i <= pps->chroma_qp_offset_list_len_minus1 && i < 6; i++) {
+                    ext->cb_qp_offset_list[i] = pps->cb_qp_offset_list[i];
+                    ext->cr_qp_offset_list[i] = pps->cr_qp_offset_list[i];
+                }
+            }
+            ext->log2_sao_offset_scale_luma   = pps->log2_sao_offset_scale_luma;
+            ext->log2_sao_offset_scale_chroma = pps->log2_sao_offset_scale_chroma;
+            if (pps->transform_skip_enabled_flag)
+                ext->log2_max_transform_skip_block_size_minus2 =
+                    pps->log2_max_transform_skip_block_size - 2;
+        }
+        ctx_pic->pp_size = sizeof(*ext);
+    } else {
+        ctx_pic->pp_size = sizeof(ctx_pic->pp);
+    }
+}
+
 static int dxva2_hevc_start_frame(AVCodecContext *avctx,
                                   av_unused const AVBufferRef *buffer_ref,
                                   av_unused const uint8_t *buffer,
@@ -377,14 +496,18 @@ static int dxva2_hevc_start_frame(AVCodecContext *avctx,
     const HEVCContext *h = avctx->priv_data;
     AVDXVAContext *ctx = DXVA_CONTEXT(avctx);
     struct hevc_dxva2_picture_context *ctx_pic = h->cur_frame->hwaccel_picture_private;
+    int rext_mode = (!avctx->hwaccel_context && avctx->internal->hwaccel_priv_data)
+                    ? DXVA_SHARED_CONTEXT(avctx)->hevc_rext_mode
+                    : FF_DXVA2_HEVC_REXT_NONE;
 
     if (!DXVA_CONTEXT_VALID(avctx, ctx))
         return -1;
     av_assert0(ctx_pic);
 
-    /* Fill up DXVA_PicParams_HEVC */
+    /* Fill up DXVA_PicParams_HEVC (+ RangeExt tail when active) */
     if (ff_dxva2_hevc_fill_picture_parameters(avctx, ctx, &ctx_pic->pp) < 0)
         return -1;
+    dxva2_hevc_fill_rext_parameters(avctx, ctx_pic, rext_mode);
 
     /* Fill up DXVA_Qmatrix_HEVC */
     ff_dxva2_hevc_fill_scaling_lists(avctx, ctx, &ctx_pic->qm);
@@ -429,7 +552,7 @@ static int dxva2_hevc_end_frame(AVCodecContext *avctx)
         return -1;
 
     ret = ff_dxva2_common_end_frame(avctx, h->cur_frame->f,
-                                    &ctx_pic->pp, sizeof(ctx_pic->pp),
+                                    &ctx_pic->pp, ctx_pic->pp_size,
                                     scale ? &ctx_pic->qm : NULL, scale ? sizeof(ctx_pic->qm) : 0,
                                     commit_bitstream_and_slice_buffer);
     return ret;

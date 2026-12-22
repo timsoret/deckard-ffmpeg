@@ -34,6 +34,12 @@
 #define FF_DXVA2_WORKAROUND_SCALING_LIST_ZIGZAG 1 ///< Work around for DXVA2/Direct3D11 and old UVD/UVD+ ATI video cards
 #define FF_DXVA2_WORKAROUND_INTEL_CLEARVIDEO    2 ///< Work around for DXVA2/Direct3D11 and old Intel GPUs with ClearVideo interface
 
+enum FFDXVAHevcRextMode {
+    FF_DXVA2_HEVC_REXT_NONE   = 0,
+    FF_DXVA2_HEVC_REXT_PUBLIC = 1, ///< Standard MS DXVA_PicParams_HEVC_RangeExt (Win11 24H2+ / NVIDIA Blackwell / Intel / AMD)
+    FF_DXVA2_HEVC_REXT_INTEL  = 2, ///< Legacy Intel DXVA_PicParams_HEVC_Rext_Intel
+};
+
 #if CONFIG_DXVA2
 #include "dxva2.h"
 #include "libavutil/hwcontext_dxva2.h"
@@ -88,6 +94,9 @@ typedef struct FFDXVASharedContext {
 
     // FF_DXVA2_WORKAROUND_* flags
     uint64_t workaround;
+
+    // Selected HEVC Range Extension picture-parameter ABI (enum FFDXVAHevcRextMode)
+    int hevc_rext_mode;
 
     // E.g. AV_PIX_FMT_D3D11 (same as AVCodecContext.pix_fmt, except during init)
     enum AVPixelFormat pix_fmt;

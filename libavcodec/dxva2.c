@@ -44,6 +44,21 @@ DEFINE_GUID(ff_DXVA2_ModeVC1_D,          0x1b81beA3, 0xa0c7,0x11d3,0xb9,0x84,0x0
 DEFINE_GUID(ff_DXVA2_ModeVC1_D2010,      0x1b81beA4, 0xa0c7,0x11d3,0xb9,0x84,0x00,0xc0,0x4f,0x2e,0x73,0xc5);
 DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main,  0x5b11d51b, 0x2f4c,0x4452,0xbc,0xc3,0x09,0xf2,0xa1,0x16,0x0c,0xc0);
 DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main10,0x107af0e0, 0xef1a,0x4d19,0xab,0xa8,0x67,0xa1,0x63,0x07,0x3d,0x13);
+/* Standard Microsoft DXVA HEVC Range Extensions GUIDs (Windows SDK 10.0.26100 dxva.h) */
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main12,     0x1a72925f, 0x0c2c,0x4f15,0x96,0xfb,0xb1,0x7d,0x14,0x73,0x60,0x3f);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main10_422, 0x0bac4fe5, 0x1532,0x4429,0xa8,0x54,0xf8,0x4d,0xe0,0x49,0x53,0xdb);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main12_422, 0x55bcac81, 0xf311,0x4093,0xa7,0xd0,0x1c,0xbc,0x0b,0x84,0x9b,0xee);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main_444,   0x4008018f, 0xf537,0x4b36,0x98,0xcf,0x61,0xaf,0x8a,0x2c,0x1a,0x33);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main10_Ext, 0x9cc55490, 0xe37c,0x4932,0x86,0x84,0x49,0x20,0xf9,0xf6,0x40,0x9c);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main10_444, 0x0dabeffa, 0x4458,0x4602,0xbc,0x03,0x07,0x95,0x65,0x9d,0x61,0x7c);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main12_444, 0x9798634d, 0xfe9d,0x48e5,0xb4,0xda,0xdb,0xec,0x45,0xb3,0xdf,0x01);
+/* Legacy Intel HEVC Range Extensions GUIDs (fallback when public MS GUIDs are absent) */
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main12_Intel,     0x8ff8a3aa, 0xc456,0x4132,0xb6,0xef,0x69,0xd9,0xdd,0x72,0x57,0x1d);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main422_10_Intel, 0xe484dcb8, 0xcac9,0x4859,0x99,0xf5,0x5c,0x0d,0x45,0x06,0x90,0x89);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main422_12_Intel, 0xc23dd857, 0x874b,0x423c,0xb6,0xe0,0x82,0xce,0xaa,0x9b,0x11,0x8a);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main444_Intel,    0x41a5af96, 0xe415,0x4b0c,0x9d,0x03,0x90,0x78,0x58,0xe2,0x3e,0x78);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main444_10_Intel, 0x6a6a81ba, 0x912a,0x485d,0xb5,0x7f,0xcc,0xd2,0xd3,0x7b,0x8d,0x94);
+DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main444_12_Intel, 0x5b08e35d, 0x0c66,0x4c51,0xa6,0xf1,0x89,0xd0,0x0c,0xb2,0xc1,0x97);
 DEFINE_GUID(ff_DXVA2_ModeVP9_VLD_Profile0,0x463707f8,0xa1d0,0x4585,0x87,0x6d,0x83,0xaa,0x6d,0x60,0xb8,0x9e);
 DEFINE_GUID(ff_DXVA2_ModeVP9_VLD_10bit_Profile2,0xa4c749ef,0x6ecf,0x48aa,0x84,0x48,0x50,0xa7,0xa1,0x16,0x5f,0xf7);
 DEFINE_GUID(ff_DXVA2_ModeAV1_VLD_Profile0,0xb8be4ccb,0xcf53,0x46ba,0x8d,0x59,0xd6,0xb8,0xa6,0xda,0x5d,0x2a);
@@ -61,6 +76,10 @@ typedef struct dxva_mode {
     // List of supported profiles, terminated by a AV_PROFILE_UNKNOWN entry.
     // If NULL, don't check profile.
     const int      *profiles;
+    // Optional list of supported sw_pix_fmt values, terminated by AV_PIX_FMT_NONE.
+    const enum AVPixelFormat *pix_fmts;
+    // HEVC Range Extension picture-parameter ABI (enum FFDXVAHevcRextMode).
+    int             hevc_rext_mode;
 } dxva_mode;
 
 static const int prof_mpeg2_main[]   = {AV_PROFILE_MPEG2_SIMPLE,
@@ -74,6 +93,25 @@ static const int prof_hevc_main[]    = {AV_PROFILE_HEVC_MAIN,
                                         AV_PROFILE_UNKNOWN};
 static const int prof_hevc_main10[]  = {AV_PROFILE_HEVC_MAIN_10,
                                         AV_PROFILE_UNKNOWN};
+static const int prof_hevc_rext[]    = {AV_PROFILE_HEVC_REXT,
+                                        AV_PROFILE_UNKNOWN};
+static const enum AVPixelFormat pix_hevc_420_8_10[] = {AV_PIX_FMT_YUV420P,
+                                                       AV_PIX_FMT_YUVJ420P,
+                                                       AV_PIX_FMT_YUV420P10,
+                                                       AV_PIX_FMT_NONE};
+static const enum AVPixelFormat pix_hevc_420_12[]   = {AV_PIX_FMT_YUV420P12,
+                                                       AV_PIX_FMT_NONE};
+static const enum AVPixelFormat pix_hevc_422_8_10[] = {AV_PIX_FMT_YUV422P,
+                                                       AV_PIX_FMT_YUV422P10,
+                                                       AV_PIX_FMT_NONE};
+static const enum AVPixelFormat pix_hevc_422_12[]   = {AV_PIX_FMT_YUV422P12,
+                                                       AV_PIX_FMT_NONE};
+static const enum AVPixelFormat pix_hevc_444_8[]    = {AV_PIX_FMT_YUV444P,
+                                                       AV_PIX_FMT_NONE};
+static const enum AVPixelFormat pix_hevc_444_10[]   = {AV_PIX_FMT_YUV444P10,
+                                                       AV_PIX_FMT_NONE};
+static const enum AVPixelFormat pix_hevc_444_12[]   = {AV_PIX_FMT_YUV444P12,
+                                                       AV_PIX_FMT_NONE};
 static const int prof_vp9_profile0[] = {AV_PROFILE_VP9_0,
                                         AV_PROFILE_UNKNOWN};
 static const int prof_vp9_profile2[] = {AV_PROFILE_VP9_2,
@@ -105,6 +143,20 @@ static const dxva_mode dxva_modes[] = {
     /* HEVC/H.265 */
     { &ff_DXVA2_ModeHEVC_VLD_Main10, AV_CODEC_ID_HEVC, prof_hevc_main10 },
     { &ff_DXVA2_ModeHEVC_VLD_Main,   AV_CODEC_ID_HEVC, prof_hevc_main },
+    /* HEVC Range Extensions: prefer standard MS 24H2 GUIDs, fallback to legacy Intel GUIDs */
+    { &ff_DXVA2_ModeHEVC_VLD_Main10_422,       AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_422_8_10, FF_DXVA2_HEVC_REXT_PUBLIC },
+    { &ff_DXVA2_ModeHEVC_VLD_Main422_10_Intel, AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_422_8_10, FF_DXVA2_HEVC_REXT_INTEL  },
+    { &ff_DXVA2_ModeHEVC_VLD_Main12_422,       AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_422_12,   FF_DXVA2_HEVC_REXT_PUBLIC },
+    { &ff_DXVA2_ModeHEVC_VLD_Main422_12_Intel, AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_422_12,   FF_DXVA2_HEVC_REXT_INTEL  },
+    { &ff_DXVA2_ModeHEVC_VLD_Main_444,         AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_444_8,    FF_DXVA2_HEVC_REXT_PUBLIC },
+    { &ff_DXVA2_ModeHEVC_VLD_Main444_Intel,    AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_444_8,    FF_DXVA2_HEVC_REXT_INTEL  },
+    { &ff_DXVA2_ModeHEVC_VLD_Main10_444,       AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_444_10,   FF_DXVA2_HEVC_REXT_PUBLIC },
+    { &ff_DXVA2_ModeHEVC_VLD_Main444_10_Intel, AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_444_10,   FF_DXVA2_HEVC_REXT_INTEL  },
+    { &ff_DXVA2_ModeHEVC_VLD_Main12_444,       AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_444_12,   FF_DXVA2_HEVC_REXT_PUBLIC },
+    { &ff_DXVA2_ModeHEVC_VLD_Main444_12_Intel, AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_444_12,   FF_DXVA2_HEVC_REXT_INTEL  },
+    { &ff_DXVA2_ModeHEVC_VLD_Main12,           AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_420_12,   FF_DXVA2_HEVC_REXT_PUBLIC },
+    { &ff_DXVA2_ModeHEVC_VLD_Main12_Intel,     AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_420_12,   FF_DXVA2_HEVC_REXT_INTEL  },
+    { &ff_DXVA2_ModeHEVC_VLD_Main10_Ext,       AV_CODEC_ID_HEVC, prof_hevc_rext, pix_hevc_420_8_10, FF_DXVA2_HEVC_REXT_PUBLIC },
 
     /* VP8/9 */
     { &ff_DXVA2_ModeVP9_VLD_Profile0,       AV_CODEC_ID_VP9, prof_vp9_profile0 },
@@ -222,6 +274,18 @@ static int dxva_check_codec_compatibility(AVCodecContext *avctx, const dxva_mode
             return 0;
     }
 
+    if (mode->pix_fmts) {
+        int i, found = 0;
+        for (i = 0; mode->pix_fmts[i] != AV_PIX_FMT_NONE; i++) {
+            if (avctx->sw_pix_fmt == mode->pix_fmts[i]) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found)
+            return 0;
+    }
+
     return 1;
 }
 
@@ -279,6 +343,7 @@ static int dxva_get_decoder_guid(AVCodecContext *avctx, void *service, void *sur
     dxva_list_guids_debug(avctx, service, guid_count, guid_list);
 
     *decoder_guid = ff_GUID_NULL;
+    sctx->hevc_rext_mode = FF_DXVA2_HEVC_REXT_NONE;
     for (i = 0; dxva_modes[i].guid; i++) {
         const dxva_mode *mode = &dxva_modes[i];
         int validate = 0;
@@ -302,6 +367,7 @@ static int dxva_get_decoder_guid(AVCodecContext *avctx, void *service, void *sur
 #endif
         if (validate) {
             *decoder_guid = *mode->guid;
+            sctx->hevc_rext_mode = mode->hevc_rext_mode;
             break;
         }
     }
