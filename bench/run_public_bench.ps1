@@ -20,6 +20,7 @@ param(
     [switch]$DownloadBtbN,
     [string]$CorpusDir = "",
     [switch]$Include8K,
+    [ValidateSet("auto", "sw", "d3d11va")][string]$Hw = "auto",
     [int]$Runs = 3
 )
 
@@ -62,8 +63,10 @@ if ($DownloadBtbN -and [string]::IsNullOrWhiteSpace($StockBin)) {
 
 if (-not [string]::IsNullOrWhiteSpace($StockBin)) {
     $StockBin = (Resolve-Path $StockBin).Path
-    if (!(Test-Path (Join-Path $StockBin "bench_swscale.exe"))) { Copy-Item $dkSws $StockBin -Force }
-    if (!(Test-Path (Join-Path $StockBin "bench_ffmpeg.exe")))  { Copy-Item $dkFf  $StockBin -Force }
+    if ($StockBin -ne $DeckardBin) {
+        Copy-Item $dkSws $StockBin -Force
+        Copy-Item $dkFf  $StockBin -Force
+    }
 }
 
 Write-Host "`n=========================================================================="
@@ -145,7 +148,7 @@ if (!(Test-Path $mkv4k)) {
 }
 $derived += @{ File="real_4k_av1_hdr10.mkv"; Hw="sw"; Seq=60; Runs=$Runs; Label="4K60 AV1 10b HDR10 MKV (remux)" }
 
-$proresEncExe = if ($btbnExe -and (Test-Path $btbnExe)) { $btbnExe } else { $dkExe }
+$proresEncExe = if ($stExe -and (Test-Path $stExe)) { $stExe } else { $dkExe }
 $hasProresEnc = ((& $proresEncExe -v error -encoders 2>$null) | Select-String 'prores_ks') -ne $null
 
 $p4k422 = Join-Path $CorpusDir "real_4k_prores_422hq.mov"
@@ -191,9 +194,10 @@ function Parse-Bench([string[]]$lines) {
 $allClips = $manifest + $derived
 foreach ($c in $allClips) {
     $fp = Join-Path $CorpusDir $c.File
-    $dk = Parse-Bench (& $dkFf --runs $c.Runs --hw $c.Hw --seq-frames $c.Seq $fp)
+    $effHw = if ($Hw -eq "sw") { "sw" } elseif ($Hw -eq "d3d11va" -and $c.Hw -eq "auto") { "d3d11va" } else { $c.Hw }
+    $dk = Parse-Bench (& $dkFf --runs $c.Runs --hw $effHw --seq-frames $c.Seq $fp)
     if ($StockBin) {
-        $st = Parse-Bench (& (Join-Path $StockBin "bench_ffmpeg.exe") --runs $c.Runs --hw $c.Hw --seq-frames $c.Seq $fp)
+        $st = Parse-Bench (& (Join-Path $StockBin "bench_ffmpeg.exe") --runs $c.Runs --hw $effHw --seq-frames $c.Seq $fp)
         $match = if ($dk.Hash -eq $st.Hash -and $dk.Hash -ne "") { "EXACT" } else { "DIFF!" }
         Write-Host ("  {0,-32} | Open {1,5:F1}->{2,5:F1}ms | Exact {3,6:F1}->{4,6:F1}ms | Seq {5,6:F1}->{6,6:F1}fps | {7}" -f $c.Label, $st.Open, $dk.Open, $st.Exact, $dk.Exact, $st.Seq, $dk.Seq, $match)
     } else {

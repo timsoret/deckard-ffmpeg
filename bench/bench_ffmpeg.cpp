@@ -409,24 +409,70 @@ struct D3D11Holder {
     }
 };
 
-static AVPixelFormat SelectD3D11Format(AVCodecContext* avctx, const AVPixelFormat* formats) {
+struct HwFallbackState {
+    bool allowSwFallback = true;
+    bool d3dFailed = false;
+    ID3D11Device* device = nullptr;
+};
+
+static bool DeviceSupportsFormatBind(ID3D11Device* dev, DXGI_FORMAT fmt, UINT requiredSupport) {
+    if (!dev || fmt == DXGI_FORMAT_UNKNOWN) return false;
+    UINT support = 0;
+    return SUCCEEDED(dev->CheckFormatSupport(fmt, &support)) && ((support & requiredSupport) == requiredSupport);
+}
+
+static AVPixelFormat PickFirstSoftwareFormat(const AVPixelFormat* formats) {
     for (const AVPixelFormat* p = formats; p && *p != AV_PIX_FMT_NONE; ++p) {
-        if (*p != AV_PIX_FMT_D3D11) continue;
-        if (avctx && avctx->hw_device_ctx) {
-            av_buffer_unref(&avctx->hw_frames_ctx);
-            AVBufferRef* framesRef = nullptr;
-            if (avcodec_get_hw_frames_parameters(avctx, avctx->hw_device_ctx, AV_PIX_FMT_D3D11, &framesRef) >= 0 && framesRef) {
-                auto* fc = reinterpret_cast<AVHWFramesContext*>(framesRef->data);
-                if (fc->initial_pool_size > 0) fc->initial_pool_size += 3;
-                auto* d3dFc = static_cast<AVD3D11VAFramesContext*>(fc->hwctx);
-                if (d3dFc) d3dFc->BindFlags |= D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
-                if (av_hwframe_ctx_init(framesRef) >= 0) {
-                    avctx->hw_frames_ctx = framesRef;
-                    return *p;
-                }
-                av_buffer_unref(&framesRef);
-            }
+        const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*p);
+        if (d && (d->flags & AV_PIX_FMT_FLAG_HWACCEL) == 0) {
+            return *p;
         }
+    }
+    return AV_PIX_FMT_NONE;
+}
+
+static AVPixelFormat SelectD3D11Format(AVCodecContext* avctx, const AVPixelFormat* formats) {
+    auto* state = avctx ? static_cast<HwFallbackState*>(avctx->opaque) : nullptr;
+    const bool allowSw = !state || state->allowSwFallback;
+    const bool alreadyFailed = state && state->d3dFailed;
+
+    if (!alreadyFailed) {
+        for (const AVPixelFormat* p = formats; p && *p != AV_PIX_FMT_NONE; ++p) {
+            if (*p != AV_PIX_FMT_D3D11) continue;
+            if (avctx && avctx->hw_device_ctx) {
+                av_buffer_unref(&avctx->hw_frames_ctx);
+                AVBufferRef* framesRef = nullptr;
+                if (avcodec_get_hw_frames_parameters(avctx, avctx->hw_device_ctx, AV_PIX_FMT_D3D11, &framesRef) >= 0 && framesRef) {
+                    auto* fc = reinterpret_cast<AVHWFramesContext*>(framesRef->data);
+                    if (fc->initial_pool_size > 0) fc->initial_pool_size += 3;
+                    auto* d3dFc = static_cast<AVD3D11VAFramesContext*>(fc->hwctx);
+                    if (d3dFc) {
+                        d3dFc->BindFlags |= D3D11_BIND_DECODER;
+                        const DXGI_FORMAT dxgiFmt = (fc->sw_format == AV_PIX_FMT_P010) ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+                        if (!state || !state->device ||
+                            DeviceSupportsFormatBind(state->device, dxgiFmt, D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) {
+                            d3dFc->BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+                        }
+                    }
+                    if (av_hwframe_ctx_init(framesRef) >= 0) {
+                        avctx->hw_frames_ctx = framesRef;
+                        return *p;
+                    }
+                    av_buffer_unref(&framesRef);
+                }
+            }
+            if (state) state->d3dFailed = true;
+            break;
+        }
+    }
+
+    // FFmpeg calls get_format a second time without AV_PIX_FMT_D3D11 when hwaccel
+    // init fails. Return the software fallback format in Auto mode instead of
+    // AV_PIX_FMT_NONE so decoding falls back cleanly without error loops or VRAM exhaustion.
+    if (allowSw) {
+        if (state) state->d3dFailed = true;
+        if (avctx) av_buffer_unref(&avctx->hw_frames_ctx);
+        return PickFirstSoftwareFormat(formats);
     }
     return AV_PIX_FMT_NONE;
 }
@@ -440,15 +486,97 @@ static bool CodecSupportsD3D11(const AVCodec* codec) {
     }
 }
 
-static bool DeviceSupportsAv1Profile0(ID3D11Device* dev, const AVCodecParameters* par) {
+static bool DeviceSupportsD3D11Codec(ID3D11Device* dev, const AVCodecParameters* par) {
     if (!dev || !par) return false;
     ComPtr<ID3D11VideoDevice> vdev;
     if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&vdev))) || !vdev) return false;
+
+    const AVPixFmtDescriptor* pixDesc =
+        (par->format >= 0) ? av_pix_fmt_desc_get(static_cast<AVPixelFormat>(par->format)) : nullptr;
+    const int bitDepth = (pixDesc && pixDesc->nb_components > 0) ? pixDesc->comp[0].depth : 8;
+    const bool is420 = !pixDesc || (pixDesc->log2_chroma_w == 1 && pixDesc->log2_chroma_h == 1);
+    if (bitDepth > 10 || !is420) return false;
+
+    bool is10bit = (bitDepth > 8);
+    if (par->codec_id == AV_CODEC_ID_HEVC && par->profile == AV_PROFILE_HEVC_MAIN_10) is10bit = true;
+    if (par->codec_id == AV_CODEC_ID_VP9 && par->profile == AV_PROFILE_VP9_2) is10bit = true;
+
+    static constexpr GUID kH264NoFgt   = {0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
+    static constexpr GUID kHevcMain    = {0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}};
+    static constexpr GUID kHevcMain10  = {0x107af0e0, 0xef1a, 0x4d19, {0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13}};
+    static constexpr GUID kVp9Prof0    = {0x463707f8, 0xa1d0, 0x4585, {0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e}};
+    static constexpr GUID kVp9Prof2    = {0xa4c749ef, 0x6ecf, 0x48aa, {0x84, 0x48, 0x50, 0xa7, 0xa1, 0x16, 0x5f, 0xf7}};
     static constexpr GUID kAv1Profile0 = {0xb8be4ccb, 0xcf53, 0x46ba, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
-    const UINT n = vdev->GetVideoDecoderProfileCount();
-    for (UINT i = 0; i < n; ++i) {
-        GUID g{};
-        if (SUCCEEDED(vdev->GetVideoDecoderProfile(i, &g)) && IsEqualGUID(g, kAv1Profile0)) {
+    static constexpr GUID kMpeg2Vld    = {0xee27417f, 0x5e28, 0x4e65, {0xbe, 0xea, 0x1d, 0x26, 0xb5, 0x08, 0xad, 0xc9}};
+    static constexpr GUID kVc1D2010    = {0x1b81bea4, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
+    static constexpr GUID kVc1Vld      = {0x1b81bea3, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
+
+    struct ProfileCandidate {
+        GUID guid;
+        DXGI_FORMAT fmt;
+    };
+    std::vector<ProfileCandidate> candidates;
+    switch (par->codec_id) {
+        case AV_CODEC_ID_H264:
+            if (is10bit) return false;
+            candidates.push_back({kH264NoFgt, DXGI_FORMAT_NV12});
+            break;
+        case AV_CODEC_ID_HEVC:
+            if (is10bit) candidates.push_back({kHevcMain10, DXGI_FORMAT_P010});
+            else         candidates.push_back({kHevcMain,   DXGI_FORMAT_NV12});
+            break;
+        case AV_CODEC_ID_VP9:
+            if (is10bit) candidates.push_back({kVp9Prof2, DXGI_FORMAT_P010});
+            else         candidates.push_back({kVp9Prof0, DXGI_FORMAT_NV12});
+            break;
+        case AV_CODEC_ID_AV1:
+            if (par->profile != AV_PROFILE_UNKNOWN && par->profile != AV_PROFILE_AV1_MAIN) return false;
+            candidates.push_back({kAv1Profile0, is10bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12});
+            break;
+        case AV_CODEC_ID_MPEG2VIDEO:
+            if (is10bit) return false;
+            candidates.push_back({kMpeg2Vld, DXGI_FORMAT_NV12});
+            break;
+        case AV_CODEC_ID_VC1:
+        case AV_CODEC_ID_WMV3:
+            if (is10bit) return false;
+            candidates.push_back({kVc1D2010, DXGI_FORMAT_NV12});
+            candidates.push_back({kVc1Vld,   DXGI_FORMAT_NV12});
+            break;
+        default:
+            return false;
+    }
+
+    const UINT profCount = vdev->GetVideoDecoderProfileCount();
+    const UINT sampleW = par->width > 0 ? static_cast<UINT>(par->width) : 1920u;
+    const UINT sampleH = par->height > 0 ? static_cast<UINT>(par->height) : 1080u;
+
+    for (const auto& cand : candidates) {
+        bool hasGuid = false;
+        for (UINT i = 0; i < profCount; ++i) {
+            GUID g{};
+            if (SUCCEEDED(vdev->GetVideoDecoderProfile(i, &g)) && IsEqualGUID(g, cand.guid)) {
+                hasGuid = true;
+                break;
+            }
+        }
+        if (!hasGuid) continue;
+
+        BOOL fmtSupported = FALSE;
+        if (FAILED(vdev->CheckVideoDecoderFormat(&cand.guid, cand.fmt, &fmtSupported)) || !fmtSupported) {
+            continue;
+        }
+        if (!DeviceSupportsFormatBind(dev, cand.fmt, D3D11_FORMAT_SUPPORT_DECODER_OUTPUT)) {
+            continue;
+        }
+
+        D3D11_VIDEO_DECODER_DESC desc{};
+        desc.Guid = cand.guid;
+        desc.SampleWidth = sampleW;
+        desc.SampleHeight = sampleH;
+        desc.OutputFormat = cand.fmt;
+        UINT cfgCount = 0;
+        if (SUCCEEDED(vdev->GetVideoDecoderConfigCount(&desc, &cfgCount)) && cfgCount > 0) {
             return true;
         }
     }
@@ -460,6 +588,7 @@ enum class HwMode { Auto, D3D11VA, Software };
 struct DecoderSession {
     AVCodecContext* ctx = nullptr;
     bool usingHw = false;
+    HwFallbackState hwState{};
     std::string activeDecoder;
     double codecOpenMs = 0.0;
 
@@ -469,7 +598,7 @@ struct DecoderSession {
         if (!codec) return false;
 
         bool tryHw = (mode != HwMode::Software) && d3d && d3d->hwDevRef && CodecSupportsD3D11(codec);
-        if (tryHw && codec->id == AV_CODEC_ID_AV1 && !DeviceSupportsAv1Profile0(d3d->device.Get(), st->codecpar)) {
+        if (tryHw && mode == HwMode::Auto && !DeviceSupportsD3D11Codec(d3d->device.Get(), st->codecpar)) {
             tryHw = false;
         }
         if (!tryHw && codec->id == AV_CODEC_ID_AV1) {
@@ -486,6 +615,10 @@ struct DecoderSession {
 
         AVDictionary* opts = nullptr;
         if (tryHw) {
+            hwState.allowSwFallback = (mode == HwMode::Auto);
+            hwState.d3dFailed = false;
+            hwState.device = d3d->device.Get();
+            ctx->opaque = &hwState;
             ctx->get_format = &SelectD3D11Format;
             ctx->hw_device_ctx = av_buffer_ref(d3d->hwDevRef);
             ctx->extra_hw_frames = 7;
@@ -591,6 +724,7 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
     bool reached = false;
     bool eofReached = false;
     int keyPktsSent = 0;
+    int consecutiveSendErrs = 0;
 
     while (!reached) {
         int rrc = 0;
@@ -690,6 +824,15 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
                 av_frame_unref(frame);
             }
             src = avcodec_send_packet(dec.ctx, pkt);
+        }
+        if (src < 0 && src != AVERROR(EAGAIN) && src != AVERROR_EOF) {
+            if (++consecutiveSendErrs >= 16) {
+                res.decodeMs += ElapsedMs(d0, QpcNow());
+                av_packet_unref(pkt);
+                break;
+            }
+        } else {
+            consecutiveSendErrs = 0;
         }
         ++res.pktsSent;
         while (!reached) {
@@ -985,6 +1128,7 @@ int wmain(int argc, wchar_t** argv) {
             dec.ctx->skip_frame = AVDISCARD_DEFAULT;
 
             int decodedCount = 0;
+            int consecutiveSendErrs = 0;
             double dmMs = 0.0, dcMs = 0.0;
             const int64_t s0 = QpcNow();
             bool eof = false;
@@ -1019,7 +1163,16 @@ int wmain(int argc, wchar_t** argv) {
                         if (gpuSync && decodedCount == seqFrames) gpuSync->SyncFrame(frame);
                         av_frame_unref(frame);
                     }
-                    avcodec_send_packet(dec.ctx, pkt);
+                    src = avcodec_send_packet(dec.ctx, pkt);
+                }
+                if (src < 0 && src != AVERROR(EAGAIN) && src != AVERROR_EOF) {
+                    if (++consecutiveSendErrs >= 16) {
+                        dcMs += ElapsedMs(c0, QpcNow());
+                        av_packet_unref(pkt);
+                        break;
+                    }
+                } else {
+                    consecutiveSendErrs = 0;
                 }
                 while (decodedCount < seqFrames && avcodec_receive_frame(dec.ctx, frame) >= 0) {
                     ++decodedCount;
@@ -1048,6 +1201,7 @@ int wmain(int argc, wchar_t** argv) {
             avcodec_flush_buffers(dec.ctx);
             uint64_t hash = 14695981039346656037ull;
             int hashed = 0;
+            int consecutiveSendErrs = 0;
             bool eof = false;
             AVFrame* swFrame = av_frame_alloc();
             while (hashed < hashFrames) {
@@ -1073,7 +1227,8 @@ int wmain(int argc, wchar_t** argv) {
                     av_packet_unref(pkt);
                     continue;
                 }
-                if (avcodec_send_packet(dec.ctx, pkt) == AVERROR(EAGAIN)) {
+                int hsrc = avcodec_send_packet(dec.ctx, pkt);
+                if (hsrc == AVERROR(EAGAIN)) {
                     while (hashed < hashFrames && avcodec_receive_frame(dec.ctx, frame) >= 0) {
                         if (frame->format == AV_PIX_FMT_D3D11) {
                             if (av_hwframe_transfer_data(swFrame, frame, 0) >= 0) {
@@ -1086,7 +1241,15 @@ int wmain(int argc, wchar_t** argv) {
                         ++hashed;
                         av_frame_unref(frame);
                     }
-                    avcodec_send_packet(dec.ctx, pkt);
+                    hsrc = avcodec_send_packet(dec.ctx, pkt);
+                }
+                if (hsrc < 0 && hsrc != AVERROR(EAGAIN) && hsrc != AVERROR_EOF) {
+                    if (++consecutiveSendErrs >= 16) {
+                        av_packet_unref(pkt);
+                        break;
+                    }
+                } else {
+                    consecutiveSendErrs = 0;
                 }
                 while (hashed < hashFrames && avcodec_receive_frame(dec.ctx, frame) >= 0) {
                     if (frame->format == AV_PIX_FMT_D3D11) {
