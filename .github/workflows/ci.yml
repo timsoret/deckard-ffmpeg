@@ -47,12 +47,12 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,gif,aac,mp3,opus,vorbis,flac,alac,pcm_s16le \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,gif,webp,exr,png,aac,mp3,opus,vorbis,flac,alac,pcm_s16le \
             --enable-encoder=rawvideo,prores_ks,v210,gif,pcm_s16le \
-            --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav,av2,ivf,gif \
+            --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav,av2,ivf,gif,webp_pipe \
             --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
-            --enable-parser=h264,hevc,vvc,vp9,av1,gif,aac,opus \
-            --enable-filter=scale,format,null,anull,gblur,blend,colorspace
+            --enable-parser=h264,hevc,vvc,vp9,av1,gif,webp,aac,opus \
+            --enable-filter=scale,format,null,anull,gblur,blend,colorspace,yadif
       - name: Build FFmpeg & checkasm
         run: make -C build -j$(nproc) ffmpeg ffprobe tests/checkasm/checkasm
       - name: Verify LGPL-2.1+ license & run full checkasm
@@ -98,6 +98,21 @@ jobs:
           W5_VP9=$(./build/tests/checkasm/checkasm --test=vp9dsp --function='*add_10' --bench 2>&1)
           echo "$W5_VP9"
           echo "::notice title=Wave 5 x86_64 VP9 10-bit HDR itxfm AVX2 Bench::$(echo "$W5_VP9" | grep -E 'vp9_inv_dct_dct_(16x16_sub(1|8|16)|32x32_sub(1|2|8|32))_add_10_(sse2|avx2)' | tr '\n' ' ')"
+          W6_HP=$(./build/tests/checkasm/checkasm --test=hevc_pred --function='hevc_pred_(dc|planar)_*' --bench 2>&1)
+          echo "$W6_HP"
+          echo "::notice title=Wave 6 x86_64 HEVC 8/10-bit Intra Pred AVX2::$(echo "$W6_HP" | grep -E 'hevc_pred_(dc|planar)_(16x16|32x32)_(8|10)_(c|ssse3|avx2)' | tr '\n' ' ')"
+          W6_VP8=$(./build/tests/checkasm/checkasm --test=vp8dsp --function='vp8_(idct_add|put_epel16_h6v6|put_bilin16_hv|loop_filter16y_v)' --bench 2>&1)
+          echo "$W6_VP8"
+          echo "::notice title=Wave 6 x86_64 VP8 AVX2 Bench::$(echo "$W6_VP8" | grep -E 'vp8_' | tr '\n' ' ')"
+          W6_SWS=$(./build/tests/checkasm/checkasm --test=sw_scale --function='yuv2yuvX_(10|12)LE_8_512' --bench 2>&1)
+          echo "$W6_SWS"
+          echo "::notice title=Wave 6 x86_64 sw_scale 10/12-bit yuv2planeX AVX2::$(echo "$W6_SWS" | grep -E 'yuv2yuvX_(10|12)LE_' | tr '\n' ' ')"
+          W6_RGB=$(./build/tests/checkasm/checkasm --test=sw_rgb --function='interleave_bytes*' --bench 2>&1)
+          echo "$W6_RGB"
+          echo "::notice title=Wave 6 x86_64 sw_rgb interleaveBytes AVX2::$(echo "$W6_RGB" | grep -E 'interleave_bytes' | tr '\n' ' ')"
+          W6_TX=$(./build/tests/checkasm/checkasm --test=av_tx --function='float_(fft|imdct)_(120|960|1920)' --bench 2>&1)
+          echo "$W6_TX"
+          echo "::notice title=Wave 6 x86_64 Opus av_tx Gather-Free AVX2::$(echo "$W6_TX" | grep -E 'float_(fft|imdct)_' | tr '\n' ' ')"
           # Zero-PGO identical-binary real 4K60 H.264 8-bit benchmark on Linux GCC (interleaved 5-run median)
           curl -fsSL -o /tmp/jf_4k_avc_40m.mp4 "https://repo.jellyfin.org/test-videos/SDR/AVC/Test%20Jellyfin%204K%20AVC%2040M.mp4"
           CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
@@ -234,12 +249,19 @@ jobs:
           echo "=== dav2d x86-64 Controlled A/B Benchmark ($CPU_MODEL) ==="
           CCSO_B=$(/tmp/dav2d-dk/build/tests/checkasm --test=ccso_16bpc --bench --duration=50000 1 2>&1)
           LR_B=$(/tmp/dav2d-dk/build/tests/checkasm --test=looprestoration_16bpc --bench --duration=50000 1 2>&1)
+          DB16_B=$(/tmp/dav2d-dk/build/tests/checkasm --test=deblock_16bpc --bench --duration=30000 1 2>&1)
+          ITX16_B=$(/tmp/dav2d-dk/build/tests/checkasm --test=itx_16bpc --function='*64x64*' --bench --duration=30000 1 2>&1)
           echo "$CCSO_B"
           echo "$LR_B"
+          echo "$DB16_B"
+          echo "$ITX16_B"
           SUMMARY_CCSO=$(echo "$CCSO_B" | grep -E 'avx2:' | tr '\n' ' ')
           SUMMARY_LR=$(echo "$LR_B" | grep -E 'avx2:' | tr '\n' ' ')
+          SUMMARY_DB16=$(echo "$DB16_B" | grep -E 'deblock_[hv]_sb_(y|uv)_16bpc.*avx2:' | head -n 8 | tr '\n' ' ')
+          SUMMARY_ITX16=$(echo "$ITX16_B" | grep -E 'avx2:' | tr '\n' ' ')
           echo "::notice title=AV2 dav2d 10/12-bit CCSO AVX2 Bench ($CPU_MODEL)::$SUMMARY_CCSO"
           echo "::notice title=AV2 dav2d 10/12-bit GDF+Wiener AVX2 Bench ($CPU_MODEL)::$SUMMARY_LR"
+          echo "::notice title=Wave 6 AV2 dav2d 16bpc Deblock+ITX64 AVX2 ($CPU_MODEL)::$SUMMARY_DB16 | $SUMMARY_ITX16"
           git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-td
           git -C /tmp/dav2d-td sparse-checkout set --no-cone \
             /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
@@ -908,7 +930,7 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,rawvideo,aac,opus,flac,alac,pcm_s16le,pcm_s24le \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,exr,png,rawvideo,aac,opus,flac,alac,pcm_s16le,pcm_s24le \
             --enable-encoder=rawvideo,prores_ks,dnxhd,gif,flac,alac \
             --enable-demuxer=mov,matroska,rawvideo,wav,av2,ivf,gif,flac \
             --enable-muxer=mp4,mov,ipod,matroska,rawvideo,null,ivf,gif,flac \
@@ -950,6 +972,15 @@ jobs:
           W5_MC10=$(./build/tests/checkasm/checkasm --test=hevc_pel --function='*16_10' --bench 2>&1)
           echo "$W5_MC10"
           echo "::notice title=Wave 5 Apple Silicon 10-bit HEVC MC NEON::$(echo "$W5_MC10" | grep -E 'put_hevc_(pel_uni_pixels|qpel_uni_v|qpel_uni_hv|epel_uni_v)16_10_' | tr '\n' ' ')"
+          W6_H264=$(./build/tests/checkasm/checkasm --test=h264dsp --function='*10bpp' --bench 2>&1)
+          echo "$W6_H264"
+          echo "::notice title=Wave 6 Apple Silicon 10-bit H.264 NEON::$(echo "$W6_H264" | grep -E '(idct_add16|idct8_add|v_loop_filter_luma)_10bpp' | tr '\n' ' ')"
+          W6_EXR=$(./build/tests/checkasm/checkasm --test=exrdsp --bench 2>&1)
+          echo "$W6_EXR"
+          echo "::notice title=Wave 6 Apple Silicon OpenEXR 7/7 NEON::$(echo "$W6_EXR" | grep -E '(predictor|pxr24|dwa_idct|b44)_' | tr '\n' ' ')"
+          W6_HEVC12=$(./build/tests/checkasm/checkasm --test=hevc_idct --function='hevc_idct_(16x16|32x32)_*' --bench 2>&1)
+          echo "$W6_HEVC12"
+          echo "::notice title=Wave 6 Apple Silicon HEVC IDCT 8/10/12-bit NEON+DOTPROD::$(echo "$W6_HEVC12" | grep -E 'hevc_idct_(16x16|32x32)_(8|10|12)_(c|neon|dotprod)' | tr '\n' ' ')"
           DYLD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
           python3 -c '
           import subprocess, hashlib
@@ -993,7 +1024,7 @@ jobs:
               --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vvc,prores,dnxhd,gif,rawvideo,flac,alac,aac,pcm_s16le,pcm_s24le \
+              --enable-decoder=h264,hevc,vvc,vp8,vp9,prores,dnxhd,gif,rawvideo,flac,alac,aac,pcm_s16le,pcm_s24le \
               --enable-demuxer=mov,matroska,gif,flac,wav,rawvideo \
               --enable-muxer=mov,mp4,flac,rawvideo,null \
               --enable-parser=gif,flac,aac \
@@ -1300,6 +1331,9 @@ jobs:
             echo "ARM64 AV2 parity $sample: gt=$H_GT ff=$H_FF"
             test "$H_GT" = "$H_FF"
           done
+          DB16_ARM=$(/tmp/dav2d-dk/build/tests/checkasm --test=deblock_16bpc --bench --duration=30000 1 2>&1)
+          echo "$DB16_ARM"
+          echo "::notice title=Wave 6 Apple Silicon AV2 dav2d 16bpc Deblock NEON ($CPU_BRAND)::$(echo "$DB16_ARM" | grep -E 'deblock_[hv]_sb_(y|uv)_16bpc.*neon:' | head -n 8 | tr '\n' ' ')"
           echo "::notice title=AV2 Bit-Exact Decode Parity (Apple Silicon ARM64)::2/2 conformance bitstreams (8b + 10b-422) SHA-256 bit-exact vs stock dav2d"
 
   windows-x64-msvc:

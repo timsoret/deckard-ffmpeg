@@ -76,6 +76,11 @@ FFMPEG_ARM64_SUITES = [
     ("vvc_alf",    "vvc_alf_filter_luma_*",   r"vvc_alf_filter_luma_(8x8|16x16|32x32|64x64|128x128)_(8|10|12)_neon$"),
     # Wave 5 Same-ISA NEON-vs-NEON Flagship (H.264 8-bit QPel)
     ("h264qpel",   "*_8",                    r"(put|avg)_h264_qpel_(16|8)_mc(10|20|30|01|11|21|31|02|12|22|32|03|13|23|33)_8_neon$"),
+    # Wave 6 Same-ISA NEON-vs-NEON Flagships (VVC ALF Classify, HEVC IDCT, VP9 8-tap MC, VP8 EPEL MC)
+    ("vvc_alf",    "vvc_alf_classify_*",     r"vvc_alf_classify_(32x32|64x64|128x128)_(8|10|12)_neon$"),
+    ("hevc_idct",  "hevc_idct_*",            r"hevc_idct_(16x16|32x32)_(8|10)_neon$"),
+    ("vp9dsp",     "*8tap_regular*",         r"vp9_(put|avg)_8tap_regular_(16|32|64)(h|v|hv)_8bpp_neon$"),
+    ("vp8dsp",     "vp8_put_epel*",          r"vp8_put_epel(16|8|4)_(h6|v6|h6v6|h4|v4|h4v4)_neon$"),
 ]
 
 DAV1D_ARM64_SUITES = [
@@ -87,6 +92,10 @@ DAV1D_ARM64_SUITES = [
     ("filmgrain_16bpc",       "gen_grain*",        "neon"),
     ("cdef_8bpc",             "cdef_filter_*",     "neon"),
     ("cdef_16bpc",            "cdef_filter_*",     "neon"),
+    # Wave 6 Same-ISA NEON-vs-NEON Flagships (SGR Loop Restoration & refmvs)
+    ("looprestoration_8bpc",  "sgr_*",             "neon"),
+    ("looprestoration_16bpc", "sgr_*",             "neon"),
+    ("refmvs",                "load_tmvs*",        "neon"),
 ]
 
 
