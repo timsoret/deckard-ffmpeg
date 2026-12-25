@@ -23,6 +23,8 @@
 #include "libavcodec/fdctdsp.h"
 #include "fdct.h"
 
+void ff_fdct_10_neon(int16_t *block);
+
 av_cold void ff_fdctdsp_init_aarch64(FDCTDSPContext *c, AVCodecContext *avctx,
                                      unsigned high_bit_depth)
 {
@@ -33,6 +35,12 @@ av_cold void ff_fdctdsp_init_aarch64(FDCTDSPContext *c, AVCodecContext *avctx,
             if (avctx->dct_algo == FF_DCT_AUTO ||
                 avctx->dct_algo == FF_DCT_NEON) {
                 c->fdct = ff_fdct_neon;
+            }
+        } else if (avctx->bits_per_raw_sample == 10 ||
+                   avctx->bits_per_raw_sample == 9) {
+            if (avctx->dct_algo == FF_DCT_AUTO ||
+                avctx->dct_algo == FF_DCT_INT) {
+                c->fdct = ff_fdct_10_neon;
             }
         }
     }

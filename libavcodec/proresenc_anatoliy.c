@@ -36,6 +36,7 @@
 #include "encode.h"
 #include "profiles.h"
 #include "proresdata.h"
+#include "proresencdsp.h"
 #include "put_bits.h"
 #include "bytestream.h"
 #include "fdctdsp.h"
@@ -183,14 +184,16 @@ static const uint8_t QMAT_CHROMA[6][64] = {
 typedef struct {
     AVClass *class;
     FDCTDSPContext fdsp;
+    ProresEncDSPContext dsp;
     uint8_t* fill_y;
     uint8_t* fill_u;
     uint8_t* fill_v;
     uint8_t* fill_a;
 
-    int qmat_luma[16][64];
-    int qmat_chroma[16][64];
+    ProresQuantParam qparam_luma[16];
+    ProresQuantParam qparam_chroma[16];
     const uint8_t *scantable;
+    const uint8_t *inv_scan;
 
     int is_422;
     int need_alpha;
@@ -228,150 +231,58 @@ static int int_from_list_or_default(void *ctx, const char *val_name, int val,
     return default_value;
 }
 
-static void encode_vlc_codeword(PutBitContext *pb, unsigned codebook, int val)
+static void calc_plane_dct_scan(const ProresEncDSPContext *dsp,
+                                const uint8_t *src, int16_t *tmp_blocks,
+                                int16_t *scan_blocks, ptrdiff_t src_stride,
+                                int mb_count, int chroma, int is_422,
+                                const uint8_t *inv_scan)
 {
-    unsigned int rice_order, exp_order, switch_bits, switch_val;
-    int exponent;
-
-    /* number of prefix bits to switch between Rice and expGolomb */
-    switch_bits = (codebook & 3) + 1;
-    rice_order  =  codebook >> 5;       /* rice code order */
-    exp_order   = (codebook >> 2) & 7;  /* exp golomb code order */
-
-    switch_val  = switch_bits << rice_order;
-
-    if (val >= switch_val) {
-        val -= switch_val - (1 << exp_order);
-        exponent = av_log2(val);
-
-        put_bits(pb, exponent - exp_order + switch_bits, 0);
-        put_bits(pb, exponent + 1, val);
-    } else {
-        exponent = val >> rice_order;
-
-        if (exponent)
-            put_bits(pb, exponent, 0);
-        put_bits(pb, 1, 1);
-        if (rice_order)
-            put_sbits(pb, rice_order, val);
-    }
-}
-
-#define GET_SIGN(x)  ((x) >> 31)
-#define MAKE_CODE(x) (((x) * 2) ^ GET_SIGN(x))
-
-static void encode_dcs(PutBitContext *pb, int16_t *blocks,
-                       int blocks_per_slice, int scale)
-{
-    int i;
-    int codebook = 5, code, dc, prev_dc, delta, sign, new_sign;
-
-    prev_dc = (blocks[0] - 0x4000) / scale;
-    encode_vlc_codeword(pb, FIRST_DC_CB, MAKE_CODE(prev_dc));
-    sign     = 0;
-    blocks  += 64;
-
-    for (i = 1; i < blocks_per_slice; i++, blocks += 64) {
-        dc       = (blocks[0] - 0x4000) / scale;
-        delta    = dc - prev_dc;
-        new_sign = GET_SIGN(delta);
-        delta    = (delta ^ sign) - sign;
-        code     = MAKE_CODE(delta);
-        encode_vlc_codeword(pb, ff_prores_dc_codebook[codebook], code);
-        codebook = FFMIN(code, 6);
-        sign     = new_sign;
-        prev_dc  = dc;
-    }
-}
-
-static void encode_acs(PutBitContext *pb, int16_t *blocks,
-                       int blocks_per_slice,
-                       int *qmat, const uint8_t *scan)
-{
-    int idx, i;
-    int prev_run = 4;
-    int prev_level = 2;
-    int run = 0, level;
-    int max_coeffs, abs_level;
-
-    max_coeffs = blocks_per_slice << 6;
-
-    for (i = 1; i < 64; i++) {
-        for (idx = scan[i]; idx < max_coeffs; idx += 64) {
-            level = blocks[idx] / qmat[scan[i]];
-            if (level) {
-                abs_level = FFABS(level);
-                encode_vlc_codeword(pb, ff_prores_run_to_cb[prev_run], run);
-                encode_vlc_codeword(pb, ff_prores_level_to_cb[prev_level], abs_level - 1);
-                put_sbits(pb, 1, GET_SIGN(level));
-
-                prev_run   = FFMIN(run, 15);
-                prev_level = FFMIN(abs_level, 9);
-                run        = 0;
-            } else {
-                run++;
-            }
-        }
-    }
-}
-
-static void get(const uint8_t *pixels, int stride, int16_t* block)
-{
-    int i;
-
-    for (i = 0; i < 8; i++) {
-        AV_WN64(block, AV_RN64(pixels));
-        AV_WN64(block+4, AV_RN64(pixels+8));
-        pixels += stride;
-        block += 8;
-    }
-}
-
-static void fdct_get(FDCTDSPContext *fdsp, const uint8_t *pixels, int stride, int16_t* block)
-{
-    get(pixels, stride, block);
-    fdsp->fdct(block);
-}
-
-static void calc_plane_dct(FDCTDSPContext *fdsp, const uint8_t *src, int16_t * blocks, int src_stride, int mb_count, int chroma, int is_422)
-{
-    int16_t *block;
-    int i;
-
-    block = blocks;
+    int16_t *block = tmp_blocks;
+    int i, blocks_per_slice;
 
     if (!chroma) { /* Luma plane */
         for (i = 0; i < mb_count; i++) {
-            fdct_get(fdsp, src,                       src_stride, block + (0 << 6));
-            fdct_get(fdsp, src + 16,                  src_stride, block + (1 << 6));
-            fdct_get(fdsp, src +      8 * src_stride, src_stride, block + (2 << 6));
-            fdct_get(fdsp, src + 16 + 8 * src_stride, src_stride, block + (3 << 6));
-
+            dsp->fdct_get2((const uint16_t *)src,
+                           (const uint16_t *)(src + 16),
+                           src_stride, block, block + 64);
+            dsp->fdct_get2((const uint16_t *)(src + 8 * src_stride),
+                           (const uint16_t *)(src + 16 + 8 * src_stride),
+                           src_stride, block + 128, block + 192);
             block += 256;
             src   += 32;
         }
-    } else if (chroma && is_422){ /* chroma plane 422 */
+        blocks_per_slice = mb_count << 2;
+    } else if (is_422) { /* chroma plane 422 */
         for (i = 0; i < mb_count; i++) {
-            fdct_get(fdsp, src,                  src_stride, block + (0 << 6));
-            fdct_get(fdsp, src + 8 * src_stride, src_stride, block + (1 << 6));
-            block += (256 >> 1);
-            src   += (32  >> 1);
+            dsp->fdct_get2((const uint16_t *)src,
+                           (const uint16_t *)(src + 8 * src_stride),
+                           src_stride, block, block + 64);
+            block += 128;
+            src   += 16;
         }
+        blocks_per_slice = mb_count << 1;
     } else { /* chroma plane 444 */
         for (i = 0; i < mb_count; i++) {
-            fdct_get(fdsp, src,                       src_stride, block + (0 << 6));
-            fdct_get(fdsp, src +      8 * src_stride, src_stride, block + (1 << 6));
-            fdct_get(fdsp, src + 16,                  src_stride, block + (2 << 6));
-            fdct_get(fdsp, src + 16 + 8 * src_stride, src_stride, block + (3 << 6));
-
+            dsp->fdct_get2((const uint16_t *)src,
+                           (const uint16_t *)(src + 8 * src_stride),
+                           src_stride, block, block + 64);
+            dsp->fdct_get2((const uint16_t *)(src + 16),
+                           (const uint16_t *)(src + 16 + 8 * src_stride),
+                           src_stride, block + 128, block + 192);
             block += 256;
             src   += 32;
         }
+        blocks_per_slice = mb_count << 2;
     }
+
+    dsp->transpose_scan_blocks(scan_blocks, tmp_blocks, inv_scan, blocks_per_slice);
 }
 
-static int encode_slice_plane(int16_t *blocks, int mb_count, uint8_t *buf, unsigned buf_size, int *qmat, int sub_sample_chroma,
-                              const uint8_t *scan)
+static int encode_slice_plane(const ProresEncDSPContext *dsp,
+                              const int16_t *scan_blocks, int mb_count,
+                              uint8_t *buf, unsigned buf_size,
+                              const ProresQuantParam *qp, int sub_sample_chroma,
+                              int16_t *q_levels)
 {
     int blocks_per_slice;
     PutBitContext pb;
@@ -379,30 +290,35 @@ static int encode_slice_plane(int16_t *blocks, int mb_count, uint8_t *buf, unsig
     blocks_per_slice = mb_count << (2 - sub_sample_chroma);
     init_put_bits(&pb, buf, buf_size);
 
-    encode_dcs(&pb, blocks, blocks_per_slice, qmat[0]);
-    encode_acs(&pb, blocks, blocks_per_slice, qmat, scan);
+    ff_prores_encode_dcs_scan(&pb, scan_blocks, blocks_per_slice, qp);
+    ff_prores_encode_acs_scan(dsp, &pb, scan_blocks, blocks_per_slice, qp, q_levels);
 
     flush_put_bits(&pb);
     return put_bytes_output(&pb);
 }
 
 static av_always_inline unsigned encode_slice_data(AVCodecContext *avctx,
-                                                   int16_t * blocks_y, int16_t * blocks_u, int16_t * blocks_v,
+                                                   const int16_t *blocks_y,
+                                                   const int16_t *blocks_u,
+                                                   const int16_t *blocks_v,
+                                                   int16_t *q_levels,
                                                    unsigned mb_count, uint8_t *buf, unsigned data_size,
                                                    unsigned* y_data_size, unsigned* u_data_size, unsigned* v_data_size,
                                                    int qp)
 {
     ProresContext* ctx = avctx->priv_data;
 
-    *y_data_size = encode_slice_plane(blocks_y, mb_count,
-                                      buf, data_size, ctx->qmat_luma[qp - 1], 0, ctx->scantable);
+    *y_data_size = encode_slice_plane(&ctx->dsp, blocks_y, mb_count,
+                                      buf, data_size, &ctx->qparam_luma[qp - 1], 0, q_levels);
 
-    *u_data_size = encode_slice_plane(blocks_u, mb_count, buf + *y_data_size, data_size - *y_data_size,
-                                      ctx->qmat_chroma[qp - 1], ctx->is_422, ctx->scantable);
+    *u_data_size = encode_slice_plane(&ctx->dsp, blocks_u, mb_count,
+                                      buf + *y_data_size, data_size - *y_data_size,
+                                      &ctx->qparam_chroma[qp - 1], ctx->is_422, q_levels);
 
-    *v_data_size = encode_slice_plane(blocks_v, mb_count, buf + *y_data_size + *u_data_size,
+    *v_data_size = encode_slice_plane(&ctx->dsp, blocks_v, mb_count,
+                                      buf + *y_data_size + *u_data_size,
                                       data_size - *y_data_size - *u_data_size,
-                                      ctx->qmat_chroma[qp - 1], ctx->is_422, ctx->scantable);
+                                      &ctx->qparam_chroma[qp - 1], ctx->is_422, q_levels);
 
     return *y_data_size + *u_data_size + *v_data_size;
 }
@@ -443,6 +359,8 @@ static inline void put_alpha_run(PutBitContext *pb, int run)
 static av_always_inline int encode_alpha_slice_data(AVCodecContext *avctx, int8_t * src_a,
                                                    unsigned mb_count, uint8_t *buf, unsigned data_size, unsigned* a_data_size)
 {
+    ProresContext *ctx = avctx->priv_data;
+    const ProresEncDSPContext *dsp = &ctx->dsp;
     const int abits = 16;
     const int mask  = (1 << abits) - 1;
     const int num_coeffs = mb_count * 256;
@@ -456,17 +374,19 @@ static av_always_inline int encode_alpha_slice_data(AVCodecContext *avctx, int8_
     cur = blocks[idx++];
     put_alpha_diff(&pb, cur, prev);
     prev = cur;
-    do {
-        cur = blocks[idx++];
-        if (cur != prev) {
-            put_alpha_run (&pb, run);
+    while (idx < num_coeffs) {
+        int next = dsp->alpha_scan_run((const uint16_t *)blocks, idx,
+                                       num_coeffs, (uint16_t)prev);
+        run = next - idx;
+        idx = next;
+        if (idx < num_coeffs) {
+            cur = blocks[idx++];
+            put_alpha_run(&pb, run);
             put_alpha_diff(&pb, cur, prev);
             prev = cur;
             run  = 0;
-        } else {
-            run++;
         }
-    } while (idx < num_coeffs);
+    }
     put_alpha_run(&pb, run);
     flush_put_bits(&pb);
     *a_data_size = put_bytes_output(&pb);
@@ -480,7 +400,8 @@ static av_always_inline int encode_alpha_slice_data(AVCodecContext *avctx, int8_
     }
 }
 
-static inline void subimage_with_fill_template(const uint16_t *src, unsigned x, unsigned y,
+static inline void subimage_with_fill_template(const ProresEncDSPContext *dsp,
+                                               const uint16_t *src, unsigned x, unsigned y,
                                                unsigned stride, unsigned width, unsigned height, uint16_t *dst,
                                                unsigned dst_width, unsigned dst_height, int is_alpha_plane,
                                                int is_interlaced, int is_top_field)
@@ -502,45 +423,38 @@ static inline void subimage_with_fill_template(const uint16_t *src, unsigned x, 
     }
 
     for (i = 0; i < box_height; ++i) {
-        for (j = 0; j < box_width; ++j) {
-            if (!is_alpha_plane) {
-                dst[j] = src[j];
-            } else {
-                dst[j] = src[j] << 6; /* alpha 10b to 16b */
-            }
-        }
         if (!is_alpha_plane) {
-            last_pix = dst[j - 1];
+            memcpy(dst, src, box_width * sizeof(*dst));
+            last_pix = dst[box_width - 1];
         } else {
-            last_pix = dst[j - 1] << 6; /* alpha 10b to 16b */
+            dsp->get_alpha_data_aw(dst, src, box_width);
+            last_pix = dst[box_width - 1] << 6; /* preserve upstream edge behavior */
         }
-        for (; j < dst_width; j++)
+        for (j = box_width; j < dst_width; j++)
             dst[j] = last_pix;
         src += src_stride;
         dst += dst_width;
     }
     last_line = dst - dst_width;
     for (; i < dst_height; i++) {
-        for (j = 0; j < dst_width; ++j) {
-            dst[j] = last_line[j];
-        }
+        memcpy(dst, last_line, dst_width * sizeof(*dst));
         dst += dst_width;
     }
 }
 
-static void subimage_with_fill(const uint16_t *src, unsigned x, unsigned y,
+static void subimage_with_fill(const ProresEncDSPContext *dsp, const uint16_t *src, unsigned x, unsigned y,
         unsigned stride, unsigned width, unsigned height, uint16_t *dst,
         unsigned dst_width, unsigned dst_height, int is_interlaced, int is_top_field)
 {
-    subimage_with_fill_template(src, x, y, stride, width, height, dst, dst_width, dst_height, 0, is_interlaced, is_top_field);
+    subimage_with_fill_template(dsp, src, x, y, stride, width, height, dst, dst_width, dst_height, 0, is_interlaced, is_top_field);
 }
 
 /* reorganize alpha data and convert 10b -> 16b */
-static void subimage_alpha_with_fill(const uint16_t *src, unsigned x, unsigned y,
+static void subimage_alpha_with_fill(const ProresEncDSPContext *dsp, const uint16_t *src, unsigned x, unsigned y,
                                unsigned stride, unsigned width, unsigned height, uint16_t *dst,
                                unsigned dst_width, unsigned dst_height, int is_interlaced, int is_top_field)
 {
-    subimage_with_fill_template(src, x, y, stride, width, height, dst, dst_width, dst_height, 1, is_interlaced, is_top_field);
+    subimage_with_fill_template(dsp, src, x, y, stride, width, height, dst, dst_width, dst_height, 1, is_interlaced, is_top_field);
 }
 
 static int encode_slice(AVCodecContext *avctx, const AVFrame *pic, int mb_x,
@@ -553,14 +467,15 @@ static int encode_slice(AVCodecContext *avctx, const AVFrame *pic, int mb_x,
     int ret = 0, slice_size;
     const uint8_t *dest_y, *dest_u, *dest_v;
     unsigned y_data_size = 0, u_data_size = 0, v_data_size = 0, a_data_size = 0;
-    FDCTDSPContext *fdsp = &ctx->fdsp;
     int tgt_bits   = (mb_count * bitrate_table[avctx->profile]) >> 2;
     int low_bytes  = (tgt_bits - (tgt_bits >> 3)) >> 3; // 12% bitrate fluctuation
     int high_bytes = (tgt_bits + (tgt_bits >> 3)) >> 3;
 
-    LOCAL_ALIGNED(16, int16_t, blocks_y, [DEFAULT_SLICE_MB_WIDTH << 8]);
-    LOCAL_ALIGNED(16, int16_t, blocks_u, [DEFAULT_SLICE_MB_WIDTH << 8]);
-    LOCAL_ALIGNED(16, int16_t, blocks_v, [DEFAULT_SLICE_MB_WIDTH << 8]);
+    LOCAL_ALIGNED_32(int16_t, blocks_y,   [DEFAULT_SLICE_MB_WIDTH << 8]);
+    LOCAL_ALIGNED_32(int16_t, blocks_u,   [DEFAULT_SLICE_MB_WIDTH << 8]);
+    LOCAL_ALIGNED_32(int16_t, blocks_v,   [DEFAULT_SLICE_MB_WIDTH << 8]);
+    LOCAL_ALIGNED_32(int16_t, tmp_blocks, [DEFAULT_SLICE_MB_WIDTH << 8]);
+    LOCAL_ALIGNED_32(int16_t, q_levels,   [DEFAULT_SLICE_MB_WIDTH << 8]);
 
     luma_stride   = pic->linesize[0];
     chroma_stride = pic->linesize[1];
@@ -584,37 +499,37 @@ static int encode_slice(AVCodecContext *avctx, const AVFrame *pic, int mb_x,
     }
 
     if (unsafe) {
-        subimage_with_fill((const uint16_t *) pic->data[0], mb_x << 4, mb_y << 4,
+        subimage_with_fill(&ctx->dsp, (const uint16_t *) pic->data[0], mb_x << 4, mb_y << 4,
                 luma_stride, avctx->width, avctx->height,
                 (uint16_t *) ctx->fill_y, mb_count << 4, 16, is_interlaced, is_top_field);
-        subimage_with_fill((const uint16_t *) pic->data[1], mb_x << (4 - ctx->is_422), mb_y << 4,
+        subimage_with_fill(&ctx->dsp, (const uint16_t *) pic->data[1], mb_x << (4 - ctx->is_422), mb_y << 4,
                            chroma_stride, avctx->width >> ctx->is_422, avctx->height,
                            (uint16_t *) ctx->fill_u, mb_count << (4 - ctx->is_422), 16, is_interlaced, is_top_field);
-        subimage_with_fill((const uint16_t *) pic->data[2], mb_x << (4 - ctx->is_422), mb_y << 4,
+        subimage_with_fill(&ctx->dsp, (const uint16_t *) pic->data[2], mb_x << (4 - ctx->is_422), mb_y << 4,
                            chroma_stride, avctx->width >> ctx->is_422, avctx->height,
                            (uint16_t *) ctx->fill_v, mb_count << (4 - ctx->is_422), 16, is_interlaced, is_top_field);
 
         /* no need for interlaced special case, data already reorganized in subimage_with_fill */
-        calc_plane_dct(fdsp, ctx->fill_y, blocks_y, mb_count <<  5,                mb_count, 0, 0);
-        calc_plane_dct(fdsp, ctx->fill_u, blocks_u, mb_count << (5 - ctx->is_422), mb_count, 1, ctx->is_422);
-        calc_plane_dct(fdsp, ctx->fill_v, blocks_v, mb_count << (5 - ctx->is_422), mb_count, 1, ctx->is_422);
+        calc_plane_dct_scan(&ctx->dsp, ctx->fill_y, tmp_blocks, blocks_y, mb_count <<  5,                mb_count, 0, 0, ctx->inv_scan);
+        calc_plane_dct_scan(&ctx->dsp, ctx->fill_u, tmp_blocks, blocks_u, mb_count << (5 - ctx->is_422), mb_count, 1, ctx->is_422, ctx->inv_scan);
+        calc_plane_dct_scan(&ctx->dsp, ctx->fill_v, tmp_blocks, blocks_v, mb_count << (5 - ctx->is_422), mb_count, 1, ctx->is_422, ctx->inv_scan);
 
-        slice_size = encode_slice_data(avctx, blocks_y, blocks_u, blocks_v,
+        slice_size = encode_slice_data(avctx, blocks_y, blocks_u, blocks_v, q_levels,
                           mb_count, buf + hdr_size, data_size - hdr_size,
                           &y_data_size, &u_data_size, &v_data_size,
                           *qp);
     } else {
         if (!is_interlaced) {
-            calc_plane_dct(fdsp, dest_y, blocks_y, luma_stride, mb_count, 0, 0);
-            calc_plane_dct(fdsp, dest_u, blocks_u, chroma_stride, mb_count, 1, ctx->is_422);
-            calc_plane_dct(fdsp, dest_v, blocks_v, chroma_stride, mb_count, 1, ctx->is_422);
+            calc_plane_dct_scan(&ctx->dsp, dest_y, tmp_blocks, blocks_y, luma_stride, mb_count, 0, 0, ctx->inv_scan);
+            calc_plane_dct_scan(&ctx->dsp, dest_u, tmp_blocks, blocks_u, chroma_stride, mb_count, 1, ctx->is_422, ctx->inv_scan);
+            calc_plane_dct_scan(&ctx->dsp, dest_v, tmp_blocks, blocks_v, chroma_stride, mb_count, 1, ctx->is_422, ctx->inv_scan);
         } else {
-            calc_plane_dct(fdsp, dest_y, blocks_y, luma_stride   * 2, mb_count, 0, 0);
-            calc_plane_dct(fdsp, dest_u, blocks_u, chroma_stride * 2, mb_count, 1, ctx->is_422);
-            calc_plane_dct(fdsp, dest_v, blocks_v, chroma_stride * 2, mb_count, 1, ctx->is_422);
+            calc_plane_dct_scan(&ctx->dsp, dest_y, tmp_blocks, blocks_y, luma_stride   * 2, mb_count, 0, 0, ctx->inv_scan);
+            calc_plane_dct_scan(&ctx->dsp, dest_u, tmp_blocks, blocks_u, chroma_stride * 2, mb_count, 1, ctx->is_422, ctx->inv_scan);
+            calc_plane_dct_scan(&ctx->dsp, dest_v, tmp_blocks, blocks_v, chroma_stride * 2, mb_count, 1, ctx->is_422, ctx->inv_scan);
         }
 
-        slice_size = encode_slice_data(avctx, blocks_y, blocks_u, blocks_v,
+        slice_size = encode_slice_data(avctx, blocks_y, blocks_u, blocks_v, q_levels,
                           mb_count, buf + hdr_size, data_size - hdr_size,
                           &y_data_size, &u_data_size, &v_data_size,
                           *qp);
@@ -622,7 +537,7 @@ static int encode_slice(AVCodecContext *avctx, const AVFrame *pic, int mb_x,
         if (slice_size > high_bytes && *qp < qp_end_table[avctx->profile]) {
             do {
                 *qp += 1;
-                slice_size = encode_slice_data(avctx, blocks_y, blocks_u, blocks_v,
+                slice_size = encode_slice_data(avctx, blocks_y, blocks_u, blocks_v, q_levels,
                                                mb_count, buf + hdr_size, data_size - hdr_size,
                                                &y_data_size, &u_data_size, &v_data_size,
                                                *qp);
@@ -631,7 +546,7 @@ static int encode_slice(AVCodecContext *avctx, const AVFrame *pic, int mb_x,
                 > qp_start_table[avctx->profile]) {
             do {
                 *qp -= 1;
-                slice_size = encode_slice_data(avctx, blocks_y, blocks_u, blocks_v,
+                slice_size = encode_slice_data(avctx, blocks_y, blocks_u, blocks_v, q_levels,
                                                mb_count, buf + hdr_size, data_size - hdr_size,
                                                &y_data_size, &u_data_size, &v_data_size,
                                                *qp);
@@ -647,7 +562,7 @@ static int encode_slice(AVCodecContext *avctx, const AVFrame *pic, int mb_x,
     if (ctx->need_alpha) {
         AV_WB16(buf + 6, v_data_size); /* write v data size only if there is alpha */
 
-        subimage_alpha_with_fill((const uint16_t *) pic->data[3], mb_x << 4, mb_y << 4,
+        subimage_alpha_with_fill(&ctx->dsp, (const uint16_t *) pic->data[3], mb_x << 4, mb_y << 4,
                            alpha_stride, avctx->width, avctx->height,
                            (uint16_t *) ctx->fill_a, mb_count << 4, 16, is_interlaced, is_top_field);
         ret = encode_alpha_slice_data(avctx, ctx->fill_a, mb_count,
@@ -806,13 +721,6 @@ static int prores_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     return 0;
 }
 
-static void scale_mat(const uint8_t* src, int* dst, int scale)
-{
-    int i;
-    for (i = 0; i < 64; i++)
-        dst[i] = src[i] * scale;
-}
-
 static av_cold int prores_encode_init(AVCodecContext *avctx)
 {
     int i;
@@ -823,8 +731,10 @@ static av_cold int prores_encode_init(AVCodecContext *avctx)
     ctx->is_interlaced = !!(avctx->flags & AV_CODEC_FLAG_INTERLACED_DCT);
     if (ctx->is_interlaced) {
         ctx->scantable = ff_prores_interlaced_scan;
+        ctx->inv_scan  = ff_prores_interlaced_inv_scan;
     } else {
         ctx->scantable = ff_prores_progressive_scan;
+        ctx->inv_scan  = ff_prores_progressive_inv_scan;
     }
 
     if (avctx->width & 0x1) {
@@ -913,12 +823,15 @@ static av_cold int prores_encode_init(AVCodecContext *avctx)
         avctx->bits_per_coded_sample = 32;
 
     ff_fdctdsp_init(&ctx->fdsp, avctx);
+    ff_proresencdsp_init(&ctx->dsp);
 
     avctx->codec_tag = AV_RL32((const uint8_t*)profiles[avctx->profile].name);
 
     for (i = 1; i <= 16; i++) {
-        scale_mat(QMAT_LUMA[avctx->profile]  , ctx->qmat_luma[i - 1]  , i);
-        scale_mat(QMAT_CHROMA[avctx->profile], ctx->qmat_chroma[i - 1], i);
+        ff_prores_init_quant_param(&ctx->qparam_luma[i - 1],
+                                   QMAT_LUMA[avctx->profile], i, ctx->scantable);
+        ff_prores_init_quant_param(&ctx->qparam_chroma[i - 1],
+                                   QMAT_CHROMA[avctx->profile], i, ctx->scantable);
     }
 
     return 0;

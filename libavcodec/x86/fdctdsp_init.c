@@ -23,18 +23,32 @@
 #include "libavcodec/fdctdsp.h"
 #include "fdct.h"
 
+void ff_fdct_10_avx2(int16_t *block);
+void ff_fdct_8_avx2(int16_t *block);
+
 av_cold void ff_fdctdsp_init_x86(FDCTDSPContext *c, AVCodecContext *avctx,
                                  unsigned high_bit_depth)
 {
-#if HAVE_SSE2_INLINE
     int cpu_flags = av_get_cpu_flags();
     const int dct_algo = avctx->dct_algo;
 
     if (!high_bit_depth) {
         if ((dct_algo == FF_DCT_AUTO || dct_algo == FF_DCT_MMX)) {
+#if HAVE_SSE2_INLINE
             if (INLINE_SSE2(cpu_flags))
                 c->fdct = ff_fdct_sse2;
+#endif
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+            if (EXTERNAL_AVX2_FAST(cpu_flags))
+                c->fdct = ff_fdct_8_avx2;
+#endif
+        }
+    } else if (avctx->bits_per_raw_sample == 10 || avctx->bits_per_raw_sample == 9) {
+        if (dct_algo == FF_DCT_AUTO || dct_algo == FF_DCT_INT) {
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+            if (EXTERNAL_AVX2_FAST(cpu_flags))
+                c->fdct = ff_fdct_10_avx2;
+#endif
         }
     }
-#endif
 }

@@ -187,6 +187,9 @@ static const CheckasmTest tests[] = {
     #if CONFIG_PRORES_DECODER
         { "proresdsp", checkasm_check_proresdsp },
     #endif
+    #if CONFIG_PRORES_ENCODER || CONFIG_PRORES_AW_ENCODER || CONFIG_PRORES_KS_ENCODER
+        { "proresencdsp", checkasm_check_proresencdsp },
+    #endif
     #if CONFIG_QPELDSP
         { "qpeldsp", checkasm_check_qpeldsp },
     #endif

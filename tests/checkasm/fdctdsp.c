@@ -64,8 +64,53 @@ static void check_fdct(void)
     }
 }
 
+static void check_fdct_10(void)
+{
+    LOCAL_ALIGNED_16(int16_t, block0, [64]);
+    LOCAL_ALIGNED_16(int16_t, block1, [64]);
+
+    AVCodecContext avctx = {
+        .bits_per_raw_sample = 10,
+        .dct_algo = FF_DCT_AUTO,
+    };
+    FDCTDSPContext h;
+
+    ff_fdctdsp_init(&h, &avctx);
+
+    if (check_func(h.fdct, "fdct_10")) {
+        declare_func(void, int16_t *);
+        for (int mode = 0; mode < 6; mode++) {
+            for (int iter = 0; iter < 16; iter++) {
+                for (int i = 0; i < 64; i++) {
+                    int16_t v;
+                    if (mode == 0)
+                        v = (int16_t)(rnd() & 1023);
+                    else if (mode == 1)
+                        v = (int16_t)((int)(rnd() % 2047) - 1023);
+                    else if (mode == 2)
+                        v = 1023;
+                    else if (mode == 3)
+                        v = -1023;
+                    else if (mode == 4)
+                        v = ((i ^ (i >> 3)) & 1) ? 1023 : -1023;
+                    else
+                        v = (rnd() & 1) ? 1023 : -1023;
+                    block0[i] = v;
+                    block1[i] = v;
+                }
+                call_ref(block0);
+                call_new(block1);
+                if (memcmp(block0, block1, sizeof(int16_t) * 64))
+                    fail();
+            }
+        }
+        bench_new(block1);
+    }
+}
+
 void checkasm_check_fdctdsp(void)
 {
     check_fdct();
+    check_fdct_10();
     report("fdctdsp");
 }

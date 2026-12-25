@@ -51,6 +51,9 @@ AVCODECOBJS-$(CONFIG_HEVC_DECODER)      += hevc_add_res.o hevc_deblock.o hevc_de
 					   hevc_idct.o hevc_pel.o hevc_pred.o hevc_sao.o
 AVCODECOBJS-$(CONFIG_PNG_DECODER)       += png.o
 AVCODECOBJS-$(CONFIG_PRORES_DECODER)    += proresdsp.o
+AVCODECOBJS-$(CONFIG_PRORES_ENCODER)    += proresencdsp.o
+AVCODECOBJS-$(CONFIG_PRORES_AW_ENCODER) += proresencdsp.o
+AVCODECOBJS-$(CONFIG_PRORES_KS_ENCODER) += proresencdsp.o
 AVCODECOBJS-$(CONFIG_RV34DSP)           += rv34dsp.o
 AVCODECOBJS-$(CONFIG_RV40_DECODER)      += rv40dsp.o
 AVCODECOBJS-$(CONFIG_SBC_ENCODER)       += sbcdsp.o

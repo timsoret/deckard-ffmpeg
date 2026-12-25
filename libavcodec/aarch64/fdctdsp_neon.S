@@ -366,3 +366,202 @@ endfunc
 #undef XFIX_P_2_053
 #undef XFIX_N_2_562
 #undef XFIX_P_3_072
+
+/*
+ * Bit-exact 10-bit forward DCT for AArch64 NEON
+ *
+ * Copyright (c) 2026 Deckard Player contributors
+ *
+ * This code is part of FFmpeg and is licensed under the GNU Lesser General
+ * Public License v2.1 or later (LGPL-2.1+).
+ */
+
+const fdct_10_neon_consts, align=4
+        .short  4433, 10703, 10704, 11363, 11362,  9633,  6436,  6437
+        .short  2260,  2261,  2259,     0,     0,     0,     0,     0
+endconst
+
+/* v0.h[0]=4433, [1]=10703, [2]=10704, [3]=11363, [4]=11362, [5]=9633, [6]=6436, [7]=6437 */
+/* v1.h[0]=2260, [1]=2261,  [2]=2259 */
+
+.macro FDCT10_ODD_NEON shift
+        /* v28=a(r3-r4), v29=b(r2-r5), v30=c(r1-r6), v31=d(r0-r7) */
+        /* Tree-reduced odd MACs for lower critical-path latency */
+        /* y7 = (9633*b - 11363*a) + (2260*d - 6436*c) */
+        smull           v2.4s,  v29.4h, v0.h[5]
+        smull2          v3.4s,  v29.8h, v0.h[5]
+        smull           v4.4s,  v31.4h, v1.h[0]
+        smull2          v5.4s,  v31.8h, v1.h[0]
+        smlsl           v2.4s,  v28.4h, v0.h[3]
+        smlsl2          v3.4s,  v28.8h, v0.h[3]
+        smlsl           v4.4s,  v30.4h, v0.h[6]
+        smlsl2          v5.4s,  v30.8h, v0.h[6]
+        add             v2.4s,  v2.4s,  v4.4s
+        add             v3.4s,  v3.4s,  v5.4s
+
+        /* y5 = (9633*a + 2261*b) + (6437*d - 11362*c) */
+        smull           v4.4s,  v28.4h, v0.h[5]
+        smull2          v5.4s,  v28.8h, v0.h[5]
+        smull           v6.4s,  v31.4h, v0.h[7]
+        smull2          v7.4s,  v31.8h, v0.h[7]
+        rshrn           v23.4h, v2.4s,  #\shift
+        rshrn2          v23.8h, v3.4s,  #\shift
+        smlal           v4.4s,  v29.4h, v1.h[1]
+        smlal2          v5.4s,  v29.8h, v1.h[1]
+        smlsl           v6.4s,  v30.4h, v0.h[4]
+        smlsl2          v7.4s,  v30.8h, v0.h[4]
+        add             v4.4s,  v4.4s,  v6.4s
+        add             v5.4s,  v5.4s,  v7.4s
+
+        /* y3 = (9633*d - 6436*a) - (11362*b + 2259*c) */
+        smull           v2.4s,  v31.4h, v0.h[5]
+        smull2          v3.4s,  v31.8h, v0.h[5]
+        smull           v6.4s,  v29.4h, v0.h[4]
+        smull2          v7.4s,  v29.8h, v0.h[4]
+        rshrn           v21.4h, v4.4s,  #\shift
+        rshrn2          v21.8h, v5.4s,  #\shift
+        smlsl           v2.4s,  v28.4h, v0.h[6]
+        smlsl2          v3.4s,  v28.8h, v0.h[6]
+        smlal           v6.4s,  v30.4h, v1.h[2]
+        smlal2          v7.4s,  v30.8h, v1.h[2]
+        sub             v2.4s,  v2.4s,  v6.4s
+        sub             v3.4s,  v3.4s,  v7.4s
+
+        /* y1 = (2260*a + 6437*b) + (9633*c + 11363*d) */
+        smull           v4.4s,  v28.4h, v1.h[0]
+        smull2          v5.4s,  v28.8h, v1.h[0]
+        smull           v6.4s,  v30.4h, v0.h[5]
+        smull2          v7.4s,  v30.8h, v0.h[5]
+        rshrn           v19.4h, v2.4s,  #\shift
+        rshrn2          v19.8h, v3.4s,  #\shift
+        smlal           v4.4s,  v29.4h, v0.h[7]
+        smlal2          v5.4s,  v29.8h, v0.h[7]
+        smlal           v6.4s,  v31.4h, v0.h[3]
+        smlal2          v7.4s,  v31.8h, v0.h[3]
+        add             v4.4s,  v4.4s,  v6.4s
+        add             v5.4s,  v5.4s,  v7.4s
+        rshrn           v17.4h, v4.4s,  #\shift
+        rshrn2          v17.8h, v5.4s,  #\shift
+.endm
+
+function ff_fdct_10_neon, export=1
+        movrel          x9, fdct_10_neon_consts
+        ld1             {v0.8h, v1.8h}, [x9]
+
+        ld1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x0], #64
+        ld1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x0]
+        sub             x0, x0, #64
+
+        /* Transpose rows -> columns in v16..v23 */
+        transpose_8x8H  v16, v17, v18, v19, v20, v21, v22, v23, v31, v2
+
+        /* -------- Pass 1 (rows) -------- */
+        add             v24.8h, v16.8h, v23.8h      /* t0 = r0 + r7 */
+        sub             v31.8h, v16.8h, v23.8h      /* d  = r0 - r7 */
+        add             v25.8h, v17.8h, v22.8h      /* t1 = r1 + r6 */
+        sub             v30.8h, v17.8h, v22.8h      /* c  = r1 - r6 */
+        add             v26.8h, v18.8h, v21.8h      /* t2 = r2 + r5 */
+        sub             v29.8h, v18.8h, v21.8h      /* b  = r2 - r5 */
+        add             v27.8h, v19.8h, v20.8h      /* t3 = r3 + r4 */
+        sub             v28.8h, v19.8h, v20.8h      /* a  = r3 - r4 */
+
+        add             v4.8h,  v24.8h, v27.8h      /* t10 */
+        sub             v5.8h,  v24.8h, v27.8h      /* t13 */
+        add             v6.8h,  v25.8h, v26.8h      /* t11 */
+        sub             v7.8h,  v25.8h, v26.8h      /* t12 */
+
+        add             v16.8h, v4.8h,  v6.8h
+        sub             v20.8h, v4.8h,  v6.8h
+        shl             v16.8h, v16.8h, #1          /* y0 */
+        shl             v20.8h, v20.8h, #1          /* y4 */
+
+        /* y2 = (t12*4433 + t13*10703 + 2048) >> 12 */
+        /* y6 = (t13*4433 - t12*10704 + 2048) >> 12 */
+        smull           v2.4s,  v7.4h,  v0.h[0]
+        smull2          v3.4s,  v7.8h,  v0.h[0]
+        smull           v4.4s,  v5.4h,  v0.h[0]
+        smull2          v6.4s,  v5.8h,  v0.h[0]
+        smlal           v2.4s,  v5.4h,  v0.h[1]
+        smlal2          v3.4s,  v5.8h,  v0.h[1]
+        smlsl           v4.4s,  v7.4h,  v0.h[2]
+        smlsl2          v6.4s,  v7.8h,  v0.h[2]
+        rshrn           v18.4h, v2.4s,  #12         /* y2 */
+        rshrn2          v18.8h, v3.4s,  #12
+        rshrn           v22.4h, v4.4s,  #12         /* y6 */
+        rshrn2          v22.8h, v6.4s,  #12
+
+        FDCT10_ODD_NEON 12
+
+        /* Transpose between passes */
+        transpose_8x8H  v16, v17, v18, v19, v20, v21, v22, v23, v31, v2
+
+        /* -------- Pass 2 (columns, overflow-free exact integer factorization) -------- */
+        sub             v28.8h, v19.8h, v20.8h      /* a = r3 - r4 */
+        sub             v29.8h, v18.8h, v21.8h      /* b = r2 - r5 */
+        sub             v30.8h, v17.8h, v22.8h      /* c = r1 - r6 */
+        sub             v31.8h, v16.8h, v23.8h      /* d = r0 - r7 */
+
+        /* Even DC/Nyquist in exact 32-bit */
+        saddl           v2.4s,  v16.4h, v23.4h      /* r0 + r7 */
+        saddl2          v3.4s,  v16.8h, v23.8h
+        saddl           v4.4s,  v19.4h, v20.4h      /* r3 + r4 */
+        saddl2          v5.4s,  v19.8h, v20.8h
+        add             v2.4s,  v2.4s,  v4.4s       /* tmp10 */
+        add             v3.4s,  v3.4s,  v5.4s
+
+        saddl           v4.4s,  v17.4h, v22.4h      /* r1 + r6 */
+        saddl2          v5.4s,  v17.8h, v22.8h
+        saddl           v6.4s,  v18.4h, v21.4h      /* r2 + r5 */
+        saddl2          v7.4s,  v18.8h, v21.8h
+        add             v4.4s,  v4.4s,  v6.4s       /* tmp11 */
+        add             v5.4s,  v5.4s,  v7.4s
+
+        add             v6.4s,  v2.4s,  v4.4s
+        add             v7.4s,  v3.4s,  v5.4s
+        sub             v2.4s,  v2.4s,  v4.4s
+        sub             v3.4s,  v3.4s,  v5.4s
+        rshrn           v24.4h, v6.4s,  #2          /* y0 -> v24 */
+        rshrn2          v24.8h, v7.4s,  #2
+        rshrn           v25.4h, v2.4s,  #2          /* y4 -> v25 */
+        rshrn2          v25.8h, v3.4s,  #2
+
+        /* Even AC diffs: d03=r0-r3, d74=r7-r4, d12=r1-r2, d65=r6-r5 */
+        sub             v16.8h, v16.8h, v19.8h      /* d03 */
+        sub             v23.8h, v23.8h, v20.8h      /* d74 */
+        sub             v17.8h, v17.8h, v18.8h      /* d12 */
+        sub             v22.8h, v22.8h, v21.8h      /* d65 */
+
+        smull           v2.4s,  v17.4h, v0.h[0]     /*  d12*4433 */
+        smull2          v3.4s,  v17.8h, v0.h[0]
+        smull           v4.4s,  v16.4h, v0.h[0]     /*  d03*4433 */
+        smull2          v5.4s,  v16.8h, v0.h[0]
+
+        smlal           v2.4s,  v16.4h, v0.h[1]     /* +d03*10703 */
+        smlal2          v3.4s,  v16.8h, v0.h[1]
+        smlal           v4.4s,  v23.4h, v0.h[0]     /* +d74*4433 */
+        smlal2          v5.4s,  v23.8h, v0.h[0]
+
+        smlal           v2.4s,  v22.4h, v0.h[0]     /* +d65*4433 */
+        smlal2          v3.4s,  v22.8h, v0.h[0]
+        smlsl           v4.4s,  v17.4h, v0.h[2]     /* -d12*10704 */
+        smlsl2          v5.4s,  v17.8h, v0.h[2]
+
+        smlal           v2.4s,  v23.4h, v0.h[1]     /* +d74*10703 */
+        smlal2          v3.4s,  v23.8h, v0.h[1]
+        smlsl           v4.4s,  v22.4h, v0.h[2]     /* -d65*10704 */
+        smlsl2          v5.4s,  v22.8h, v0.h[2]
+
+        rshrn           v18.4h, v2.4s,  #15         /* y2 */
+        rshrn2          v18.8h, v3.4s,  #15
+        rshrn           v22.4h, v4.4s,  #15         /* y6 */
+        rshrn2          v22.8h, v5.4s,  #15
+
+        mov             v16.16b, v24.16b            /* y0 */
+        mov             v20.16b, v25.16b            /* y4 */
+
+        FDCT10_ODD_NEON 15
+
+        st1             {v16.8h, v17.8h, v18.8h, v19.8h}, [x0], #64
+        st1             {v20.8h, v21.8h, v22.8h, v23.8h}, [x0]
+        ret
+endfunc

@@ -34,8 +34,8 @@
 #include "libavutil/avassert.h"
 #include "libavutil/common.h"
 
-#if ARCH_X86_64
-// TODO: Benchmark and optionally enable on other 64-bit architectures.
+#if ARCH_X86_64 || ARCH_AARCH64
+// 64-bit BitBuf enabled on x86-64 and AArch64.
 typedef uint64_t BitBuf;
 #define AV_WBBUF AV_WB64
 #define AV_WLBUF AV_WL64
