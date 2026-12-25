@@ -67,6 +67,198 @@ static int gif_unpack_lzw_codes_c(const uint8_t *src, int bitpos, int code_bits,
     return count;
 }
 
+static av_always_inline void gif_dsp_copy_ge8(uint8_t *dst, const uint8_t *src, uint32_t len)
+{
+    if (len <= 16) {
+        uint64_t a = AV_RN64(src);
+        uint64_t b = AV_RN64(src + len - 8);
+        AV_WN64(dst, a);
+        AV_WN64(dst + len - 8, b);
+    } else if (len <= 32) {
+        memcpy(dst, src, 16);
+        memcpy(dst + len - 16, src + len - 16, 16);
+    } else {
+        uint32_t k = 0;
+        do {
+            memcpy(dst + k, src + k, 32);
+            k += 32;
+        } while (k + 32 < len);
+        memcpy(dst + len - 32, src + len - 32, 32);
+    }
+}
+
+static int gif_lzw_decode_rw_c(uint64_t *dict, const uint16_t *codes, int n,
+                               GifLzwRwCtx *ctx)
+{
+    uint8_t *const idx_buf = ctx->idx_buf;
+    uint8_t *dst           = ctx->dst;
+    uint8_t *const dst_lim = ctx->dst_lim;
+    uint8_t *const dst_end = ctx->dst_end;
+    uint64_t prev_entry    = ctx->prev_entry;
+    int slot               = ctx->slot;
+    int i                  = 0;
+
+    while (i < n && dst < dst_lim) {
+        /* Zero-bounds-check short-string burst: (dst_lim - dst) >> 3 guarantees
+         * every 8-byte write stays strictly inside [dst, dst_lim) <= dst_end. */
+        ptrdiff_t safe = (dst_lim - dst) >> 3;
+        if (safe > 0) {
+            int fast_end = i + (int)(safe < (n - i) ? safe : (n - i));
+            for (; i < fast_end; i++) {
+                int c = codes[i];
+                if (c >= slot)
+                    goto slow_one;
+                uint64_t e = dict[c];
+                if ((int64_t)e < 0)
+                    goto slow_one;
+                uint8_t *cur_dst = dst;
+                AV_WN64(dst, e);
+                dst += (e >> GIF_LZW_SHORT_LEN_SHIFT);
+                if (prev_entry < GIF_LZW_SHORT_LIMIT) {
+                    uint32_t pshift = (uint32_t)(prev_entry >> 53) & 0x38u;
+                    dict[slot++] = (prev_entry + (1ULL << GIF_LZW_SHORT_LEN_SHIFT)) |
+                                   ((uint64_t)(uint8_t)e << pshift);
+                } else {
+                    uint32_t plen = ((int64_t)prev_entry >= 0)
+                                        ? 7u
+                                        : (uint32_t)((prev_entry >> GIF_LZW_LONG_LEN_SHIFT) & 0xFFFu);
+                    uint32_t poff = (uint32_t)(cur_dst - idx_buf) - plen;
+                    dict[slot++] = GIF_LZW_LONG_FLAG |
+                                   ((uint64_t)poff << GIF_LZW_LONG_OFF_SHIFT) |
+                                   ((uint64_t)(plen + 1u) << GIF_LZW_LONG_LEN_SHIFT) |
+                                   (uint8_t)prev_entry;
+                }
+                prev_entry = e;
+            }
+            continue;
+        }
+
+slow_one:
+        {
+            int c = codes[i];
+            uint8_t *cur_dst = dst;
+
+            if (c < slot) {
+                uint64_t e = dict[c];
+                if ((int64_t)e >= 0) {
+                    uint32_t elen = (uint32_t)(e >> GIF_LZW_SHORT_LEN_SHIFT);
+                    if (dst + elen > dst_end) {
+                        uint32_t rem = (uint32_t)(dst_end - dst);
+                        for (uint32_t k = 0; k < rem; k++)
+                            dst[k] = (uint8_t)(e >> (k * 8));
+                        dst = dst_end;
+                        i++;
+                        break;
+                    }
+                    if (dst + 8 <= dst_end) {
+                        AV_WN64(dst, e);
+                    } else {
+                        for (uint32_t k = 0; k < elen; k++)
+                            dst[k] = (uint8_t)(e >> (k * 8));
+                    }
+                    dst += elen;
+                } else {
+                    uint32_t elen = (uint32_t)((e >> GIF_LZW_LONG_LEN_SHIFT) & 0xFFFu);
+                    uint32_t eoff = (uint32_t)((e >> GIF_LZW_LONG_OFF_SHIFT) & 0xFFFFFFFFu);
+                    if (dst + elen > dst_end) {
+                        memcpy(dst, idx_buf + eoff, (size_t)(dst_end - dst));
+                        dst = dst_end;
+                        i++;
+                        break;
+                    }
+                    gif_dsp_copy_ge8(dst, idx_buf + eoff, elen);
+                    dst += elen;
+                }
+
+                if (prev_entry < GIF_LZW_SHORT_LIMIT) {
+                    uint32_t pshift = (uint32_t)(prev_entry >> 53) & 0x38u;
+                    dict[slot++] = (prev_entry + (1ULL << GIF_LZW_SHORT_LEN_SHIFT)) |
+                                   ((uint64_t)(uint8_t)e << pshift);
+                } else {
+                    uint32_t plen = ((int64_t)prev_entry >= 0)
+                                        ? 7u
+                                        : (uint32_t)((prev_entry >> GIF_LZW_LONG_LEN_SHIFT) & 0xFFFu);
+                    uint32_t poff = (uint32_t)(cur_dst - idx_buf) - plen;
+                    dict[slot++] = GIF_LZW_LONG_FLAG |
+                                   ((uint64_t)poff << GIF_LZW_LONG_OFF_SHIFT) |
+                                   ((uint64_t)(plen + 1u) << GIF_LZW_LONG_LEN_SHIFT) |
+                                   (uint8_t)prev_entry;
+                }
+                prev_entry = e;
+                i++;
+            } else if (c == slot) {
+                uint8_t first_b = (uint8_t)prev_entry;
+                if (prev_entry < GIF_LZW_SHORT_LIMIT) {
+                    uint32_t pshift = (uint32_t)(prev_entry >> 53) & 0x38u;
+                    uint64_t ne = (prev_entry + (1ULL << GIF_LZW_SHORT_LEN_SHIFT)) |
+                                  ((uint64_t)first_b << pshift);
+                    uint32_t elen = (uint32_t)(ne >> GIF_LZW_SHORT_LEN_SHIFT);
+                    dict[slot++] = ne;
+                    if (dst + elen > dst_end) {
+                        uint32_t rem = (uint32_t)(dst_end - dst);
+                        for (uint32_t k = 0; k < rem; k++)
+                            dst[k] = (uint8_t)(ne >> (k * 8));
+                        dst = dst_end;
+                        i++;
+                        break;
+                    }
+                    if (dst + 8 <= dst_end) {
+                        AV_WN64(dst, ne);
+                    } else {
+                        for (uint32_t k = 0; k < elen; k++)
+                            dst[k] = (uint8_t)(ne >> (k * 8));
+                    }
+                    dst += elen;
+                    prev_entry = ne;
+                } else {
+                    uint32_t plen = ((int64_t)prev_entry >= 0)
+                                        ? 7u
+                                        : (uint32_t)((prev_entry >> GIF_LZW_LONG_LEN_SHIFT) & 0xFFFu);
+                    uint32_t cur_off = (uint32_t)(cur_dst - idx_buf);
+                    uint32_t poff = cur_off - plen;
+                    uint32_t nlen = plen + 1u;
+                    if (dst + nlen > dst_end) {
+                        size_t rem = (size_t)(dst_end - dst);
+                        if (rem <= plen) {
+                            memcpy(dst, idx_buf + poff, rem);
+                        } else {
+                            memcpy(dst, idx_buf + poff, plen);
+                            dst[plen] = first_b;
+                        }
+                        dst = dst_end;
+                        i++;
+                        break;
+                    }
+                    if (plen == 7u) {
+                        AV_WN64(dst, prev_entry);
+                        dst[7] = first_b;
+                    } else {
+                        gif_dsp_copy_ge8(dst, idx_buf + poff, plen);
+                        dst[plen] = first_b;
+                    }
+                    dst += nlen;
+                    uint64_t ne = GIF_LZW_LONG_FLAG |
+                                  ((uint64_t)cur_off << GIF_LZW_LONG_OFF_SHIFT) |
+                                  ((uint64_t)nlen << GIF_LZW_LONG_LEN_SHIFT) |
+                                  first_b;
+                    dict[slot++] = ne;
+                    prev_entry = ne;
+                }
+                i++;
+            } else {
+                ctx->stopped = 1;
+                i++;
+                break;
+            }
+        }
+    }
+
+    ctx->dst        = dst;
+    ctx->prev_entry = prev_entry;
+    ctx->slot       = slot;
+    return i;
+}
+
 static void gif_expand_pal256_c(uint32_t *dst, const uint8_t *idx,
                                 const uint32_t *pal, const uint8_t *pal_planar,
                                 int width, int all_opaque_alpha)
@@ -234,6 +426,7 @@ static void gif_read_palette_c(uint32_t *pal, uint8_t *pal_planar,
 av_cold void ff_gifdsp_init(GifDSPContext *dsp)
 {
     dsp->unpack_lzw_codes        = gif_unpack_lzw_codes_c;
+    dsp->lzw_decode_rw           = gif_lzw_decode_rw_c;
     dsp->expand_pal256           = gif_expand_pal256_c;
     dsp->expand_pal16            = gif_expand_planar_c;
     dsp->expand_pal32            = gif_expand_planar_c;

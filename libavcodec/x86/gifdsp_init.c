@@ -28,6 +28,8 @@
 #if HAVE_AVX2_EXTERNAL
 int  ff_gif_unpack_lzw_codes_avx2(const uint8_t *src, int bitpos, int code_bits,
                                   uint16_t *dst, int count, int clear_code);
+int  ff_gif_lzw_decode_rw_avx2(uint64_t *dict, const uint16_t *codes, int n,
+                               GifLzwRwCtx *ctx);
 void ff_gif_expand_pal16_avx2(uint32_t *dst, const uint8_t *idx,
                               const uint8_t *pal_planar, int width);
 void ff_gif_expand_pal32_avx2(uint32_t *dst, const uint8_t *idx,
@@ -73,6 +75,7 @@ av_cold void ff_gifdsp_init_x86(GifDSPContext *dsp)
 #if HAVE_AVX2_EXTERNAL
     if (EXTERNAL_AVX2_FAST(cpu_flags)) {
         dsp->unpack_lzw_codes        = ff_gif_unpack_lzw_codes_avx2;
+        dsp->lzw_decode_rw           = ff_gif_lzw_decode_rw_avx2;
         dsp->expand_pal16            = ff_gif_expand_pal16_avx2;
         dsp->expand_pal32            = ff_gif_expand_pal32_avx2;
         dsp->expand_pal256                 = ff_gif_expand_pal256_avx2;

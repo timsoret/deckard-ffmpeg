@@ -271,6 +271,8 @@ SCALE_FUNC(8_half, 10, 15, avx2);
 SCALE_FUNC(8_half, 12, 15, avx2);
 SCALE_FUNC(12_half, 10, 15, avx2);
 SCALE_FUNC(12_half, 12, 15, avx2);
+SCALE_FUNC(12_3to2, 10, 15, avx2);
+SCALE_FUNC(12_3to2, 12, 15, avx2);
 void ff_hscale10to15_4_half_avx2(SwsInternal *c, int16_t *data,
                                  int dstW, const uint8_t *src,
                                  const int16_t *filter,
@@ -337,6 +339,49 @@ static int is_hscale_half_const_filter(const int16_t *filter,
     return 1;
 }
 
+static int is_hscale_3to2_const_filter(const int16_t *filter,
+                                       const int32_t *filterPos,
+                                       int filterSize, int dstW, int srcW)
+{
+    int left, right, base_e, diff_eo;
+    const int16_t *fe, *fo;
+
+    if (!filter || !filterPos || filterSize != 12 || dstW < 56 || srcW < 64)
+        return 0;
+
+    left = 6;
+    diff_eo = filterPos[left + 1] - filterPos[left];
+    if (diff_eo == 2) {
+        left++;
+        diff_eo = filterPos[left + 1] - filterPos[left];
+    }
+    if (diff_eo != 1)
+        return 0;
+
+    right = dstW - 24;
+    if (right - left < 16)
+        return 0;
+
+    base_e = filterPos[left];
+    fe = filter + (size_t)left * filterSize;
+    fo = filter + (size_t)(left + 1) * filterSize;
+
+    for (int x = left; x + 1 < right; x += 2) {
+        int exp_e = base_e + ((x - left) >> 1) * 3;
+        int exp_o = exp_e + 1;
+        if (filterPos[x] != exp_e || filterPos[x + 1] != exp_o)
+            return 0;
+        if (exp_e < 0 || exp_o + filterSize > srcW)
+            return 0;
+        if (x <= dstW - 40 && exp_e + 50 > srcW)
+            return 0;
+        if (memcmp(filter + (size_t)x * filterSize, fe, (size_t)filterSize * sizeof(int16_t)) != 0 ||
+            memcmp(filter + (size_t)(x + 1) * filterSize, fo, (size_t)filterSize * sizeof(int16_t)) != 0)
+            return 0;
+    }
+    return 1;
+}
+
 static int is_hscale10_4_up2_filter(const int16_t *filter,
                                     const int32_t *filterPos,
                                     int dstW, int srcW)
@@ -375,7 +420,12 @@ VSCALEX_FUNCS(sse4);
 VSCALEX_FUNC(16, sse4);
 VSCALEX_FUNCS(avx);
 #if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
-VSCALEX_FUNC(8, avx2);
+VSCALEX_FUNC(8,  avx2);
+VSCALEX_FUNC(9,  avx2);
+VSCALEX_FUNC(10, avx2);
+VSCALEX_FUNC(12, avx2);
+VSCALEX_FUNC(14, avx2);
+VSCALEX_FUNC(16, avx2);
 #endif
 
 #define VSCALE_FUNC(size, opt) \
@@ -1025,6 +1075,10 @@ switch(c->dstBpc){ \
                            is_hscale_half_const_filter(c->hLumFilter, c->hLumFilterPos,
                                                        12, c->opts.dst_w, c->opts.src_w)) {
                     c->hyScale = ff_hscale10to15_12_half_avx2;
+                } else if (c->hLumFilterSize == 12 &&
+                           is_hscale_3to2_const_filter(c->hLumFilter, c->hLumFilterPos,
+                                                       12, c->opts.dst_w, c->opts.src_w)) {
+                    c->hyScale = ff_hscale10to15_12_3to2_avx2;
                 } else if ((c->hLumFilterSize & 3) == 0 && c->hLumFilterSize > 8) {
                     c->hyScale = ff_hscale10to15_X4_avx2;
                 }
@@ -1050,6 +1104,10 @@ switch(c->dstBpc){ \
                            is_hscale_half_const_filter(c->hChrFilter, c->hChrFilterPos,
                                                        12, c->chrDstW, c->chrSrcW)) {
                     c->hcScale = ff_hscale10to15_12_half_avx2;
+                } else if (c->hChrFilterSize == 12 &&
+                           is_hscale_3to2_const_filter(c->hChrFilter, c->hChrFilterPos,
+                                                       12, c->chrDstW, c->chrSrcW)) {
+                    c->hcScale = ff_hscale10to15_12_3to2_avx2;
                 } else if ((c->hChrFilterSize & 3) == 0 && c->hChrFilterSize > 8) {
                     c->hcScale = ff_hscale10to15_X4_avx2;
                 }
@@ -1068,6 +1126,10 @@ switch(c->dstBpc){ \
                          is_hscale_half_const_filter(c->hLumFilter, c->hLumFilterPos,
                                                      12, c->opts.dst_w, c->opts.src_w))
                     c->hyScale = ff_hscale12to15_12_half_avx2;
+                else if (c->hLumFilterSize == 12 &&
+                         is_hscale_3to2_const_filter(c->hLumFilter, c->hLumFilterPos,
+                                                     12, c->opts.dst_w, c->opts.src_w))
+                    c->hyScale = ff_hscale12to15_12_3to2_avx2;
                 else if ((c->hLumFilterSize & 3) == 0 && c->hLumFilterSize > 8)
                     c->hyScale = ff_hscale12to15_X4_avx2;
 
@@ -1085,6 +1147,10 @@ switch(c->dstBpc){ \
                          is_hscale_half_const_filter(c->hChrFilter, c->hChrFilterPos,
                                                      12, c->chrDstW, c->chrSrcW))
                     c->hcScale = ff_hscale12to15_12_half_avx2;
+                else if (c->hChrFilterSize == 12 &&
+                         is_hscale_3to2_const_filter(c->hChrFilter, c->hChrFilterPos,
+                                                     12, c->chrDstW, c->chrSrcW))
+                    c->hcScale = ff_hscale12to15_12_3to2_avx2;
                 else if ((c->hChrFilterSize & 3) == 0 && c->hChrFilterSize > 8)
                     c->hcScale = ff_hscale12to15_X4_avx2;
             }
@@ -1092,6 +1158,24 @@ switch(c->dstBpc){ \
         ASSIGN_VSCALE_FUNC(c->yuv2plane1, avx2);
         if (c->dstBpc == 8 && !c->use_mmx_vfilter)
             c->yuv2planeX = ff_yuv2planeX_8_avx2;
+        else if (c->dstBpc == 9 && !isBE(c->opts.dst_format) &&
+                 !isSemiPlanarYUV(c->opts.dst_format) &&
+                 !isDataInHighBits(c->opts.dst_format))
+            c->yuv2planeX = ff_yuv2planeX_9_avx2;
+        else if (c->dstBpc == 10 && !isBE(c->opts.dst_format) &&
+                 !isSemiPlanarYUV(c->opts.dst_format) &&
+                 !isDataInHighBits(c->opts.dst_format))
+            c->yuv2planeX = ff_yuv2planeX_10_avx2;
+        else if (c->dstBpc == 12 && !isBE(c->opts.dst_format) &&
+                 !isSemiPlanarYUV(c->opts.dst_format) &&
+                 !isDataInHighBits(c->opts.dst_format))
+            c->yuv2planeX = ff_yuv2planeX_12_avx2;
+        else if (c->dstBpc == 14 && !isBE(c->opts.dst_format) &&
+                 !isSemiPlanarYUV(c->opts.dst_format) &&
+                 !isDataInHighBits(c->opts.dst_format))
+            c->yuv2planeX = ff_yuv2planeX_14_avx2;
+        else if (c->dstBpc == 16 && !isBE(c->opts.dst_format))
+            c->yuv2planeX = ff_yuv2planeX_16_avx2;
 #endif
         if (ARCH_X86_64)
             switch (c->opts.src_format) {
@@ -1121,7 +1205,6 @@ switch(c->dstBpc){ \
                 break;
 #endif
             }
-        if (!(c->opts.flags & SWS_ACCURATE_RND)) // FIXME
         switch (c->opts.dst_format) {
         case AV_PIX_FMT_NV12:
         case AV_PIX_FMT_NV24:

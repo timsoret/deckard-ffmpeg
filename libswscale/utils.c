@@ -1635,6 +1635,55 @@ av_cold int ff_sws_init_single_context(SwsContext *sws, SwsFilter *srcFilter,
         }
     }
 
+    /* Fast-path filter cloning for slice contexts: reuse precomputed H/V filter
+     * tables from parent (graph.c) or slice_ctx[0] (context_init_threaded)
+     * instead of recomputing Lanczos/bicubic sinc/cos weights N times. */
+    {
+        const SwsInternal *tmpl = NULL;
+        if (c->parent && !c->canMMXEXTBeUsed && !usesHFilter && !usesVFilter) {
+            const SwsInternal *p = sws_internal(c->parent);
+            if (p->hLumFilter && p->hChrFilter && p->vLumFilter && p->vChrFilter) {
+                tmpl = p;
+            } else if (p->slice_ctx && p->slice_ctx[0] && p->slice_ctx[0] != sws) {
+                const SwsInternal *s0 = sws_internal(p->slice_ctx[0]);
+                if (s0->hLumFilter && s0->hChrFilter && s0->vLumFilter && s0->vChrFilter)
+                    tmpl = s0;
+            }
+        }
+        if (tmpl &&
+            tmpl->opts.src_w == srcW && tmpl->opts.src_h == srcH &&
+            tmpl->opts.dst_w == dstW && tmpl->opts.dst_h == dstH &&
+            tmpl->chrSrcW == c->chrSrcW && tmpl->chrSrcH == c->chrSrcH &&
+            tmpl->chrDstW == c->chrDstW && tmpl->chrDstH == c->chrDstH &&
+            tmpl->lumXInc == c->lumXInc && tmpl->lumYInc == c->lumYInc &&
+            tmpl->chrXInc == c->chrXInc && tmpl->chrYInc == c->chrYInc &&
+            tmpl->opts.flags == flags &&
+            tmpl->opts.scaler == sws->scaler &&
+            tmpl->opts.scaler_sub == sws->scaler_sub &&
+            tmpl->opts.src_h_chr_pos == sws->src_h_chr_pos &&
+            tmpl->opts.src_v_chr_pos == sws->src_v_chr_pos &&
+            tmpl->opts.dst_h_chr_pos == sws->dst_h_chr_pos &&
+            tmpl->opts.dst_v_chr_pos == sws->dst_v_chr_pos &&
+            !memcmp(tmpl->opts.scaler_params, sws->scaler_params, sizeof(sws->scaler_params))) {
+            c->hLumFilterSize = tmpl->hLumFilterSize;
+            c->hChrFilterSize = tmpl->hChrFilterSize;
+            c->vLumFilterSize = tmpl->vLumFilterSize;
+            c->vChrFilterSize = tmpl->vChrFilterSize;
+            c->hLumFilter    = av_memdup(tmpl->hLumFilter,    (size_t)(dstW       + 3) * c->hLumFilterSize * sizeof(*c->hLumFilter));
+            c->hLumFilterPos = av_memdup(tmpl->hLumFilterPos, (size_t)(dstW       + 3) * sizeof(*c->hLumFilterPos));
+            c->hChrFilter    = av_memdup(tmpl->hChrFilter,    (size_t)(c->chrDstW + 3) * c->hChrFilterSize * sizeof(*c->hChrFilter));
+            c->hChrFilterPos = av_memdup(tmpl->hChrFilterPos, (size_t)(c->chrDstW + 3) * sizeof(*c->hChrFilterPos));
+            c->vLumFilter    = av_memdup(tmpl->vLumFilter,    (size_t)(dstH       + 3) * c->vLumFilterSize * sizeof(*c->vLumFilter));
+            c->vLumFilterPos = av_memdup(tmpl->vLumFilterPos, (size_t)(dstH       + 3) * sizeof(*c->vLumFilterPos));
+            c->vChrFilter    = av_memdup(tmpl->vChrFilter,    (size_t)(c->chrDstH + 3) * c->vChrFilterSize * sizeof(*c->vChrFilter));
+            c->vChrFilterPos = av_memdup(tmpl->vChrFilterPos, (size_t)(c->chrDstH + 3) * sizeof(*c->vChrFilterPos));
+            if (!c->hLumFilter || !c->hLumFilterPos || !c->hChrFilter || !c->hChrFilterPos ||
+                !c->vLumFilter || !c->vLumFilterPos || !c->vChrFilter || !c->vChrFilterPos)
+                goto nomem;
+            goto filters_ready;
+        }
+    }
+
     /* precalculate horizontal scaler filter coefficients */
     {
 #if HAVE_MMXEXT_INLINE
@@ -1732,13 +1781,14 @@ av_cold int ff_sws_init_single_context(SwsContext *sws, SwsFilter *srcFilter,
             ret = RETCODE_USE_CASCADE;
             goto fail;
         }
-
-#if HAVE_ALTIVEC
-        ret = ff_sws_init_altivec_bufs(c);
-        if (ret < 0)
-            goto fail;
-#endif
     }
+
+filters_ready:
+#if HAVE_ALTIVEC
+    ret = ff_sws_init_altivec_bufs(c);
+    if (ret < 0)
+        goto fail;
+#endif
 
     for (i = 0; i < 4; i++)
         if (!FF_ALLOCZ_TYPED_ARRAY(c->dither_error[i], sws->dst_w + 3))
@@ -1843,10 +1893,25 @@ static int context_init_threaded(SwsContext *sws,
                                  SwsFilter *src_filter, SwsFilter *dst_filter)
 {
     SwsInternal *c = sws_internal(sws);
+    int nb_threads = sws->threads;
     int ret;
 
+    {
+        const int nb_cpus = av_cpu_count();
+        if (!nb_threads || nb_threads >= nb_cpus) {
+            const int max_auto = nb_cpus <= 8 ? nb_cpus : FFMIN(8, (nb_cpus + 1) / 2);
+            const int64_t dst_px = (int64_t)sws->dst_w * sws->dst_h;
+            const int work_threads = (int)((dst_px + (384 * 1024) - 1) / (384 * 1024));
+            nb_threads = av_clip(FFMIN(max_auto, work_threads), 1, 16);
+            if (nb_threads == 1) {
+                sws->threads = 1;
+                return 0;
+            }
+        }
+    }
+
     ret = avpriv_slicethread_create2(&c->slicethread, (void*) sws,
-                                     ff_sws_slice_worker, NULL, sws->threads);
+                                     ff_sws_slice_worker, NULL, nb_threads);
     if (ret == AVERROR(ENOSYS)) {
         sws->threads = 1;
         return 0;

@@ -50,6 +50,10 @@ shuf_rgb24_bgr_planar:
 unpack_mask_tbl:
     dd 0x1ff, 0x3ff, 0x7ff, 0xfff
 
+ALIGN 64
+lzw_byte_shift_mul:
+    dq (1 << 0), (1 << 8), (1 << 16), (1 << 24), (1 << 32), (1 << 40), (1 << 48), (1 << 56)
+
 ; Universal LZW unpack shuffle table: 4 widths (9..12) x 8 bit_offs (0..7) x 32 bytes
 ; Each entry maps 8 codes (as 8 x 32-bit dwords) from a 16-byte vbroadcasti128 load.
 ALIGN 32
@@ -292,6 +296,352 @@ cglobal gif_unpack_lzw_codes, 6, 10, 9, src, bitpos, bits, dst, cnt, clear, t0, 
     mov            eax, doned
     RET
 
+; Helper macro: exact non-overlapping forward copy of %3 >= 8 bytes from %2 to %1
+; Clobbers %4, %5, m0, m1
+%macro GIF_LZW_COPY_GE8 5 ; %1=dst, %2=src, %3=len, %4=tmp1, %5=tmp2
+    cmp            %3, 16
+    ja             %%gt16
+    mov            %4, [%2]
+    mov            %5, [%2 + %3 - 8]
+    mov            [%1], %4
+    mov            [%1 + %3 - 8], %5
+    jmp            %%done
+%%gt16:
+    cmp            %3, 32
+    ja             %%gt32
+    vmovdqu        xm0, [%2]
+    vmovdqu        xm1, [%2 + %3 - 16]
+    vmovdqu        [%1], xm0
+    vmovdqu        [%1 + %3 - 16], xm1
+    jmp            %%done
+%%gt32:
+    xor            %4, %4
+    lea            %5, [%3 - 32]
+%%loop32:
+    vmovdqu        m0, [%2 + %4]
+    vmovdqu        [%1 + %4], m0
+    add            %4, 32
+    cmp            %4, %5
+    jb             %%loop32
+    vmovdqu        m0, [%2 + %5]
+    vmovdqu        [%1 + %5], m0
+%%done:
+%endmacro
+
+;==============================================================================
+; int ff_gif_lzw_decode_rw_avx2(uint64_t *dict, const uint16_t *codes, int n,
+;                               GifLzwRwCtx *ctx)
+; Active-dictionary (slot < 4096) batch LZW decoder with zero-spill fast loop,
+; live prev_len tracking, and seamless re-entry after long strings / KwKwK.
+;==============================================================================
+INIT_YMM avx2
+cglobal gif_lzw_decode_rw, 4, 15, 2, dict, codes, cend, ctx, dst, slot, prev, fend, plen, one, tbl, code, e, len, codes0
+    test           cendd, cendd
+    jle            .ret0
+    mov            dstq,  [ctxq + 8]
+    cmp            dstq,  [ctxq + 16]
+    jae            .ret0
+
+    mov            codes0q, codesq
+    movsxd         cendq, cendd
+    lea            cendq, [codesq + cendq*2]
+    movsxd         slotq, dword [ctxq + 40]
+    mov            prevq, [ctxq + 32]
+    mov            plenq, prevq
+    shr            plenq, 56                 ; short len (1..7)
+    mov            codeq, prevq
+    shr            codeq, 8
+    and            codeq, 0xfff              ; long len (8..4095)
+    test           prevq, prevq
+    cmovs          plenq, codeq
+    mov            oneq,  1
+    shl            oneq,  56
+    lea            tblq,  [lzw_byte_shift_mul]
+
+.recalc_fast:
+    cmp            codesq, cendq
+    jae            .done
+    mov            fendq, [ctxq + 16]        ; dst_lim
+    sub            fendq, dstq
+    jle            .done
+    shr            fendq, 3                  ; max short codes guaranteed within [dst, dst_lim)
+    jz             .checked_one
+    lea            fendq, [codesq + fendq*2]
+    cmp            fendq, cendq
+    cmova          fendq, cendq
+
+ALIGN 16
+.fast_loop:
+    movzx          coded, word [codesq]
+    cmp            coded, slotd
+    jae            .kwkwk_or_bad
+    mov            eq,    [dictq + codeq*8]
+    test           eq,    eq
+    js             .long_str
+    mov            [dstq], eq
+    mov            lenq,  eq
+    shr            lenq,  56
+    cmp            plend, 7
+    jae            .insert_long_fast
+    movzx          coded, eb
+    imul           codeq, [tblq + plenq*8]
+    add            prevq, oneq
+    or             prevq, codeq
+    mov            [dictq + slotq*8], prevq
+    inc            slotq
+    mov            prevq, eq
+    mov            plenq, lenq
+    add            dstq,  lenq
+.fast_next:
+    add            codesq, 2
+    cmp            codesq, fendq
+    jb             .fast_loop
+    jmp            .recalc_fast
+
+.insert_long_fast:
+    mov            codeq, dstq
+    sub            codeq, [ctxq + 0]         ; cur_off
+    sub            codeq, plenq              ; poff = cur_off - plen
+    mov            coded, coded              ; zero-extend 32-bit poff
+    inc            plenq                     ; plen + 1
+    shl            codeq, 20
+    shl            plenq, 8
+    movzx          prevd, prevb
+    or             codeq, plenq
+    or             codeq, prevq
+    bts            codeq, 63                 ; GIF_LZW_LONG_FLAG
+    mov            [dictq + slotq*8], codeq
+    inc            slotq
+    mov            prevq, eq
+    mov            plenq, lenq
+    add            dstq,  lenq
+    jmp            .fast_next
+
+; Checked single-code decode when 0 < dst_lim - dst < 8
+.checked_one:
+    movzx          coded, word [codesq]
+    cmp            coded, slotd
+    jae            .kwkwk_or_bad
+    mov            eq,    [dictq + codeq*8]
+    test           eq,    eq
+    js             .long_str
+    mov            lenq,  eq
+    shr            lenq,  56
+    lea            codeq, [dstq + lenq]
+    cmp            codeq, [ctxq + 24]        ; dst + elen > dst_end ?
+    ja             .short_trunc
+    lea            codeq, [dstq + 8]
+    cmp            codeq, [ctxq + 24]        ; dst + 8 <= dst_end ?
+    ja             .checked_short_bytes
+    mov            [dstq], eq
+    jmp            .checked_insert
+.checked_short_bytes:
+    mov            fendq, eq
+    xor            codeq, codeq
+.checked_byte_loop:
+    mov            [dstq + codeq], fendb
+    shr            fendq, 8
+    inc            codeq
+    cmp            codeq, lenq
+    jb             .checked_byte_loop
+.checked_insert:
+    cmp            plend, 7
+    jae            .insert_long_recalc
+    movzx          coded, eb
+    imul           codeq, [tblq + plenq*8]
+    add            prevq, oneq
+    or             prevq, codeq
+    mov            [dictq + slotq*8], prevq
+    inc            slotq
+    mov            prevq, eq
+    mov            plenq, lenq
+    add            dstq,  lenq
+    add            codesq, 2
+    jmp            .recalc_fast
+
+.insert_long_recalc:
+    mov            codeq, dstq
+    sub            codeq, [ctxq + 0]
+    sub            codeq, plenq
+    mov            coded, coded
+    inc            plenq
+    shl            codeq, 20
+    shl            plenq, 8
+    movzx          prevd, prevb
+    or             codeq, plenq
+    or             codeq, prevq
+    bts            codeq, 63
+    mov            [dictq + slotq*8], codeq
+    inc            slotq
+    mov            prevq, eq
+    mov            plenq, lenq
+    add            dstq,  lenq
+    add            codesq, 2
+    jmp            .recalc_fast
+
+; Long string (len >= 8, bit 63 == 1 in eq)
+.long_str:
+    mov            lenq,  eq
+    shr            lenq,  8
+    and            lenq,  0xfff              ; elen (8..4095)
+    mov            fendq, eq
+    shr            fendq, 20
+    mov            fendd, fendd              ; eoff (uint32_t)
+    add            fendq, [ctxq + 0]         ; src = idx_buf + eoff
+    lea            codeq, [dstq + lenq]
+    cmp            codeq, [ctxq + 24]        ; dst + elen > dst_end ?
+    ja             .long_str_trunc
+    GIF_LZW_COPY_GE8 dstq, fendq, lenq, codeq, tblq
+    lea            tblq,  [lzw_byte_shift_mul]
+    jmp            .checked_insert
+
+.long_str_trunc:
+    mov            lenq,  [ctxq + 24]        ; dst_end
+    sub            lenq,  dstq               ; rem = dst_end - dst
+    jz             .trunc_finish
+    xor            codeq, codeq
+.long_trunc_loop:
+    movzx          tbld,  byte [fendq + codeq]
+    mov            [dstq + codeq], tblb
+    inc            codeq
+    cmp            codeq, lenq
+    jb             .long_trunc_loop
+    mov            dstq,  [ctxq + 24]
+.trunc_finish:
+    add            codesq, 2
+    jmp            .done
+
+.short_trunc:
+    mov            lenq,  [ctxq + 24]
+    sub            lenq,  dstq               ; rem
+    jz             .trunc_finish
+    mov            fendq, eq
+    xor            codeq, codeq
+.short_trunc_loop:
+    mov            [dstq + codeq], fendb
+    shr            fendq, 8
+    inc            codeq
+    cmp            codeq, lenq
+    jb             .short_trunc_loop
+    mov            dstq,  [ctxq + 24]
+    add            codesq, 2
+    jmp            .done
+
+; c >= slot: KwKwK (c == slot) or invalid code (c > slot)
+.kwkwk_or_bad:
+    cmp            coded, slotd
+    ja             .bad_code
+    cmp            plend, 7
+    jae            .kwkwk_long
+    ; Short KwKwK (plen in 1..6 -> nlen in 2..7)
+    movzx          coded, prevb
+    imul           codeq, [tblq + plenq*8]
+    mov            eq,    prevq
+    add            eq,    oneq
+    or             eq,    codeq
+    mov            [dictq + slotq*8], eq
+    inc            slotq
+    lea            lenq,  [plenq + 1]
+    lea            codeq, [dstq + lenq]
+    cmp            codeq, [ctxq + 24]        ; dst + elen > dst_end ?
+    ja             .short_trunc
+    lea            codeq, [dstq + 8]
+    cmp            codeq, [ctxq + 24]        ; dst + 8 <= dst_end ?
+    ja             .kwkwk_short_bytes
+    mov            [dstq], eq
+    add            dstq,  lenq
+    mov            prevq, eq
+    mov            plenq, lenq
+    add            codesq, 2
+    jmp            .recalc_fast
+.kwkwk_short_bytes:
+    mov            fendq, eq
+    xor            codeq, codeq
+.kwkwk_sb_loop:
+    mov            [dstq + codeq], fendb
+    shr            fendq, 8
+    inc            codeq
+    cmp            codeq, lenq
+    jb             .kwkwk_sb_loop
+    add            dstq,  lenq
+    mov            prevq, eq
+    mov            plenq, lenq
+    add            codesq, 2
+    jmp            .recalc_fast
+
+.kwkwk_long:
+    mov            fendq, dstq
+    sub            fendq, plenq              ; src = idx_buf + poff = dst - plen
+    lea            codeq, [dstq + plenq + 1] ; dst + nlen
+    cmp            codeq, [ctxq + 24]        ; dst + nlen > dst_end ?
+    ja             .kwkwk_long_trunc
+    cmp            plenq, 7
+    jne            .kwkwk_long_ge8
+    mov            [dstq], prevq
+    mov            [dstq + 7], prevb
+    jmp            .kwkwk_long_insert
+.kwkwk_long_ge8:
+    GIF_LZW_COPY_GE8 dstq, fendq, plenq, codeq, tblq
+    lea            tblq,  [lzw_byte_shift_mul]
+    mov            [dstq + plenq], prevb
+.kwkwk_long_insert:
+    mov            codeq, dstq
+    sub            codeq, [ctxq + 0]         ; cur_off
+    mov            coded, coded
+    inc            plenq                     ; nlen = plen + 1
+    add            dstq,  plenq
+    shl            codeq, 20
+    mov            lenq,  plenq
+    shl            lenq,  8
+    movzx          prevd, prevb
+    or             codeq, lenq
+    or             codeq, prevq
+    bts            codeq, 63                 ; GIF_LZW_LONG_FLAG
+    mov            [dictq + slotq*8], codeq
+    inc            slotq
+    mov            prevq, codeq
+    add            codesq, 2
+    jmp            .recalc_fast
+
+.kwkwk_long_trunc:
+    mov            eq,    [ctxq + 24]
+    sub            eq,    dstq               ; rem = dst_end - dst
+    jz             .trunc_finish
+    mov            lenq,  eq
+    cmp            lenq,  plenq
+    cmova          lenq,  plenq              ; copy_n = min(rem, plen)
+    xor            codeq, codeq
+.kwkwk_lt_loop:
+    movzx          tbld,  byte [fendq + codeq]
+    mov            [dstq + codeq], tblb
+    inc            codeq
+    cmp            codeq, lenq
+    jb             .kwkwk_lt_loop
+    cmp            eq,    plenq
+    jbe            .kwkwk_lt_end
+    mov            [dstq + plenq], prevb
+.kwkwk_lt_end:
+    mov            dstq,  [ctxq + 24]
+    add            codesq, 2
+    jmp            .done
+
+.bad_code:
+    mov            dword [ctxq + 44], 1
+    add            codesq, 2
+
+.done:
+    mov            [ctxq + 8],  dstq
+    mov            [ctxq + 32], prevq
+    mov            [ctxq + 40], slotd
+    mov            rax,   codesq
+    sub            rax,   codes0q
+    shr            rax,   1
+    RET
+
+.ret0:
+    xor            eax,   eax
+    RET
+
 ;==============================================================================
 ; void ff_gif_expand_pal16_avx2(uint32_t *dst, const uint8_t *idx,
 ;                               const uint8_t *pal_planar, int width)
@@ -441,93 +791,39 @@ cglobal gif_expand_pal32, 4, 6, 16, dst, idx, pal, w, t0, t1
 .done:
     RET
 
-; Helper macro: expand 8 opaque pixels from [idxq + off] using [palq] into [dstq + 4*off]
-%macro EXPAND_8_OPAQUE 2 ; %1 = idx_off, %2 = dst_off
-    movzx          t0d, byte [idxq + %1 + 0]
-    movzx          t1d, byte [idxq + %1 + 1]
-    mov            t0d, [palq + t0q*4]
-    mov            t1d, [palq + t1q*4]
-    shl            t1q, 32
-    or             t0q, t1q
-    mov            [dstq + %2 + 0], t0q
-
-    movzx          t0d, byte [idxq + %1 + 2]
-    movzx          t1d, byte [idxq + %1 + 3]
-    mov            t0d, [palq + t0q*4]
-    mov            t1d, [palq + t1q*4]
-    shl            t1q, 32
-    or             t0q, t1q
-    mov            [dstq + %2 + 8], t0q
-
-    movzx          t0d, byte [idxq + %1 + 4]
-    movzx          t1d, byte [idxq + %1 + 5]
-    mov            t0d, [palq + t0q*4]
-    mov            t1d, [palq + t1q*4]
-    shl            t1q, 32
-    or             t0q, t1q
-    mov            [dstq + %2 + 16], t0q
-
-    movzx          t0d, byte [idxq + %1 + 6]
-    movzx          t1d, byte [idxq + %1 + 7]
-    mov            t0d, [palq + t0q*4]
-    mov            t1d, [palq + t1q*4]
-    shl            t1q, 32
-    or             t0q, t1q
-    mov            [dstq + %2 + 24], t0q
+; Load 4 palette pixels into 128-bit XMM using 1 dword idx load + vmovd/vpinsrd
+; Works with any GPRs (zero high-byte REX restrictions, 4th byte zero-extended by shr!)
+%macro LOAD_4_PAL_XMM 5 ; %1=xm_dst, %2=idx_off, %3=ix, %4=t0, %5=t1
+    mov            %3d, [idxq + %2]
+    movzx          %4d, %3b
+    shr            %3d, 8
+    movzx          %5d, %3b
+    shr            %3d, 8
+    vmovd          %1,  [palq + %4q*4]
+    vpinsrd        %1,  %1, [palq + %5q*4], 1
+    movzx          %4d, %3b
+    shr            %3d, 8
+    vpinsrd        %1,  %1, [palq + %4q*4], 2
+    vpinsrd        %1,  %1, [palq + %3q*4], 3
 %endmacro
 
-; Branchless 4-pixel in-place transparent composite (zero branch mispredicts!)
-%macro COMP_4_INPLACE_CMOV 2 ; %1 = idx_off, %2 = dst_off
-    movzx          t0d, byte [idxq + %1 + 0]
-    movzx          t2d, byte [idxq + %1 + 1]
-    mov            t1d, [palq + t0q*4]
-    mov            t3d, [palq + t2q*4]
-    cmp            t0d, transd
-    cmove          t1d, [dstq + %2 + 0]
-    cmp            t2d, transd
-    cmove          t3d, [dstq + %2 + 4]
-    shl            t3q, 32
-    or             t1q, t3q
-    mov            [dstq + %2 + 0], t1q
-
-    movzx          t0d, byte [idxq + %1 + 2]
-    movzx          t2d, byte [idxq + %1 + 3]
-    mov            t1d, [palq + t0q*4]
-    mov            t3d, [palq + t2q*4]
-    cmp            t0d, transd
-    cmove          t1d, [dstq + %2 + 8]
-    cmp            t2d, transd
-    cmove          t3d, [dstq + %2 + 12]
-    shl            t3q, 32
-    or             t1q, t3q
-    mov            [dstq + %2 + 8], t1q
+; Expand 8 opaque pixels from [idxq + %1] into [dstq + %2] using 128-bit XMM stores
+%macro EXPAND_8_OPAQUE_XMM 5 ; %1=idx_off, %2=dst_off, %3=ix, %4=t0, %5=t1
+    LOAD_4_PAL_XMM xm0, %1 + 0, %3, %4, %5
+    LOAD_4_PAL_XMM xm3, %1 + 4, %3, %4, %5
+    vmovdqu        [dstq + %2 +  0], xm0
+    vmovdqu        [dstq + %2 + 16], xm3
 %endmacro
 
-; Branchless 4-pixel 1-pass OOP transparent composite (reads prev, writes dst ONCE!)
-%macro COMP_4_OOP_CMOV 2 ; %1 = idx_off, %2 = dst_off
-    movzx          t0d, byte [idxq + %1 + 0]
-    movzx          t2d, byte [idxq + %1 + 1]
-    mov            t1d, [palq + t0q*4]
-    mov            t3d, [palq + t2q*4]
-    cmp            t0d, transd
-    cmove          t1d, [prevq + %2 + 0]
-    cmp            t2d, transd
-    cmove          t3d, [prevq + %2 + 4]
-    shl            t3q, 32
-    or             t1q, t3q
-    mov            [dstq + %2 + 0], t1q
-
-    movzx          t0d, byte [idxq + %1 + 2]
-    movzx          t2d, byte [idxq + %1 + 3]
-    mov            t1d, [palq + t0q*4]
-    mov            t3d, [palq + t2q*4]
-    cmp            t0d, transd
-    cmove          t1d, [prevq + %2 + 8]
-    cmp            t2d, transd
-    cmove          t3d, [prevq + %2 + 12]
-    shl            t3q, 32
-    or             t1q, t3q
-    mov            [dstq + %2 + 8], t1q
+; Branchless 8-pixel AVX2 integer blend: dst[i] = mask[i] ? src_base[i] : pal[idx[i]]
+; Uses m0, m2, xm3; %4 holds 8 transparency mask bytes (0xFF=trans, 0x00=opaque)
+%macro BLEND_8_YMM 7 ; %1=idx_off, %2=dst_off, %3=src_base, %4=mask_xm, %5=ix, %6=t0, %7=t1
+    LOAD_4_PAL_XMM xm0, %1 + 0, %5, %6, %7
+    LOAD_4_PAL_XMM xm3, %1 + 4, %5, %6, %7
+    vinserti128    m0,  m0, xm3, 1
+    vpmovsxbd      m2,  %4
+    vpblendvb      m0,  m0, [%3 + %2], m2
+    vmovdqu        [dstq + %2], m0
 %endmacro
 
 ;==============================================================================
@@ -535,20 +831,20 @@ cglobal gif_expand_pal32, 4, 6, 16, dst, idx, pal, w, t0, t1
 ;                                          const uint32_t *pal,
 ;                                          const uint8_t *pal_planar,
 ;                                          int width, int trans_idx)
-; 32-px transparent-skip (~2 cyc/128B) + all-opaque fast path +
-; popcnt <= 8 sparse bsf / popcnt > 8 branchless cmove hybrid!
+; 32-px transparent-skip (~2 cyc/128B) + all-opaque XMM fast path +
+; popcnt <= 8 sparse bsf / popcnt > 8 AVX2 vpmovsxbd+vblendvps hybrid!
 ;==============================================================================
 INIT_YMM avx2
-cglobal gif_composite_trans_inplace, 6, 11, 3, dst, idx, pal, planar, w, trans, mask, t0, t1, t2, t3
+cglobal gif_composite_trans_inplace, 6, 10, 6, dst, idx, pal, planar, w, trans, ix, mask, t0, t1
     cmp            wd, 32
     jl             .tail_setup
 
-    vmovd          xm2, transd
-    vpbroadcastb   m2, xm2
+    vmovd          xm5, transd
+    vpbroadcastb   m5, xm5
 
 .loop32:
     movu           m0, [idxq]
-    pcmpeqb        m1, m0, m2
+    pcmpeqb        m1, m0, m5
     pmovmskb       maskd, m1
     cmp            maskd, -1
     je             .next32
@@ -556,7 +852,7 @@ cglobal gif_composite_trans_inplace, 6, 11, 3, dst, idx, pal, planar, w, trans, 
     jz             .opaque32
 
     ; Hybrid mixed dispatch: <= 8 opaque px -> sparse bsf (zero wasted loads!);
-    ; > 8 opaque px -> branchless cmove (zero branch mispredicts!).
+    ; > 8 opaque px -> AVX2 vpmovsxbd + vblendvps (zero branch mispredicts!).
     not            maskd
     popcnt         t0d, maskd
     cmp            t0d, 8
@@ -573,21 +869,20 @@ cglobal gif_composite_trans_inplace, 6, 11, 3, dst, idx, pal, planar, w, trans, 
     jmp            .next32
 
 .dense32:
-    COMP_4_INPLACE_CMOV  0,   0
-    COMP_4_INPLACE_CMOV  4,  16
-    COMP_4_INPLACE_CMOV  8,  32
-    COMP_4_INPLACE_CMOV 12,  48
-    COMP_4_INPLACE_CMOV 16,  64
-    COMP_4_INPLACE_CMOV 20,  80
-    COMP_4_INPLACE_CMOV 24,  96
-    COMP_4_INPLACE_CMOV 28, 112
+    BLEND_8_YMM     0,  0, dstq, xm1, ix, t0, t1
+    vpunpckhqdq    xm4, xm1, xm1
+    BLEND_8_YMM     8, 32, dstq, xm4, ix, t0, t1
+    vextracti128   xm1, m1, 1
+    BLEND_8_YMM    16, 64, dstq, xm1, ix, t0, t1
+    vpunpckhqdq    xm4, xm1, xm1
+    BLEND_8_YMM    24, 96, dstq, xm4, ix, t0, t1
     jmp            .next32
 
 .opaque32:
-    EXPAND_8_OPAQUE  0,  0
-    EXPAND_8_OPAQUE  8, 32
-    EXPAND_8_OPAQUE 16, 64
-    EXPAND_8_OPAQUE 24, 96
+    EXPAND_8_OPAQUE_XMM  0,  0, ix, t0, t1
+    EXPAND_8_OPAQUE_XMM  8, 32, ix, t0, t1
+    EXPAND_8_OPAQUE_XMM 16, 64, ix, t0, t1
+    EXPAND_8_OPAQUE_XMM 24, 96, ix, t0, t1
 
 .next32:
     add            idxq, 32
@@ -618,19 +913,19 @@ cglobal gif_composite_trans_inplace, 6, 11, 3, dst, idx, pal, planar, w, trans, 
 ;                                      const uint8_t *idx, const uint32_t *pal,
 ;                                      const uint8_t *pal_planar,
 ;                                      int width, int trans_idx)
-; Fused 1-pass out-of-place transparent composite with popcnt sparse/dense hybrid!
+; Fused 1-pass out-of-place transparent composite with AVX2 vblendvps dense path!
 ;==============================================================================
 INIT_YMM avx2
-cglobal gif_composite_trans_oop, 7, 12, 5, dst, prev, idx, pal, planar, w, trans, mask, t0, t1, t2, t3
+cglobal gif_composite_trans_oop, 7, 11, 6, dst, prev, idx, pal, planar, w, trans, mask, t0, ix, t1
     cmp            wd, 32
     jl             .tail_setup
 
-    vmovd          xm4, transd
-    vpbroadcastb   m4, xm4
+    vmovd          xm5, transd
+    vpbroadcastb   m5, xm5
 
 .loop32:
     movu           m0, [idxq]
-    pcmpeqb        m1, m0, m4
+    pcmpeqb        m1, m0, m5
     pmovmskb       maskd, m1
     test           maskd, maskd
     jz             .opaque32
@@ -639,10 +934,10 @@ cglobal gif_composite_trans_oop, 7, 12, 5, dst, prev, idx, pal, planar, w, trans
 
     not            maskd
     popcnt         t0d, maskd
-    cmp            t0d, 10
+    cmp            t0d, 8
     jg             .dense32
 
-    ; Sparse mixed (<= 10 opaque px): 4x 32B copy + patch only opaque px!
+    ; Sparse mixed (<= 8 opaque px): 4x 32B copy + patch only opaque px!
     movu           m0, [prevq +  0]
     movu           m1, [prevq + 32]
     movu           m2, [prevq + 64]
@@ -662,14 +957,13 @@ cglobal gif_composite_trans_oop, 7, 12, 5, dst, prev, idx, pal, planar, w, trans
     jmp            .next32
 
 .dense32:
-    COMP_4_OOP_CMOV  0,   0
-    COMP_4_OOP_CMOV  4,  16
-    COMP_4_OOP_CMOV  8,  32
-    COMP_4_OOP_CMOV 12,  48
-    COMP_4_OOP_CMOV 16,  64
-    COMP_4_OOP_CMOV 20,  80
-    COMP_4_OOP_CMOV 24,  96
-    COMP_4_OOP_CMOV 28, 112
+    BLEND_8_YMM     0,  0, prevq, xm1, ix, t0, t1
+    vpunpckhqdq    xm4, xm1, xm1
+    BLEND_8_YMM     8, 32, prevq, xm4, ix, t0, t1
+    vextracti128   xm1, m1, 1
+    BLEND_8_YMM    16, 64, prevq, xm1, ix, t0, t1
+    vpunpckhqdq    xm4, xm1, xm1
+    BLEND_8_YMM    24, 96, prevq, xm4, ix, t0, t1
     jmp            .next32
 
 .all_trans32:
@@ -684,10 +978,10 @@ cglobal gif_composite_trans_oop, 7, 12, 5, dst, prev, idx, pal, planar, w, trans
     jmp            .next32
 
 .opaque32:
-    EXPAND_8_OPAQUE  0,  0
-    EXPAND_8_OPAQUE  8, 32
-    EXPAND_8_OPAQUE 16, 64
-    EXPAND_8_OPAQUE 24, 96
+    EXPAND_8_OPAQUE_XMM  0,  0, ix, t0, t1
+    EXPAND_8_OPAQUE_XMM  8, 32, ix, t0, t1
+    EXPAND_8_OPAQUE_XMM 16, 64, ix, t0, t1
+    EXPAND_8_OPAQUE_XMM 24, 96, ix, t0, t1
 
 .next32:
     add            idxq, 32
@@ -720,48 +1014,37 @@ cglobal gif_composite_trans_oop, 7, 12, 5, dst, prev, idx, pal, planar, w, trans
 ; void ff_gif_expand_pal256_avx2(uint32_t *dst, const uint8_t *idx,
 ;                                const uint32_t *pal, const uint8_t *pal_planar,
 ;                                int width, int all_opaque_alpha)
-; Downfall-immune 8 px/iter interleaved L1D gather + 64-bit packed stores.
+; Downfall-immune 16 px/iter 1-dword-idx-load + vmovd/vpinsrd (zero spills!).
 ;==============================================================================
-INIT_YMM avx2
-cglobal gif_expand_pal256, 5, 10, 0, dst, idx, pal, planar, w, t0, t1, t2, t3, t4
-    cmp            wd, 8
+INIT_XMM avx2
+cglobal gif_expand_pal256, 5, 7, 4, dst, idx, pal, t0, w, t1, ix
+    cmp            wd, 16
+    jl             .tail8_chk
+.loop16:
+    LOAD_4_PAL_XMM xm0,  0, ix, t0, t1
+    LOAD_4_PAL_XMM xm1,  4, ix, t0, t1
+    LOAD_4_PAL_XMM xm2,  8, ix, t0, t1
+    LOAD_4_PAL_XMM xm3, 12, ix, t0, t1
+    vmovdqu        [dstq +  0], xm0
+    vmovdqu        [dstq + 16], xm1
+    vmovdqu        [dstq + 32], xm2
+    vmovdqu        [dstq + 48], xm3
+    add            idxq, 16
+    add            dstq, 64
+    sub            wd, 16
+    cmp            wd, 16
+    jge            .loop16
+.tail8_chk:
+    cmp            wd, 4
     jl             .tail_chk
-.loop8:
-    movzx          t0d, byte [idxq + 0]
-    movzx          t1d, byte [idxq + 1]
-    movzx          t2d, byte [idxq + 2]
-    movzx          t3d, byte [idxq + 3]
-    mov            t0d, [palq + t0q*4]
-    mov            t1d, [palq + t1q*4]
-    mov            t2d, [palq + t2q*4]
-    mov            t3d, [palq + t3q*4]
-    shl            t1q, 32
-    shl            t3q, 32
-    or             t0q, t1q
-    or             t2q, t3q
-    mov            [dstq + 0], t0q
-    mov            [dstq + 8], t2q
-
-    movzx          t0d, byte [idxq + 4]
-    movzx          t1d, byte [idxq + 5]
-    movzx          t2d, byte [idxq + 6]
-    movzx          t3d, byte [idxq + 7]
-    mov            t0d, [palq + t0q*4]
-    mov            t1d, [palq + t1q*4]
-    mov            t2d, [palq + t2q*4]
-    mov            t3d, [palq + t3q*4]
-    shl            t1q, 32
-    shl            t3q, 32
-    or             t0q, t1q
-    or             t2q, t3q
-    mov            [dstq + 16], t0q
-    mov            [dstq + 24], t2q
-
-    add            idxq, 8
-    add            dstq, 32
-    sub            wd, 8
-    cmp            wd, 8
-    jge            .loop8
+.loop4:
+    LOAD_4_PAL_XMM xm0, 0, ix, t0, t1
+    vmovdqu        [dstq], xm0
+    add            idxq, 4
+    add            dstq, 16
+    sub            wd, 4
+    cmp            wd, 4
+    jge            .loop4
 .tail_chk:
     test           wd, wd
     jle            .done

@@ -25,6 +25,33 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Packed 8-byte LZW dictionary entry (32 KB total for 4097 entries):
+ *   Short string (bit 63 == 0, len in 1..7):
+ *     bits  0..55 : string bytes b0..b_{len-1} in forward order (unused bytes == 0)
+ *     bits 56..63 : len (1..7)
+ *   Long string  (bit 63 == 1, len in 8..4095):
+ *     bits  0..7  : first_byte (identical byte-0 lane as short strings)
+ *     bits  8..19 : len (8..4095)
+ *     bits 20..51 : dst_off (32-bit offset in idx_buf; non-overlapping forward copy)
+ *     bit  63     : 1
+ */
+#define GIF_LZW_SHORT_LEN_SHIFT  56
+#define GIF_LZW_SHORT_LIMIT      (7ULL << 56)
+#define GIF_LZW_LONG_FLAG        (1ULL << 63)
+#define GIF_LZW_LONG_LEN_SHIFT   8
+#define GIF_LZW_LONG_OFF_SHIFT   20
+
+/* Fixed-layout state for batch active-dictionary LZW decoding (matches asm offsets) */
+typedef struct GifLzwRwCtx {
+    uint8_t  *idx_buf;      /* offset  0 */
+    uint8_t  *dst;          /* offset  8 */
+    uint8_t  *dst_lim;      /* offset 16 */
+    uint8_t  *dst_end;      /* offset 24 */
+    uint64_t  prev_entry;   /* offset 32 */
+    int32_t   slot;         /* offset 40 */
+    int32_t   stopped;      /* offset 44 */
+} GifLzwRwCtx;
+
 typedef struct GifDSPContext {
     /**
      * Batch-unpack up to `count` LSB-first LZW codes of width `code_bits` (9..12)
@@ -38,6 +65,17 @@ typedef struct GifDSPContext {
      */
     int (*unpack_lzw_codes)(const uint8_t *src, int bitpos, int code_bits,
                             uint16_t *dst, int count, int clear_code);
+
+    /**
+     * Decode up to `n` CLEAR-free, EOI-free LZW codes while `slot < 4096`
+     * (active dictionary insertion path; caller guarantees `slot + n <= 4096`).
+     * Updates ctx->dst, ctx->prev_entry, ctx->slot, and sets ctx->stopped = 1
+     * on invalid code (`c > slot`). Never writes past ctx->dst_end.
+     *
+     * @return Number of codes consumed (0..n).
+     */
+    int (*lzw_decode_rw)(uint64_t *dict, const uint16_t *codes, int n,
+                         GifLzwRwCtx *ctx);
 
     /**
      * Expand opaque 8-bit palette indices to 32-bit RGB32 (BGRA on LE).

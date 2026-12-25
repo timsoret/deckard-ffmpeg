@@ -97,6 +97,13 @@ pd_ff000000:           times 8 dd 0xFF000000
 pd_1shl21:             times 8 dd (1 << 21)
 pd_1shl18:             times 8 dd (1 << 18)
 pd_65536:              times 8 dd 65536
+pd_131072:             times 8 dd 131072
+pd_16384:              times 8 dd 16384
+pd_4096:               times 8 dd 4096
+pd_yuv2planeX_16_start: times 8 dd (0x4000 - 0x40000000)
+pw_minshort_ymm:       times 16 dw 0x8000
+pw_4095_ymm:           times 16 dw 4095
+pw_16383_ymm:          times 16 dw 16383
 pd_1023:               times 8 dd 1023
 pw_1023:               times 16 dw 1023
 pw_511_ymm:            times 16 dw 511
@@ -426,6 +433,363 @@ cglobal yuv2planeX_8, 7, 8, 10, filter, fltsize, src, dst, w, dither, offset
     test            wd, 1
     jz .end
     vpextrb [dstq + r5], xm2, 0
+.end:
+    RET
+
+;-----------------------------------------------------------------------------
+; 256-bit AVX2 yuv2planeX_{9,10} (32 px/iter mainloop + 16/8/1 OOB-safe tails)
+; Exact match to yuv2planeX_10_c_template: (1<<(shift-1) + sum) >> shift,
+; clipped to [0, (1<<bits)-1]. Handles both even and odd filterSize safely.
+;-----------------------------------------------------------------------------
+%undef movsx
+%macro YUV2PLANEX_NBPS_AVX2 3 ; %1 = bits (9/10), %2 = start_sym, %3 = max_sym
+cglobal yuv2planeX_%1, 5, 10, 8, filter, fltsize, src, dst, w, x, j, tmp1, tmp2, fsize2
+    movsxd          wq, wd
+    test            wq, wq
+    jle .end
+    movsxd    fltsizeq, fltsized
+    test      fltsizeq, fltsizeq
+    jle .end
+    mov        fsize2q, fltsizeq
+    and        fsize2q, ~1
+    xor             xq, xq
+    lea          tmp1q, [xq + 32]
+    cmp          tmp1q, wq
+    jg .tail16
+
+.loop32:
+    vmovdqa         m0, [%2]
+    vmovdqa         m1, m0
+    vmovdqa         m2, m0
+    vmovdqa         m3, m0
+    xor             jq, jq
+    test       fsize2q, fsize2q
+    jz .odd32
+.filterloop32:
+    mov          tmp1q, [srcq + jq*8]
+    mov          tmp2q, [srcq + jq*8 + 8]
+    vpbroadcastd    m4, [filterq + jq*2]
+    vmovdqu         m5, [tmp1q + xq*2]
+    vmovdqu         m6, [tmp2q + xq*2]
+    vpunpcklwd      m7, m5, m6
+    vpunpckhwd      m5, m5, m6
+    vpmaddwd        m7, m7, m4
+    vpmaddwd        m5, m5, m4
+    vpaddd          m0, m0, m7
+    vpaddd          m1, m1, m5
+
+    vmovdqu         m5, [tmp1q + xq*2 + 32]
+    vmovdqu         m6, [tmp2q + xq*2 + 32]
+    vpunpcklwd      m7, m5, m6
+    vpunpckhwd      m5, m5, m6
+    vpmaddwd        m7, m7, m4
+    vpmaddwd        m5, m5, m4
+    vpaddd          m2, m2, m7
+    vpaddd          m3, m3, m5
+
+    add             jq, 2
+    cmp             jq, fsize2q
+    jl .filterloop32
+.odd32:
+    cmp             jq, fltsizeq
+    jge .finish32
+    movzx        tmp1d, word [filterq + jq*2]
+    vmovd          xm4, tmp1d
+    vpbroadcastd    m4, xm4
+    mov          tmp1q, [srcq + jq*8]
+    vpxor           m6, m6, m6
+    vmovdqu         m5, [tmp1q + xq*2]
+    vpunpcklwd      m7, m5, m6
+    vpunpckhwd      m5, m5, m6
+    vpmaddwd        m7, m7, m4
+    vpmaddwd        m5, m5, m4
+    vpaddd          m0, m0, m7
+    vpaddd          m1, m1, m5
+    vmovdqu         m5, [tmp1q + xq*2 + 32]
+    vpunpcklwd      m7, m5, m6
+    vpunpckhwd      m5, m5, m6
+    vpmaddwd        m7, m7, m4
+    vpmaddwd        m5, m5, m4
+    vpaddd          m2, m2, m7
+    vpaddd          m3, m3, m5
+.finish32:
+    vpsrad          m0, m0, 27 - %1
+    vpsrad          m1, m1, 27 - %1
+    vpsrad          m2, m2, 27 - %1
+    vpsrad          m3, m3, 27 - %1
+    vpackusdw       m0, m0, m1
+    vpackusdw       m2, m2, m3
+    vpminuw         m0, m0, [%3]
+    vpminuw         m2, m2, [%3]
+    vmovdqu [dstq + xq*2],      m0
+    vmovdqu [dstq + xq*2 + 32], m2
+    add             xq, 32
+    lea          tmp1q, [xq + 32]
+    cmp          tmp1q, wq
+    jle .loop32
+
+.tail16:
+    lea          tmp1q, [xq + 16]
+    cmp          tmp1q, wq
+    jg .tail8
+    vmovdqa         m0, [%2]
+    vmovdqa         m1, m0
+    xor             jq, jq
+    test       fsize2q, fsize2q
+    jz .odd16
+.filterloop16:
+    mov          tmp1q, [srcq + jq*8]
+    mov          tmp2q, [srcq + jq*8 + 8]
+    vpbroadcastd    m4, [filterq + jq*2]
+    vmovdqu         m5, [tmp1q + xq*2]
+    vmovdqu         m6, [tmp2q + xq*2]
+    vpunpcklwd      m7, m5, m6
+    vpunpckhwd      m5, m5, m6
+    vpmaddwd        m7, m7, m4
+    vpmaddwd        m5, m5, m4
+    vpaddd          m0, m0, m7
+    vpaddd          m1, m1, m5
+    add             jq, 2
+    cmp             jq, fsize2q
+    jl .filterloop16
+.odd16:
+    cmp             jq, fltsizeq
+    jge .finish16
+    movzx        tmp1d, word [filterq + jq*2]
+    vmovd          xm4, tmp1d
+    vpbroadcastd    m4, xm4
+    mov          tmp1q, [srcq + jq*8]
+    vpxor           m6, m6, m6
+    vmovdqu         m5, [tmp1q + xq*2]
+    vpunpcklwd      m7, m5, m6
+    vpunpckhwd      m5, m5, m6
+    vpmaddwd        m7, m7, m4
+    vpmaddwd        m5, m5, m4
+    vpaddd          m0, m0, m7
+    vpaddd          m1, m1, m5
+.finish16:
+    vpsrad          m0, m0, 27 - %1
+    vpsrad          m1, m1, 27 - %1
+    vpackusdw       m0, m0, m1
+    vpminuw         m0, m0, [%3]
+    vmovdqu [dstq + xq*2], m0
+    add             xq, 16
+
+.tail8:
+    lea          tmp1q, [xq + 8]
+    cmp          tmp1q, wq
+    jg .tail1
+    vmovdqa        xm0, [%2]
+    vmovdqa        xm1, xm0
+    xor             jq, jq
+    test       fsize2q, fsize2q
+    jz .odd8
+.filterloop8:
+    mov          tmp1q, [srcq + jq*8]
+    mov          tmp2q, [srcq + jq*8 + 8]
+    vpbroadcastd   xm4, [filterq + jq*2]
+    vmovdqu        xm5, [tmp1q + xq*2]
+    vmovdqu        xm6, [tmp2q + xq*2]
+    vpunpcklwd     xm7, xm5, xm6
+    vpunpckhwd     xm5, xm5, xm6
+    vpmaddwd       xm7, xm7, xm4
+    vpmaddwd       xm5, xm5, xm4
+    vpaddd         xm0, xm0, xm7
+    vpaddd         xm1, xm1, xm5
+    add             jq, 2
+    cmp             jq, fsize2q
+    jl .filterloop8
+.odd8:
+    cmp             jq, fltsizeq
+    jge .finish8
+    movzx        tmp1d, word [filterq + jq*2]
+    vmovd          xm4, tmp1d
+    vpbroadcastd   xm4, xm4
+    mov          tmp1q, [srcq + jq*8]
+    vpxor          xm6, xm6, xm6
+    vmovdqu        xm5, [tmp1q + xq*2]
+    vpunpcklwd     xm7, xm5, xm6
+    vpunpckhwd     xm5, xm5, xm6
+    vpmaddwd       xm7, xm7, xm4
+    vpmaddwd       xm5, xm5, xm4
+    vpaddd         xm0, xm0, xm7
+    vpaddd         xm1, xm1, xm5
+.finish8:
+    vpsrad         xm0, xm0, 27 - %1
+    vpsrad         xm1, xm1, 27 - %1
+    vpackusdw      xm0, xm0, xm1
+    vpminuw        xm0, xm0, [%3]
+    vmovdqu [dstq + xq*2], xm0
+    add             xq, 8
+
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    mov          tmp1d, (1 << (26 - %1))
+    xor             jq, jq
+.tail1_flt:
+    mov          tmp2q, [srcq + jq*8]
+    movsx        tmp2d, word [tmp2q + xq*2]
+    movsx      fsize2d, word [filterq + jq*2]
+    imul         tmp2d, fsize2d
+    add          tmp1d, tmp2d
+    inc             jq
+    cmp             jq, fltsizeq
+    jl .tail1_flt
+    sar          tmp1d, 27 - %1
+    xor          tmp2d, tmp2d
+    test         tmp1d, tmp1d
+    cmovs        tmp1d, tmp2d
+    mov          tmp2d, ((1 << %1) - 1)
+    cmp          tmp1d, tmp2d
+    cmovg        tmp1d, tmp2d
+    mov  [dstq + xq*2], tmp1w
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endmacro
+
+YUV2PLANEX_NBPS_AVX2  9, pd_131072, pw_511_ymm
+YUV2PLANEX_NBPS_AVX2 10, pd_65536,  pw_1023
+YUV2PLANEX_NBPS_AVX2 12, pd_16384,  pw_4095_ymm
+YUV2PLANEX_NBPS_AVX2 14, pd_4096,   pw_16383_ymm
+
+;-----------------------------------------------------------------------------
+; 256-bit AVX2 yuv2planeX_16 (16 px/iter mainloop + 8/1 OOB-safe tails)
+; Exact match to yuv2planeX_16_c_template: 0x8000 + av_clip_int16(val >> 15).
+;-----------------------------------------------------------------------------
+cglobal yuv2planeX_16, 5, 10, 8, filter, fltsize, src, dst, w, x, j, tmp1, tmp2, fsize2
+    movsxd          wq, wd
+    test            wq, wq
+    jle .end
+    movsxd    fltsizeq, fltsized
+    test      fltsizeq, fltsizeq
+    jle .end
+    mov        fsize2q, fltsizeq
+    and        fsize2q, ~1
+    xor             xq, xq
+    lea          tmp1q, [xq + 16]
+    cmp          tmp1q, wq
+    jg .tail8
+
+.loop16:
+    vmovdqa         m0, [pd_yuv2planeX_16_start]
+    vmovdqa         m1, m0
+    xor             jq, jq
+    test       fsize2q, fsize2q
+    jz .odd16
+.filterloop16:
+    mov          tmp1q, [srcq + jq*8]
+    mov          tmp2q, [srcq + jq*8 + 8]
+    vmovd          xm4, [filterq + jq*2]
+    vpmovsxwd      xm4, xm4
+    vpbroadcastd    m5, xm4
+    vpshufd        xm4, xm4, 0x55
+    vpbroadcastd    m6, xm4
+    vpmulld         m7, m5, [tmp1q + xq*4]
+    vpaddd          m0, m0, m7
+    vpmulld         m7, m5, [tmp1q + xq*4 + 32]
+    vpaddd          m1, m1, m7
+    vpmulld         m7, m6, [tmp2q + xq*4]
+    vpaddd          m0, m0, m7
+    vpmulld         m7, m6, [tmp2q + xq*4 + 32]
+    vpaddd          m1, m1, m7
+    add             jq, 2
+    cmp             jq, fsize2q
+    jl .filterloop16
+.odd16:
+    cmp             jq, fltsizeq
+    jge .finish16
+    mov          tmp1q, [srcq + jq*8]
+    movsx        tmp2d, word [filterq + jq*2]
+    vmovd          xm5, tmp2d
+    vpbroadcastd    m5, xm5
+    vpmulld         m7, m5, [tmp1q + xq*4]
+    vpaddd          m0, m0, m7
+    vpmulld         m7, m5, [tmp1q + xq*4 + 32]
+    vpaddd          m1, m1, m7
+.finish16:
+    vpsrad          m0, m0, 15
+    vpsrad          m1, m1, 15
+    vpackssdw       m0, m0, m1
+    vpermq          m0, m0, 0xD8
+    vpaddw          m0, m0, [pw_minshort_ymm]
+    vmovdqu [dstq + xq*2], m0
+    add             xq, 16
+    lea          tmp1q, [xq + 16]
+    cmp          tmp1q, wq
+    jle .loop16
+
+.tail8:
+    lea          tmp1q, [xq + 8]
+    cmp          tmp1q, wq
+    jg .tail1
+    vmovdqa         m0, [pd_yuv2planeX_16_start]
+    xor             jq, jq
+    test       fsize2q, fsize2q
+    jz .odd8
+.filterloop8:
+    mov          tmp1q, [srcq + jq*8]
+    mov          tmp2q, [srcq + jq*8 + 8]
+    vmovd          xm4, [filterq + jq*2]
+    vpmovsxwd      xm4, xm4
+    vpbroadcastd    m5, xm4
+    vpshufd        xm4, xm4, 0x55
+    vpbroadcastd    m6, xm4
+    vpmulld         m7, m5, [tmp1q + xq*4]
+    vpaddd          m0, m0, m7
+    vpmulld         m7, m6, [tmp2q + xq*4]
+    vpaddd          m0, m0, m7
+    add             jq, 2
+    cmp             jq, fsize2q
+    jl .filterloop8
+.odd8:
+    cmp             jq, fltsizeq
+    jge .finish8
+    mov          tmp1q, [srcq + jq*8]
+    movsx        tmp2d, word [filterq + jq*2]
+    vmovd          xm5, tmp2d
+    vpbroadcastd    m5, xm5
+    vpmulld         m7, m5, [tmp1q + xq*4]
+    vpaddd          m0, m0, m7
+.finish8:
+    vpsrad          m0, m0, 15
+    vextracti128   xm1, m0, 1
+    vpackssdw      xm0, xm0, xm1
+    vpaddw         xm0, xm0, [minshort]
+    vmovdqu [dstq + xq*2], xm0
+    add             xq, 8
+
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    mov          tmp1d, (0x4000 - 0x40000000)
+    xor             jq, jq
+.tail1_flt:
+    mov          tmp2q, [srcq + jq*8]
+    mov          tmp2d, dword [tmp2q + xq*4]
+    movsx      fsize2d, word [filterq + jq*2]
+    imul         tmp2d, fsize2d
+    add          tmp1d, tmp2d
+    inc             jq
+    cmp             jq, fltsizeq
+    jl .tail1_flt
+    sar          tmp1d, 15
+    mov          tmp2d, -32768
+    cmp          tmp1d, tmp2d
+    cmovl        tmp1d, tmp2d
+    mov          tmp2d, 32767
+    cmp          tmp1d, tmp2d
+    cmovg        tmp1d, tmp2d
+    add          tmp1d, 0x8000
+    mov  [dstq + xq*2], tmp1w
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
 .end:
     RET
 %endif

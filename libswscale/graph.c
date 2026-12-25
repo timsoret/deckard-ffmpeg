@@ -916,15 +916,31 @@ int ff_sws_graph_init(SwsGraph *graph, SwsContext *ctx, const SwsFormat *dst,
     if (ctx->threads == 1) {
         graph->num_threads = 1;
     } else {
-        ret = avpriv_slicethread_create2(&graph->slicethread, (void *) graph,
-                                         sws_graph_worker, NULL, ctx->threads);
-        if (ret == AVERROR(ENOSYS)) {
-            /* Fall back to single threaded operation */
+        int nb_threads = ctx->threads;
+        const int nb_cpus = av_cpu_count();
+        if (!nb_threads || nb_threads >= nb_cpus) {
+            /* Avoid oversubscribing synchronous slice barriers (avpriv_slicethread
+             * defaults to nb_cpus + 1, and vf_scale defaults to av_cpu_count()),
+             * avoid hyperthread AVX2/L3 contention on >8T CPUs, and size thread
+             * count to output frame work. */
+            const int max_auto = nb_cpus <= 8 ? nb_cpus : FFMIN(8, (nb_cpus + 1) / 2);
+            const int64_t dst_px = (int64_t)dst->width * dst->height;
+            const int work_threads = (int)((dst_px + (384 * 1024) - 1) / (384 * 1024));
+            nb_threads = av_clip(FFMIN(max_auto, work_threads), 1, 16);
+        }
+        if (nb_threads == 1) {
             graph->num_threads = 1;
-        } else if (ret < 0) {
-            goto error;
         } else {
-            graph->num_threads = ret;
+            ret = avpriv_slicethread_create2(&graph->slicethread, (void *) graph,
+                                             sws_graph_worker, NULL, nb_threads);
+            if (ret == AVERROR(ENOSYS)) {
+                /* Fall back to single threaded operation */
+                graph->num_threads = 1;
+            } else if (ret < 0) {
+                goto error;
+            } else {
+                graph->num_threads = ret;
+            }
         }
     }
 

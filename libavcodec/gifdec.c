@@ -58,23 +58,7 @@
 #define GIF_SB_BUF_SIZE          4096
 #define GIF_SB_BUF_PAD           128
 #define GIF_BAND_BYTES           131072
-#define GIF_LZW_BATCH            256
-
-/* Packed 8-byte LZW dictionary entry (32 KB total for 4097 entries, 1 cache line/code):
- *   Short string (bit 63 == 0, len in 1..7):
- *     bits  0..55 : string bytes b0..b_{len-1} in forward order (unused upper bytes == 0)
- *     bits 56..63 : len (1..7)
- *   Long string  (bit 63 == 1, len in 8..4095):
- *     bits  0..7  : first_byte (identical byte-0 lane as short strings!)
- *     bits  8..19 : len (8..4095)
- *     bits 20..51 : dst_off (32-bit offset in idx_buf; non-overlapping forward copy!)
- *     bit  63     : 1
- */
-#define LZW_SHORT_LEN_SHIFT      56
-#define LZW_SHORT_LIMIT          (7ULL << 56)
-#define LZW_LONG_FLAG            (1ULL << 63)
-#define LZW_LONG_LEN_SHIFT       8
-#define LZW_LONG_OFF_SHIFT       20
+#define GIF_LZW_BATCH            512
 
 typedef struct GifLzwState {
     DECLARE_ALIGNED(64, uint64_t, dict)[GIF_LZW_MAXCODES + 1];
@@ -271,7 +255,7 @@ static int gif_lzw_init(GifLzwState *st, int csize,
     if (st->init_csize != csize) {
         int lim = st->clear_code;
         for (int i = 0; i < lim; i++)
-            st->dict[i] = (1ULL << LZW_SHORT_LEN_SHIFT) | (uint8_t)i;
+            st->dict[i] = (1ULL << GIF_LZW_SHORT_LEN_SHIFT) | (uint8_t)i;
         st->init_csize = csize;
     }
 
@@ -438,14 +422,14 @@ static size_t gif_lzw_decode_chunk(GifLzwState *st, const GifDSPContext *dsp,
                     uint64_t e1 = dict[codes[i + 1]];
                     if (GIF_LIKELY((int64_t)(e0 | e1) >= 0)) {
                         AV_WN64(dst, e0);
-                        dst += (e0 >> LZW_SHORT_LEN_SHIFT);
+                        dst += (e0 >> GIF_LZW_SHORT_LEN_SHIFT);
                         AV_WN64(dst, e1);
-                        dst += (e1 >> LZW_SHORT_LEN_SHIFT);
+                        dst += (e1 >> GIF_LZW_SHORT_LEN_SHIFT);
                         continue;
                     }
                     /* At least one of e0, e1 is a long string (>= 8B) */
                     if ((int64_t)e0 >= 0) {
-                        uint32_t elen = (uint32_t)(e0 >> LZW_SHORT_LEN_SHIFT);
+                        uint32_t elen = (uint32_t)(e0 >> GIF_LZW_SHORT_LEN_SHIFT);
                         if (GIF_UNLIKELY(dst + elen > dst_end)) {
                             uint32_t rem = (uint32_t)(dst_end - dst);
                             for (uint32_t k = 0; k < rem; k++) dst[k] = (uint8_t)(e0 >> (k * 8));
@@ -454,8 +438,8 @@ static size_t gif_lzw_decode_chunk(GifLzwState *st, const GifDSPContext *dsp,
                         AV_WN64(dst, e0);
                         dst += elen;
                     } else {
-                        uint32_t elen = (uint32_t)((e0 >> LZW_LONG_LEN_SHIFT) & 0xFFFu);
-                        uint32_t eoff = (uint32_t)((e0 >> LZW_LONG_OFF_SHIFT) & 0xFFFFFFFFu);
+                        uint32_t elen = (uint32_t)((e0 >> GIF_LZW_LONG_LEN_SHIFT) & 0xFFFu);
+                        uint32_t eoff = (uint32_t)((e0 >> GIF_LZW_LONG_OFF_SHIFT) & 0xFFFFFFFFu);
                         if (GIF_UNLIKELY(dst + elen > dst_end)) {
                             memcpy(dst, idx_buf + eoff, (size_t)(dst_end - dst));
                             dst = dst_end; i++; goto finish_batch_ro;
@@ -465,7 +449,7 @@ static size_t gif_lzw_decode_chunk(GifLzwState *st, const GifDSPContext *dsp,
                     }
                     if (dst >= dst_lim) { i++; goto finish_batch_ro; }
                     if ((int64_t)e1 >= 0) {
-                        uint32_t elen = (uint32_t)(e1 >> LZW_SHORT_LEN_SHIFT);
+                        uint32_t elen = (uint32_t)(e1 >> GIF_LZW_SHORT_LEN_SHIFT);
                         if (GIF_UNLIKELY(dst + elen > dst_end)) {
                             uint32_t rem = (uint32_t)(dst_end - dst);
                             for (uint32_t k = 0; k < rem; k++) dst[k] = (uint8_t)(e1 >> (k * 8));
@@ -474,8 +458,8 @@ static size_t gif_lzw_decode_chunk(GifLzwState *st, const GifDSPContext *dsp,
                         AV_WN64(dst, e1);
                         dst += elen;
                     } else {
-                        uint32_t elen = (uint32_t)((e1 >> LZW_LONG_LEN_SHIFT) & 0xFFFu);
-                        uint32_t eoff = (uint32_t)((e1 >> LZW_LONG_OFF_SHIFT) & 0xFFFFFFFFu);
+                        uint32_t elen = (uint32_t)((e1 >> GIF_LZW_LONG_LEN_SHIFT) & 0xFFFu);
+                        uint32_t eoff = (uint32_t)((e1 >> GIF_LZW_LONG_OFF_SHIFT) & 0xFFFFFFFFu);
                         if (GIF_UNLIKELY(dst + elen > dst_end)) {
                             memcpy(dst, idx_buf + eoff, (size_t)(dst_end - dst));
                             dst = dst_end; i += 2; goto finish_batch_ro;
@@ -493,7 +477,7 @@ static size_t gif_lzw_decode_chunk(GifLzwState *st, const GifDSPContext *dsp,
             for (; i < n; i++) {
                 uint64_t e = dict[codes[i]];
                 if (GIF_LIKELY((int64_t)e >= 0)) {
-                    uint32_t elen = (uint32_t)(e >> LZW_SHORT_LEN_SHIFT);
+                    uint32_t elen = (uint32_t)(e >> GIF_LZW_SHORT_LEN_SHIFT);
                     if (GIF_UNLIKELY(dst + elen > dst_end)) {
                         uint32_t rem = (uint32_t)(dst_end - dst);
                         for (uint32_t k = 0; k < rem; k++)
@@ -505,8 +489,8 @@ static size_t gif_lzw_decode_chunk(GifLzwState *st, const GifDSPContext *dsp,
                     AV_WN64(dst, e);
                     dst += elen;
                 } else {
-                    uint32_t elen = (uint32_t)((e >> LZW_LONG_LEN_SHIFT) & 0xFFFu);
-                    uint32_t eoff = (uint32_t)((e >> LZW_LONG_OFF_SHIFT) & 0xFFFFFFFFu);
+                    uint32_t elen = (uint32_t)((e >> GIF_LZW_LONG_LEN_SHIFT) & 0xFFFu);
+                    uint32_t eoff = (uint32_t)((e >> GIF_LZW_LONG_OFF_SHIFT) & 0xFFFFFFFFu);
                     if (GIF_UNLIKELY(dst + elen > dst_end)) {
                         size_t rem = (size_t)(dst_end - dst);
                         memcpy(dst, idx_buf + eoff, rem);
@@ -542,156 +526,23 @@ finish_batch_ro:
             continue;
         }
 
-        /* 4B. ACTIVE DICTIONARY LOOP (slot < 4096):
-         *     Branchless 3-instruction short-string emit + 1-store insert, zero prev_off! */
-        int i = 0;
-        if (GIF_LIKELY((size_t)(dst_lim - dst) >= (size_t)n * 7u)) {
-            for (; i < n; i++) {
-                int c = codes[i];
-                if (GIF_LIKELY(c < slot)) {
-                    uint64_t e = dict[c];
-                    uint8_t *cur_dst = dst;
-                    if (GIF_LIKELY((int64_t)e >= 0)) {
-                        AV_WN64(dst, e);
-                        dst += (e >> LZW_SHORT_LEN_SHIFT);
-                        if (GIF_LIKELY(prev_entry < LZW_SHORT_LIMIT)) {
-                            uint32_t pshift = (uint32_t)(prev_entry >> 53) & 0x38u;
-                            dict[slot++] = (prev_entry + (1ULL << LZW_SHORT_LEN_SHIFT)) |
-                                           ((uint64_t)(uint8_t)e << pshift);
-                        } else {
-                            uint32_t plen = ((int64_t)prev_entry >= 0)
-                                                ? 7u
-                                                : (uint32_t)((prev_entry >> LZW_LONG_LEN_SHIFT) & 0xFFFu);
-                            uint32_t poff = (uint32_t)(cur_dst - idx_buf) - plen;
-                            dict[slot++] = LZW_LONG_FLAG |
-                                           ((uint64_t)poff << LZW_LONG_OFF_SHIFT) |
-                                           ((uint64_t)(plen + 1u) << LZW_LONG_LEN_SHIFT) |
-                                           (uint8_t)prev_entry;
-                        }
-                        prev_entry = e;
-                        continue;
-                    }
-                    /* Long string >= 8B: drop to checked path at current i */
-                    break;
-                }
-                /* KwKwK or invalid code: drop to checked path at current i */
-                break;
-            }
-        }
+        /* 4B. ACTIVE DICTIONARY LOOP (slot < 4096) via DSP batch kernel */
+        GifLzwRwCtx rw = {
+            .idx_buf    = idx_buf,
+            .dst        = dst,
+            .dst_lim    = dst_lim,
+            .dst_end    = dst_end,
+            .prev_entry = prev_entry,
+            .slot       = slot,
+            .stopped    = 0,
+        };
+        int i = dsp->lzw_decode_rw(dict, codes, n, &rw);
+        dst        = rw.dst;
+        prev_entry = rw.prev_entry;
+        slot       = rw.slot;
+        if (rw.stopped)
+            st->stopped = 1;
 
-        for (; i < n; i++) {
-            int c = codes[i];
-            uint8_t *cur_dst = dst;
-
-            if (GIF_LIKELY(c < slot)) {
-                uint64_t e = dict[c];
-                if (GIF_LIKELY((int64_t)e >= 0)) {
-                    uint32_t elen = (uint32_t)(e >> LZW_SHORT_LEN_SHIFT);
-                    if (GIF_UNLIKELY(dst + elen > dst_end)) {
-                        uint32_t rem = (uint32_t)(dst_end - dst);
-                        for (uint32_t k = 0; k < rem; k++)
-                            dst[k] = (uint8_t)(e >> (k * 8));
-                        dst = dst_end;
-                        i++;
-                        goto finish_batch_rw;
-                    }
-                    AV_WN64(dst, e);
-                    dst += elen;
-                } else {
-                    uint32_t elen = (uint32_t)((e >> LZW_LONG_LEN_SHIFT) & 0xFFFu);
-                    uint32_t eoff = (uint32_t)((e >> LZW_LONG_OFF_SHIFT) & 0xFFFFFFFFu);
-                    if (GIF_UNLIKELY(dst + elen > dst_end)) {
-                        size_t rem = (size_t)(dst_end - dst);
-                        memcpy(dst, idx_buf + eoff, rem);
-                        dst = dst_end;
-                        i++;
-                        goto finish_batch_rw;
-                    }
-                    gif_copy_nonoverlap_ge8(dst, idx_buf + eoff, elen);
-                    dst += elen;
-                }
-
-                if (GIF_LIKELY(prev_entry < LZW_SHORT_LIMIT)) {
-                    uint32_t pshift = (uint32_t)(prev_entry >> 53) & 0x38u;
-                    dict[slot++] = (prev_entry + (1ULL << LZW_SHORT_LEN_SHIFT)) |
-                                   ((uint64_t)(uint8_t)e << pshift);
-                } else {
-                    uint32_t plen = ((int64_t)prev_entry >= 0)
-                                        ? 7u
-                                        : (uint32_t)((prev_entry >> LZW_LONG_LEN_SHIFT) & 0xFFFu);
-                    uint32_t poff = (uint32_t)(cur_dst - idx_buf) - plen;
-                    dict[slot++] = LZW_LONG_FLAG |
-                                   ((uint64_t)poff << LZW_LONG_OFF_SHIFT) |
-                                   ((uint64_t)(plen + 1u) << LZW_LONG_LEN_SHIFT) |
-                                   (uint8_t)prev_entry;
-                }
-                prev_entry = e;
-            } else if (c == slot) {
-                uint8_t first_b = (uint8_t)prev_entry;
-                if (prev_entry < LZW_SHORT_LIMIT) {
-                    uint32_t pshift = (uint32_t)(prev_entry >> 53) & 0x38u;
-                    uint64_t ne = (prev_entry + (1ULL << LZW_SHORT_LEN_SHIFT)) |
-                                  ((uint64_t)first_b << pshift);
-                    uint32_t elen = (uint32_t)(ne >> LZW_SHORT_LEN_SHIFT);
-                    dict[slot++] = ne;
-                    if (GIF_UNLIKELY(dst + elen > dst_end)) {
-                        uint32_t rem = (uint32_t)(dst_end - dst);
-                        for (uint32_t k = 0; k < rem; k++)
-                            dst[k] = (uint8_t)(ne >> (k * 8));
-                        dst = dst_end;
-                        i++;
-                        goto finish_batch_rw;
-                    }
-                    AV_WN64(dst, ne);
-                    dst += elen;
-                    prev_entry = ne;
-                } else {
-                    uint32_t plen = ((int64_t)prev_entry >= 0)
-                                        ? 7u
-                                        : (uint32_t)((prev_entry >> LZW_LONG_LEN_SHIFT) & 0xFFFu);
-                    uint32_t cur_off = (uint32_t)(cur_dst - idx_buf);
-                    uint32_t poff = cur_off - plen;
-                    uint32_t nlen = plen + 1u;
-                    if (GIF_UNLIKELY(dst + nlen > dst_end)) {
-                        size_t rem = (size_t)(dst_end - dst);
-                        if (rem <= plen) {
-                            memcpy(dst, idx_buf + poff, rem);
-                        } else {
-                            memcpy(dst, idx_buf + poff, plen);
-                            dst[plen] = first_b;
-                        }
-                        dst = dst_end;
-                        i++;
-                        goto finish_batch_rw;
-                    }
-                    if (plen == 7u) {
-                        AV_WN64(dst, prev_entry);
-                        dst[7] = first_b;
-                    } else {
-                        gif_copy_nonoverlap_ge8(dst, idx_buf + poff, plen);
-                        dst[plen] = first_b;
-                    }
-                    dst += nlen;
-                    uint64_t ne = LZW_LONG_FLAG |
-                                  ((uint64_t)cur_off << LZW_LONG_OFF_SHIFT) |
-                                  ((uint64_t)nlen << LZW_LONG_LEN_SHIFT) |
-                                  first_b;
-                    dict[slot++] = ne;
-                    prev_entry = ne;
-                }
-            } else {
-                st->stopped = 1;
-                i++;
-                goto finish_batch_rw;
-            }
-
-            if (dst >= dst_lim) {
-                i++;
-                goto finish_batch_rw;
-            }
-        }
-
-finish_batch_rw:
         st->bitpos += i * cursize;
         if (slot >= top_slot && cursize < GIF_LZW_MAXBITS) {
             top_slot <<= 1;
