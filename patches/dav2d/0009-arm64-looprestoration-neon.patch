@@ -1,0 +1,2817 @@
+From c465e6f401b2602035dcc51fcef6f8fffd75f9e0 Mon Sep 17 00:00:00 2001
+From: Tim Soret <timsoret@Tims-Mac-mini-2.local>
+Date: Fri, 25 Dec 2026 02:14:01 +0000
+Subject: [PATCH] arm64: add NEON looprestoration gdf_prep and all 7 Wiener
+ filters (8bpc & 16bpc)
+
+---
+ src/arm/64/looprestoration.S        | 666 +++++++++++++++++++++++
+ src/arm/64/looprestoration16.S      | 664 +++++++++++++++++++++++
+ src/arm/64/looprestoration_common.S | 621 ++++++++++++++++++++++
+ src/arm/looprestoration.h           | 791 +++++++++++++++++++++++++++-
+ src/meson.build                     |   1 +
+ 5 files changed, 2742 insertions(+), 1 deletion(-)
+ create mode 100644 src/arm/64/looprestoration_common.S
+
+diff --git a/src/arm/64/looprestoration.S b/src/arm/64/looprestoration.S
+index 4bfc5266..a2512d9e 100644
+--- a/src/arm/64/looprestoration.S
++++ b/src/arm/64/looprestoration.S
+@@ -103,3 +103,669 @@ function gdf_add_8bpc_neon, export=1
+         cbnz            w5,  1b
+         ret
+ endfunc
++
++// ============================================================================
++// 8-bit Wiener Loop Restoration NEON kernels
++// ============================================================================
++
++// void dav2d_wiener8_ds_luma_row_neon(uint8_t *dst, const uint8_t *src,
++//                                     const uint8_t *src2, int w, int mode)
++// w is a multiple of 4 in [4, 32].
++function wiener8_ds_luma_row_neon, export=1
++        cmp             w4,  #1
++        b.gt            20f
++        b.eq            10f
++
++        // mode 0: (src[2x] + src2[2x] + src[2x+1] + src2[2x+1]) >> 2
++        tbz             w3,  #2,  2f
++        ldr             d0,  [x1], #8
++        ldr             d1,  [x2], #8
++        uaddlp          v0.4h,  v0.8b
++        uaddlp          v1.4h,  v1.8b
++        add             v0.4h,  v0.4h,  v1.4h
++        shrn            v0.8b,  v0.8h,  #2
++        str             s0,  [x0], #4
++        subs            w3,  w3,  #4
++        b.le            9f
++2:
++        ldr             q0,  [x1], #16
++        ldr             q1,  [x2], #16
++        uaddlp          v0.8h,  v0.16b
++        uaddlp          v1.8h,  v1.16b
++        add             v0.8h,  v0.8h,  v1.8h
++        shrn            v0.8b,  v0.8h,  #2
++        str             d0,  [x0], #8
++        subs            w3,  w3,  #8
++        b.gt            2b
++9:
++        ret
++
++10:     // mode 1: (src[2x] + src2[2x]) >> 1
++        tbz             w3,  #2,  12f
++        ldr             d0,  [x1], #8
++        ldr             d1,  [x2], #8
++        uzp1            v0.8b,  v0.8b,  v0.8b
++        uzp1            v1.8b,  v1.8b,  v1.8b
++        uhadd           v0.8b,  v0.8b,  v1.8b
++        str             s0,  [x0], #4
++        subs            w3,  w3,  #4
++        b.le            19f
++12:
++        ldr             q0,  [x1], #16
++        ldr             q1,  [x2], #16
++        uzp1            v0.16b, v0.16b, v0.16b
++        uzp1            v1.16b, v1.16b, v1.16b
++        uhadd           v0.8b,  v0.8b,  v1.8b
++        str             d0,  [x0], #8
++        subs            w3,  w3,  #8
++        b.gt            12b
++19:
++        ret
++
++20:     // mode 2: src[2x]
++        tbz             w3,  #2,  22f
++        ldr             d0,  [x1], #8
++        uzp1            v0.8b,  v0.8b,  v0.8b
++        str             s0,  [x0], #4
++        subs            w3,  w3,  #4
++        b.le            29f
++22:
++        ldr             q0,  [x1], #16
++        uzp1            v0.16b, v0.16b, v0.16b
++        str             d0,  [x0], #8
++        subs            w3,  w3,  #8
++        b.gt            22b
++29:
++        ret
++endfunc
++
++.macro W8_UV_LUMA_TAP8 row, off, freg, fidx, first=0
++        ldur            d0,  [\row, #\off]
++        usubl           v0.8h,  v0.8b,  v16.8b
++.if \first
++        mul             v18.8h, v0.8h,  \freg\().h[\fidx]
++.else
++        mla             v18.8h, v0.8h,  \freg\().h[\fidx]
++.endif
++.endm
++
++.macro W8_UV_LUMA_TAP4 row, off, freg, fidx, first=0
++        ldur            s0,  [\row, #\off]
++        usubl           v0.8h,  v0.8b,  v16.8b
++.if \first
++        mul             v18.4h, v0.4h,  \freg\().h[\fidx]
++.else
++        mla             v18.4h, v0.4h,  \freg\().h[\fidx]
++.endif
++.endm
++
++// void dav2d_wiener8_uv_luma_row_neon(int16_t *dst,
++//                                     const uint8_t *const ptrs[5],
++//                                     const int8_t *filter, int w)
++// Pure 16-bit int16_t accumulation (max |sum| <= 32640 <= 32767)!
++function wiener8_uv_luma_row_neon, export=1
++        ldp             x4,  x5,  [x1, #0]              // rm2, rm1
++        ldp             x6,  x7,  [x1, #16]             // row0, rp1
++        ldr             x8,  [x1, #32]                  // rp2
++
++        ldur            d0,  [x2, #6]
++        ldur            s1,  [x2, #14]
++        ins             v0.s[2], v1.s[0]
++        sxtl            v6.8h,  v0.8b
++        sxtl2           v7.8h,  v0.16b
++
++        cmp             w3,  #8
++        b.lt            2f
++
++1:      // 8 pixels per iteration (pure int16_t!)
++        ldr             d16, [x6]
++        W8_UV_LUMA_TAP8 x7,   0, v6, 0, 1
++        W8_UV_LUMA_TAP8 x5,   0, v6, 1
++        W8_UV_LUMA_TAP8 x6,   1, v6, 2
++        W8_UV_LUMA_TAP8 x6,  -1, v6, 3
++        W8_UV_LUMA_TAP8 x7,   1, v6, 4
++        W8_UV_LUMA_TAP8 x5,  -1, v6, 5
++        W8_UV_LUMA_TAP8 x5,   1, v6, 6
++        W8_UV_LUMA_TAP8 x7,  -1, v6, 7
++        W8_UV_LUMA_TAP8 x8,   0, v7, 0
++        W8_UV_LUMA_TAP8 x4,   0, v7, 1
++        W8_UV_LUMA_TAP8 x6,   2, v7, 2
++        W8_UV_LUMA_TAP8 x6,  -2, v7, 3
++        str             q18, [x0], #16
++        add             x4,  x4,  #8
++        add             x5,  x5,  #8
++        add             x6,  x6,  #8
++        add             x7,  x7,  #8
++        add             x8,  x8,  #8
++        subs            w3,  w3,  #8
++        cmp             w3,  #8
++        b.ge            1b
++        cbz             w3,  3f
++
++2:      // 4-pixel tail
++        ldr             s16, [x6]
++        W8_UV_LUMA_TAP4 x7,   0, v6, 0, 1
++        W8_UV_LUMA_TAP4 x5,   0, v6, 1
++        W8_UV_LUMA_TAP4 x6,   1, v6, 2
++        W8_UV_LUMA_TAP4 x6,  -1, v6, 3
++        W8_UV_LUMA_TAP4 x7,   1, v6, 4
++        W8_UV_LUMA_TAP4 x5,  -1, v6, 5
++        W8_UV_LUMA_TAP4 x5,   1, v6, 6
++        W8_UV_LUMA_TAP4 x7,  -1, v6, 7
++        W8_UV_LUMA_TAP4 x8,   0, v7, 0
++        W8_UV_LUMA_TAP4 x4,   0, v7, 1
++        W8_UV_LUMA_TAP4 x6,   2, v7, 2
++        W8_UV_LUMA_TAP4 x6,  -2, v7, 3
++        str             d18, [x0]
++3:
++        ret
++endfunc
++
++.macro W8_SYM_TAP8 rA, offA, rB, offB, freg, fidx, acc0, acc1
++        ldur            d0,  [\rA, #\offA]
++        ldur            d1,  [\rB, #\offB]
++        uaddl           v0.8h,  v0.8b,  v1.8b
++        sub             v0.8h,  v0.8h,  v17.8h
++        smlal           \acc0\().4s, v0.4h, \freg\().h[\fidx]
++        smlal2          \acc1\().4s, v0.8h, \freg\().h[\fidx]
++.endm
++
++.macro W8_SYM_TAP4 rA, offA, rB, offB, freg, fidx, acc0
++        ldur            s0,  [\rA, #\offA]
++        ldur            s1,  [\rB, #\offB]
++        uaddl           v0.8h,  v0.8b,  v1.8b
++        sub             v0.4h,  v0.4h,  v17.4h
++        smlal           \acc0\().4s, v0.4h, \freg\().h[\fidx]
++.endm
++
++// void dav2d_wiener8_uv_chroma_row_neon(uint8_t *p,
++//                                       const uint8_t *const ptrs[5],
++//                                       const int16_t *luma,
++//                                       const int8_t *filter,
++//                                       int w, int ll_mask)
++function wiener8_uv_chroma_row_neon, export=1
++        ldp             x7,  x8,  [x1, #0]              // rm2, rm1
++        ldp             x9,  x10, [x1, #16]             // row0, rp1
++        ldr             x11, [x1, #32]                  // rp2
++
++        ldr             s0,  [x3]
++        ldur            h1,  [x3, #4]
++        ins             v0.h[2], v1.h[0]
++        sxtl            v7.8h,  v0.8b
++
++        cmp             w4,  #8
++        b.lt            3f
++
++1:      // 8 pixels per iteration
++        and             w12, w5,  #3
++        cmp             w12, #3
++        b.eq            2f
++
++        ldr             d16, [x9]                       // m (8x uint8)
++        ldr             q0,  [x2]                       // luma (8x int16)
++        uxtl            v17.8h, v16.8b                  // m (8x uint16)
++        add             v17.8h, v17.8h, v17.8h          // 2 * m
++        uxtl            v18.4s, v17.4h
++        uxtl2           v19.4s, v17.8h
++        shl             v18.4s, v18.4s, #6              // m << 7
++        shl             v19.4s, v19.4s, #6
++        saddw           v18.4s, v18.4s, v0.4h
++        saddw2          v19.4s, v19.4s, v0.8h
++
++        W8_SYM_TAP8     x10,  0, x8,   0, v7, 0, v18, v19
++        W8_SYM_TAP8     x9,   1, x9,  -1, v7, 1, v18, v19
++        W8_SYM_TAP8     x10,  1, x8,  -1, v7, 2, v18, v19
++        W8_SYM_TAP8     x8,   1, x10, -1, v7, 3, v18, v19
++        W8_SYM_TAP8     x11,  0, x7,   0, v7, 4, v18, v19
++        W8_SYM_TAP8     x9,   2, x9,  -2, v7, 5, v18, v19
++
++        sqrshrun        v0.4h,  v18.4s, #7
++        sqrshrun2       v0.8h,  v19.4s, #7
++        uqxtn           v0.8b,  v0.8h
++
++        cbnz            w12, 10f
++        str             d0,  [x0]
++        b               2f
++10:
++        tbnz            w12, #0, 11f
++        str             s0,  [x0]
++11:
++        tbnz            w12, #1, 2f
++        add             x17, x0,  #4
++        st1             {v0.s}[1], [x17]
++2:
++        lsr             w5,  w5,  #2
++        add             x0,  x0,  #8
++        add             x2,  x2,  #16
++        add             x7,  x7,  #8
++        add             x8,  x8,  #8
++        add             x9,  x9,  #8
++        add             x10, x10, #8
++        add             x11, x11, #8
++        subs            w4,  w4,  #8
++        cmp             w4,  #8
++        b.ge            1b
++        cbz             w4,  4f
++
++3:      // 4-pixel tail
++        tbnz            w5,  #0,  4f
++        ldr             s16, [x9]
++        ldr             d0,  [x2]
++        uxtl            v17.8h, v16.8b
++        add             v17.4h, v17.4h, v17.4h          // 2 * m
++        uxtl            v18.4s, v17.4h
++        shl             v18.4s, v18.4s, #6              // m << 7
++        saddw           v18.4s, v18.4s, v0.4h
++        W8_SYM_TAP4     x10,  0, x8,   0, v7, 0, v18
++        W8_SYM_TAP4     x9,   1, x9,  -1, v7, 1, v18
++        W8_SYM_TAP4     x10,  1, x8,  -1, v7, 2, v18
++        W8_SYM_TAP4     x8,   1, x10, -1, v7, 3, v18
++        W8_SYM_TAP4     x11,  0, x7,   0, v7, 4, v18
++        W8_SYM_TAP4     x9,   2, x9,  -2, v7, 5, v18
++        sqrshrun        v0.4h,  v18.4s, #7
++        uqxtn           v0.8b,  v0.8h
++        str             s0,  [x0]
++4:
++        ret
++endfunc
++
++// void dav2d_wiener8_ns_single_row_neon(uint8_t *p,
++//                                       const uint8_t *const ptrs[9],
++//                                       const int8_t *filter,
++//                                       int w, int ll_mask)
++// w is a multiple of 8 in [8, 64].
++function wiener8_ns_single_row_neon, export=1
++        ldr             q0,  [x2]
++        sxtl            v6.8h,  v0.8b                   // f[0..7]
++        sxtl2           v7.8h,  v0.16b                  // f[8..15]
++
++        ldp             x7,  x8,  [x1, #0]              // rm4, rm3
++        ldp             x9,  x10, [x1, #16]             // rm2, rm1
++        ldp             x11, x12, [x1, #32]             // row0, rp1
++        ldp             x13, x14, [x1, #48]             // rp2, rp3
++        ldr             x15, [x1, #64]                  // rp4
++
++1:      // 8 pixels per iteration
++        and             w16, w4,  #3
++        cmp             w16, #3
++        b.eq            2f
++
++        ldr             d16, [x11]                      // m (8x uint8)
++        uxtl            v17.8h, v16.8b
++        add             v17.8h, v17.8h, v17.8h          // 2 * m
++        uxtl            v18.4s, v17.4h
++        uxtl2           v19.4s, v17.8h
++        shl             v18.4s, v18.4s, #6              // m << 7
++        shl             v19.4s, v19.4s, #6
++        movi            v22.4s, #0
++        movi            v23.4s, #0
++
++        W8_SYM_TAP8     x12,  0, x10,  0, v6, 0, v18, v19
++        W8_SYM_TAP8     x11,  1, x11, -1, v6, 1, v18, v19
++        W8_SYM_TAP8     x13,  0, x9,   0, v6, 2, v18, v19
++        W8_SYM_TAP8     x11,  2, x11, -2, v6, 3, v18, v19
++        W8_SYM_TAP8     x12,  1, x10, -1, v6, 4, v18, v19
++        W8_SYM_TAP8     x10,  1, x12, -1, v6, 5, v18, v19
++        W8_SYM_TAP8     x13,  1, x9,  -1, v6, 6, v18, v19
++        W8_SYM_TAP8     x13, -1, x9,   1, v6, 7, v18, v19
++
++        W8_SYM_TAP8     x12,  2, x10, -2, v7, 0, v22, v23
++        W8_SYM_TAP8     x12, -2, x10,  2, v7, 1, v22, v23
++        W8_SYM_TAP8     x14,  0, x8,   0, v7, 2, v22, v23
++        W8_SYM_TAP8     x11,  3, x11, -3, v7, 3, v22, v23
++        W8_SYM_TAP8     x15,  0, x7,   0, v7, 4, v22, v23
++        W8_SYM_TAP8     x11,  4, x11, -4, v7, 5, v22, v23
++        W8_SYM_TAP8     x14,  3, x8,  -3, v7, 6, v22, v23
++        W8_SYM_TAP8     x14, -3, x8,   3, v7, 7, v22, v23
++
++        add             v18.4s, v18.4s, v22.4s
++        add             v19.4s, v19.4s, v23.4s
++        sqrshrun        v0.4h,  v18.4s, #7
++        sqrshrun2       v0.8h,  v19.4s, #7
++        uqxtn           v0.8b,  v0.8h
++
++        cbnz            w16, 10f
++        str             d0,  [x0]
++        b               2f
++10:
++        tbnz            w16, #0, 11f
++        str             s0,  [x0]
++11:
++        tbnz            w16, #1, 2f
++        add             x17, x0,  #4
++        st1             {v0.s}[1], [x17]
++2:
++        lsr             w4,  w4,  #2
++        add             x0,  x0,  #8
++        add             x7,  x7,  #8
++        add             x8,  x8,  #8
++        add             x9,  x9,  #8
++        add             x10, x10, #8
++        add             x11, x11, #8
++        add             x12, x12, #8
++        add             x13, x13, #8
++        add             x14, x14, #8
++        add             x15, x15, #8
++        subs            w3,  w3,  #8
++        b.gt            1b
++        ret
++endfunc
++
++// void dav2d_wiener8_calc_features_row_neon(uint16_t *f_v, uint16_t *f_ad,
++//                                           uint16_t *f_d,
++//                                           const uint8_t *const ptrs_y[4],
++//                                           int n2)
++function wiener8_calc_features_row_neon, export=1
++        ldp             x5,  x6,  [x3, #0]              // row0, row1
++        ldp             x7,  x8,  [x3, #16]             // row2, row3
++        sub             x5,  x5,  #1                    // start at x = -1
++        sub             x6,  x6,  #1
++        sub             x7,  x7,  #1
++        sub             x8,  x8,  #1
++
++1:      // 4 feature blocks = 8 pixels per iteration
++        ldr             d0,  [x6]                       // row1[x]
++        ldr             d1,  [x5]                       // row0[x]
++        ldr             d2,  [x7]                       // row2[x]
++        ldur            d3,  [x5, #1]                   // row0[x+1]
++        ldur            d4,  [x7, #-1]                  // row2[x-1]
++        ldur            d5,  [x5, #-1]                  // row0[x-1]
++        ldur            d6,  [x7, #1]                   // row2[x+1]
++        uxtl            v16.8h, v0.8b
++        add             v16.8h, v16.8h, v16.8h          // 2 * row1
++        uaddl           v1.8h,  v1.8b,  v2.8b
++        uaddl           v3.8h,  v3.8b,  v4.8b
++        uaddl           v5.8h,  v5.8b,  v6.8b
++        sub             v1.8h,  v1.8h,  v16.8h
++        sub             v3.8h,  v3.8h,  v16.8h
++        sub             v5.8h,  v5.8h,  v16.8h
++        abs             v1.8h,  v1.8h                   // vert0
++        abs             v3.8h,  v3.8h                   // ad0
++        abs             v5.8h,  v5.8h                   // d0
++
++        ldr             d7,  [x8]                       // row3[x]
++        ldur            d17, [x6, #1]                   // row1[x+1]
++        ldur            d18, [x8, #-1]                  // row3[x-1]
++        ldur            d19, [x6, #-1]                  // row1[x-1]
++        ldur            d20, [x8, #1]                   // row3[x+1]
++        uxtl            v16.8h, v2.8b
++        add             v16.8h, v16.8h, v16.8h          // 2 * row2
++        uaddl           v0.8h,  v0.8b,  v7.8b
++        uaddl           v17.8h, v17.8b, v18.8b
++        uaddl           v19.8h, v19.8b, v20.8b
++        sub             v0.8h,  v0.8h,  v16.8h
++        sub             v17.8h, v17.8h, v16.8h
++        sub             v19.8h, v19.8h, v16.8h
++        abs             v0.8h,  v0.8h                   // vert1
++        abs             v17.8h, v17.8h                  // ad1
++        abs             v19.8h, v19.8h                  // d1
++
++        add             v1.8h,  v1.8h,  v0.8h
++        add             v3.8h,  v3.8h,  v17.8h
++        add             v5.8h,  v5.8h,  v19.8h
++        addp            v1.8h,  v1.8h,  v3.8h           // lo=f_v[0..3], hi=f_ad[0..3]
++        addp            v5.8h,  v5.8h,  v5.8h           // lo=f_d[0..3]
++        str             d1,  [x0], #8
++        st1             {v1.d}[1], [x1], #8
++        str             d5,  [x2], #8
++
++        add             x5,  x5,  #8
++        add             x6,  x6,  #8
++        add             x7,  x7,  #8
++        add             x8,  x8,  #8
++        subs            w4,  w4,  #4
++        b.gt            1b
++        ret
++endfunc
++
++// 4-row-in-parallel 4x4 block tap for ns_wiener_multi_8bpc (packs 2 rows into .8b -> uaddl!)
++.macro W8_M4_TAP p0, p1, p2, p3, m0, m1, m2, m3, offP, offM, freg, fidx
++        ldur            s0,  [\p0, #\offP]
++        ldur            s1,  [\p1, #\offP]
++        ldur            s2,  [\m0, #\offM]
++        ldur            s3,  [\m1, #\offM]
++        ins             v0.s[1], v1.s[0]
++        ins             v2.s[1], v3.s[0]
++        uaddl           v0.8h,  v0.8b,  v2.8b
++        sub             v0.8h,  v0.8h,  v16.8h
++        smlal           v20.4s, v0.4h,  \freg\().h[\fidx]
++        smlal2          v21.4s, v0.8h,  \freg\().h[\fidx]
++
++        ldur            s0,  [\p2, #\offP]
++        ldur            s1,  [\p3, #\offP]
++        ldur            s2,  [\m2, #\offM]
++        ldur            s3,  [\m3, #\offM]
++        ins             v0.s[1], v1.s[0]
++        ins             v2.s[1], v3.s[0]
++        uaddl           v0.8h,  v0.8b,  v2.8b
++        sub             v0.8h,  v0.8h,  v17.8h
++        smlal           v22.4s, v0.4h,  \freg\().h[\fidx]
++        smlal2          v23.4s, v0.8h,  \freg\().h[\fidx]
++.endm
++
++// void dav2d_wiener8_multi_strip4_neon(uint8_t *p, ptrdiff_t stride,
++//                                      const uint8_t *const ptrs[12],
++//                                      const int8_t (*filters)[16],
++//                                      const uint8_t *classes,
++//                                      int w, int ll_mask)
++function wiener8_multi_strip4_neon, export=1
++        stp             x19, x20, [sp, #-48]!
++        stp             x21, x22, [sp, #16]
++        stp             x23, x24, [sp, #32]
++
++        add             x21, x0,  x1
++        add             x22, x21, x1
++        add             x23, x22, x1
++
++        ldp             x8,  x9,  [x2, #0]              // r0, r1
++        ldp             x10, x11, [x2, #16]             // r2, r3
++        ldp             x12, x13, [x2, #32]             // r4, r5 (center 0,1)
++        ldp             x14, x15, [x2, #48]             // r6, r7 (center 2,3)
++        ldp             x16, x17, [x2, #64]             // r8, r9
++        ldp             x19, x20, [x2, #80]             // r10, r11
++
++1:
++        ldrb            w24, [x4], #1
++        tbnz            w6,  #0,  2f
++
++        add             x24, x3,  x24, lsl #4
++        ldr             q0,  [x24]
++        sxtl            v6.8h,  v0.8b
++        sxtl2           v7.8h,  v0.16b
++
++        // Pack (row0, row1) into v16.8h (2*m) and (row2, row3) into v17.8h (2*m)
++        ldr             s0,  [x12]
++        ldr             s1,  [x13]
++        ldr             s2,  [x14]
++        ldr             s3,  [x15]
++        ins             v0.s[1], v1.s[0]
++        ins             v2.s[1], v3.s[0]
++        uxtl            v16.8h, v0.8b
++        uxtl            v17.8h, v2.8b
++        add             v16.8h, v16.8h, v16.8h          // [2*m0 | 2*m1]
++        add             v17.8h, v17.8h, v17.8h          // [2*m2 | 2*m3]
++        uxtl            v20.4s, v16.4h
++        uxtl2           v21.4s, v16.8h
++        uxtl            v22.4s, v17.4h
++        uxtl2           v23.4s, v17.8h
++        shl             v20.4s, v20.4s, #6              // m0 << 7
++        shl             v21.4s, v21.4s, #6              // m1 << 7
++        shl             v22.4s, v22.4s, #6              // m2 << 7
++        shl             v23.4s, v23.4s, #6              // m3 << 7
++
++        W8_M4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  0,  0, v6, 0
++        W8_M4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  1, -1, v6, 1
++        W8_M4_TAP x14, x15, x16, x17, x10, x11, x12, x13,  0,  0, v6, 2
++        W8_M4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  2, -2, v6, 3
++        W8_M4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  1, -1, v6, 4
++        W8_M4_TAP x11, x12, x13, x14, x13, x14, x15, x16,  1, -1, v6, 5
++        W8_M4_TAP x14, x15, x16, x17, x10, x11, x12, x13,  1, -1, v6, 6
++        W8_M4_TAP x14, x15, x16, x17, x10, x11, x12, x13, -1,  1, v6, 7
++        W8_M4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  2, -2, v7, 0
++        W8_M4_TAP x13, x14, x15, x16, x11, x12, x13, x14, -2,  2, v7, 1
++        W8_M4_TAP x15, x16, x17, x19,  x9, x10, x11, x12,  0,  0, v7, 2
++        W8_M4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  3, -3, v7, 3
++        W8_M4_TAP x16, x17, x19, x20,  x8,  x9, x10, x11,  0,  0, v7, 4
++        W8_M4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  4, -4, v7, 5
++        W8_M4_TAP x15, x16, x17, x19,  x9, x10, x11, x12,  3, -3, v7, 6
++        W8_M4_TAP x15, x16, x17, x19,  x9, x10, x11, x12, -3,  3, v7, 7
++
++        sqrshrun        v0.4h,  v20.4s, #7
++        sqrshrun2       v0.8h,  v21.4s, #7
++        sqrshrun        v1.4h,  v22.4s, #7
++        sqrshrun2       v1.8h,  v23.4s, #7
++        uqxtn           v0.8b,  v0.8h
++        uqxtn2          v0.16b, v1.8h
++        str             s0,  [x0]
++        st1             {v0.s}[1], [x21]
++        st1             {v0.s}[2], [x22]
++        st1             {v0.s}[3], [x23]
++
++2:
++        lsr             w6,  w6,  #1
++        add             x0,  x0,  #4
++        add             x21, x21, #4
++        add             x22, x22, #4
++        add             x23, x23, #4
++        add             x8,  x8,  #4
++        add             x9,  x9,  #4
++        add             x10, x10, #4
++        add             x11, x11, #4
++        add             x12, x12, #4
++        add             x13, x13, #4
++        add             x14, x14, #4
++        add             x15, x15, #4
++        add             x16, x16, #4
++        add             x17, x17, #4
++        add             x19, x19, #4
++        add             x20, x20, #4
++        subs            w5,  w5,  #4
++        b.gt            1b
++
++        ldp             x23, x24, [sp, #32]
++        ldp             x21, x22, [sp, #16]
++        ldp             x19, x20, [sp], #48
++        ret
++endfunc
++
++.macro W8_PC4_TAP p0, p1, p2, p3, m0, m1, m2, m3, offP, offM, freg, fidx
++        ldur            s0,  [\p0, #\offP]
++        ldur            s1,  [\p1, #\offP]
++        ldur            s2,  [\m0, #\offM]
++        ldur            s3,  [\m1, #\offM]
++        ins             v0.s[1], v1.s[0]
++        ins             v2.s[1], v3.s[0]
++        uaddl           v0.8h,  v0.8b,  v2.8b
++        smlal           v20.4s, v0.4h,  \freg\().h[\fidx]
++        smlal2          v21.4s, v0.8h,  \freg\().h[\fidx]
++
++        ldur            s0,  [\p2, #\offP]
++        ldur            s1,  [\p3, #\offP]
++        ldur            s2,  [\m2, #\offM]
++        ldur            s3,  [\m3, #\offM]
++        ins             v0.s[1], v1.s[0]
++        ins             v2.s[1], v3.s[0]
++        uaddl           v0.8h,  v0.8b,  v2.8b
++        smlal           v22.4s, v0.4h,  \freg\().h[\fidx]
++        smlal2          v23.4s, v0.8h,  \freg\().h[\fidx]
++.endm
++
++// void dav2d_wiener8_pc_strip4_neon(uint8_t *p, ptrdiff_t stride,
++//                                   const uint8_t *const ptrs[12],
++//                                   const int8_t (*filters)[13],
++//                                   const uint8_t *classes,
++//                                   int w, int ll_mask)
++function wiener8_pc_strip4_neon, export=1
++        stp             x19, x20, [sp, #-48]!
++        stp             x21, x22, [sp, #16]
++        stp             x23, x24, [sp, #32]
++
++        add             x21, x0,  x1
++        add             x22, x21, x1
++        add             x23, x22, x1
++
++        ldr             x9,  [x2, #8]
++        ldp             x10, x11, [x2, #16]
++        ldp             x12, x13, [x2, #32]
++        ldp             x14, x15, [x2, #48]
++        ldp             x16, x17, [x2, #64]
++        ldr             x19, [x2, #80]
++
++1:
++        ldrb            w24, [x4], #1
++        tbnz            w6,  #0,  2f
++
++        add             w8,  w24, w24, lsl #1           // 3*c
++        add             w24, w24, w8,  lsl #2           // 13*c
++        add             x24, x3,  x24
++        ldr             d0,  [x24]
++        ldr             s1,  [x24, #8]
++        ldrb            w8,  [x24, #12]
++        ins             v0.s[2], v1.s[0]
++        ins             v0.b[12], w8
++        sxtl            v6.8h,  v0.8b
++        sxtl2           v7.8h,  v0.16b                  // f[12] in h[4]
++
++        ldr             s0,  [x12]
++        ldr             s1,  [x13]
++        ldr             s2,  [x14]
++        ldr             s3,  [x15]
++        ins             v0.s[1], v1.s[0]
++        ins             v2.s[1], v3.s[0]
++        uxtl            v16.8h, v0.8b
++        uxtl            v17.8h, v2.8b
++        add             v16.8h, v16.8h, v16.8h          // [2*m0 | 2*m1]
++        add             v17.8h, v17.8h, v17.8h          // [2*m2 | 2*m3]
++        smull           v20.4s, v16.4h, v7.h[4]
++        smull2          v21.4s, v16.8h, v7.h[4]
++        smull           v22.4s, v17.4h, v7.h[4]
++        smull2          v23.4s, v17.8h, v7.h[4]
++
++        W8_PC4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  0,  0, v6, 0
++        W8_PC4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  1, -1, v6, 1
++        W8_PC4_TAP x14, x15, x16, x17, x10, x11, x12, x13,  0,  0, v6, 2
++        W8_PC4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  2, -2, v6, 3
++        W8_PC4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  1, -1, v6, 4
++        W8_PC4_TAP x11, x12, x13, x14, x13, x14, x15, x16,  1, -1, v6, 5
++        W8_PC4_TAP x14, x15, x16, x17, x10, x11, x12, x13,  1, -1, v6, 6
++        W8_PC4_TAP x14, x15, x16, x17, x10, x11, x12, x13, -1,  1, v6, 7
++        W8_PC4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  2, -2, v7, 0
++        W8_PC4_TAP x13, x14, x15, x16, x11, x12, x13, x14, -2,  2, v7, 1
++        W8_PC4_TAP x15, x16, x17, x19,  x9, x10, x11, x12,  0,  0, v7, 2
++        W8_PC4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  3, -3, v7, 3
++
++        sqrshrun        v0.4h,  v20.4s, #7
++        sqrshrun2       v0.8h,  v21.4s, #7
++        sqrshrun        v1.4h,  v22.4s, #7
++        sqrshrun2       v1.8h,  v23.4s, #7
++        uqxtn           v0.8b,  v0.8h
++        uqxtn2          v0.16b, v1.8h
++        str             s0,  [x0]
++        st1             {v0.s}[1], [x21]
++        st1             {v0.s}[2], [x22]
++        st1             {v0.s}[3], [x23]
++
++2:
++        lsr             w6,  w6,  #1
++        add             x0,  x0,  #4
++        add             x21, x21, #4
++        add             x22, x22, #4
++        add             x23, x23, #4
++        add             x9,  x9,  #4
++        add             x10, x10, #4
++        add             x11, x11, #4
++        add             x12, x12, #4
++        add             x13, x13, #4
++        add             x14, x14, #4
++        add             x15, x15, #4
++        add             x16, x16, #4
++        add             x17, x17, #4
++        add             x19, x19, #4
++        subs            w5,  w5,  #4
++        b.gt            1b
++
++        ldp             x23, x24, [sp, #32]
++        ldp             x21, x22, [sp, #16]
++        ldp             x19, x20, [sp], #48
++        ret
++endfunc
+diff --git a/src/arm/64/looprestoration16.S b/src/arm/64/looprestoration16.S
+index ed45559d..156b1c2b 100644
+--- a/src/arm/64/looprestoration16.S
++++ b/src/arm/64/looprestoration16.S
+@@ -107,3 +107,667 @@ function gdf_add_16bpc_neon, export=1
+         cbnz            w5,  1b
+         ret
+ endfunc
++
++// ============================================================================
++// 10/12-bit Wiener Loop Restoration NEON kernels
++// ============================================================================
++
++// void dav2d_wiener16_ds_luma_row_neon(uint16_t *dst, const uint16_t *src,
++//                                      const uint16_t *src2, int w, int mode)
++// w is a multiple of 4 in [4, 32].
++function wiener16_ds_luma_row_neon, export=1
++        cmp             w4,  #1
++        b.gt            20f
++        b.eq            10f
++
++        // mode 0: (src[2x] + src2[2x] + src[2x+1] + src2[2x+1]) >> 2
++        tbz             w3,  #2,  2f
++        ldr             q0,  [x1], #16
++        ldr             q2,  [x2], #16
++        add             v0.8h,  v0.8h,  v2.8h
++        addp            v0.8h,  v0.8h,  v0.8h
++        ushr            v0.4h,  v0.4h,  #2
++        str             d0,  [x0], #8
++        subs            w3,  w3,  #4
++        b.le            9f
++2:
++        ldp             q0,  q1,  [x1], #32
++        ldp             q2,  q3,  [x2], #32
++        add             v0.8h,  v0.8h,  v2.8h
++        add             v1.8h,  v1.8h,  v3.8h
++        addp            v0.8h,  v0.8h,  v1.8h
++        ushr            v0.8h,  v0.8h,  #2
++        str             q0,  [x0], #16
++        subs            w3,  w3,  #8
++        b.gt            2b
++9:
++        ret
++
++10:     // mode 1: (src[2x] + src2[2x]) >> 1
++        tbz             w3,  #2,  12f
++        ldr             q0,  [x1], #16
++        ldr             q2,  [x2], #16
++        uzp1            v0.8h,  v0.8h,  v0.8h
++        uzp1            v2.8h,  v2.8h,  v2.8h
++        uhadd           v0.4h,  v0.4h,  v2.4h
++        str             d0,  [x0], #8
++        subs            w3,  w3,  #4
++        b.le            19f
++12:
++        ldp             q0,  q1,  [x1], #32
++        ldp             q2,  q3,  [x2], #32
++        uzp1            v0.8h,  v0.8h,  v1.8h
++        uzp1            v2.8h,  v2.8h,  v3.8h
++        uhadd           v0.8h,  v0.8h,  v2.8h
++        str             q0,  [x0], #16
++        subs            w3,  w3,  #8
++        b.gt            12b
++19:
++        ret
++
++20:     // mode 2: src[2x]
++        tbz             w3,  #2,  22f
++        ldr             q0,  [x1], #16
++        uzp1            v0.8h,  v0.8h,  v0.8h
++        str             d0,  [x0], #8
++        subs            w3,  w3,  #4
++        b.le            29f
++22:
++        ldp             q0,  q1,  [x1], #32
++        uzp1            v0.8h,  v0.8h,  v1.8h
++        str             q0,  [x0], #16
++        subs            w3,  w3,  #8
++        b.gt            22b
++29:
++        ret
++endfunc
++
++.macro W16_UV_LUMA_TAP8 row, off, freg, fidx, first=0
++        ldur            q0,  [\row, #\off]
++        sub             v0.8h,  v0.8h,  v16.8h
++.if \first
++        smull           v18.4s, v0.4h,  \freg\().h[\fidx]
++        smull2          v19.4s, v0.8h,  \freg\().h[\fidx]
++.else
++        smlal           v18.4s, v0.4h,  \freg\().h[\fidx]
++        smlal2          v19.4s, v0.8h,  \freg\().h[\fidx]
++.endif
++.endm
++
++.macro W16_UV_LUMA_TAP4 row, off, freg, fidx, first=0
++        ldur            d0,  [\row, #\off]
++        sub             v0.4h,  v0.4h,  v16.4h
++.if \first
++        smull           v18.4s, v0.4h,  \freg\().h[\fidx]
++.else
++        smlal           v18.4s, v0.4h,  \freg\().h[\fidx]
++.endif
++.endm
++
++// void dav2d_wiener16_uv_luma_row_neon(int32_t *dst,
++//                                      const uint16_t *const ptrs[5],
++//                                      const int8_t *filter, int w)
++function wiener16_uv_luma_row_neon, export=1
++        ldp             x4,  x5,  [x1, #0]              // rm2, rm1
++        ldp             x6,  x7,  [x1, #16]             // row0, rp1
++        ldr             x8,  [x1, #32]                  // rp2
++
++        // Load filter[6..17] (exact 12 bytes) -> v6.8h (f[6..13]), v7.4h (f[14..17])
++        ldur            d0,  [x2, #6]
++        ldur            s1,  [x2, #14]
++        ins             v0.s[2], v1.s[0]
++        sxtl            v6.8h,  v0.8b
++        sxtl2           v7.8h,  v0.16b
++
++        cmp             w3,  #8
++        b.lt            2f
++
++1:      // 8 pixels per iteration
++        ldr             q16, [x6]                       // l
++        W16_UV_LUMA_TAP8 x7,   0, v6, 0, 1              // ( 1,  0)
++        W16_UV_LUMA_TAP8 x5,   0, v6, 1                 // (-1,  0)
++        W16_UV_LUMA_TAP8 x6,   2, v6, 2                 // ( 0,  1)
++        W16_UV_LUMA_TAP8 x6,  -2, v6, 3                 // ( 0, -1)
++        W16_UV_LUMA_TAP8 x7,   2, v6, 4                 // ( 1,  1)
++        W16_UV_LUMA_TAP8 x5,  -2, v6, 5                 // (-1, -1)
++        W16_UV_LUMA_TAP8 x5,   2, v6, 6                 // (-1,  1)
++        W16_UV_LUMA_TAP8 x7,  -2, v6, 7                 // ( 1, -1)
++        W16_UV_LUMA_TAP8 x8,   0, v7, 0                 // ( 2,  0)
++        W16_UV_LUMA_TAP8 x4,   0, v7, 1                 // (-2,  0)
++        W16_UV_LUMA_TAP8 x6,   4, v7, 2                 // ( 0,  2)
++        W16_UV_LUMA_TAP8 x6,  -4, v7, 3                 // ( 0, -2)
++        stp             q18, q19, [x0], #32
++        add             x4,  x4,  #16
++        add             x5,  x5,  #16
++        add             x6,  x6,  #16
++        add             x7,  x7,  #16
++        add             x8,  x8,  #16
++        subs            w3,  w3,  #8
++        cmp             w3,  #8
++        b.ge            1b
++        cbz             w3,  3f
++
++2:      // 4-pixel tail
++        ldr             d16, [x6]
++        W16_UV_LUMA_TAP4 x7,   0, v6, 0, 1
++        W16_UV_LUMA_TAP4 x5,   0, v6, 1
++        W16_UV_LUMA_TAP4 x6,   2, v6, 2
++        W16_UV_LUMA_TAP4 x6,  -2, v6, 3
++        W16_UV_LUMA_TAP4 x7,   2, v6, 4
++        W16_UV_LUMA_TAP4 x5,  -2, v6, 5
++        W16_UV_LUMA_TAP4 x5,   2, v6, 6
++        W16_UV_LUMA_TAP4 x7,  -2, v6, 7
++        W16_UV_LUMA_TAP4 x8,   0, v7, 0
++        W16_UV_LUMA_TAP4 x4,   0, v7, 1
++        W16_UV_LUMA_TAP4 x6,   4, v7, 2
++        W16_UV_LUMA_TAP4 x6,  -4, v7, 3
++        str             q18, [x0]
++3:
++        ret
++endfunc
++
++.macro W16_SYM_TAP8 rA, offA, rB, offB, freg, fidx, acc0, acc1
++        ldur            q0,  [\rA, #\offA]
++        ldur            q1,  [\rB, #\offB]
++        add             v0.8h,  v0.8h,  v1.8h
++        sub             v0.8h,  v0.8h,  v17.8h
++        smlal           \acc0\().4s, v0.4h, \freg\().h[\fidx]
++        smlal2          \acc1\().4s, v0.8h, \freg\().h[\fidx]
++.endm
++
++.macro W16_SYM_TAP4 rA, offA, rB, offB, freg, fidx, acc0
++        ldur            d0,  [\rA, #\offA]
++        ldur            d1,  [\rB, #\offB]
++        add             v0.4h,  v0.4h,  v1.4h
++        sub             v0.4h,  v0.4h,  v17.4h
++        smlal           \acc0\().4s, v0.4h, \freg\().h[\fidx]
++.endm
++
++// void dav2d_wiener16_uv_chroma_row_neon(uint16_t *p,
++//                                        const uint16_t *const ptrs[5],
++//                                        const int32_t *luma,
++//                                        const int8_t *filter,
++//                                        int w, int ll_mask, int bdmax)
++function wiener16_uv_chroma_row_neon, export=1
++        ldp             x7,  x8,  [x1, #0]              // rm2, rm1
++        ldp             x9,  x10, [x1, #16]             // row0, rp1
++        ldr             x11, [x1, #32]                  // rp2
++
++        // Load filter[0..5] (exact 6 bytes) -> v7.8h
++        ldr             s0,  [x3]
++        ldur            h1,  [x3, #4]
++        ins             v0.h[2], v1.h[0]
++        sxtl            v7.8h,  v0.8b
++        dup             v20.8h, w6                      // bdmax
++
++        cmp             w4,  #8
++        b.lt            3f
++
++1:      // 8 pixels per iteration
++        and             w12, w5,  #3
++        cmp             w12, #3
++        b.eq            2f
++
++        ldr             q16, [x9]                       // m
++        ldp             q18, q19, [x2]                  // luma[0..7]
++        add             v17.8h, v16.8h, v16.8h          // 2 * m
++        uxtl            v0.4s,  v16.4h
++        uxtl2           v1.4s,  v16.8h
++        shl             v0.4s,  v0.4s,  #7
++        shl             v1.4s,  v1.4s,  #7
++        add             v18.4s, v18.4s, v0.4s
++        add             v19.4s, v19.4s, v1.4s
++
++        W16_SYM_TAP8    x10,  0, x8,   0, v7, 0, v18, v19
++        W16_SYM_TAP8    x9,   2, x9,  -2, v7, 1, v18, v19
++        W16_SYM_TAP8    x10,  2, x8,  -2, v7, 2, v18, v19
++        W16_SYM_TAP8    x8,   2, x10, -2, v7, 3, v18, v19
++        W16_SYM_TAP8    x11,  0, x7,   0, v7, 4, v18, v19
++        W16_SYM_TAP8    x9,   4, x9,  -4, v7, 5, v18, v19
++
++        sqrshrun        v0.4h,  v18.4s, #7
++        sqrshrun2       v0.8h,  v19.4s, #7
++        umin            v0.8h,  v0.8h,  v20.8h
++
++        cbnz            w12, 10f
++        str             q0,  [x0]
++        b               2f
++10:
++        tbnz            w12, #0, 11f
++        str             d0,  [x0]
++11:
++        tbnz            w12, #1, 2f
++        add             x17, x0,  #8
++        st1             {v0.d}[1], [x17]
++2:
++        lsr             w5,  w5,  #2
++        add             x0,  x0,  #16
++        add             x2,  x2,  #32
++        add             x7,  x7,  #16
++        add             x8,  x8,  #16
++        add             x9,  x9,  #16
++        add             x10, x10, #16
++        add             x11, x11, #16
++        subs            w4,  w4,  #8
++        cmp             w4,  #8
++        b.ge            1b
++        cbz             w4,  4f
++
++3:      // 4-pixel tail
++        tbnz            w5,  #0,  4f
++        ldr             d16, [x9]
++        ldr             q18, [x2]
++        add             v17.4h, v16.4h, v16.4h
++        uxtl            v0.4s,  v16.4h
++        shl             v0.4s,  v0.4s,  #7
++        add             v18.4s, v18.4s, v0.4s
++        W16_SYM_TAP4    x10,  0, x8,   0, v7, 0, v18
++        W16_SYM_TAP4    x9,   2, x9,  -2, v7, 1, v18
++        W16_SYM_TAP4    x10,  2, x8,  -2, v7, 2, v18
++        W16_SYM_TAP4    x8,   2, x10, -2, v7, 3, v18
++        W16_SYM_TAP4    x11,  0, x7,   0, v7, 4, v18
++        W16_SYM_TAP4    x9,   4, x9,  -4, v7, 5, v18
++        sqrshrun        v0.4h,  v18.4s, #7
++        umin            v0.4h,  v0.4h,  v20.4h
++        str             d0,  [x0]
++4:
++        ret
++endfunc
++
++// void dav2d_wiener16_ns_single_row_neon(uint16_t *p,
++//                                        const uint16_t *const ptrs[9],
++//                                        const int8_t *filter,
++//                                        int w, int ll_mask, int bdmax)
++// w is a multiple of 8 in [8, 64].
++function wiener16_ns_single_row_neon, export=1
++        ldr             q0,  [x2]                       // 16 filter weights
++        sxtl            v6.8h,  v0.8b                   // f[0..7]
++        sxtl2           v7.8h,  v0.16b                  // f[8..15]
++        dup             v20.8h, w5                      // bdmax
++
++        ldp             x7,  x8,  [x1, #0]              // rm4, rm3
++        ldp             x9,  x10, [x1, #16]             // rm2, rm1
++        ldp             x11, x12, [x1, #32]             // row0, rp1
++        ldp             x13, x14, [x1, #48]             // rp2, rp3
++        ldr             x15, [x1, #64]                  // rp4
++
++1:      // 8 pixels per iteration
++        and             w16, w4,  #3
++        cmp             w16, #3
++        b.eq            2f
++
++        ldr             q16, [x11]                      // m
++        add             v17.8h, v16.8h, v16.8h          // 2 * m
++        uxtl            v18.4s, v16.4h
++        uxtl2           v19.4s, v16.8h
++        shl             v18.4s, v18.4s, #7              // m << 7
++        shl             v19.4s, v19.4s, #7
++        movi            v22.4s, #0
++        movi            v23.4s, #0
++
++        // Taps 0..7 -> v18/v19, Taps 8..15 -> v22/v23 (2 parallel MAC chains!)
++        W16_SYM_TAP8    x12,  0, x10,  0, v6, 0, v18, v19
++        W16_SYM_TAP8    x11,  2, x11, -2, v6, 1, v18, v19
++        W16_SYM_TAP8    x13,  0, x9,   0, v6, 2, v18, v19
++        W16_SYM_TAP8    x11,  4, x11, -4, v6, 3, v18, v19
++        W16_SYM_TAP8    x12,  2, x10, -2, v6, 4, v18, v19
++        W16_SYM_TAP8    x10,  2, x12, -2, v6, 5, v18, v19
++        W16_SYM_TAP8    x13,  2, x9,  -2, v6, 6, v18, v19
++        W16_SYM_TAP8    x13, -2, x9,   2, v6, 7, v18, v19
++
++        W16_SYM_TAP8    x12,  4, x10, -4, v7, 0, v22, v23
++        W16_SYM_TAP8    x12, -4, x10,  4, v7, 1, v22, v23
++        W16_SYM_TAP8    x14,  0, x8,   0, v7, 2, v22, v23
++        W16_SYM_TAP8    x11,  6, x11, -6, v7, 3, v22, v23
++        W16_SYM_TAP8    x15,  0, x7,   0, v7, 4, v22, v23
++        W16_SYM_TAP8    x11,  8, x11, -8, v7, 5, v22, v23
++        W16_SYM_TAP8    x14,  6, x8,  -6, v7, 6, v22, v23
++        W16_SYM_TAP8    x14, -6, x8,   6, v7, 7, v22, v23
++
++        add             v18.4s, v18.4s, v22.4s
++        add             v19.4s, v19.4s, v23.4s
++        sqrshrun        v0.4h,  v18.4s, #7
++        sqrshrun2       v0.8h,  v19.4s, #7
++        umin            v0.8h,  v0.8h,  v20.8h
++
++        cbnz            w16, 10f
++        str             q0,  [x0]
++        b               2f
++10:
++        tbnz            w16, #0, 11f
++        str             d0,  [x0]
++11:
++        tbnz            w16, #1, 2f
++        add             x17, x0,  #8
++        st1             {v0.d}[1], [x17]
++2:
++        lsr             w4,  w4,  #2
++        add             x0,  x0,  #16
++        add             x7,  x7,  #16
++        add             x8,  x8,  #16
++        add             x9,  x9,  #16
++        add             x10, x10, #16
++        add             x11, x11, #16
++        add             x12, x12, #16
++        add             x13, x13, #16
++        add             x14, x14, #16
++        add             x15, x15, #16
++        subs            w3,  w3,  #8
++        b.gt            1b
++        ret
++endfunc
++
++// void dav2d_wiener16_calc_features_row_neon(uint16_t *f_v, uint16_t *f_ad,
++//                                            uint16_t *f_d,
++//                                            const uint16_t *const ptrs_y[4],
++//                                            int n2)
++function wiener16_calc_features_row_neon, export=1
++        ldp             x5,  x6,  [x3, #0]              // row0, row1
++        ldp             x7,  x8,  [x3, #16]             // row2, row3
++        sub             x5,  x5,  #2                    // start at x = -1
++        sub             x6,  x6,  #2
++        sub             x7,  x7,  #2
++        sub             x8,  x8,  #2
++
++1:      // 4 feature blocks = 8 pixels per iteration
++        ldr             q0,  [x6]                       // row1[x]
++        ldr             q1,  [x5]                       // row0[x]
++        ldr             q2,  [x7]                       // row2[x]
++        ldur            q3,  [x5, #2]                   // row0[x+1]
++        ldur            q4,  [x7, #-2]                  // row2[x-1]
++        ldur            q5,  [x5, #-2]                  // row0[x-1]
++        ldur            q6,  [x7, #2]                   // row2[x+1]
++        add             v16.8h, v0.8h,  v0.8h           // 2 * row1
++        add             v1.8h,  v1.8h,  v2.8h
++        add             v3.8h,  v3.8h,  v4.8h
++        add             v5.8h,  v5.8h,  v6.8h
++        sub             v1.8h,  v1.8h,  v16.8h
++        sub             v3.8h,  v3.8h,  v16.8h
++        sub             v5.8h,  v5.8h,  v16.8h
++        abs             v1.8h,  v1.8h                   // vert0
++        abs             v3.8h,  v3.8h                   // ad0
++        abs             v5.8h,  v5.8h                   // d0
++
++        ldr             q7,  [x8]                       // row3[x]
++        ldur            q17, [x6, #2]                   // row1[x+1]
++        ldur            q18, [x8, #-2]                  // row3[x-1]
++        ldur            q19, [x6, #-2]                  // row1[x-1]
++        ldur            q20, [x8, #2]                   // row3[x+1]
++        add             v16.8h, v2.8h,  v2.8h           // 2 * row2
++        add             v0.8h,  v0.8h,  v7.8h
++        add             v17.8h, v17.8h, v18.8h
++        add             v19.8h, v19.8h, v20.8h
++        sub             v0.8h,  v0.8h,  v16.8h
++        sub             v17.8h, v17.8h, v16.8h
++        sub             v19.8h, v19.8h, v16.8h
++        abs             v0.8h,  v0.8h                   // vert1
++        abs             v17.8h, v17.8h                  // ad1
++        abs             v19.8h, v19.8h                  // d1
++
++        add             v1.8h,  v1.8h,  v0.8h
++        add             v3.8h,  v3.8h,  v17.8h
++        add             v5.8h,  v5.8h,  v19.8h
++        addp            v1.8h,  v1.8h,  v3.8h           // lo=f_v[0..3], hi=f_ad[0..3]
++        addp            v5.8h,  v5.8h,  v5.8h           // lo=f_d[0..3]
++        str             d1,  [x0], #8
++        st1             {v1.d}[1], [x1], #8
++        str             d5,  [x2], #8
++
++        add             x5,  x5,  #16
++        add             x6,  x6,  #16
++        add             x7,  x7,  #16
++        add             x8,  x8,  #16
++        subs            w4,  w4,  #4
++        b.gt            1b
++        ret
++endfunc
++
++// 4-row-in-parallel 4x4 block tap for ns_wiener_multi_16bpc (with -2*m)
++.macro W16_M4_TAP p0, p1, p2, p3, m0, m1, m2, m3, offP, offM, freg, fidx
++        ldur            d0,  [\p0, #\offP]
++        ldur            d1,  [\m0, #\offM]
++        ldur            d2,  [\p1, #\offP]
++        ldur            d3,  [\m1, #\offM]
++        add             v0.4h,  v0.4h,  v1.4h
++        add             v2.4h,  v2.4h,  v3.4h
++        sub             v0.4h,  v0.4h,  v16.4h
++        sub             v2.4h,  v2.4h,  v17.4h
++        smlal           v20.4s, v0.4h,  \freg\().h[\fidx]
++        smlal           v21.4s, v2.4h,  \freg\().h[\fidx]
++
++        ldur            d0,  [\p2, #\offP]
++        ldur            d1,  [\m2, #\offM]
++        ldur            d2,  [\p3, #\offP]
++        ldur            d3,  [\m3, #\offM]
++        add             v0.4h,  v0.4h,  v1.4h
++        add             v2.4h,  v2.4h,  v3.4h
++        sub             v0.4h,  v0.4h,  v18.4h
++        sub             v2.4h,  v2.4h,  v19.4h
++        smlal           v22.4s, v0.4h,  \freg\().h[\fidx]
++        smlal           v23.4s, v2.4h,  \freg\().h[\fidx]
++.endm
++
++// void dav2d_wiener16_multi_strip4_neon(uint16_t *p, ptrdiff_t stride,
++//                                       const uint16_t *const ptrs[12],
++//                                       const int8_t (*filters)[16],
++//                                       const uint8_t *classes,
++//                                       int w, int ll_mask, int bdmax)
++function wiener16_multi_strip4_neon, export=1
++        stp             x19, x20, [sp, #-48]!
++        stp             x21, x22, [sp, #16]
++        stp             x23, x24, [sp, #32]
++
++        dup             v24.8h, w7                      // bdmax
++        add             x21, x0,  x1                    // p + 1*stride
++        add             x22, x21, x1                    // p + 2*stride
++        add             x23, x22, x1                    // p + 3*stride
++
++        ldp             x8,  x9,  [x2, #0]              // r0, r1
++        ldp             x10, x11, [x2, #16]             // r2, r3
++        ldp             x12, x13, [x2, #32]             // r4, r5 (center 0,1)
++        ldp             x14, x15, [x2, #48]             // r6, r7 (center 2,3)
++        ldp             x16, x17, [x2, #64]             // r8, r9
++        ldp             x19, x20, [x2, #80]             // r10, r11
++
++1:      // One 4x4 block (4 rows x 4 pixels) per iteration
++        ldrb            w24, [x4], #1                   // class
++        tbnz            w6,  #0,  2f                    // lossless skip!
++
++        add             x24, x3,  x24, lsl #4           // &filters[class][0]
++        ldr             q0,  [x24]
++        sxtl            v6.8h,  v0.8b                   // f[0..7]
++        sxtl2           v7.8h,  v0.16b                  // f[8..15]
++
++        ldr             d16, [x12]                      // m0
++        ldr             d17, [x13]                      // m1
++        ldr             d18, [x14]                      // m2
++        ldr             d19, [x15]                      // m3
++        uxtl            v20.4s, v16.4h
++        uxtl            v21.4s, v17.4h
++        uxtl            v22.4s, v18.4h
++        uxtl            v23.4s, v19.4h
++        shl             v20.4s, v20.4s, #7
++        shl             v21.4s, v21.4s, #7
++        shl             v22.4s, v22.4s, #7
++        shl             v23.4s, v23.4s, #7
++        add             v16.4h, v16.4h, v16.4h          // 2*m0
++        add             v17.4h, v17.4h, v17.4h          // 2*m1
++        add             v18.4h, v18.4h, v18.4h          // 2*m2
++        add             v19.4h, v19.4h, v19.4h          // 2*m3
++
++        W16_M4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  0,  0, v6, 0  // ( 1, 0)
++        W16_M4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  2, -2, v6, 1  // ( 0, 1)
++        W16_M4_TAP x14, x15, x16, x17, x10, x11, x12, x13,  0,  0, v6, 2  // ( 2, 0)
++        W16_M4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  4, -4, v6, 3  // ( 0, 2)
++        W16_M4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  2, -2, v6, 4  // ( 1, 1)
++        W16_M4_TAP x11, x12, x13, x14, x13, x14, x15, x16,  2, -2, v6, 5  // (-1, 1)
++        W16_M4_TAP x14, x15, x16, x17, x10, x11, x12, x13,  2, -2, v6, 6  // ( 2, 1)
++        W16_M4_TAP x14, x15, x16, x17, x10, x11, x12, x13, -2,  2, v6, 7  // ( 2,-1)
++        W16_M4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  4, -4, v7, 0  // ( 1, 2)
++        W16_M4_TAP x13, x14, x15, x16, x11, x12, x13, x14, -4,  4, v7, 1  // ( 1,-2)
++        W16_M4_TAP x15, x16, x17, x19,  x9, x10, x11, x12,  0,  0, v7, 2  // ( 3, 0)
++        W16_M4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  6, -6, v7, 3  // ( 0, 3)
++        W16_M4_TAP x16, x17, x19, x20,  x8,  x9, x10, x11,  0,  0, v7, 4  // ( 4, 0)
++        W16_M4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  8, -8, v7, 5  // ( 0, 4)
++        W16_M4_TAP x15, x16, x17, x19,  x9, x10, x11, x12,  6, -6, v7, 6  // ( 3, 3)
++        W16_M4_TAP x15, x16, x17, x19,  x9, x10, x11, x12, -6,  6, v7, 7  // ( 3,-3)
++
++        sqrshrun        v0.4h,  v20.4s, #7
++        sqrshrun2       v0.8h,  v21.4s, #7
++        sqrshrun        v1.4h,  v22.4s, #7
++        sqrshrun2       v1.8h,  v23.4s, #7
++        umin            v0.8h,  v0.8h,  v24.8h
++        umin            v1.8h,  v1.8h,  v24.8h
++        str             d0,  [x0]
++        st1             {v0.d}[1], [x21]
++        str             d1,  [x22]
++        st1             {v1.d}[1], [x23]
++
++2:
++        lsr             w6,  w6,  #1
++        add             x0,  x0,  #8
++        add             x21, x21, #8
++        add             x22, x22, #8
++        add             x23, x23, #8
++        add             x8,  x8,  #8
++        add             x9,  x9,  #8
++        add             x10, x10, #8
++        add             x11, x11, #8
++        add             x12, x12, #8
++        add             x13, x13, #8
++        add             x14, x14, #8
++        add             x15, x15, #8
++        add             x16, x16, #8
++        add             x17, x17, #8
++        add             x19, x19, #8
++        add             x20, x20, #8
++        subs            w5,  w5,  #4
++        b.gt            1b
++
++        ldp             x23, x24, [sp, #32]
++        ldp             x21, x22, [sp, #16]
++        ldp             x19, x20, [sp], #48
++        ret
++endfunc
++
++// 4-row-in-parallel 4x4 block tap for pc_wiener_16bpc (no -2*m!)
++.macro W16_PC4_TAP p0, p1, p2, p3, m0, m1, m2, m3, offP, offM, freg, fidx
++        ldur            d0,  [\p0, #\offP]
++        ldur            d1,  [\m0, #\offM]
++        ldur            d2,  [\p1, #\offP]
++        ldur            d3,  [\m1, #\offM]
++        add             v0.4h,  v0.4h,  v1.4h
++        add             v2.4h,  v2.4h,  v3.4h
++        smlal           v20.4s, v0.4h,  \freg\().h[\fidx]
++        smlal           v21.4s, v2.4h,  \freg\().h[\fidx]
++
++        ldur            d0,  [\p2, #\offP]
++        ldur            d1,  [\m2, #\offM]
++        ldur            d2,  [\p3, #\offP]
++        ldur            d3,  [\m3, #\offM]
++        add             v0.4h,  v0.4h,  v1.4h
++        add             v2.4h,  v2.4h,  v3.4h
++        smlal           v22.4s, v0.4h,  \freg\().h[\fidx]
++        smlal           v23.4s, v2.4h,  \freg\().h[\fidx]
++.endm
++
++// void dav2d_wiener16_pc_strip4_neon(uint16_t *p, ptrdiff_t stride,
++//                                    const uint16_t *const ptrs[12],
++//                                    const int8_t (*filters)[13],
++//                                    const uint8_t *classes,
++//                                    int w, int ll_mask, int bdmax)
++function wiener16_pc_strip4_neon, export=1
++        stp             x19, x20, [sp, #-48]!
++        stp             x21, x22, [sp, #16]
++        stp             x23, x24, [sp, #32]
++
++        dup             v24.8h, w7                      // bdmax
++        add             x21, x0,  x1
++        add             x22, x21, x1
++        add             x23, x22, x1
++
++        // pc_wiener only needs ptrs[1..10] (dy = -3..+3 around rows 4..7)
++        ldr             x9,  [x2, #8]                   // r1
++        ldp             x10, x11, [x2, #16]             // r2, r3
++        ldp             x12, x13, [x2, #32]             // r4, r5 (center 0,1)
++        ldp             x14, x15, [x2, #48]             // r6, r7 (center 2,3)
++        ldp             x16, x17, [x2, #64]             // r8, r9
++        ldr             x19, [x2, #80]                  // r10
++
++1:
++        ldrb            w24, [x4], #1                   // class
++        tbnz            w6,  #0,  2f                    // lossless skip!
++
++        // Exact 13-byte load of filters[class][0..12]
++        add             w8,  w24, w24, lsl #1           // 3*c
++        add             w24, w24, w8,  lsl #2           // 13*c
++        add             x24, x3,  x24
++        ldr             d0,  [x24]
++        ldr             s1,  [x24, #8]
++        ldrb            w8,  [x24, #12]
++        ins             v0.s[2], v1.s[0]
++        ins             v0.b[12], w8
++        sxtl            v6.8h,  v0.8b                   // f[0..7]
++        sxtl2           v7.8h,  v0.16b                  // f[8..11], f[12] in h[4]
++
++        ldr             d16, [x12]
++        ldr             d17, [x13]
++        ldr             d18, [x14]
++        ldr             d19, [x15]
++        add             v16.4h, v16.4h, v16.4h          // 2*m0
++        add             v17.4h, v17.4h, v17.4h          // 2*m1
++        add             v18.4h, v18.4h, v18.4h          // 2*m2
++        add             v19.4h, v19.4h, v19.4h          // 2*m3
++        smull           v20.4s, v16.4h, v7.h[4]         // 2*m0 * f[12]
++        smull           v21.4s, v17.4h, v7.h[4]
++        smull           v22.4s, v18.4h, v7.h[4]
++        smull           v23.4s, v19.4h, v7.h[4]
++
++        W16_PC4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  0,  0, v6, 0  // ( 1, 0)
++        W16_PC4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  2, -2, v6, 1  // ( 0, 1)
++        W16_PC4_TAP x14, x15, x16, x17, x10, x11, x12, x13,  0,  0, v6, 2  // ( 2, 0)
++        W16_PC4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  4, -4, v6, 3  // ( 0, 2)
++        W16_PC4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  2, -2, v6, 4  // ( 1, 1)
++        W16_PC4_TAP x11, x12, x13, x14, x13, x14, x15, x16,  2, -2, v6, 5  // (-1, 1)
++        W16_PC4_TAP x14, x15, x16, x17, x10, x11, x12, x13,  2, -2, v6, 6  // ( 2, 1)
++        W16_PC4_TAP x14, x15, x16, x17, x10, x11, x12, x13, -2,  2, v6, 7  // ( 2,-1)
++        W16_PC4_TAP x13, x14, x15, x16, x11, x12, x13, x14,  4, -4, v7, 0  // ( 1, 2)
++        W16_PC4_TAP x13, x14, x15, x16, x11, x12, x13, x14, -4,  4, v7, 1  // ( 1,-2)
++        W16_PC4_TAP x15, x16, x17, x19,  x9, x10, x11, x12,  0,  0, v7, 2  // ( 3, 0)
++        W16_PC4_TAP x12, x13, x14, x15, x12, x13, x14, x15,  6, -6, v7, 3  // ( 0, 3)
++
++        sqrshrun        v0.4h,  v20.4s, #7
++        sqrshrun2       v0.8h,  v21.4s, #7
++        sqrshrun        v1.4h,  v22.4s, #7
++        sqrshrun2       v1.8h,  v23.4s, #7
++        umin            v0.8h,  v0.8h,  v24.8h
++        umin            v1.8h,  v1.8h,  v24.8h
++        str             d0,  [x0]
++        st1             {v0.d}[1], [x21]
++        str             d1,  [x22]
++        st1             {v1.d}[1], [x23]
++
++2:
++        lsr             w6,  w6,  #1
++        add             x0,  x0,  #8
++        add             x21, x21, #8
++        add             x22, x22, #8
++        add             x23, x23, #8
++        add             x9,  x9,  #8
++        add             x10, x10, #8
++        add             x11, x11, #8
++        add             x12, x12, #8
++        add             x13, x13, #8
++        add             x14, x14, #8
++        add             x15, x15, #8
++        add             x16, x16, #8
++        add             x17, x17, #8
++        add             x19, x19, #8
++        subs            w5,  w5,  #4
++        b.gt            1b
++
++        ldp             x23, x24, [sp, #32]
++        ldp             x21, x22, [sp, #16]
++        ldp             x19, x20, [sp], #48
++        ret
++endfunc
+diff --git a/src/arm/64/looprestoration_common.S b/src/arm/64/looprestoration_common.S
+new file mode 100644
+index 00000000..eee6bc91
+--- /dev/null
++++ b/src/arm/64/looprestoration_common.S
+@@ -0,0 +1,621 @@
++/******************************************************************************
++ * Copyright © 2026, VideoLAN and dav2d authors
++ * Copyright © 2026, Deckard FFmpeg contributors
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright notice, this
++ *    list of conditions and the following disclaimer.
++ *
++ * 2. Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
++ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ *****************************************************************************/
++
++#include "src/arm/asm.S"
++#include "util.S"
++
++// void dav2d_gdf_grad_row_neon(uint16_t (*dst)[32], const uint16_t *const *src, int w)
++// src points to &ptrs[base - 2], so src[0..3] are rows y-2, y-1, y, y+1.
++// w is a multiple of 8 in [8, 64].
++function gdf_grad_row_neon, export=1
++        sub             sp,  sp,  #320                  // tmp[4][36] (4 * 72 = 288B)
++        ldp             x3,  x4,  [x1, #0]              // r0, r1
++        ldp             x5,  x6,  [x1, #16]             // r2, r3
++        mov             x7,  sp                         // tmp0
++        add             x8,  sp,  #72                   // tmp1
++        add             x9,  sp,  #144                  // tmp2
++        add             x10, sp,  #216                  // tmp3
++        mov             w11, w2                         // rem = w
++
++1:      // 8 pixels -> 4 pairs per iteration
++        ldur            q0,  [x3, #-4]                  // r0[x-2]
++        ldur            q1,  [x3, #-2]                  // r0[x-1]
++        ldr             q2,  [x3], #16                  // r0[x]
++        ldur            q3,  [x4, #-4]                  // r1[x-2]
++        ldur            q4,  [x4, #-2]                  // r1[x-1] (b0)
++        ldr             q5,  [x4], #16                  // r1[x]
++        ldur            q6,  [x5, #-4]                  // r2[x-2]
++        ldur            q7,  [x5, #-2]                  // r2[x-1] (b1)
++        ldr             q16, [x5], #16                  // r2[x]
++        ldur            q17, [x6, #-4]                  // r3[x-2]
++        ldur            q18, [x6, #-2]                  // r3[x-1]
++        ldr             q19, [x6], #16                  // r3[x]
++
++        add             v20.8h, v4.8h,  v4.8h           // 2 * b0
++        add             v21.8h, v7.8h,  v7.8h           // 2 * b1
++
++        // d=0: (r0[x-1]+r2[x-1]-2*b0), (r1[x-1]+r3[x-1]-2*b1)
++        add             v22.8h, v1.8h,  v7.8h
++        add             v23.8h, v4.8h,  v18.8h
++        sub             v22.8h, v20.8h, v22.8h
++        sub             v23.8h, v21.8h, v23.8h
++        abs             v22.8h, v22.8h
++        abs             v23.8h, v23.8h
++        add             v22.8h, v22.8h, v23.8h          // g0[0..7]
++
++        // d=1: (r1[x-2]+r1[x]-2*b0), (r2[x-2]+r2[x]-2*b1)
++        add             v24.8h, v3.8h,  v5.8h
++        add             v25.8h, v6.8h,  v16.8h
++        sub             v24.8h, v20.8h, v24.8h
++        sub             v25.8h, v21.8h, v25.8h
++        abs             v24.8h, v24.8h
++        abs             v25.8h, v25.8h
++        add             v24.8h, v24.8h, v25.8h          // g1[0..7]
++
++        // d=2: (r0[x-2]+r2[x]-2*b0), (r1[x-2]+r3[x]-2*b1)
++        add             v26.8h, v0.8h,  v16.8h
++        add             v27.8h, v3.8h,  v19.8h
++        sub             v26.8h, v20.8h, v26.8h
++        sub             v27.8h, v21.8h, v27.8h
++        abs             v26.8h, v26.8h
++        abs             v27.8h, v27.8h
++        add             v26.8h, v26.8h, v27.8h          // g2[0..7]
++
++        // d=3: (r2[x-2]+r0[x]-2*b0), (r3[x-2]+r1[x]-2*b1)
++        add             v28.8h, v6.8h,  v2.8h
++        add             v29.8h, v17.8h, v5.8h
++        sub             v28.8h, v20.8h, v28.8h
++        sub             v29.8h, v21.8h, v29.8h
++        abs             v28.8h, v28.8h
++        abs             v29.8h, v29.8h
++        add             v28.8h, v28.8h, v29.8h          // g3[0..7]
++
++        // Pairwise horizontal sum into 4 pairs per direction
++        addp            v22.8h, v22.8h, v24.8h          // lo=d0[0..3], hi=d1[0..3]
++        addp            v26.8h, v26.8h, v28.8h          // lo=d2[0..3], hi=d3[0..3]
++        str             d22, [x7], #8
++        st1             {v22.d}[1], [x8], #8
++        str             d26, [x9], #8
++        st1             {v26.d}[1], [x10], #8
++
++        subs            w11, w11, #8
++        b.gt            1b
++
++        // Final 2 pixels (x = w, w+1 -> 1 pair at tmp[w >> 1])
++        ldur            d0,  [x3, #-4]
++        ldur            d1,  [x3, #-2]
++        ldr             d2,  [x3]
++        ldur            d3,  [x4, #-4]
++        ldur            d4,  [x4, #-2]
++        ldr             d5,  [x4]
++        ldur            d6,  [x5, #-4]
++        ldur            d7,  [x5, #-2]
++        ldr             d16, [x5]
++        ldur            d17, [x6, #-4]
++        ldur            d18, [x6, #-2]
++        ldr             d19, [x6]
++
++        add             v20.4h, v4.4h,  v4.4h
++        add             v21.4h, v7.4h,  v7.4h
++
++        add             v22.4h, v1.4h,  v7.4h
++        add             v23.4h, v4.4h,  v18.4h
++        sub             v22.4h, v20.4h, v22.4h
++        sub             v23.4h, v21.4h, v23.4h
++        abs             v22.4h, v22.4h
++        abs             v23.4h, v23.4h
++        add             v22.4h, v22.4h, v23.4h
++
++        add             v24.4h, v3.4h,  v5.4h
++        add             v25.4h, v6.4h,  v16.4h
++        sub             v24.4h, v20.4h, v24.4h
++        sub             v25.4h, v21.4h, v25.4h
++        abs             v24.4h, v24.4h
++        abs             v25.4h, v25.4h
++        add             v24.4h, v24.4h, v25.4h
++
++        add             v26.4h, v0.4h,  v16.4h
++        add             v27.4h, v3.4h,  v19.4h
++        sub             v26.4h, v20.4h, v26.4h
++        sub             v27.4h, v21.4h, v27.4h
++        abs             v26.4h, v26.4h
++        abs             v27.4h, v27.4h
++        add             v26.4h, v26.4h, v27.4h
++
++        add             v28.4h, v6.4h,  v2.4h
++        add             v29.4h, v17.4h, v5.4h
++        sub             v28.4h, v20.4h, v28.4h
++        sub             v29.4h, v21.4h, v29.4h
++        abs             v28.4h, v28.4h
++        abs             v29.4h, v29.4h
++        add             v28.4h, v28.4h, v29.4h
++
++        addp            v22.4h, v22.4h, v24.4h          // h[0]=d0, h[2]=d1
++        addp            v26.4h, v26.4h, v28.4h          // h[0]=d2, h[2]=d3
++        str             h22, [x7]
++        st1             {v22.h}[2], [x8]
++        str             h26, [x9]
++        st1             {v26.h}[2], [x10]
++
++        // Sum adjacent pairs: dst[d][k] = tmp[d][k] + tmp[d][k+1] for k = 0..(w>>1)-1
++        mov             x7,  sp
++        add             x8,  sp,  #72
++        add             x9,  sp,  #144
++        add             x10, sp,  #216
++        add             x12, x0,  #64
++        add             x13, x0,  #128
++        add             x14, x0,  #192
++        lsr             w11, w2,  #1                    // w >> 1 (multiple of 4)
++
++2:
++        ldr             d0,  [x7]
++        ldur            d1,  [x7, #2]
++        add             x7,  x7,  #8
++        ldr             d2,  [x8]
++        ldur            d3,  [x8, #2]
++        add             x8,  x8,  #8
++        ldr             d4,  [x9]
++        ldur            d5,  [x9, #2]
++        add             x9,  x9,  #8
++        ldr             d6,  [x10]
++        ldur            d7,  [x10, #2]
++        add             x10, x10, #8
++        add             v0.4h, v0.4h, v1.4h
++        add             v2.4h, v2.4h, v3.4h
++        add             v4.4h, v4.4h, v5.4h
++        add             v6.4h, v6.4h, v7.4h
++        str             d0,  [x0],  #8
++        str             d2,  [x12], #8
++        str             d4,  [x13], #8
++        str             d6,  [x14], #8
++        subs            w11, w11, #4
++        b.gt            2b
++
++        add             sp,  sp,  #320
++        ret
++endfunc
++
++// void dav2d_gdf_cls_bias_neon(uint16_t *cls1_mask, uint16_t *cls2_mask,
++//                              int32_t *bias, const uint16_t (*grad0)[32],
++//                              const uint16_t (*grad1)[32],
++//                              const Dav2dGdfParams *params, int w)
++function gdf_cls_bias_neon, export=1
++        ldrsh           w7,  [x5, #6]                   // params->bias[2]
++        ldr             d16, [x5, #8]                   // gradient_alpha[0..3]
++        ldr             d5,  [x5, #16]                  // gradient_weight[0..3]
++        dup             v4.4s,  w7
++        dup             v20.4h, v16.h[0]
++        dup             v21.4h, v16.h[1]
++        dup             v22.4h, v16.h[2]
++        dup             v23.4h, v16.h[3]
++        lsr             w6,  w6,  #1                    // w >> 1 (multiple of 4)
++
++1:
++        ldr             d0,  [x3, #0]
++        ldr             d17, [x4, #0]
++        ldr             d1,  [x3, #64]
++        ldr             d18, [x4, #64]
++        ldr             d2,  [x3, #128]
++        ldr             d19, [x4, #128]
++        ldr             d3,  [x3, #192]
++        ldr             d24, [x4, #192]
++        add             x3,  x3,  #8
++        add             x4,  x4,  #8
++
++        add             v0.4h, v0.4h, v17.4h            // gs0
++        add             v1.4h, v1.4h, v18.4h            // gs1
++        add             v2.4h, v2.4h, v19.4h            // gs2
++        add             v3.4h, v3.4h, v24.4h            // gs3
++
++        cmhs            v17.4h, v1.4h, v0.4h            // gs0 <= gs1
++        cmhs            v18.4h, v3.4h, v2.4h            // gs2 <= gs3
++        zip1            v17.8h, v17.8h, v17.8h
++        zip1            v18.8h, v18.8h, v18.8h
++        str             q17, [x0], #16
++        str             q18, [x1], #16
++
++        ushr            v0.4h, v0.4h, #4
++        ushr            v1.4h, v1.4h, #4
++        ushr            v2.4h, v2.4h, #4
++        ushr            v3.4h, v3.4h, #4
++        umin            v0.4h, v0.4h, v20.4h
++        umin            v1.4h, v1.4h, v21.4h
++        umin            v2.4h, v2.4h, v22.4h
++        umin            v3.4h, v3.4h, v23.4h
++
++        mov             v7.16b, v4.16b
++        smlal           v7.4s, v0.4h, v5.h[0]
++        smlal           v7.4s, v1.4h, v5.h[1]
++        smlal           v7.4s, v2.4h, v5.h[2]
++        smlal           v7.4s, v3.4h, v5.h[3]
++
++        zip1            v19.4s, v7.4s, v7.4s
++        zip2            v24.4s, v7.4s, v7.4s
++        stp             q19, q24, [x2], #32
++
++        subs            w6,  w6,  #4
++        b.gt            1b
++        ret
++endfunc
++
++.macro GDF_SWAP_PAIR a0, a1, b0, b1, mask, t0, t1
++        eor             \t0\().16b, \a0\().16b, \b0\().16b
++        eor             \t1\().16b, \a1\().16b, \b1\().16b
++        and             \t0\().16b, \t0\().16b, \mask\().16b
++        and             \t1\().16b, \t1\().16b, \mask\().16b
++        eor             \a0\().16b, \a0\().16b, \t0\().16b
++        eor             \b0\().16b, \b0\().16b, \t0\().16b
++        eor             \a1\().16b, \a1\().16b, \t1\().16b
++        eor             \b1\().16b, \b1\().16b, \t1\().16b
++.endm
++
++.macro GDF_CLAMP_SUM d0, d1, areg, aidx, tpos, tneg
++        dup             \tpos\().8h, \areg\().h[\aidx]
++        neg             \tneg\().8h, \tpos\().8h
++        smin            \d0\().8h,   \d0\().8h,   \tpos\().8h
++        smin            \d1\().8h,   \d1\().8h,   \tpos\().8h
++        smax            \d0\().8h,   \d0\().8h,   \tneg\().8h
++        smax            \d1\().8h,   \d1\().8h,   \tneg\().8h
++        add             \d0\().8h,   \d0\().8h,   \d1\().8h
++        smin            \d0\().8h,   \d0\().8h,   v24.8h
++        smax            \d0\().8h,   \d0\().8h,   v25.8h
++.endm
++
++// void dav2d_gdf_filter_row_neon(int8_t *dst, const uint16_t *const ptrs[13],
++//                                const Dav2dGdfParams *params,
++//                                const uint16_t *cls1_mask,
++//                                const uint16_t *cls2_mask,
++//                                const int32_t *bias, int w)
++function gdf_filter_row_neon, export=1
++        stp             d8,  d9,  [sp, #-144]!
++        stp             d10, d11, [sp, #16]
++        stp             d12, d13, [sp, #32]
++        stp             d14, d15, [sp, #48]
++        stp             x19, x20, [sp, #64]
++        stp             x21, x22, [sp, #80]
++        stp             x23, x24, [sp, #96]
++        stp             x25, x26, [sp, #112]
++        stp             x27, x28, [sp, #128]
++
++        ldp             x8,  x9,  [x1, #0]              // ptrs[0], ptrs[1]
++        ldp             x10, x11, [x1, #16]             // ptrs[2], ptrs[3]
++        ldp             x12, x13, [x1, #32]             // ptrs[4], ptrs[5]
++        ldp             x14, x15, [x1, #48]             // ptrs[6], ptrs[7]
++        ldp             x16, x17, [x1, #64]             // ptrs[8], ptrs[9]
++        ldp             x19, x20, [x1, #80]             // ptrs[10], ptrs[11]
++        ldr             x21, [x1, #96]                  // ptrs[12]
++
++        mov             w7,  #511
++        mov             w1,  #-512
++        dup             v24.8h, w7                      // +511
++        dup             v25.8h, w1                      // -512
++        ldrsh           w7,  [x2, #2]                   // bias[0]
++        ldrsh           w1,  [x2, #4]                   // bias[1]
++        dup             v26.4s, w7
++        dup             v27.4s, w1
++        ldr             q28, [x2, #24]                  // alpha[0..3][0..1]
++        ldr             q29, [x2, #40]                  // alpha[4..7][0..1]
++        ldr             s30, [x2, #56]                  // alpha[8][0..1]
++        ldrh            w23, [x2, #0]                   // scale (5 or 8)
++        add             x22, x2,  #120                  // &params->error_lut[0]
++        dup             v31.8h, w23                     // scale
++
++1:      // 8 pixels per iteration
++        ldr             q16, [x14]                      // m = ptrs[6][x..x+7]
++        ldr             q17, [x3], #16                  // cls1_mask
++        ldr             q18, [x4], #16                  // cls2_mask
++        mov             v8.16b,  v26.16b                // idx0_lo
++        mov             v9.16b,  v26.16b                // idx0_hi
++        mov             v10.16b, v27.16b                // idx1_lo
++        mov             v11.16b, v27.16b                // idx1_hi
++        ldp             q12, q13, [x5], #32             // idx2_lo, idx2_hi
++
++        ldur            q14, [x2, #60]                  // weight1[0..3]
++        ldur            q15, [x2, #76]                  // weight1[4..6]
++
++        // k = 0: {1,0}, {0,1}
++        ldr             q0,  [x13]
++        ldr             q1,  [x15]
++        ldur            q2,  [x14, #-2]
++        ldur            q3,  [x14, #2]
++        sub             v0.8h, v0.8h, v16.8h
++        sub             v1.8h, v1.8h, v16.8h
++        sub             v2.8h, v2.8h, v16.8h
++        sub             v3.8h, v3.8h, v16.8h
++        GDF_SWAP_PAIR   v0, v1, v2, v3, v17, v4, v5
++        GDF_CLAMP_SUM   v0, v1, v28, 0, v4, v5
++        GDF_CLAMP_SUM   v2, v3, v28, 1, v4, v5
++        smlal           v8.4s,  v0.4h, v14.h[0]
++        smlal2          v9.4s,  v0.8h, v14.h[0]
++        smlal           v8.4s,  v2.4h, v14.h[1]
++        smlal2          v9.4s,  v2.8h, v14.h[1]
++        smlal           v10.4s, v0.4h, v14.h[2]
++        smlal2          v11.4s, v0.8h, v14.h[2]
++        smlal           v10.4s, v2.4h, v14.h[3]
++        smlal2          v11.4s, v2.8h, v14.h[3]
++        smlal           v12.4s, v0.4h, v14.h[4]
++        smlal2          v13.4s, v0.8h, v14.h[4]
++        smlal           v12.4s, v2.4h, v14.h[5]
++        smlal2          v13.4s, v2.8h, v14.h[5]
++
++        // k = 1: {2,0}, {0,2}
++        ldr             q0,  [x12]
++        ldr             q1,  [x16]
++        ldur            q2,  [x14, #-4]
++        ldur            q3,  [x14, #4]
++        sub             v0.8h, v0.8h, v16.8h
++        sub             v1.8h, v1.8h, v16.8h
++        sub             v2.8h, v2.8h, v16.8h
++        sub             v3.8h, v3.8h, v16.8h
++        GDF_SWAP_PAIR   v0, v1, v2, v3, v17, v4, v5
++        GDF_CLAMP_SUM   v0, v1, v28, 2, v4, v5
++        GDF_CLAMP_SUM   v2, v3, v28, 3, v4, v5
++        smlal           v8.4s,  v0.4h, v14.h[6]
++        smlal2          v9.4s,  v0.8h, v14.h[6]
++        smlal           v8.4s,  v2.4h, v14.h[7]
++        smlal2          v9.4s,  v2.8h, v14.h[7]
++        smlal           v10.4s, v0.4h, v15.h[0]
++        smlal2          v11.4s, v0.8h, v15.h[0]
++        smlal           v10.4s, v2.4h, v15.h[1]
++        smlal2          v11.4s, v2.8h, v15.h[1]
++        smlal           v12.4s, v0.4h, v15.h[2]
++        smlal2          v13.4s, v0.8h, v15.h[2]
++        smlal           v12.4s, v2.4h, v15.h[3]
++        smlal2          v13.4s, v2.8h, v15.h[3]
++
++        ldr             q14, [x2, #88]                  // weight2[0..1][0..3]
++
++        // k = 2: {3,0}, {0,3}
++        ldr             q0,  [x11]
++        ldr             q1,  [x17]
++        ldur            q2,  [x14, #-6]
++        ldur            q3,  [x14, #6]
++        sub             v0.8h, v0.8h, v16.8h
++        sub             v1.8h, v1.8h, v16.8h
++        sub             v2.8h, v2.8h, v16.8h
++        sub             v3.8h, v3.8h, v16.8h
++        GDF_SWAP_PAIR   v0, v1, v2, v3, v17, v4, v5
++        GDF_CLAMP_SUM   v0, v1, v28, 4, v4, v5
++        GDF_CLAMP_SUM   v2, v3, v28, 5, v4, v5
++        smlal           v8.4s,  v0.4h, v14.h[0]
++        smlal2          v9.4s,  v0.8h, v14.h[0]
++        smlal           v10.4s, v2.4h, v14.h[4]
++        smlal2          v11.4s, v2.8h, v14.h[4]
++        smlal           v12.4s, v0.4h, v15.h[4]
++        smlal2          v13.4s, v0.8h, v15.h[4]
++        smlal           v12.4s, v2.4h, v15.h[5]
++        smlal2          v13.4s, v2.8h, v15.h[5]
++
++        // k = 3: {4,0}, {0,4}
++        ldr             q0,  [x10]
++        ldr             q1,  [x19]
++        ldur            q2,  [x14, #-8]
++        ldur            q3,  [x14, #8]
++        sub             v0.8h, v0.8h, v16.8h
++        sub             v1.8h, v1.8h, v16.8h
++        sub             v2.8h, v2.8h, v16.8h
++        sub             v3.8h, v3.8h, v16.8h
++        GDF_SWAP_PAIR   v0, v1, v2, v3, v17, v4, v5
++        GDF_CLAMP_SUM   v0, v1, v28, 6, v4, v5
++        GDF_CLAMP_SUM   v2, v3, v28, 7, v4, v5
++        smlal           v8.4s,  v0.4h, v14.h[1]
++        smlal2          v9.4s,  v0.8h, v14.h[1]
++        smlal           v10.4s, v2.4h, v14.h[5]
++        smlal2          v11.4s, v2.8h, v14.h[5]
++
++        // k = 4: {5,0}, {0,5}
++        ldr             q0,  [x9]
++        ldr             q1,  [x20]
++        ldur            q2,  [x14, #-10]
++        ldur            q3,  [x14, #10]
++        sub             v0.8h, v0.8h, v16.8h
++        sub             v1.8h, v1.8h, v16.8h
++        sub             v2.8h, v2.8h, v16.8h
++        sub             v3.8h, v3.8h, v16.8h
++        GDF_SWAP_PAIR   v0, v1, v2, v3, v17, v4, v5
++        GDF_CLAMP_SUM   v0, v1, v29, 0, v4, v5
++        GDF_CLAMP_SUM   v2, v3, v29, 1, v4, v5
++        smlal           v8.4s,  v0.4h, v14.h[2]
++        smlal2          v9.4s,  v0.8h, v14.h[2]
++        smlal           v10.4s, v2.4h, v14.h[6]
++        smlal2          v11.4s, v2.8h, v14.h[6]
++
++        // k = 5: {6,0}, {0,6}
++        ldr             q0,  [x8]
++        ldr             q1,  [x21]
++        ldur            q2,  [x14, #-12]
++        ldur            q3,  [x14, #12]
++        sub             v0.8h, v0.8h, v16.8h
++        sub             v1.8h, v1.8h, v16.8h
++        sub             v2.8h, v2.8h, v16.8h
++        sub             v3.8h, v3.8h, v16.8h
++        GDF_SWAP_PAIR   v0, v1, v2, v3, v17, v4, v5
++        GDF_CLAMP_SUM   v0, v1, v29, 2, v4, v5
++        GDF_CLAMP_SUM   v2, v3, v29, 3, v4, v5
++        smlal           v8.4s,  v0.4h, v14.h[3]
++        smlal2          v9.4s,  v0.8h, v14.h[3]
++        smlal           v10.4s, v2.4h, v14.h[7]
++        smlal2          v11.4s, v2.8h, v14.h[7]
++
++        ldr             q14, [x2, #104]                 // weight3[2][2] + weight4[2][2]
++
++        // diag: {1,1}, {1,-1}
++        ldur            q0,  [x13, #-2]
++        ldur            q1,  [x15, #2]
++        ldur            q2,  [x13, #2]
++        ldur            q3,  [x15, #-2]
++        sub             v0.8h, v0.8h, v16.8h
++        sub             v1.8h, v1.8h, v16.8h
++        sub             v2.8h, v2.8h, v16.8h
++        sub             v3.8h, v3.8h, v16.8h
++        GDF_SWAP_PAIR   v0, v1, v2, v3, v18, v4, v5
++        GDF_CLAMP_SUM   v0, v1, v29, 4, v4, v5
++        GDF_CLAMP_SUM   v2, v3, v29, 5, v4, v5
++        smlal           v8.4s,  v0.4h, v14.h[0]
++        smlal2          v9.4s,  v0.8h, v14.h[0]
++        smlal           v8.4s,  v2.4h, v14.h[1]
++        smlal2          v9.4s,  v2.8h, v14.h[1]
++        smlal           v10.4s, v0.4h, v14.h[2]
++        smlal2          v11.4s, v0.8h, v14.h[2]
++        smlal           v10.4s, v2.4h, v14.h[3]
++        smlal2          v11.4s, v2.8h, v14.h[3]
++
++        // knight: {1,2}, {1,-2}, {2,1}, {2,-1}
++        ldur            q0,  [x12, #-2]
++        ldur            q1,  [x16, #2]
++        ldur            q2,  [x13, #-4]
++        ldur            q3,  [x15, #4]
++        sub             v0.8h, v0.8h, v16.8h
++        sub             v1.8h, v1.8h, v16.8h
++        sub             v2.8h, v2.8h, v16.8h
++        sub             v3.8h, v3.8h, v16.8h
++        GDF_SWAP_PAIR   v0, v1, v2, v3, v17, v4, v5
++
++        ldur            q4,  [x12, #2]
++        ldur            q5,  [x16, #-2]
++        ldur            q6,  [x13, #4]
++        ldur            q7,  [x15, #-4]
++        sub             v4.8h, v4.8h, v16.8h
++        sub             v5.8h, v5.8h, v16.8h
++        sub             v6.8h, v6.8h, v16.8h
++        sub             v7.8h, v7.8h, v16.8h
++        GDF_SWAP_PAIR   v4, v5, v6, v7, v17, v19, v20
++        GDF_SWAP_PAIR   v0, v1, v4, v5, v18, v19, v20
++        GDF_SWAP_PAIR   v2, v3, v6, v7, v18, v19, v20
++
++        GDF_CLAMP_SUM   v0, v1, v29, 6, v19, v20
++        GDF_CLAMP_SUM   v4, v5, v29, 7, v19, v20
++        GDF_CLAMP_SUM   v2, v3, v30, 0, v19, v20
++        GDF_CLAMP_SUM   v6, v7, v30, 1, v19, v20
++        smlal           v8.4s,  v0.4h, v14.h[4]
++        smlal2          v9.4s,  v0.8h, v14.h[4]
++        smlal           v8.4s,  v4.4h, v14.h[5]
++        smlal2          v9.4s,  v4.8h, v14.h[5]
++        smlal           v10.4s, v2.4h, v14.h[6]
++        smlal2          v11.4s, v2.8h, v14.h[6]
++        smlal           v10.4s, v6.4h, v14.h[7]
++        smlal2          v11.4s, v6.8h, v14.h[7]
++
++        // Finalize: scale, round-half-away-from-0, clip[-scale, scale-1]+scale
++        sqxtn           v0.4h, v8.4s
++        sqxtn2          v0.8h, v9.4s
++        sqxtn           v1.4h, v10.4s
++        sqxtn2          v1.8h, v11.4s
++        sqxtn           v2.4h, v12.4s
++        sqxtn2          v2.8h, v13.4s
++
++        sqabs           v3.8h, v0.8h
++        sqabs           v4.8h, v1.8h
++        sqabs           v5.8h, v2.8h
++        cmlt            v0.8h, v0.8h, #0
++        cmlt            v1.8h, v1.8h, #0
++        cmlt            v2.8h, v2.8h, #0
++        sqrdmulh        v3.8h, v3.8h, v31.8h
++        sqrdmulh        v4.8h, v4.8h, v31.8h
++        sqrdmulh        v5.8h, v5.8h, v31.8h
++        eor             v3.16b, v3.16b, v0.16b
++        eor             v4.16b, v4.16b, v1.16b
++        eor             v5.16b, v5.16b, v2.16b
++        sub             v3.8h,  v3.8h,  v0.8h
++        sub             v4.8h,  v4.8h,  v1.8h
++        sub             v5.8h,  v5.8h,  v2.8h
++
++        movi            v19.8h, #1
++        neg             v20.8h, v31.8h                  // -scale
++        sub             v21.8h, v31.8h, v19.8h          // scale - 1
++        add             v22.8h, v31.8h, v31.8h          // 2 * scale
++
++        smax            v3.8h,  v3.8h,  v20.8h
++        smax            v4.8h,  v4.8h,  v20.8h
++        smax            v5.8h,  v5.8h,  v20.8h
++        smin            v3.8h,  v3.8h,  v21.8h
++        smin            v4.8h,  v4.8h,  v21.8h
++        smin            v5.8h,  v5.8h,  v21.8h
++        add             v3.8h,  v3.8h,  v31.8h          // sub_idx0
++        add             v4.8h,  v4.8h,  v31.8h          // sub_idx1
++        add             v5.8h,  v5.8h,  v31.8h          // sub_idx2
++
++        mla             v4.8h,  v3.8h,  v22.8h          // s0 * 2*scale + s1
++        mla             v5.8h,  v4.8h,  v22.8h          // full_idx
++
++        // Gather 8 bytes from params->error_lut (x22)
++        fmov            x24, d5
++        umov            x25, v5.d[1]
++        and             x26, x24, #0xffff
++        ubfx            x27, x24, #16, #16
++        ubfx            x28, x24, #32, #16
++        lsr             x24, x24, #48
++        ldrb            w26, [x22, x26]
++        ldrb            w27, [x22, x27]
++        ldrb            w28, [x22, x28]
++        ldrb            w24, [x22, x24]
++        orr             w26, w26, w27, lsl #8
++        orr             w28, w28, w24, lsl #8
++        orr             w26, w26, w28, lsl #16
++
++        and             x27, x25, #0xffff
++        ubfx            x28, x25, #16, #16
++        ubfx            x24, x25, #32, #16
++        lsr             x25, x25, #48
++        ldrb            w27, [x22, x27]
++        ldrb            w28, [x22, x28]
++        ldrb            w24, [x22, x24]
++        ldrb            w25, [x22, x25]
++        orr             w27, w27, w28, lsl #8
++        orr             w24, w24, w25, lsl #8
++        orr             w27, w27, w24, lsl #16
++        orr             x26, x26, x27, lsl #32
++        str             x26, [x0], #8
++
++        add             x8,  x8,  #16
++        add             x9,  x9,  #16
++        add             x10, x10, #16
++        add             x11, x11, #16
++        add             x12, x12, #16
++        add             x13, x13, #16
++        add             x14, x14, #16
++        add             x15, x15, #16
++        add             x16, x16, #16
++        add             x17, x17, #16
++        add             x19, x19, #16
++        add             x20, x20, #16
++        add             x21, x21, #16
++
++        subs            w6,  w6,  #8
++        b.gt            1b
++
++        ldp             x27, x28, [sp, #128]
++        ldp             x25, x26, [sp, #112]
++        ldp             x23, x24, [sp, #96]
++        ldp             x21, x22, [sp, #80]
++        ldp             x19, x20, [sp, #64]
++        ldp             d14, d15, [sp, #48]
++        ldp             d12, d13, [sp, #32]
++        ldp             d10, d11, [sp, #16]
++        ldp             d8,  d9,  [sp], #144
++        ret
++endfunc
+diff --git a/src/arm/looprestoration.h b/src/arm/looprestoration.h
+index ae719cce..0205ec10 100644
+--- a/src/arm/looprestoration.h
++++ b/src/arm/looprestoration.h
+@@ -1,6 +1,7 @@
+ /*
+- * Copyright © 2018, VideoLAN and dav2d authors
++ * Copyright © 2018-2026, VideoLAN and dav2d authors
+  * Copyright © 2018, Two Orioles, LLC
++ * Copyright © 2026, Deckard FFmpeg contributors
+  * All rights reserved.
+  *
+  * Redistribution and use in source and binary forms, with or without
+@@ -32,6 +33,786 @@
+ 
+ decl_gdf_add_fn(BF(dav2d_gdf_add, neon));
+ 
++#if ARCH_AARCH64
++void dav2d_gdf_grad_row_neon(uint16_t (*dst)[32], const uint16_t *const *src, int w);
++void dav2d_gdf_cls_bias_neon(uint16_t *cls1_mask, uint16_t *cls2_mask,
++                             int32_t *bias, const uint16_t (*grad0)[32],
++                             const uint16_t (*grad1)[32],
++                             const Dav2dGdfParams *params, int w);
++void dav2d_gdf_filter_row_neon(int8_t *dst, const uint16_t *const ptrs[13],
++                               const Dav2dGdfParams *params,
++                               const uint16_t *cls1_mask,
++                               const uint16_t *cls2_mask,
++                               const int32_t *bias, int w);
++
++#if BITDEPTH == 8
++void dav2d_wiener8_ds_luma_row_neon(uint8_t *dst, const uint8_t *src,
++                                    const uint8_t *src2, int w, int mode);
++void dav2d_wiener8_uv_luma_row_neon(int16_t *dst,
++                                    const uint8_t *const ptrs[5],
++                                    const int8_t *filter, int w);
++void dav2d_wiener8_uv_chroma_row_neon(uint8_t *p,
++                                      const uint8_t *const ptrs[5],
++                                      const int16_t *luma,
++                                      const int8_t *filter,
++                                      int w, int ll_mask);
++void dav2d_wiener8_ns_single_row_neon(uint8_t *p,
++                                      const uint8_t *const ptrs[9],
++                                      const int8_t *filter,
++                                      int w, int ll_mask);
++void dav2d_wiener8_calc_features_row_neon(uint16_t *f_v, uint16_t *f_ad,
++                                          uint16_t *f_d,
++                                          const uint8_t *const ptrs_y[4],
++                                          int n2);
++void dav2d_wiener8_multi_strip4_neon(uint8_t *p, ptrdiff_t stride,
++                                     const uint8_t *const ptrs[12],
++                                     const int8_t (*filters)[16],
++                                     const uint8_t *classes,
++                                     int w, int ll_mask);
++void dav2d_wiener8_pc_strip4_neon(uint8_t *p, ptrdiff_t stride,
++                                  const uint8_t *const ptrs[12],
++                                  const int8_t (*filters)[13],
++                                  const uint8_t *classes,
++                                  int w, int ll_mask);
++#define wiener_ds_luma_row_neon       dav2d_wiener8_ds_luma_row_neon
++#define wiener_uv_luma_row_neon       dav2d_wiener8_uv_luma_row_neon
++#define wiener_uv_chroma_row_neon(p, ptrs, luma, flt, w, llm, bdm) \
++    dav2d_wiener8_uv_chroma_row_neon(p, ptrs, luma, flt, w, llm)
++#define wiener_ns_single_row_neon(p, ptrs, flt, w, llm, bdm) \
++    dav2d_wiener8_ns_single_row_neon(p, ptrs, flt, w, llm)
++#define wiener_calc_features_row_neon dav2d_wiener8_calc_features_row_neon
++#define wiener_multi_strip4_neon(p, st, ptrs, flts, cls, w, llm, bdm) \
++    dav2d_wiener8_multi_strip4_neon(p, st, ptrs, flts, cls, w, llm)
++#define wiener_pc_strip4_neon(p, st, ptrs, flts, cls, w, llm, bdm) \
++    dav2d_wiener8_pc_strip4_neon(p, st, ptrs, flts, cls, w, llm)
++#else
++void dav2d_wiener16_ds_luma_row_neon(uint16_t *dst, const uint16_t *src,
++                                     const uint16_t *src2, int w, int mode);
++void dav2d_wiener16_uv_luma_row_neon(int32_t *dst,
++                                     const uint16_t *const ptrs[5],
++                                     const int8_t *filter, int w);
++void dav2d_wiener16_uv_chroma_row_neon(uint16_t *p,
++                                       const uint16_t *const ptrs[5],
++                                       const int32_t *luma,
++                                       const int8_t *filter,
++                                       int w, int ll_mask, int bdmax);
++void dav2d_wiener16_ns_single_row_neon(uint16_t *p,
++                                       const uint16_t *const ptrs[9],
++                                       const int8_t *filter,
++                                       int w, int ll_mask, int bdmax);
++void dav2d_wiener16_calc_features_row_neon(uint16_t *f_v, uint16_t *f_ad,
++                                           uint16_t *f_d,
++                                           const uint16_t *const ptrs_y[4],
++                                           int n2);
++void dav2d_wiener16_multi_strip4_neon(uint16_t *p, ptrdiff_t stride,
++                                      const uint16_t *const ptrs[12],
++                                      const int8_t (*filters)[16],
++                                      const uint8_t *classes,
++                                      int w, int ll_mask, int bdmax);
++void dav2d_wiener16_pc_strip4_neon(uint16_t *p, ptrdiff_t stride,
++                                   const uint16_t *const ptrs[12],
++                                   const int8_t (*filters)[13],
++                                   const uint8_t *classes,
++                                   int w, int ll_mask, int bdmax);
++#define wiener_ds_luma_row_neon       dav2d_wiener16_ds_luma_row_neon
++#define wiener_uv_luma_row_neon       dav2d_wiener16_uv_luma_row_neon
++#define wiener_uv_chroma_row_neon(p, ptrs, luma, flt, w, llm, bdm) \
++    dav2d_wiener16_uv_chroma_row_neon(p, ptrs, luma, flt, w, llm, bdm)
++#define wiener_ns_single_row_neon(p, ptrs, flt, w, llm, bdm) \
++    dav2d_wiener16_ns_single_row_neon(p, ptrs, flt, w, llm, bdm)
++#define wiener_calc_features_row_neon dav2d_wiener16_calc_features_row_neon
++#define wiener_multi_strip4_neon(p, st, ptrs, flts, cls, w, llm, bdm) \
++    dav2d_wiener16_multi_strip4_neon(p, st, ptrs, flts, cls, w, llm, bdm)
++#define wiener_pc_strip4_neon(p, st, ptrs, flts, cls, w, llm, bdm) \
++    dav2d_wiener16_pc_strip4_neon(p, st, ptrs, flts, cls, w, llm, bdm)
++#endif
++
++static ALWAYS_INLINE void
++gdf_backup_row_neon_c(uint16_t *restrict dst, const pixel *restrict src,
++                      const pixel *restrict left, const int w,
++                      const enum LrEdgeFlags edges HBD_SHIFT_DECL)
++{
++#if BITDEPTH == 8
++    if (edges & LR_HAVE_LEFT) {
++        const pixel *const l = left ? left + 8 : src;
++        for (int x = -6; x < 0; x++)
++            dst[x] = (uint16_t)(l[x] << 2);
++    } else {
++        const uint16_t v = (uint16_t)(src[0] << 2);
++        for (int x = -6; x < 0; x++)
++            dst[x] = v;
++    }
++    for (int x = 0; x < w; x++)
++        dst[x] = (uint16_t)(src[x] << 2);
++    if (edges & LR_HAVE_RIGHT) {
++        for (int x = w; x < w + 6; x++)
++            dst[x] = (uint16_t)(src[x] << 2);
++    } else {
++        const uint16_t v = dst[w - 1];
++        for (int x = w; x < w + 6; x++)
++            dst[x] = v;
++    }
++#else
++    if (!down_shift) {
++        if (edges & LR_HAVE_LEFT) {
++            const pixel *const l = left ? left + 8 : src;
++            memcpy(dst - 6, l - 6, 6 * sizeof(uint16_t));
++        } else {
++            const uint16_t v = src[0];
++            for (int x = -6; x < 0; x++) dst[x] = v;
++        }
++        memcpy(dst, src, (size_t)w * sizeof(uint16_t));
++        if (edges & LR_HAVE_RIGHT) {
++            memcpy(dst + w, src + w, 6 * sizeof(uint16_t));
++        } else {
++            const uint16_t v = dst[w - 1];
++            for (int x = w; x < w + 6; x++) dst[x] = v;
++        }
++    } else {
++        if (edges & LR_HAVE_LEFT) {
++            const pixel *const l = left ? left + 8 : src;
++            for (int x = -6; x < 0; x++) dst[x] = l[x] >> 2;
++        } else {
++            const uint16_t v = src[0] >> 2;
++            for (int x = -6; x < 0; x++) dst[x] = v;
++        }
++        for (int x = 0; x < w; x++) dst[x] = src[x] >> 2;
++        if (edges & LR_HAVE_RIGHT) {
++            for (int x = w; x < w + 6; x++) dst[x] = src[x] >> 2;
++        } else {
++            const uint16_t v = dst[w - 1];
++            for (int x = w; x < w + 6; x++) dst[x] = v;
++        }
++    }
++#endif
++}
++
++static void BF(gdf_prep, neon)(int8_t *dst, const pixel *p, const ptrdiff_t stride,
++                               const pixel (*const left)[8], const pixel *const lpf,
++                               const pixel *const lpf_bottom,
++                               const Dav2dGdfParams *const params,
++                               const int w, const int h,
++                               enum LrEdgeFlags edges HIGHBD_DECL_SUFFIX)
++{
++#if BITDEPTH == 16
++    const int down_shift = bitdepth_from_max(bitdepth_max) - 10;
++#endif
++    ALIGN_STK_16(uint16_t, grad, 2, [4][32]);
++    ALIGN_STK_16(uint16_t, row_buffers, 13, [80]);
++    ALIGN_STK_16(uint16_t, cls1_mask, 64, );
++    ALIGN_STK_16(uint16_t, cls2_mask, 64, );
++    ALIGN_STK_16(int32_t, bias, 64, );
++    uint16_t *bak_rows[13];
++    const uint16_t *ptrs[13];
++
++    for (int i = 0; i < 13; i++)
++        bak_rows[i] = row_buffers[i] + 8;
++
++    gdf_backup_row_neon_c(bak_rows[6], p, left[0], w, edges HBD_SHIFT);
++    ptrs[6] = bak_rows[6];
++    if (edges & LR_HAVE_TOP_INTEGRATED) {
++        for (int n = 0; n < 6; n++) {
++            gdf_backup_row_neon_c(bak_rows[n], lpf + n * PXSTRIDE(stride), NULL,
++                                  w, edges HBD_SHIFT);
++            ptrs[n] = bak_rows[n];
++        }
++    } else if (edges & LR_HAVE_TOP) {
++        gdf_backup_row_neon_c(bak_rows[4], lpf, NULL, w, edges HBD_SHIFT);
++        ptrs[4] = bak_rows[4];
++        gdf_backup_row_neon_c(bak_rows[5], lpf + PXSTRIDE(stride), NULL,
++                              w, edges HBD_SHIFT);
++        ptrs[5] = bak_rows[5];
++        ptrs[0] = ptrs[1] = ptrs[2] = ptrs[3] = ptrs[4];
++    } else {
++        ptrs[0] = ptrs[1] = ptrs[2] = ptrs[3] = ptrs[4] = ptrs[5] = ptrs[6];
++    }
++
++    int bak_idx = 7;
++    for (int y = 1; y < 6; y++, bak_idx++) {
++        gdf_backup_row_neon_c(bak_rows[bak_idx], p + y * PXSTRIDE(stride), left[y],
++                              w, edges HBD_SHIFT);
++        ptrs[bak_idx] = bak_rows[bak_idx];
++    }
++
++    dav2d_gdf_grad_row_neon(grad[1], &ptrs[4], w);
++
++    for (int y = 0; y < h; y++) {
++        if (y + 6 < h) {
++            gdf_backup_row_neon_c(bak_rows[bak_idx], p + 6 * PXSTRIDE(stride),
++                                  left[y + 6], w, edges HBD_SHIFT);
++            ptrs[12] = bak_rows[bak_idx];
++        } else if (edges & LR_HAVE_BOTTOM_INTEGRATED) {
++            gdf_backup_row_neon_c(bak_rows[bak_idx], p + 6 * PXSTRIDE(stride),
++                                  NULL, w, edges HBD_SHIFT);
++            ptrs[12] = bak_rows[bak_idx];
++        } else if (y + 4 < h && (edges & LR_HAVE_BOTTOM)) {
++            const int offset_y = y + 6 - h;
++            gdf_backup_row_neon_c(bak_rows[bak_idx],
++                                  lpf_bottom + offset_y * PXSTRIDE(stride),
++                                  NULL, w, edges HBD_SHIFT);
++            ptrs[12] = bak_rows[bak_idx];
++        } else {
++            ptrs[12] = ptrs[11];
++        }
++        if (++bak_idx == 13) bak_idx = 0;
++
++        if ((y & 1) == 0) {
++            dav2d_gdf_grad_row_neon(grad[(y & 2) >> 1], &ptrs[6], w);
++            dav2d_gdf_cls_bias_neon(cls1_mask, cls2_mask, bias,
++                                    grad[0], grad[1], params, w);
++        }
++
++        dav2d_gdf_filter_row_neon(dst, ptrs, params, cls1_mask, cls2_mask, bias, w);
++
++        for (int r = 0; r < 12; r++) ptrs[r] = ptrs[r + 1];
++        dst += 64;
++        p += PXSTRIDE(stride);
++    }
++}
++
++static ALWAYS_INLINE void
++backup_row_neon(pixel *restrict dst, const pixel *restrict src,
++                const pixel *restrict left, const int w, const int edge_len,
++                const int left_w, const enum LrEdgeFlags edges)
++{
++    if (edges & LR_HAVE_LEFT) {
++        memcpy(dst - edge_len, left + left_w - edge_len,
++               (size_t) edge_len * sizeof(pixel));
++    } else {
++        const pixel v = src[0];
++        for (int x = -edge_len; x < 0; x++)
++            dst[x] = v;
++    }
++
++    memcpy(dst, src, (size_t) w * sizeof(pixel));
++
++    if (edges & LR_HAVE_RIGHT) {
++        memcpy(dst + w, src + w, (size_t) edge_len * sizeof(pixel));
++    } else {
++        const pixel v = src[w - 1];
++        for (int x = w; x < w + edge_len; x++)
++            dst[x] = v;
++    }
++}
++
++static ALWAYS_INLINE void
++backup_row_lpf_neon(pixel *restrict dst, const pixel *restrict src,
++                    const int w, const int edge_len, const enum LrEdgeFlags edges)
++{
++    if (edges & LR_HAVE_LEFT) {
++        memcpy(dst - edge_len, src - edge_len,
++               (size_t) (w + edge_len) * sizeof(pixel));
++    } else {
++        const pixel v = src[0];
++        for (int x = -edge_len; x < 0; x++)
++            dst[x] = v;
++        memcpy(dst, src, (size_t) w * sizeof(pixel));
++    }
++
++    if (edges & LR_HAVE_RIGHT) {
++        memcpy(dst + w, src + w, (size_t) edge_len * sizeof(pixel));
++    } else {
++        const pixel v = src[w - 1];
++        for (int x = w; x < w + edge_len; x++)
++            dst[x] = v;
++    }
++}
++
++static ALWAYS_INLINE void
++backup_row_luma_neon(pixel *restrict dst, const pixel *restrict src,
++                     const ptrdiff_t src_stride, const pixel (*left)[8],
++                     const int w, const enum LrEdgeFlags edges,
++                     const int ss_hor, const int ss_ver, const int cfl_ds_flt)
++{
++    if (!ss_ver) {
++        if (!ss_hor) {
++            if (edges & LR_HAVE_LEFT) {
++                const pixel *const left1 = left ? left[0] + 8 : src;
++                memcpy(dst - 4, left1 - 4, 4 * sizeof(pixel));
++            } else {
++                const pixel v = src[0];
++                dst[-4] = dst[-3] = dst[-2] = dst[-1] = v;
++            }
++            memcpy(dst, src, (size_t) w * sizeof(pixel));
++            if (edges & LR_HAVE_RIGHT) {
++                memcpy(dst + w, src + w, 4 * sizeof(pixel));
++            } else {
++                const pixel v = dst[w - 1];
++                dst[w] = dst[w + 1] = dst[w + 2] = dst[w + 3] = v;
++            }
++            return;
++        }
++        if (edges & LR_HAVE_LEFT) {
++            const pixel *const left1 = left ? left[0] + 8 : src;
++            dst[-2] = left1[-4];
++            dst[-1] = left1[-2];
++        } else {
++            dst[-2] = dst[-1] = src[0];
++        }
++        wiener_ds_luma_row_neon(dst, src, src, w, 2);
++        if (edges & LR_HAVE_RIGHT) {
++            dst[w]     = src[w << 1];
++            dst[w + 1] = src[(w << 1) + 2];
++        } else {
++            dst[w] = dst[w + 1] = dst[w - 1];
++        }
++        return;
++    }
++
++    const pixel *const src2 = &src[PXSTRIDE(src_stride)];
++    wiener_ds_luma_row_neon(dst, src, src2, w, cfl_ds_flt);
++
++    const pixel *const left1 = left ? left[0] + 8 : src;
++    const pixel *const left2 = left ? left[1] + 8 : src2;
++    if (edges & LR_HAVE_LEFT) {
++        if (cfl_ds_flt == 0) {
++            dst[-2] = (left1[-4] + left2[-4] + left1[-3] + left2[-3]) >> 2;
++            dst[-1] = (left1[-2] + left2[-2] + left1[-1] + left2[-1]) >> 2;
++        } else if (cfl_ds_flt == 1) {
++            dst[-2] = (left1[-4] + left2[-4]) >> 1;
++            dst[-1] = (left1[-2] + left2[-2]) >> 1;
++        } else {
++            dst[-2] = left1[-4];
++            dst[-1] = left1[-2];
++        }
++    } else {
++        dst[-2] = dst[-1] = dst[0];
++    }
++
++    if (edges & LR_HAVE_RIGHT) {
++        const int x2 = w << 1;
++        if (cfl_ds_flt == 0) {
++            dst[w]     = (src[x2]     + src2[x2]     + src[x2 + 1] + src2[x2 + 1]) >> 2;
++            dst[w + 1] = (src[x2 + 2] + src2[x2 + 2] + src[x2 + 3] + src2[x2 + 3]) >> 2;
++        } else if (cfl_ds_flt == 1) {
++            dst[w]     = (src[x2]     + src2[x2])     >> 1;
++            dst[w + 1] = (src[x2 + 2] + src2[x2 + 2]) >> 1;
++        } else {
++            dst[w]     = src[x2];
++            dst[w + 1] = src[x2 + 2];
++        }
++    } else {
++        dst[w] = dst[w + 1] = dst[w - 1];
++    }
++}
++
++static ALWAYS_INLINE void
++BF(wiener_uv_luma_neon_common, impl)(coef *dst, const pixel *luma,
++                                     const ptrdiff_t stride,
++                                     const pixel (*left)[8],
++                                     const pixel *top, const pixel *bottom,
++                                     const int8_t *filter, const int w, const int h,
++                                     const int ss_hor, const int ss_ver,
++                                     const int ds_flt, const enum LrEdgeFlags edges)
++{
++    ALIGN_STK_16(pixel, row_buffers, 5, [144]);
++    pixel *bak_rows[5];
++    const pixel *ptrs[5];
++
++    for (int i = 0; i < 5; i++)
++        bak_rows[i] = row_buffers[i] + 8;
++
++    const ptrdiff_t row_step = 1 + ss_ver;
++
++    backup_row_luma_neon(bak_rows[2], luma, stride, left, w, edges,
++                         ss_hor, ss_ver, ds_flt);
++    luma += row_step * PXSTRIDE(stride);
++    left += row_step;
++    ptrs[2] = bak_rows[2];
++    if (edges & LR_HAVE_TOP_INTEGRATED) {
++        top += (6 - 2 * row_step) * PXSTRIDE(stride);
++        backup_row_luma_neon(bak_rows[0], top,
++                             stride, NULL, w, edges, ss_hor, ss_ver, ds_flt);
++        ptrs[0] = bak_rows[0];
++        backup_row_luma_neon(bak_rows[1], top + row_step * PXSTRIDE(stride),
++                             stride, NULL, w, edges, ss_hor, ss_ver, ds_flt);
++        ptrs[1] = bak_rows[1];
++    } else if (edges & LR_HAVE_TOP) {
++        backup_row_luma_neon(bak_rows[0], top, 0, NULL, w, edges, ss_hor, ss_ver,
++                             ds_flt);
++        ptrs[0] = bak_rows[0];
++        backup_row_luma_neon(bak_rows[1], top + !ss_ver * PXSTRIDE(stride), stride,
++                             NULL, w, edges, ss_hor, ss_ver, ds_flt);
++        ptrs[1] = bak_rows[1];
++    } else {
++        ptrs[0] = ptrs[1] = ptrs[2];
++    }
++    backup_row_luma_neon(bak_rows[3], luma, stride, left, w, edges, ss_hor, ss_ver,
++                         ds_flt);
++    luma += row_step * PXSTRIDE(stride);
++    left += row_step;
++    ptrs[3] = bak_rows[3];
++    int bak_idx = 4;
++
++    for (int y = 0; y < h; y++) {
++        if (y + 2 < h) {
++            backup_row_luma_neon(bak_rows[bak_idx], luma, stride, left, w,
++                                 edges, ss_hor, ss_ver, ds_flt);
++            left += row_step;
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (edges & LR_HAVE_BOTTOM_INTEGRATED) {
++            backup_row_luma_neon(bak_rows[bak_idx], luma, stride, NULL, w, edges,
++                                 ss_hor, ss_ver, ds_flt);
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (!(edges & LR_HAVE_BOTTOM)) {
++            ptrs[4] = ptrs[3];
++        } else if (y + 2 == h) {
++            backup_row_luma_neon(bak_rows[bak_idx], bottom, stride, NULL, w, edges,
++                                 ss_hor, ss_ver, ds_flt);
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (y + 1 == h) {
++            backup_row_luma_neon(bak_rows[bak_idx], bottom + PXSTRIDE(stride), 0,
++                                 NULL, w, edges, ss_hor, ss_ver, ds_flt);
++            ptrs[4] = bak_rows[bak_idx];
++        }
++        if (++bak_idx == 5) bak_idx = 0;
++
++        wiener_uv_luma_row_neon(dst, ptrs, filter, w);
++
++        for (int r = 0; r < 4; r++) ptrs[r] = ptrs[r + 1];
++        dst += 64;
++        luma += row_step * PXSTRIDE(stride);
++    }
++}
++
++#define wiener_uv_luma_neon_fn(ss_hor, ss_ver, name) \
++static void \
++BF(wiener_uv_luma_##name, neon)(coef *dst, \
++                                const pixel *luma, const ptrdiff_t stride, \
++                                const pixel (*left)[8], \
++                                const pixel *top, const pixel *bottom, \
++                                const int8_t *filter, const int w, const int h, \
++                                const int ds_flt, const enum LrEdgeFlags edges) \
++{ \
++    BF(wiener_uv_luma_neon_common, impl)(dst, luma, stride, left, top, bottom, \
++                                         filter, w, h, ss_hor, ss_ver, ds_flt, edges); \
++}
++
++wiener_uv_luma_neon_fn(1, 1, 420);
++wiener_uv_luma_neon_fn(1, 0, 422);
++wiener_uv_luma_neon_fn(0, 0, 444);
++
++static void BF(wiener_uv_chroma, neon)(pixel *p, const ptrdiff_t stride,
++                                       const pixel (*left)[2],
++                                       const pixel *lpf_top,
++                                       const pixel *lpf_bottom,
++                                       const coef *luma, const int8_t *filter,
++                                       const uint16_t (*ll_mask)[4],
++                                       const int w, const int h,
++                                       const enum LrEdgeFlags edges
++                                       HIGHBD_DECL_SUFFIX)
++{
++    ALIGN_STK_16(pixel, row_buffers, 5, [96]);
++    pixel *bak_rows[5];
++    const pixel *ptrs[5];
++
++    for (int i = 0; i < 5; i++)
++        bak_rows[i] = row_buffers[i] + 8;
++
++    backup_row_neon(bak_rows[2], p, *left, w, 2, 2, edges);
++    left++;
++    ptrs[2] = bak_rows[2];
++    if (edges & (LR_HAVE_TOP_INTEGRATED | LR_HAVE_TOP)) {
++        for (int i = 0; i < 2; i++) {
++            backup_row_lpf_neon(bak_rows[i], lpf_top, w, 2, edges);
++            ptrs[i] = bak_rows[i];
++            lpf_top += PXSTRIDE(stride);
++        }
++    } else {
++        ptrs[0] = ptrs[1] = ptrs[2];
++    }
++
++    backup_row_neon(bak_rows[3], p + PXSTRIDE(stride), *left, w, 2, 2, edges);
++    left++;
++    ptrs[3] = bak_rows[3];
++    int bak_idx = 4;
++
++    for (int y = 0; y < h; y++) {
++        if (y + 2 < h) {
++            backup_row_neon(bak_rows[bak_idx], p + 2 * PXSTRIDE(stride), *left, w,
++                            2, 2, edges);
++            left++;
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (edges & LR_HAVE_BOTTOM_INTEGRATED) {
++            backup_row_lpf_neon(bak_rows[bak_idx], p + 2 * PXSTRIDE(stride), w, 2,
++                                edges);
++            ptrs[4] = bak_rows[bak_idx];
++        } else if (edges & LR_HAVE_BOTTOM) {
++            const int offset_y = y + 2 - h;
++            backup_row_lpf_neon(bak_rows[bak_idx],
++                                lpf_bottom + offset_y * PXSTRIDE(stride), w, 2, edges);
++            ptrs[4] = bak_rows[bak_idx];
++        } else {
++            ptrs[4] = ptrs[3];
++        }
++        if (++bak_idx == 5) bak_idx = 0;
++
++        wiener_uv_chroma_row_neon(p, ptrs, luma, filter, w,
++                                  ll_mask[y >> 2][0], BITDEPTH_MAX);
++
++        for (int r = 0; r < 4; r++) ptrs[r] = ptrs[r + 1];
++        p += PXSTRIDE(stride);
++        luma += 64;
++    }
++}
++
++static void BF(ns_wiener_single, neon)(pixel *p, const ptrdiff_t stride,
++                                       const pixel (*left)[8],
++                                       const pixel *lpf,
++                                       const pixel *lpf_bottom,
++                                       const WienerParams *params,
++                                       const uint16_t (*ll_mask)[4],
++                                       const int w, const int h,
++                                       const enum LrEdgeFlags edges
++                                       HIGHBD_DECL_SUFFIX)
++{
++    ALIGN_STK_16(pixel, row_buffers, 9, [96]);
++    pixel *bak_rows[9];
++    const pixel *ptrs[9];
++
++    for (int i = 0; i < 9; i++)
++        bak_rows[i] = row_buffers[i] + 8;
++
++    backup_row_neon(bak_rows[4], p, left[0], w, 4, 8, edges);
++    ptrs[4] = bak_rows[4];
++    if (edges & LR_HAVE_TOP_INTEGRATED) {
++        lpf += 2 * PXSTRIDE(stride);
++        for (int i = 0; i < 4; i++) {
++            backup_row_lpf_neon(bak_rows[i], lpf, w, 4, edges);
++            lpf += PXSTRIDE(stride);
++            ptrs[i] = bak_rows[i];
++        }
++    } else if (edges & LR_HAVE_TOP) {
++        backup_row_lpf_neon(bak_rows[2], lpf, w, 4, edges);
++        ptrs[2] = bak_rows[2];
++        backup_row_lpf_neon(bak_rows[3], lpf + PXSTRIDE(stride), w, 4, edges);
++        ptrs[3] = bak_rows[3];
++        ptrs[0] = ptrs[1] = ptrs[2];
++    } else {
++        ptrs[0] = ptrs[1] = ptrs[2] = ptrs[3] = ptrs[4];
++    }
++
++    backup_row_neon(bak_rows[5], p + PXSTRIDE(stride), left[1], w, 4, 8, edges);
++    ptrs[5] = bak_rows[5];
++    backup_row_neon(bak_rows[6], p + 2 * PXSTRIDE(stride), left[2], w, 4, 8, edges);
++    ptrs[6] = bak_rows[6];
++    backup_row_neon(bak_rows[7], p + 3 * PXSTRIDE(stride), left[3], w, 4, 8, edges);
++    ptrs[7] = bak_rows[7];
++    int bak_idx = 8;
++
++    for (int y = 0; y < h; y++) {
++        if (y + 4 < h) {
++            backup_row_neon(bak_rows[bak_idx], p + 4 * PXSTRIDE(stride), left[y + 4],
++                            w, 4, 8, edges);
++            ptrs[8] = bak_rows[bak_idx];
++        } else if (edges & LR_HAVE_BOTTOM_INTEGRATED) {
++            backup_row_lpf_neon(bak_rows[bak_idx], p + 4 * PXSTRIDE(stride),
++                                w, 4, edges);
++            ptrs[8] = bak_rows[bak_idx];
++        } else if (y + 2 < h && (edges & LR_HAVE_BOTTOM)) {
++            const int offset_y = y + 4 - h;
++            backup_row_lpf_neon(bak_rows[bak_idx],
++                                lpf_bottom + offset_y * PXSTRIDE(stride),
++                                w, 4, edges);
++            ptrs[8] = bak_rows[bak_idx];
++        } else {
++            ptrs[8] = ptrs[7];
++        }
++        if (++bak_idx == 9) bak_idx = 0;
++
++        wiener_ns_single_row_neon(p, ptrs, params->single.filter, w,
++                                  ll_mask[y >> 2][0], BITDEPTH_MAX);
++
++        for (int r = 0; r < 8; r++) ptrs[r] = ptrs[r + 1];
++        p += PXSTRIDE(stride);
++    }
++}
++
++static void BF(wiener_multi_neon_common, impl)(pixel *p, const ptrdiff_t stride,
++                                               const pixel (*left)[8],
++                                               const pixel *lpf,
++                                               const pixel *lpf_bottom,
++                                               const int w, const int h,
++                                               const int8_t (*filters_user)[16],
++                                               const int8_t (*filters_pretrained)[13],
++                                               const uint8_t *class_lut,
++                                               const uint16_t *noskip_mask,
++                                               const WienerQValApproxData *qval_approx,
++                                               const enum LrEdgeFlags edges,
++                                               const uint16_t (*ll_mask)[4]
++                                               HIGHBD_DECL_SUFFIX)
++{
++    const int bitdepth_min_8 = bitdepth_from_max(BITDEPTH_MAX) - 8;
++    const int rnd = 1 << bitdepth_min_8 >> 1;
++    const int bh = h >> 2;
++    const int bw = w >> 2;
++    const int n2 = 1 + (w >> 1);
++
++    ALIGN_STK_16(pixel, row_buffers, 12, [96]);
++    pixel *bak_rows[12];
++    const pixel *ptrs[12];
++
++    uint8_t classes[16];
++    uint8_t s_rows[3][16];
++    ALIGN_STK_16(uint16_t, f_a_v, 40, );
++    ALIGN_STK_16(uint16_t, f_a_ad, 40, );
++    ALIGN_STK_16(uint16_t, f_a_d, 40, );
++    ALIGN_STK_16(uint16_t, f_c_v, 40, );
++    ALIGN_STK_16(uint16_t, f_c_ad, 40, );
++    ALIGN_STK_16(uint16_t, f_c_d, 40, );
++    ALIGN_STK_16(uint16_t, f_b_v, 40, );
++    ALIGN_STK_16(uint16_t, f_b_ad, 40, );
++    ALIGN_STK_16(uint16_t, f_b_d, 40, );
++    uint32_t col_v[36], col_ad[36], col_d[36];
++
++    for (int i = 0; i < 12; i++)
++        bak_rows[i] = row_buffers[i] + 8;
++
++    for (int y = 0; y < 8; y++)
++        ptrs[y] = bak_rows[y];
++    for (int y = 0; y < 4; y++)
++        backup_row_neon(bak_rows[4 + y], p + y * PXSTRIDE(stride), left[y],
++                        w, 4, 8, edges);
++    if (edges & LR_HAVE_TOP_INTEGRATED) {
++        lpf += 2 * PXSTRIDE(stride);
++        for (int i = 0; i < 4; i++) {
++            backup_row_lpf_neon(bak_rows[i], lpf, w, 4, edges);
++            lpf += PXSTRIDE(stride);
++        }
++    } else if (edges & LR_HAVE_TOP) {
++        backup_row_lpf_neon(bak_rows[2], lpf + 0 * PXSTRIDE(stride), w, 4, edges);
++        backup_row_lpf_neon(bak_rows[3], lpf + 1 * PXSTRIDE(stride), w, 4, edges);
++        ptrs[0] = ptrs[1] = ptrs[2];
++    } else {
++        ptrs[0] = ptrs[1] = ptrs[2] = ptrs[3] = ptrs[4];
++    }
++    int bak_idx = 8;
++
++    cache_skip_count_row(s_rows[0], *noskip_mask, bw);
++    memcpy(s_rows[1], s_rows[0], sizeof(s_rows[0]));
++
++    wiener_calc_features_row_neon(f_a_v, f_a_ad, f_a_d, &ptrs[2], n2);
++
++    for (int by = 0; by < bh; by++) {
++        for (int y = 0; y < 4; y++)
++            ptrs[8 + y] = bak_rows[bak_idx + y];
++        const int cur_bak = bak_idx;
++        bak_idx += 4;
++        if (bak_idx == 12) bak_idx = 0;
++        if (by + 1 < bh) {
++            for (int y = 0; y < 4; y++)
++                backup_row_neon(bak_rows[cur_bak + y],
++                                p + (4 + y) * PXSTRIDE(stride),
++                                left[(by << 2) + 4 + y], w, 4, 8, edges);
++        } else if (edges & LR_HAVE_BOTTOM_INTEGRATED) {
++            for (int y = 0; y < 4; y++)
++                backup_row_lpf_neon(bak_rows[cur_bak + y],
++                                    p + (4 + y) * PXSTRIDE(stride), w, 4, edges);
++        } else if (edges & LR_HAVE_BOTTOM) {
++            backup_row_lpf_neon(bak_rows[cur_bak + 0],
++                                lpf_bottom + 0 * PXSTRIDE(stride), w, 4, edges);
++            backup_row_lpf_neon(bak_rows[cur_bak + 1],
++                                lpf_bottom + 1 * PXSTRIDE(stride), w, 4, edges);
++            ptrs[10] = ptrs[11] = ptrs[9];
++        } else {
++            for (int y = 0; y < 4; y++)
++                ptrs[8 + y] = ptrs[7];
++        }
++
++        if (by + 1 < bh)
++            cache_skip_count_row(s_rows[2], noskip_mask[by + 1], bw);
++        else
++            memcpy(s_rows[2], s_rows[1], sizeof(s_rows[1]));
++
++        wiener_calc_features_row_neon(f_c_v, f_c_ad, f_c_d, &ptrs[4], n2);
++        wiener_calc_features_row_neon(f_b_v, f_b_ad, f_b_d, &ptrs[6], n2);
++
++        for (int c = 0; c < n2; c++) {
++            col_v[c]  = (uint32_t) f_a_v[c]  + f_c_v[c]  + f_b_v[c];
++            col_ad[c] = (uint32_t) f_a_ad[c] + f_c_ad[c] + f_b_ad[c];
++            col_d[c]  = (uint32_t) f_a_d[c]  + f_c_d[c]  + f_b_d[c];
++            f_a_v[c]  = f_b_v[c];
++            f_a_ad[c] = f_b_ad[c];
++            f_a_d[c]  = f_b_d[c];
++        }
++
++        for (int bx = 0; bx < bw; bx++) {
++            const int c = bx << 1;
++            uint32_t f[3] = {
++                col_v[c]  + col_v[c + 1]  + col_v[c + 2],
++                col_ad[c] + col_ad[c + 1] + col_ad[c + 2],
++                col_d[c]  + col_d[c + 1]  + col_d[c + 2],
++            };
++            const int s = s_rows[0][bx] + 4 * s_rows[1][bx] + s_rows[2][bx];
++            for (int i = 0; i < 3; i++)
++                f[i] = (f[i] * pc_wiener_normalizer[i] + rnd) >> bitdepth_min_8;
++
++            int lut_idx = (s < qval_approx->idx0_changeover) << 9;
++            for (int i = 0; i < 3; i++) {
++                const int qval = qval_approx->slopes[i] * s +
++                                 qval_approx->error_lut[i * 64 + s] +
++                                 qval_approx->offsets[i];
++                int sub_idx = (imax(0, (int) f[i] + 255 * qval) + 8192) >> 14;
++                sub_idx = imin(sub_idx, 255) >> 5;
++                lut_idx |= sub_idx << (3 * (2 - i));
++            }
++            classes[bx] = class_lut[lut_idx];
++        }
++
++        memcpy(s_rows[0], s_rows[1], sizeof(s_rows[1]));
++        memcpy(s_rows[1], s_rows[2], sizeof(s_rows[2]));
++
++        if (filters_user) {
++            wiener_multi_strip4_neon(p, stride, ptrs, filters_user,
++                                     classes, w, ll_mask[by][0],
++                                     BITDEPTH_MAX);
++        } else {
++            wiener_pc_strip4_neon(p, stride, ptrs, filters_pretrained,
++                                  classes, w, ll_mask[by][0],
++                                  BITDEPTH_MAX);
++        }
++
++        for (int r = 0; r < 8; r++) ptrs[r] = ptrs[r + 4];
++        p += 4 * PXSTRIDE(stride);
++    }
++}
++
++static void BF(ns_wiener_multi, neon)(pixel *p, const ptrdiff_t stride,
++                                      const pixel (*left)[8],
++                                      const pixel *lpf,
++                                      const pixel *lpf_bottom,
++                                      const WienerParams *params,
++                                      const uint16_t (*ll_mask)[4],
++                                      const int w, const int h,
++                                      const enum LrEdgeFlags edges
++                                      HIGHBD_DECL_SUFFIX)
++{
++    BF(wiener_multi_neon_common, impl)(p, stride, left, lpf, lpf_bottom, w, h,
++                                       params->multi.filters.user, NULL,
++                                       params->multi.class_lut,
++                                       params->multi.noskip_mask,
++                                       params->multi.qval_approx,
++                                       edges, ll_mask HIGHBD_TAIL_SUFFIX);
++}
++
++static void BF(pc_wiener, neon)(pixel *p, const ptrdiff_t stride,
++                                const pixel (*left)[8],
++                                const pixel *lpf, const pixel *lpf_bottom,
++                                const WienerParams *params,
++                                const uint16_t (*ll_mask)[4],
++                                const int w, const int h,
++                                const enum LrEdgeFlags edges
++                                HIGHBD_DECL_SUFFIX)
++{
++    BF(wiener_multi_neon_common, impl)(p, stride, left, lpf, lpf_bottom, w, h,
++                                       NULL, params->multi.filters.pretrained,
++                                       params->multi.class_lut,
++                                       params->multi.noskip_mask,
++                                       params->multi.qval_approx,
++                                       edges, ll_mask HIGHBD_TAIL_SUFFIX);
++}
++#endif
++
+ static ALWAYS_INLINE void looprestoration_dsp_init_arm(Dav2dLoopRestorationDSPContext *const c) {
+     const unsigned flags = dav2d_get_cpu_flags();
+ 
+@@ -39,5 +820,13 @@ static ALWAYS_INLINE void looprestoration_dsp_init_arm(Dav2dLoopRestorationDSPCo
+ 
+ #if ARCH_AARCH64
+     c->gdf_add = BF(dav2d_gdf_add, neon);
++    c->gdf_prep = BF(gdf_prep, neon);
++    c->ns_wiener_single = BF(ns_wiener_single, neon);
++    c->ns_wiener_multi = BF(ns_wiener_multi, neon);
++    c->pc_wiener = BF(pc_wiener, neon);
++    c->wiener_uv_chroma = BF(wiener_uv_chroma, neon);
++    c->wiener_uv_luma[0] = BF(wiener_uv_luma_444, neon);
++    c->wiener_uv_luma[1] = BF(wiener_uv_luma_422, neon);
++    c->wiener_uv_luma[2] = BF(wiener_uv_luma_420, neon);
+ #endif
+ }
+diff --git a/src/meson.build b/src/meson.build
+index 2815ca8a..e409e518 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -98,6 +98,7 @@ if is_asm_enabled
+             host_machine.cpu() == 'arm64')
+             libdav2d_sources_asm = files(
+                 'arm/64/const.S',
++                'arm/64/looprestoration_common.S',
+                 'arm/64/msac.S',
+             )
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,327 @@
+From e5f966f7783fa9ea5a13b3341a52c35955123541 Mon Sep 17 00:00:00 2001
+From: Deckard FFmpeg Contributors <dev@deckardplayer.com>
+Date: Fri, 25 Dec 2026 01:58:14 +0000
+Subject: [PATCH] arm64: add branchless msac_decode_symbol_adapt4 and adapt8
+
+---
+ src/arm/64/msac.S     | 268 ++++++++++++++++++++++++++++++++++++++++++
+ src/arm/msac.h        |   6 +
+ tests/checkasm/msac.c |   2 +
+ 3 files changed, 276 insertions(+)
+
+diff --git a/src/arm/64/msac.S b/src/arm/64/msac.S
+index 975945fa..8aa87d9a 100644
+--- a/src/arm/64/msac.S
++++ b/src/arm/64/msac.S
+@@ -304,3 +304,271 @@ function msac_decode_bool_adapt_neon, export=1
+         mov             w0,  w15
+         ret
+ endfunc
++
++const msac_idx8, align=4
++        .short 0, 1, 2, 3, 4, 5, 6, 7
++endconst
++
++function msac_decode_symbol_adapt4_neon, export=1
++        cmp             x2,  #4
++        b.hs            msac_decode_symbol_adapt8_neon
++        movrel          x9,  X(msac_min_prob)
++        sub             x8,  x2,  #1
++        ldp             w5,  w6,  [x0, #RNG]            // rng, cnt
++        ldr             x7,  [x0, #DIF]                 // dif
++        add             x9,  x9,  x8,  lsl #4
++        ldr             x3,  [x1]                       // cdf[0..3]
++        ldr             x4,  [x9]                       // min_prob[ns-1][0..3]
++
++        and             w10, w3,  #0xffff               // cdf0
++        ubfx            w11, w3,  #16, #16              // cdf1
++        ubfx            x12, x3,  #32, #16              // cdf2
++        and             w13, w4,  #0xffff               // mp0
++        ubfx            w14, w4,  #16, #16              // mp1
++        ubfx            x15, x4,  #32, #16              // mp2
++
++        orr             w16, w10, #0x7f
++        orr             w17, w11, #0x7f
++        orr             w4,  w12, #0x7f
++        sub             w16, w16, w13
++        sub             w17, w17, w14
++        sub             w4,  w4,  w15
++        lsr             w8,  w5,  #8                    // r = rng >> 8
++        bic             w16, w16, w16, asr #31          // p0
++        bic             w17, w17, w17, asr #31          // p1
++        bic             w4,  w4,  w4,  asr #31          // p2
++        lsr             x9,  x7,  #48                   // c = dif >> 48
++
++        mul             w13, w16, w8                    // r * p0
++        mul             w14, w17, w8                    // r * p1
++        mul             w15, w4,  w8                    // r * p2
++        lsr             w13, w13, #7
++        lsr             w14, w14, #7
++        lsr             w15, w15, #7
++        and             w13, w13, #-8                   // v0
++        and             w14, w14, #-8                   // v1
++        and             w15, w15, #-8                   // v2
++
++        cmp             w9,  w15
++        cset            w4,  lo                         // b2 = (2 < val)
++        csel            w16, w14, w15, hs               // u
++        csel            w17, w15, wzr, hs               // v
++        cmp             w9,  w14
++        cset            w8,  lo                         // b1 = (1 < val)
++        csel            w16, w13, w16, hs               // u
++        csel            w17, w14, w17, hs               // v
++        cmp             w9,  w13
++        cset            w9,  lo                         // b0 = (0 < val)
++        csel            w16, w5,  w16, hs               // u
++        csel            w17, w13, w17, hs               // v
++
++        ldr             w13, [x0, #ALLOW_UPDATE_CDF]
++        sub             w5,  w16, w17                   // rng_new = u - v
++        sub             x7,  x7,  x17, lsl #48          // dif - (v << 48)
++        add             w15, w4,  w8
++        clz             w16, w5
++        mvn             x7,  x7
++        add             w15, w15, w9                    // val
++        eor             w16, w16, #16                   // d
++        lsl             w5,  w5,  w16
++        lsl             x7,  x7,  x16
++        subs            w6,  w6,  w16
++        mvn             x7,  x7
++        cset            w14, lo
++        stp             w5,  w6,  [x0, #RNG]
++        str             x7,  [x0, #DIF]
++
++        cbz             w13, 0f
++
++        lsl             x16, x2,  #4
++        lsr             x5,  x3,  x16
++        and             w5,  w5,  #0xffff               // pc
++        and             w17, w5,  #0xff                 // count
++        lsr             w13, w17, #4                    // idx
++        sub             w10, w10, w9
++        sub             w11, w11, w8
++        sub             w12, w12, w4
++        add             w13, w13, w13, lsl #1
++        lsl             w13, w5,  w13
++        add             w5,  w5,  #1
++        ubfx            w13, w13, #14, #3
++        sub             w5,  w5,  w17, lsr #5           // new_pc
++        cmp             w2,  #2
++        add             w13, w13, #2
++        cinc            w13, w13, hi                    // rate
++
++        sub             w9,  w10, w9,  lsl #15
++        sub             w8,  w11, w8,  lsl #15
++        sub             w4,  w12, w4,  lsl #15
++        asr             w9,  w9,  w13
++        asr             w8,  w8,  w13
++        asr             w4,  w4,  w13
++        sub             w10, w10, w9
++        sub             w11, w11, w8
++        sub             w12, w12, w4
++
++        orr             x3,  x10, x11, lsl #16
++        orr             x3,  x3,  x12, lsl #32
++        mov             x8,  #0xffff
++        lsl             x8,  x8,  x16
++        lsl             x5,  x5,  x16
++        bic             x3,  x3,  x8
++        orr             x3,  x3,  x5
++        str             x3,  [x1]
++
++0:
++        cbnz            w14, L(refill)
++        mov             w0,  w15
++        ret
++endfunc
++
++function msac_decode_symbol_adapt8_neon, export=1
++        movrel          x16, X(msac_min_prob)
++        sub             x17, x2,  #1
++        ldp             w5,  w6,  [x0, #RNG]            // rng, cnt
++        ldr             x7,  [x0, #DIF]                 // dif
++        add             x16, x16, x17, lsl #4           // &min_prob[ns-1][0]
++        ldp             x3,  x4,  [x1]                  // cdf[0..3], cdf[4..7]
++        ldp             x10, x17, [x16]                 // mp[0..3], mp[4..7]
++        lsr             w8,  w5,  #8                    // r = rng >> 8
++        lsr             x9,  x7,  #48                   // c = dif >> 48
++
++        and             w11, w3,  #0xffff
++        ubfx            w12, w3,  #16, #16
++        ubfx            x13, x3,  #32, #16
++        lsr             x14, x3,  #48
++        and             w15, w10, #0xffff
++        ubfx            w16, w10, #16, #16
++        orr             w11, w11, #0x7f
++        orr             w12, w12, #0x7f
++        orr             w13, w13, #0x7f
++        orr             w14, w14, #0x7f
++        sub             w11, w11, w15
++        sub             w12, w12, w16
++        ubfx            x15, x10, #32, #16
++        lsr             x16, x10, #48
++        sub             w13, w13, w15
++        sub             w14, w14, w16
++        bic             w11, w11, w11, asr #31
++        bic             w12, w12, w12, asr #31
++        bic             w13, w13, w13, asr #31
++        bic             w14, w14, w14, asr #31
++        mul             w11, w11, w8
++        mul             w12, w12, w8
++        mul             w13, w13, w8
++        mul             w14, w14, w8
++        lsr             w11, w11, #7
++        lsr             w12, w12, #7
++        lsr             w13, w13, #7
++        lsr             w14, w14, #7
++        and             w11, w11, #-8                   // v0
++        and             w12, w12, #-8                   // v1
++        and             w13, w13, #-8                   // v2
++        and             w14, w14, #-8                   // v3
++
++        cmp             w9,  w13
++        csel            w10, w12, w13, hs
++        csel            w16, w13, w14, hs
++        cset            w13, lo
++        cmp             w9,  w12
++        cinc            w13, w13, lo
++        csel            w10, w11, w10, hs
++        csel            w16, w12, w16, hs
++        cmp             w9,  w11
++        cinc            w12, w13, lo                    // val_lo (0..3)
++        csel            w10, w5,  w10, hs               // u_lo
++        csel            w11, w11, w16, hs               // v_lo
++
++        and             w13, w4,  #0xffff
++        ubfx            w15, w4,  #16, #16
++        ubfx            x16, x4,  #32, #16
++        orr             w13, w13, #0x7f
++        orr             w15, w15, #0x7f
++        orr             w16, w16, #0x7f
++        and             w3,  w17, #0xffff
++        ubfx            w4,  w17, #16, #16
++        ubfx            x17, x17, #32, #16
++        sub             w13, w13, w3
++        sub             w15, w15, w4
++        sub             w16, w16, w17
++        bic             w13, w13, w13, asr #31
++        bic             w15, w15, w15, asr #31
++        bic             w16, w16, w16, asr #31
++        mul             w13, w13, w8
++        mul             w15, w15, w8
++        mul             w16, w16, w8
++        lsr             w13, w13, #7
++        lsr             w15, w15, #7
++        lsr             w16, w16, #7
++        and             w13, w13, #-8                   // v4
++        and             w15, w15, #-8                   // v5
++        and             w16, w16, #-8                   // v6
++
++        cmp             w9,  w16
++        cset            w17, lo
++        csel            w3,  w15, w16, hs
++        csel            w4,  w16, wzr, hs
++        cmp             w9,  w15
++        cinc            w17, w17, lo
++        csel            w3,  w13, w3,  hs
++        csel            w4,  w15, w4,  hs
++        cmp             w9,  w13
++        cinc            w17, w17, lo
++        csel            w3,  w14, w3,  hs
++        csel            w4,  w13, w4,  hs
++        add             w17, w17, #4                    // val_hi (4..7)
++
++        cmp             w9,  w14
++        csel            w16, w10, w3,  hs               // u
++        csel            w8,  w11, w4,  hs               // v
++        csel            w15, w12, w17, hs               // val (0..7)
++
++        ldr             w13, [x0, #ALLOW_UPDATE_CDF]
++        sub             w5,  w16, w8                    // rng_new = u - v
++        sub             x7,  x7,  x8,  lsl #48          // dif - (v << 48)
++        clz             w16, w5
++        mvn             x7,  x7
++        eor             w16, w16, #16                   // d
++        lsl             w5,  w5,  w16
++        lsl             x7,  x7,  x16
++        subs            w6,  w6,  w16
++        mvn             x7,  x7
++        cset            w14, lo
++        stp             w5,  w6,  [x0, #RNG]
++        str             x7,  [x0, #DIF]
++
++        cbz             w13, 0f
++
++        movrel          x12, msac_idx8
++        ld1             {v0.8h},  [x1]
++        ldrh            w3,  [x1, x2, lsl #1]           // pc
++        ldr             q3,  [x12]                      // {0,1,2,3,4,5,6,7}
++        dup             v4.8h,    w15                   // val
++        and             w8,  w3,  #0xff                 // count
++        cmhs            v2.8h,    v3.8h,  v4.8h         // i >= val ? 0xFFFF : 0x0000
++        lsr             w9,  w8,  #4
++        add             w10, w3,  #1
++        mov             v16.16b,  v2.16b
++        add             w9,  w9,  w9,  lsl #1
++        orr             v16.8h,   #0x80, lsl #8         // i < val ? 32768 : 65535
++        sub             w10, w10, w8,  lsr #5           // new_pc
++        lsl             w9,  w3,  w9
++        sub             v16.8h,   v16.8h, v0.8h
++        ubfx            w9,  w9,  #14, #3
++        cmp             w2,  #2
++        add             w9,  w9,  #2
++        cinc            w9,  w9,  hi
++        neg             w9,  w9
++        dup             v6.8h,    w9
++        ushl            v2.8h,    v2.8h,  v6.8h
++        ushl            v16.8h,   v16.8h, v6.8h
++        sub             v0.8h,    v0.8h,  v2.8h
++        add             v0.8h,    v0.8h,  v16.8h
++        st1             {v0.8h},  [x1]
++        strh            w10, [x1, x2, lsl #1]
++
++0:
++        cbnz            w14, L(refill)
++        mov             w0,  w15
++        ret
++endfunc
+diff --git a/src/arm/msac.h b/src/arm/msac.h
+index 2b0aa087..d90e24a2 100644
+--- a/src/arm/msac.h
++++ b/src/arm/msac.h
+@@ -28,6 +28,10 @@
+ #ifndef DAV2D_SRC_ARM_MSAC_H
+ #define DAV2D_SRC_ARM_MSAC_H
+ 
++unsigned dav2d_msac_decode_symbol_adapt4_neon(MsacContext *s, uint16_t *cdf,
++                                              size_t n_symbols);
++unsigned dav2d_msac_decode_symbol_adapt8_neon(MsacContext *s, uint16_t *cdf,
++                                              size_t n_symbols);
+ unsigned dav2d_msac_decode_bool_adapt_neon(MsacContext *s, uint16_t *cdf);
+ unsigned dav2d_msac_decode_bool_bypass_neon(MsacContext *s);
+ unsigned dav2d_msac_decode_bools_bypass_neon(MsacContext *s, unsigned n_bits);
+@@ -38,6 +42,8 @@ static inline unsigned dav2d_msac_decode_unary_bypass21_neon(MsacContext *s) {
+ }
+ 
+ #if ARCH_AARCH64
++#define dav2d_msac_decode_symbol_adapt4  dav2d_msac_decode_symbol_adapt4_neon
++#define dav2d_msac_decode_symbol_adapt8  dav2d_msac_decode_symbol_adapt8_neon
+ #define dav2d_msac_decode_bool_adapt     dav2d_msac_decode_bool_adapt_neon
+ #define dav2d_msac_decode_bool_bypass    dav2d_msac_decode_bool_bypass_neon
+ #define dav2d_msac_decode_bools_bypass   dav2d_msac_decode_bools_bypass_neon
+diff --git a/tests/checkasm/msac.c b/tests/checkasm/msac.c
+index 4bc9bf41..bbef32f0 100644
+--- a/tests/checkasm/msac.c
++++ b/tests/checkasm/msac.c
+@@ -318,6 +318,8 @@ void checkasm_check_msac(void) {
+ #if HAVE_ASM
+ #if ARCH_AARCH64
+     if (dav2d_get_cpu_flags() & DAV2D_ARM_CPU_FLAG_NEON) {
++        c.decode_symbol_adapt4  = dav2d_msac_decode_symbol_adapt4_neon;
++        c.decode_symbol_adapt8  = dav2d_msac_decode_symbol_adapt8_neon;
+         c.decode_bool_adapt     = dav2d_msac_decode_bool_adapt_neon;
+         c.decode_bool_bypass    = dav2d_msac_decode_bool_bypass_neon;
+         c.decode_bools_bypass   = dav2d_msac_decode_bools_bypass_neon;
+-- 
+2.54.0 (Apple Git-157)
+

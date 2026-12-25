@@ -1,0 +1,3109 @@
+diff --git a/src/x86/cdef_avx2.asm b/src/x86/cdef_avx2.asm
+index 95d35fc..a6c9ec0 100644
+--- a/src/x86/cdef_avx2.asm
++++ b/src/x86/cdef_avx2.asm
+@@ -28,1541 +28,1508 @@
+ 
+ %if ARCH_X86_64
+ 
+-%macro JMP_TABLE 2-*
+- %xdefine %1_jmptable %%table
+- %xdefine %%base mangle(private_prefix %+ _%1_avx2)
+- %%table:
+- %rep %0 - 1
+-    dd %%base %+ .%2 - %%table
+-  %rotate 1
+- %endrep
+-%endmacro
+-
+-%macro CDEF_FILTER_JMP_TABLE 1
+-JMP_TABLE cdef_filter_%1_8bpc, \
+-    d6k0, d6k1, d7k0, d7k1, \
+-    d0k0, d0k1, d1k0, d1k1, d2k0, d2k1, d3k0, d3k1, \
+-    d4k0, d4k1, d5k0, d5k1, d6k0, d6k1, d7k0, d7k1, \
+-    d0k0, d0k1, d1k0, d1k1
+-%endmacro
+-
+ SECTION_RODATA 32
+ 
+ pd_47130256:   dd  4,  7,  1,  3,  0,  2,  5,  6
+-blend_4x4:     dd 0x00, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00
+-               dd 0x80, 0x00, 0x00
+-blend_4x8_0:   dd 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80
+-blend_4x8_1:   dd 0x00, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80
+-               dd 0x00, 0x00
+-blend_4x8_2:   dd 0x0000, 0x8080, 0x8080, 0x8080, 0x8080, 0x8080, 0x8080, 0x8080
+-               dd 0x0000
+-blend_4x8_3:   dd 0x0000, 0x0000, 0x8080, 0x8080, 0x8080, 0x8080, 0x8080, 0x8080
+-               dd 0x0000, 0x0000
+-blend_8x8_0:   dq 0x00, 0x00, 0x80, 0x80, 0x80, 0x80
+-blend_8x8_1:   dq 0x0000, 0x0000, 0x8080, 0x8080, 0x8080, 0x8080, 0x0000, 0x0000
+ div_table:     dd 840, 420, 280, 210, 168, 140, 120, 105, 420, 210, 140, 105
+ shufw_6543210x:db 12, 13, 10, 11,  8,  9,  6,  7,  4,  5,  2,  3,  0,  1, 14, 15
+-shufb_lohi:    db  0,  8,  1,  9,  2, 10,  3, 11,  4, 12,  5, 13,  6, 14,  7, 15
++pw_1:          times 2 dw 1
+ pw_128:        times 2 dw 128
+-pw_2048:       times 2 dw 2048
+-tap_table:     ; masks for 8 bit shifts
+-               db 0xFF, 0x7F, 0x3F, 0x1F, 0x0F, 0x07, 0x03, 0x01
+-               ; weights
+-               db  4,  2,  3,  3,  2,  1
+-               db -1 * 16 + 1, -2 * 16 + 2
+-               db  0 * 16 + 1, -1 * 16 + 2
+-               db  0 * 16 + 1,  0 * 16 + 2
+-               db  0 * 16 + 1,  1 * 16 + 2
+-               db  1 * 16 + 1,  2 * 16 + 2
+-               db  1 * 16 + 0,  2 * 16 + 1
+-               db  1 * 16 + 0,  2 * 16 + 0
+-               db  1 * 16 + 0,  2 * 16 - 1
+-               ; the last 6 are repeats of the first 6 so we don't need to & 7
+-               db -1 * 16 + 1, -2 * 16 + 2
+-               db  0 * 16 + 1, -1 * 16 + 2
+-               db  0 * 16 + 1,  0 * 16 + 2
+-               db  0 * 16 + 1,  1 * 16 + 2
+-               db  1 * 16 + 1,  2 * 16 + 2
+-               db  1 * 16 + 0,  2 * 16 + 1
+-
+-CDEF_FILTER_JMP_TABLE 4x4
+-CDEF_FILTER_JMP_TABLE 4x8
+-CDEF_FILTER_JMP_TABLE 8x8
++pb_8:          times 4 db 8
++pb_0f:         times 4 db 0x0f
++shift_mask:    db 0xFF, 0x7F, 0x3F, 0x1F, 0x0F, 0x07, 0x03, 0x01
++
++; Left-pair splice shuffles for 8x8 (from broadcast 16B left[0..7][0..1])
++ALIGN 32
++shuf_left_01:  db  0,  1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
++               db  2,  3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
++shuf_left_23:  db  4,  5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
++               db  6,  7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
++shuf_left_45:  db  8,  9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
++               db 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
++shuf_left_67:  db 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
++               db 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
++
++; Row-padding OOB masks (used ONLY during padding to zero OOB pixel bytes!)
++oob_lr_lut8:   db -1, -1,  0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1, -1, -1 ; !L, !R
++               db  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1, -1, -1 ;  L, !R
++               db -1, -1,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1 ; !L,  R
++               db  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1 ;  L,  R
++
++oob_lr_lut4:   db -1, -1,  0,  0,  0,  0, -1, -1 ; !L, !R
++               db  0,  0,  0,  0,  0,  0, -1, -1 ;  L, !R
++               db -1, -1,  0,  0,  0,  0,  0,  0 ; !L,  R
++               db  0,  0,  0,  0,  0,  0,  0,  0 ;  L,  R
++
++; Factorized horizontal OOB masks indexed by (edge & 3) and dx in {-2, -1, +1, +2}:
++; 8x8: 4 qwords per (edge & 3) -> offsets 0 (dx=-2), 8 (dx=-1), 16 (dx=+1), 24 (dx=+2)
++ALIGN 32
++oob_x_lut8:
++    ; edge&3 == 0 (!L, !R)
++    dq 0x000000000000ffff, 0x00000000000000ff, 0xff00000000000000, 0xffff000000000000
++    ; edge&3 == 1 ( L, !R)
++    dq 0x0000000000000000, 0x0000000000000000, 0xff00000000000000, 0xffff000000000000
++    ; edge&3 == 2 (!L,  R)
++    dq 0x000000000000ffff, 0x00000000000000ff, 0x0000000000000000, 0x0000000000000000
++    ; edge&3 == 3 ( L,  R)
++    dq 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000
++
++; 4x8 & 4x4: 4 dwords per (edge & 3) -> offsets 0 (dx=-2), 4 (dx=-1), 8 (dx=+1), 12 (dx=+2)
++oob_x_lut4:
++    dd 0x0000ffff, 0x000000ff, 0xff000000, 0xffff0000 ; !L, !R
++    dd 0x00000000, 0x00000000, 0xff000000, 0xffff0000 ;  L, !R
++    dd 0x0000ffff, 0x000000ff, 0x00000000, 0x00000000 ; !L,  R
++    dd 0x00000000, 0x00000000, 0x00000000, 0x00000000 ;  L,  R
++
++; Factorized vertical OOB masks (32B aligned, indexed by (edge >> 2) & 3):
++; 8x8: 10 slots of 32B per edge_tb (Half 0: dy=-2..+2 at +0..+128; Half 1: dy=-2..+2 at +160..+288)
++; Half 0 layout: qwords [r0, r2 | r1, r3]; Half 1 layout: qwords [r4, r6 | r5, r7]
++%macro OOB_Y8_ENTRY 2 ; T_mask (-1 or 0), B_mask (-1 or 0)
++    ; Half 0: dy = -2, -1, 0, +1, +2
++    dq %1,  0, %1,  0
++    dq %1,  0,  0,  0
++    dq  0,  0,  0,  0
++    dq  0,  0,  0,  0
++    dq  0,  0,  0,  0
++    ; Half 1: dy = -2, -1, 0, +1, +2
++    dq  0,  0,  0,  0
++    dq  0,  0,  0,  0
++    dq  0,  0,  0,  0
++    dq  0,  0,  0, %2
++    dq  0, %2,  0, %2
++%endmacro
++
++ALIGN 32
++oob_y_lut8:
++    OOB_Y8_ENTRY -1, -1 ; !T, !B (edge_tb = 0)
++    OOB_Y8_ENTRY  0, -1 ;  T, !B (edge_tb = 1)
++    OOB_Y8_ENTRY -1,  0 ; !T,  B (edge_tb = 2)
++    OOB_Y8_ENTRY  0,  0 ;  T,  B (edge_tb = 3)
++
++; 4x8: 5 slots of 64B (matching dyq=±64!) per edge_tb; layout: dwords [r0,r1,r4,r5 | r2,r3,r6,r7]
++%macro OOB_Y48_ENTRY 2 ; T_mask (-1 or 0), B_mask (-1 or 0)
++    dd %1, %1,  0,  0,  0,  0,  0,  0 ; dy = -2
++    times 8 dd 0
++    dd %1,  0,  0,  0,  0,  0,  0,  0 ; dy = -1
++    times 8 dd 0
++    times 16 dd 0                      ; dy =  0
++    dd  0,  0,  0,  0,  0,  0,  0, %2 ; dy = +1
++    times 8 dd 0
++    dd  0,  0,  0,  0,  0,  0, %2, %2 ; dy = +2
++    times 8 dd 0
++%endmacro
++
++ALIGN 32
++oob_y_lut48:
++    OOB_Y48_ENTRY -1, -1
++    OOB_Y48_ENTRY  0, -1
++    OOB_Y48_ENTRY -1,  0
++    OOB_Y48_ENTRY  0,  0
++
++; 4x4: 5 slots of 32B (matching dyq=±32!, low 16B used) per edge_tb; layout: dwords [r0,r1,r2,r3]
++%macro OOB_Y44_ENTRY 2 ; T_mask (-1 or 0), B_mask (-1 or 0)
++    dd %1, %1,  0,  0,  0,  0,  0,  0 ; dy = -2
++    dd %1,  0,  0,  0,  0,  0,  0,  0 ; dy = -1
++    dd  0,  0,  0,  0,  0,  0,  0,  0 ; dy =  0
++    dd  0,  0,  0, %2,  0,  0,  0,  0 ; dy = +1
++    dd  0,  0, %2, %2,  0,  0,  0,  0 ; dy = +2
++%endmacro
++
++ALIGN 32
++oob_y_lut44:
++    OOB_Y44_ENTRY -1, -1
++    OOB_Y44_ENTRY  0, -1
++    OOB_Y44_ENTRY -1,  0
++    OOB_Y44_ENTRY  0,  0
++
++; Signed dy step per direction for pri_sec/pri_only (s = -1 for dir 0,1,7; +1 for 2,3,4,5,6)
++dy_sign_pri32: db -32, -32,  32,  32,  32,  32,  32, -32
++dy_sign_pri64: db -64, -64,  64,  64,  64,  64,  64, -64
++; Signed dy step per direction for sec_only (s = -1 for dir 1,5; +1 otherwise)
++dy_sign_sec32: db  32, -32,  32,  32,  32, -32,  32,  32
++dy_sign_sec64: db  64, -64,  64,  64,  64, -64,  64,  64
++
++%macro CDEF_MAKE_JTS 1 ; size_tag (8x8 / 4x8 / 4x4)
++%define %%B mangle(private_prefix %+ _cdef_filter_%1_8bpc_avx2)
++ALIGN 4
++cdef_%1_ps_jt:
++    dd %%B %+ .ps_d04 - %%B
++    dd %%B %+ .ps_d13 - %%B
++    dd %%B %+ .ps_d2  - %%B
++    dd %%B %+ .ps_d13 - %%B
++    dd %%B %+ .ps_d04 - %%B
++    dd %%B %+ .ps_d57 - %%B
++    dd %%B %+ .ps_d6  - %%B
++    dd %%B %+ .ps_d57 - %%B
++cdef_%1_ps_b_jt:
++    dd %%B %+ .ps_d04_bdr - %%B
++    dd %%B %+ .ps_d13_bdr - %%B
++    dd %%B %+ .ps_d2_bdr  - %%B
++    dd %%B %+ .ps_d13_bdr - %%B
++    dd %%B %+ .ps_d04_bdr - %%B
++    dd %%B %+ .ps_d57_bdr - %%B
++    dd %%B %+ .ps_d6_bdr  - %%B
++    dd %%B %+ .ps_d57_bdr - %%B
++cdef_%1_p_jt:
++    dd %%B %+ .p_d04 - %%B
++    dd %%B %+ .p_d13 - %%B
++    dd %%B %+ .p_d2  - %%B
++    dd %%B %+ .p_d13 - %%B
++    dd %%B %+ .p_d04 - %%B
++    dd %%B %+ .p_d57 - %%B
++    dd %%B %+ .p_d6  - %%B
++    dd %%B %+ .p_d57 - %%B
++cdef_%1_p_b_jt:
++    dd %%B %+ .p_d04_bdr - %%B
++    dd %%B %+ .p_d13_bdr - %%B
++    dd %%B %+ .p_d2_bdr  - %%B
++    dd %%B %+ .p_d13_bdr - %%B
++    dd %%B %+ .p_d04_bdr - %%B
++    dd %%B %+ .p_d57_bdr - %%B
++    dd %%B %+ .p_d6_bdr  - %%B
++    dd %%B %+ .p_d57_bdr - %%B
++cdef_%1_s_jt:
++    dd %%B %+ .s_d04   - %%B
++    dd %%B %+ .s_d1357 - %%B
++    dd %%B %+ .s_d26   - %%B
++    dd %%B %+ .s_d1357 - %%B
++    dd %%B %+ .s_d04   - %%B
++    dd %%B %+ .s_d1357 - %%B
++    dd %%B %+ .s_d26   - %%B
++    dd %%B %+ .s_d1357 - %%B
++cdef_%1_s_b_jt:
++    dd %%B %+ .s_d04_bdr   - %%B
++    dd %%B %+ .s_d1357_bdr - %%B
++    dd %%B %+ .s_d26_bdr   - %%B
++    dd %%B %+ .s_d1357_bdr - %%B
++    dd %%B %+ .s_d04_bdr   - %%B
++    dd %%B %+ .s_d1357_bdr - %%B
++    dd %%B %+ .s_d26_bdr   - %%B
++    dd %%B %+ .s_d1357_bdr - %%B
++%endmacro
++
++CDEF_MAKE_JTS 8x8
++CDEF_MAKE_JTS 4x8
++CDEF_MAKE_JTS 4x4
+ 
+ SECTION .text
+ 
+-%macro PREP_REGS 2 ; w, h
+-    ; off1/2/3[k] [6 total] from [tapq+12+(dir+0/2/6)*2+k]
+-    mov           dird, r7m
+-    lea         tableq, [cdef_filter_%1x%2_8bpc_jmptable]
+-    lea           dirq, [tableq+dirq*2*4]
+-%if %1 == 4
+- %if %2 == 4
+-  DEFINE_ARGS dst, stride, left, top, bot, pri, sec, \
+-              table, dir, dirjmp, stride3, k
+- %else
+-  DEFINE_ARGS dst, stride, left, top, bot, pri, sec, \
+-              table, dir, dirjmp, dst4, stride3, k
+-    lea          dst4q, [dstq+strideq*4]
+- %endif
++; ============================================================================
++; Unified 8-bit Byte CDEF Engine (32px/YMM for 8x8 & 4x8, 16px/XMM for 4x4)
++;
++; Key techniques:
++;  1. Pure uint8 sum_pos/sum_neg accumulation (max 228 <= 255), zero widening!
++;  2. Direction-specialized kernels with zero indirect call/ret inside filter!
++;  3. In-register XMM shift counts (zero memory-operand shifts)!
++;  4. Factorized RODATA OOB masks oob(dy,dx) = oob_y[dy] | oob_x[dx] with
++;     ZERO Port-5 shuffles and ZERO stack OOB buffer for border blocks!
++;  5. Fused PS0 taps for directions 1, 3, 5, 7 (shared P0 == S0 loaded once)!
++; ============================================================================
++
++%macro LOAD_TAP_8x8 4 ; dst, tmp, base_expr, dx (-2..+2)
++%if %4 == -2
++    mova            %1, [%3]
++    punpcklqdq      %1, [%3+64]
++%elif %4 == 2
++    mova            %1, [%3]
++    shufps          %1, [%3+64], 0x99
+ %else
+-  DEFINE_ARGS dst, stride, h, top1, bot, pri, sec, \
+-              table, dir, dirjmp, top2, stride3, k
+-    mov             hq, -8
+-    lea          top1q, [top1q+strideq*0]
+-    lea          top2q, [top1q+strideq*1]
+-%endif
+-%if %1 == 4
+-    lea       stride3q, [strideq*3]
++    mova            %1, [%3]
++    mova            %2, [%3+64]
++    psrldq          %1, 2 + %4
++    psrldq          %2, 2 + %4
++    punpcklqdq      %1, %2
+ %endif
+ %endmacro
+ 
+-%macro LOAD_BLOCK 2-3 0 ; w, h, init_min_max
+-    mov             kd, 1
+-    pxor           m15, m15                     ; sum
+-%if %2 == 8
+-    pxor           m12, m12
+- %if %1 == 4
+-    movd           xm4, [dstq +strideq*0]
+-    movd           xm6, [dstq +strideq*1]
+-    movd           xm5, [dstq +strideq*2]
+-    movd           xm7, [dstq +stride3q ]
+-    vinserti128     m4, [dst4q+strideq*0], 1
+-    vinserti128     m6, [dst4q+strideq*1], 1
+-    vinserti128     m5, [dst4q+strideq*2], 1
+-    vinserti128     m7, [dst4q+stride3q ], 1
+-    punpckldq       m4, m6
+-    punpckldq       m5, m7
+- %else
+-    movq           xm4, [dstq+strideq*0]
+-    movq           xm5, [dstq+strideq*1]
+-    vinserti128     m4, [dstq+strideq*2], 1
+-    vinserti128     m5, [dstq+stride3q ], 1
+- %endif
+-    punpcklqdq      m4, m5
++%macro LOAD_TAP_4x8 4 ; dst, tmp, base_expr, dx (-2..+2)
++%if %4 == -2
++    mova            %1, [%3]
++    shufps          %1, [%3+32], 0x88
++%elif %4 == 2
++    mova            %1, [%3]
++    shufps          %1, [%3+32], 0xdd
+ %else
+-    movd           xm4, [dstq+strideq*0]
+-    movd           xm5, [dstq+strideq*1]
+-    vinserti128     m4, [dstq+strideq*2], 1
+-    vinserti128     m5, [dstq+stride3q ], 1
+-    punpckldq       m4, m5
+-%endif
+-%if %3 == 1
+-    mova            m7, m4                      ; min
+-    mova            m8, m4                      ; max
++    mova            %1, [%3]
++    mova            %2, [%3+32]
++    psrlq           %1, (2 + %4) * 8
++    psrlq           %2, (2 + %4) * 8
++    shufps          %1, %2, 0x88
+ %endif
+ %endmacro
+ 
+-%macro ACCUMULATE_TAP_BYTE 7-8 0 ; tap_offset, shift, mask, strength
+-                                 ; mul_tap, w, h, clip
+-    ; load p0/p1
+-    movsxd     dirjmpq, [dirq+kq*4+%1*2*4]
+-    add        dirjmpq, tableq
+-    call       dirjmpq
+-
+-%if %8 == 1
+-    pmaxub          m7, m5
+-    pminub          m8, m5
+-    pmaxub          m7, m6
+-    pminub          m8, m6
++%macro LOAD_TAP_4x4 4 ; dst, tmp, base_expr, dx (-2..+2)
++%if %4 == -2
++    mova            %1, [%3]
++    shufps          %1, [%3+16], 0x88
++%elif %4 == 2
++    mova            %1, [%3]
++    shufps          %1, [%3+16], 0xdd
++%else
++    mova            %1, [%3]
++    mova            %2, [%3+16]
++    psrlq           %1, (2 + %4) * 8
++    psrlq           %2, (2 + %4) * 8
++    shufps          %1, %2, 0x88
+ %endif
++%endmacro
+ 
+-    ; accumulate sum[m15] over p0/p1
+-%if %7 == 4
+-    punpcklbw       m5, m6
+-    punpcklbw       m6, m4, m4
+-    psubusb         m9, m5, m6
+-    psubusb         m5, m6, m5
+-    por             m9, m5     ; abs_diff_p01(p01 - px)
+-    pcmpeqb         m5, m9
+-    por             m5, %5
+-    psignb          m6, %5, m5
+-    psrlw           m5, m9, %2 ; emulate 8-bit shift
+-    pand            m5, %3
+-    psubusb         m5, %4, m5
+-    pminub          m5, m9
+-    pmaddubsw       m5, m6
+-    paddw          m15, m5
++%macro LOAD_TAP_BUF 3 ; dst_reg, dy_expr, dx
++%if CDEF_IS_4x4
++    LOAD_TAP_4x4    %1, m2, tmpq %+ %2, %3
++%elif CDEF_IS_4x8
++    LOAD_TAP_4x8    %1, m2, tmpq %+ %2, %3
+ %else
+-    psubusb         m9, m5, m4
+-    psubusb         m5, m4, m5
+-    psubusb        m11, m6, m4
+-    psubusb         m6, m4, m6
+-    por             m9, m5      ; abs_diff_p0(p0 - px)
+-    por            m11, m6      ; abs_diff_p1(p1 - px)
+-    pcmpeqb         m5, m9
+-    pcmpeqb         m6, m11
+-    punpckhbw      m10, m9, m11
+-    punpcklbw       m9, m11
+-    por             m5, %5
+-    por            m11, m6, %5
+-    punpckhbw       m6, m5, m11
+-    punpcklbw       m5, m11
+-    psignb         m11, %5, m6
+-    psrlw           m6, m10, %2 ; emulate 8-bit shift
+-    pand            m6, %3
+-    psubusb         m6, %4, m6
+-    pminub          m6, m10
+-    pmaddubsw       m6, m11
+-    paddw          m12, m6
+-    psignb         m11, %5, m5
+-    psrlw           m5, m9, %2  ; emulate 8-bit shift
+-    pand            m5, %3
+-    psubusb         m5, %4, m5
+-    pminub          m5, m9
+-    pmaddubsw       m5, m11
+-    paddw          m15, m5
++    LOAD_TAP_8x8    %1, m2, tmpq %+ %2, %3
+ %endif
+ %endmacro
+ 
+-%macro ADJUST_PIXEL 4-5 0 ; w, h, zero, pw_2048, clip
+-%if %2 == 4
+- %if %5 == 1
+-    punpcklbw       m4, %3
+- %endif
+-    pcmpgtw         %3, m15
+-    paddw          m15, %3
+-    pmulhrsw       m15, %4
+- %if %5 == 0
+-    packsswb       m15, m15
+-    paddb           m4, m15
+- %else
+-    paddw           m4, m15
+-    packuswb        m4, m4 ; clip px in [0x0,0xff]
+-    pminub          m4, m7
+-    pmaxub          m4, m8
+- %endif
+-    vextracti128   xm5, m4, 1
+-    movd   [dstq+strideq*0], xm4
+-    movd   [dstq+strideq*2], xm5
+-    pextrd [dstq+strideq*1], xm4, 1
+-    pextrd [dstq+stride3q ], xm5, 1
++; Zero-Port-5 factorized OOB mask loader: oob(dy, dx) = oob_y[dy] | oob_x[dx]
++; r9q = oobx_ptr, oobq = oob_y_ptr (at dy = 0)
++%macro LOAD_TAP_OOB 3 ; dst_reg, dy_expr, dx
++%if %3 == 0
++    mova            %1, [oobq %+ %2]
+ %else
+-    pcmpgtw         m6, %3, m12
+-    pcmpgtw         m5, %3, m15
+-    paddw          m12, m6
+-    paddw          m15, m5
+- %if %5 == 1
+-    punpckhbw       m5, m4, %3
+-    punpcklbw       m4, %3
+- %endif
+-    pmulhrsw       m12, %4
+-    pmulhrsw       m15, %4
+- %if %5 == 0
+-    packsswb       m15, m12
+-    paddb           m4, m15
++ %if %3 == -2
++  %assign %%XIDX 0
++ %elif %3 == -1
++  %assign %%XIDX 1
++ %elif %3 == 1
++  %assign %%XIDX 2
+  %else
+-    paddw           m5, m12
+-    paddw           m4, m15
+-    packuswb        m4, m5 ; clip px in [0x0,0xff]
+-    pminub          m4, m7
+-    pmaxub          m4, m8
++  %assign %%XIDX 3
+  %endif
+-    vextracti128   xm5, m4, 1
+- %if %1 == 4
+-    movd   [dstq +strideq*0], xm4
+-    movd   [dst4q+strideq*0], xm5
+-    pextrd [dstq +strideq*1], xm4, 1
+-    pextrd [dst4q+strideq*1], xm5, 1
+-    pextrd [dstq +strideq*2], xm4, 2
+-    pextrd [dst4q+strideq*2], xm5, 2
+-    pextrd [dstq +stride3q ], xm4, 3
+-    pextrd [dst4q+stride3q ], xm5, 3
++ %if CDEF_IS_8x8
++    vpbroadcastq    %1, [r9q + %%XIDX * 8]
+  %else
+-    movq   [dstq+strideq*0], xm4
+-    movq   [dstq+strideq*2], xm5
+-    movhps [dstq+strideq*1], xm4
+-    movhps [dstq+stride3q ], xm5
++    vpbroadcastd    %1, [r9q + %%XIDX * 4]
++ %endif
++ %ifnidn %2, +0
++    por             %1, [oobq %+ %2]
+  %endif
+ %endif
+ %endmacro
+ 
+-%macro BORDER_PREP_REGS 2 ; w, h
+-    ; off1/2/3[k] [6 total] from [tapq+12+(dir+0/2/6)*2+k]
+-    mov           dird, r7m
+-    lea           dirq, [tableq+dirq*2+14]
+-%if %1*%2*2/mmsize > 1
+- %if %1 == 4
+-    DEFINE_ARGS dst, stride, k, dir, stk, pri, sec, stride3, h, off
++; Accumulate one tap into (pos_acc, neg_acc).
++; Uses m0, m1, m2, m5 (and m3 when border == 1).
++; args: dy_expr, dx, str_reg, mask_reg, shift_xreg, pos_acc, neg_acc,
++;       wt2 (0=wt1, 1=wt2), init_acc (1=mova, 0=paddb), do_mm (0/1), border (0/1)
++%macro CDEF_TAP_CORE 11
++    LOAD_TAP_BUF    m5, %1, %2
++%if %11
++    LOAD_TAP_OOB    m3, %1, %2
++%endif
++%if %10
++    pmaxub          m7, m5
++ %if %11
++    por             m0, m5, m3
++    pminub          m8, m0
+  %else
+-    DEFINE_ARGS dst, stride, k, dir, stk, pri, sec, h, off
++    pminub          m8, m5
+  %endif
+-    mov             hd, %1*%2*2/mmsize
++%endif
++    psubusb         m0, m5, m4
++    psubusb         m1, m4, m5
++    por             m2, m0, m1
++%if %11
++    pandn           m2, m3, m2          ; adiff = 0 where OOB!
++%endif
++    psrlw           m5, m2, %5
++    pand            m5, %4
++    psubusb         m5, %3, m5
++    pminub          m5, m2
++    pminub          m0, m5
++    pminub          m1, m5
++%if %8
++    paddb           m0, m0
++    paddb           m1, m1
++%endif
++%if %9
++    mova            %6, m0
++    mova            %7, m1
+ %else
+-    DEFINE_ARGS dst, stride, k, dir, stk, pri, sec, stride3, off
++    paddb           %6, m0
++    paddb           %7, m1
+ %endif
+-    lea           stkq, [px]
+-    pxor           m11, m11
+ %endmacro
+ 
+-%macro BORDER_LOAD_BLOCK 2-3 0 ; w, h, init_min_max
+-    mov             kd, 1
+-%if %1 == 4
+-    movq           xm4, [stkq+32*0]
+-    movhps         xm4, [stkq+32*1]
+-    movq           xm5, [stkq+32*2]
+-    movhps         xm5, [stkq+32*3]
+-    vinserti128     m4, xm5, 1
++; Fused P0 + S0 tap for directions 1, 3, 5, 7 (computes shared tap ONCE!)
++; Adds (w0*c_pri + 2*c_sec) into (m15, m6) and updates min/max (m7, m8).
++%macro CDEF_PS_TAP_PS0 3 ; dy_expr, dx, init_acc (0/1)
++    LOAD_TAP_BUF    m5, %1, %2
++%if CDEF_BORDER
++    LOAD_TAP_OOB    m3, %1, %2
++    pmaxub          m7, m5
++    por             m0, m5, m3
++    pminub          m8, m0
+ %else
+-    mova           xm4, [stkq+32*0]             ; px
+-    vinserti128     m4, [stkq+32*1], 1
++    pmaxub          m7, m5
++    pminub          m8, m5
+ %endif
+-    pxor           m15, m15                     ; sum
+-%if %3 == 1
+-    mova            m7, m4                      ; max
+-    mova            m8, m4                      ; min
++    psubusb         m0, m5, m4
++    psubusb         m1, m4, m5
++    por             m2, m0, m1
++%if CDEF_BORDER
++    pandn           m2, m3, m2          ; adiff = 0 where OOB; m3 is now FREE!
+ %endif
+-%endmacro
+-
+-%macro ACCUMULATE_TAP_WORD 6-7 0 ; tap_offset, shift, mask, strength
+-                                 ; mul_tap, w, clip
+-    ; load p0/p1
+-    movsx         offq, byte [dirq+kq+%1]       ; off1
+-%if %6 == 4
+-    movq           xm5, [stkq+offq*2+32*0]      ; p0
+-    movq           xm6, [stkq+offq*2+32*2]
+-    movhps         xm5, [stkq+offq*2+32*1]
+-    movhps         xm6, [stkq+offq*2+32*3]
+-    vinserti128     m5, xm6, 1
++    ; c_pri in m5:
++    psrlw           m5, m2, xm13
++    pand            m5, m10
++    psubusb         m5, m9, m5
++    pminub          m5, m2
++    ; c_sec in m3:
++    psrlw           m3, m2, xm14
++    pand            m3, m12
++    psubusb         m3, m11, m3
++    pminub          m3, m2
++    ; w0*c_pri + 2*c_sec in m5:
++    paddb           m3, m3
++    test          r10b, 1
++    jz %%even
++    paddb           m3, m5              ; 2*c_sec + c_pri
++    paddb           m5, m5              ; 2*c_pri
++    paddb           m5, m3              ; 3*c_pri + 2*c_sec
++    jmp %%apply
++%%even:
++    paddb           m5, m5              ; 2*c_pri
++    paddb           m5, m5              ; 4*c_pri
++    paddb           m5, m3              ; 4*c_pri + 2*c_sec
++%%apply:
++    pcmpeqb         m0, m2
++    pcmpeqb         m1, m2
++    pand            m0, m5
++    pand            m1, m5
++%if %3
++    mova           m15, m0
++    mova            m6, m1
+ %else
+-    movu           xm5, [stkq+offq*2+32*0]      ; p0
+-    vinserti128     m5, [stkq+offq*2+32*1], 1
++    paddb          m15, m0
++    paddb           m6, m1
+ %endif
+-    neg           offq                          ; -off1
+-%if %6 == 4
+-    movq           xm6, [stkq+offq*2+32*0]      ; p1
+-    movq           xm9, [stkq+offq*2+32*2]
+-    movhps         xm6, [stkq+offq*2+32*1]
+-    movhps         xm9, [stkq+offq*2+32*3]
+-    vinserti128     m6, xm9, 1
++%endmacro
++
++; Primary P1 tap with direct w1 (2 if even, 3 if odd) for d13/d57 after fused PS0
++%macro CDEF_PS_TAP_P1 2 ; dy_expr, dx
++    LOAD_TAP_BUF    m5, %1, %2
++%if CDEF_BORDER
++    LOAD_TAP_OOB    m3, %1, %2
++    pmaxub          m7, m5
++    por             m0, m5, m3
++    pminub          m8, m0
+ %else
+-    movu           xm6, [stkq+offq*2+32*0]      ; p1
+-    vinserti128     m6, [stkq+offq*2+32*1], 1
++    pmaxub          m7, m5
++    pminub          m8, m5
+ %endif
+-%if %7 == 1
+-    ; out of bounds values are set to a value that is a both a large unsigned
+-    ; value and a negative signed value.
+-    ; use signed max and unsigned min to remove them
+-    pmaxsw          m7, m5                      ; max after p0
+-    pminuw          m8, m5                      ; min after p0
+-    pmaxsw          m7, m6                      ; max after p1
+-    pminuw          m8, m6                      ; min after p1
++    psubusb         m0, m5, m4
++    psubusb         m1, m4, m5
++    por             m2, m0, m1
++%if CDEF_BORDER
++    pandn           m2, m3, m2
+ %endif
++    psrlw           m5, m2, xm13
++    pand            m5, m10
++    psubusb         m5, m9, m5
++    pminub          m5, m2
++    paddb           m3, m5, m5          ; 2 * c_pri
++    test          r10b, 1
++    jz %%p1_even
++    paddb           m3, m5              ; 3 * c_pri
++%%p1_even:
++    pcmpeqb         m0, m2
++    pcmpeqb         m1, m2
++    pand            m0, m3
++    pand            m1, m3
++    paddb          m15, m0
++    paddb           m6, m1
++%endmacro
+ 
+-    ; accumulate sum[m15] over p0/p1
+-    ; calculate difference before converting
+-    psubw           m5, m4                      ; diff_p0(p0 - px)
+-    psubw           m6, m4                      ; diff_p1(p1 - px)
+-
+-    ; convert to 8-bits with signed saturation
+-    ; saturating to large diffs has no impact on the results
+-    packsswb        m5, m6
+-
+-    ; group into pairs so we can accumulate using maddubsw
+-    pshufb          m5, m12
+-    pabsb           m9, m5
+-    psignb         m10, %5, m5
+-    psrlw           m5, m9, %2                  ; emulate 8-bit shift
+-    pand            m5, %3
+-    psubusb         m5, %4, m5
+-
+-    ; use unsigned min since abs diff can equal 0x80
+-    pminub          m5, m9
+-    pmaddubsw       m5, m10
+-    paddw          m15, m5
++%macro CDEF_PRI_MID 2 ; pos_acc, neg_acc (pri_odd in r10b bit 0)
++    test          r10b, 1
++    jnz %%skip_dbl
++    paddb           %1, %1
++    paddb           %2, %2
++%%skip_dbl:
+ %endmacro
+ 
+-%macro BORDER_ADJUST_PIXEL 2-3 0 ; w, pw_2048, clip
+-    pcmpgtw         m9, m11, m15
+-    paddw          m15, m9
+-    pmulhrsw       m15, %2
+-    paddw           m4, m15
+-%if %3 == 1
+-    pminsw          m4, m7
+-    pmaxsw          m4, m8
++%macro CDEF_PRI_END 2 ; pos_acc, neg_acc
++    test          r10b, 1
++    jz %%even
++    paddb           m0, %1, %1
++    paddb           m1, %2, %2
++    paddb           %1, m0
++    paddb           %2, m1
++    jmp %%done
++%%even:
++    paddb           %1, %1
++    paddb           %2, %2
++%%done:
++%endmacro
++
++%macro CDEF_EPILOGUE_PIXEL 3 ; pos_acc, neg_acc, do_clip (0/1)
++    psubusb         m2, %1, %2
++    psubusb         m1, %2, %1
++    vpbroadcastd    m0, [base+pb_8]
++    vpbroadcastd    m3, [base+pb_0f]
++    paddb           m2, m0
++    paddb           m1, m0
++    psrlw           m2, 4
++    psrlw           m1, 4
++    pand            m2, m3
++    pand            m1, m3
++    paddusb         m4, m2
++    psubusb         m4, m1
++%if %3
++    pminub          m4, m7
++    pmaxub          m4, m8
+ %endif
+-    packuswb        m4, m4
+-    vextracti128   xm5, m4, 1
+-%if %1 == 4
++%endmacro
++
++%macro CDEF_STORE_RESULT 0
++%if CDEF_IS_4x4
+     movd   [dstq+strideq*0], xm4
+     pextrd [dstq+strideq*1], xm4, 1
+-    movd   [dstq+strideq*2], xm5
+-    pextrd [dstq+stride3q ], xm5, 1
++    pextrd [dstq+strideq*2], xm4, 2
++    pextrd [dstq+stride3q ], xm4, 3
++%elif CDEF_IS_4x8
++    vextracti128   xm5, m4, 1
++    movd   [dstq +strideq*0], xm4
++    pextrd [dstq +strideq*1], xm4, 1
++    pextrd [dst4q+strideq*0], xm4, 2
++    pextrd [dst4q+strideq*1], xm4, 3
++    movd   [dstq +strideq*2], xm5
++    pextrd [dstq +stride3q ], xm5, 1
++    pextrd [dst4q+strideq*2], xm5, 2
++    pextrd [dst4q+stride3q ], xm5, 3
+ %else
+-    movq [dstq+strideq*0], xm4
+-    movq [dstq+strideq*1], xm5
++    vextracti128   xm5, m4, 1
++    movq   [dstq+strideq*0], xm4
++    movhps [dstq+strideq*2], xm4
++    movq   [dstq+strideq*1], xm5
++    movhps [dstq+stride3q ], xm5
++    lea           dstq, [dstq+strideq*4]
++    add           tmpq, 32*4
++ %if CDEF_BORDER
++    add           oobq, 32*5
++ %endif
++    dec           cntd
+ %endif
+ %endmacro
+ 
+-%macro CDEF_FILTER 2 ; w, h
+-INIT_YMM avx2
+-cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
+-                                          pri, sec, dir, damping, edge
+-    mov          edged, edgem
+-    cmp          edged, 0xf
+-    jne .border_block
+-
+-    PUSH           r11
+-    PUSH           r12
+-%if %2 == 4
+-%assign regs_used 13
+-    ALLOC_STACK   0x60, 16
+-    pmovzxbw       xm0, [leftq+1]
+-    vpermq          m0, m0, q0110
+-    psrldq          m1, m0, 4
+-    vpalignr        m2, m0, m0, 12
+-    movu    [rsp+0x10], m0
+-    movu    [rsp+0x28], m1
+-    movu    [rsp+0x40], m2
+-%elif %1 == 4
+-%assign regs_used 14
+-    PUSH           r13
+-    ALLOC_STACK 8*2+%1*%2*1, 16
+-    pmovzxwd        m0, [leftq]
+-    mova    [rsp+0x10], m0
+-%else
+-%assign regs_used 15
+-    PUSH           r13
+-    PUSH           r14
+-    ALLOC_STACK 8*4+%1*%2*2+32, 16
+-    lea            r11, [strideq*3]
+-    movu           xm4, [dstq+strideq*2]
+-    pmovzxwq        m0, [leftq+0]
+-    pmovzxwq        m1, [leftq+8]
+-    vinserti128     m4, [dstq+r11], 1
+-    pmovzxbd        m2, [leftq+1]
+-    pmovzxbd        m3, [leftq+9]
+-    mov       [rsp+16], botq
+-    mova    [rsp+0x20], m0
+-    mova    [rsp+0x40], m1
+-    mova    [rsp+0x60], m2
+-    mova    [rsp+0x80], m3
+-    mova    [rsp+0xa0], m4
+-    lea           botq, [dstq+strideq*4]
+-%endif
+-
+- DEFINE_ARGS dst, stride, left, top, bot, pri, secdmp, zero, pridmp, damping
+-    mov       dampingd, r8m
+-    xor          zerod, zerod
+-    movifnidn     prid, prim
+-    sub       dampingd, 31
+-    movifnidn  secdmpd, secdmpm
+-    test          prid, prid
+-    jz .sec_only
+-    movd           xm0, prid
+-    lzcnt      pridmpd, prid
+-    add        pridmpd, dampingd
+-    cmovs      pridmpd, zerod
+-    mov        [rsp+0], pridmpq                 ; pri_shift
+-    test       secdmpd, secdmpd
+-    jz .pri_only
+-    movd           xm1, secdmpd
+-    lzcnt      secdmpd, secdmpd
+-    add        secdmpd, dampingd
+-    mov        [rsp+8], secdmpq                 ; sec_shift
+-
+- DEFINE_ARGS dst, stride, left, top, bot, pri, secdmp, table, pridmp
+-    lea         tableq, [tap_table]
+-    vpbroadcastb   m13, [tableq+pridmpq]        ; pri_shift_mask
+-    vpbroadcastb   m14, [tableq+secdmpq]        ; sec_shift_mask
+-
+-    ; pri/sec_taps[k] [4 total]
+- DEFINE_ARGS dst, stride, left, top, bot, pri, sec, table, dir
+-    vpbroadcastb    m0, xm0                     ; pri_strength
+-    vpbroadcastb    m1, xm1                     ; sec_strength
+-    and           prid, 1
+-    lea           priq, [tableq+priq*2+8]       ; pri_taps
+-    lea           secq, [tableq+12]             ; sec_taps
+-
+-    PREP_REGS       %1, %2
+-%if %1*%2 > mmsize
+-.v_loop:
+-%endif
+-    LOAD_BLOCK      %1, %2, 1
+-.k_loop:
+-    vpbroadcastb    m2, [priq+kq]                          ; pri_taps
+-    vpbroadcastb    m3, [secq+kq]                          ; sec_taps
+-    ACCUMULATE_TAP_BYTE 2, [rsp+0], m13, m0, m2, %1, %2, 1 ; dir + 0
+-    ACCUMULATE_TAP_BYTE 4, [rsp+8], m14, m1, m3, %1, %2, 1 ; dir + 2
+-    ACCUMULATE_TAP_BYTE 0, [rsp+8], m14, m1, m3, %1, %2, 1 ; dir - 2
+-    dec             kq
+-    jge .k_loop
+-
+-    vpbroadcastd   m10, [pw_2048]
+-    pxor            m9, m9
+-    ADJUST_PIXEL    %1, %2, m9, m10, 1
+-%if %1*%2 > mmsize
+-    lea           dstq, [dstq+strideq*4]
+-    lea          top1q, [rsp+0xa0]
+-    lea          top2q, [rsp+0xb0]
+-    mov           botq, [rsp+16]
+-    add             hq, 4
+-    jl .v_loop
+-%endif
+-    RET
++%macro CDEF_PS_TAP_P 4 ; dy_expr, dx, init_acc, do_mm
++    CDEF_TAP_CORE %1, %2, m9, m10, xm13, m15, m6, 0, %3, %4, CDEF_BORDER
++%endmacro
++%macro CDEF_PS_TAP_S 4 ; dy_expr, dx, wt2, do_mm
++    CDEF_TAP_CORE %1, %2, m11, m12, xm14, m15, m6, %3, 0, %4, CDEF_BORDER
++%endmacro
++%macro CDEF_P_TAP 3 ; dy_expr, dx, init_acc
++    CDEF_TAP_CORE %1, %2, m8, m9, xm10, m7, m6, 0, %3, 0, CDEF_BORDER
++%endmacro
++%macro CDEF_S_TAP 3 ; dy_expr, dx, init_acc
++    CDEF_TAP_CORE %1, %2, m8, m9, xm10, m7, m6, 0, %3, 0, CDEF_BORDER
++%endmacro
+ 
+-.pri_only:
+- DEFINE_ARGS dst, stride, left, top, bot, pri, _, table, pridmp
+-    lea         tableq, [tap_table]
+-    vpbroadcastb   m13, [tableq+pridmpq]        ; pri_shift_mask
+-    ; pri/sec_taps[k] [4 total]
+- DEFINE_ARGS dst, stride, left, top, bot, pri, _, table, dir
+-    vpbroadcastb    m0, xm0                     ; pri_strength
+-    and           prid, 1
+-    lea           priq, [tableq+priq*2+8]       ; pri_taps
+-    PREP_REGS       %1, %2
+-    vpbroadcastd    m3, [pw_2048]
+-    pxor            m1, m1
+-%if %1*%2 > mmsize
+-.pri_v_loop:
+-%endif
+-    LOAD_BLOCK      %1, %2
+-.pri_k_loop:
+-    vpbroadcastb    m2, [priq+kq]                       ; pri_taps
+-    ACCUMULATE_TAP_BYTE 2, [rsp+0], m13, m0, m2, %1, %2 ; dir + 0
+-    dec             kq
+-    jge .pri_k_loop
+-    ADJUST_PIXEL    %1, %2, m1, m3
+-%if %1*%2 > mmsize
+-    lea           dstq, [dstq+strideq*4]
+-    lea          top1q, [rsp+0xa0]
+-    lea          top2q, [rsp+0xb0]
+-    mov           botq, [rsp+16]
+-    add             hq, 4
+-    jl .pri_v_loop
++%macro CDEF_LOAD_PX 1 ; init_mm (0/1)
++    LOAD_TAP_BUF    m4, +0, 0
++%if %1
++    mova            m7, m4
++    mova            m8, m4
+ %endif
+-    RET
++%endmacro
+ 
+-.sec_only:
+- DEFINE_ARGS dst, stride, left, top, bot, _, secdmp, zero, _, damping
+-    movd           xm1, secdmpd
+-    lzcnt      secdmpd, secdmpd
+-    add        secdmpd, dampingd
+-    mov        [rsp+8], secdmpq                 ; sec_shift
+- DEFINE_ARGS dst, stride, left, top, bot, _, secdmp, table
+-    lea         tableq, [tap_table]
+-    vpbroadcastb   m14, [tableq+secdmpq]        ; sec_shift_mask
+-    ; pri/sec_taps[k] [4 total]
+- DEFINE_ARGS dst, stride, left, top, bot, _, sec, table, dir
+-    vpbroadcastb    m1, xm1                     ; sec_strength
+-    lea           secq, [tableq+12]             ; sec_taps
+-    PREP_REGS       %1, %2
+-    vpbroadcastd    m2, [pw_2048]
+-    pxor            m0, m0
+-%if %1*%2 > mmsize
+-.sec_v_loop:
++%macro CDEF_LOOP_END 2 ; lbl, done_lbl
++%if CDEF_IS_8x8
++    jnz %1
+ %endif
+-    LOAD_BLOCK      %1, %2
+-.sec_k_loop:
+-    vpbroadcastb    m3, [secq+kq]                       ; sec_taps
+-    ACCUMULATE_TAP_BYTE 4, [rsp+8], m14, m1, m3, %1, %2 ; dir + 2
+-    ACCUMULATE_TAP_BYTE 0, [rsp+8], m14, m1, m3, %1, %2 ; dir - 2
+-    dec             kq
+-    jge .sec_k_loop
+-    ADJUST_PIXEL    %1, %2, m0, m2
+-%if %1*%2 > mmsize
+-    lea           dstq, [dstq+strideq*4]
+-    lea          top1q, [rsp+0xa0]
+-    lea          top2q, [rsp+0xb0]
+-    mov           botq, [rsp+16]
+-    add             hq, 4
+-    jl .sec_v_loop
+-%endif
+-    RET
++    jmp %2
++%endmacro
+ 
+-.d0k0:
+-%if %1 == 4
+- %if %2 == 4
+-    vpbroadcastq    m6, [dstq+strideq*1-1]
+-    vpbroadcastq   m10, [dstq+strideq*2-1]
+-    movd           xm5, [topq+strideq*1+1]
+-    movd           xm9, [dstq+strideq*0+1]
+-    psrldq         m11, m6, 2
+-    psrldq         m12, m10, 2
+-    vinserti128     m6, [dstq+stride3q -1], 1
+-    vinserti128    m10, [botq          -1], 1
+-    vpblendd        m5, m11, 0x10
+-    vpblendd        m9, m12, 0x10
+-    movu           m11, [blend_4x4+16]
+-    punpckldq       m6, m10
+-    punpckldq       m5, m9
+-    vpblendvb       m6, [rsp+gprsize+0x28], m11
+- %else
+-    movd           xm5, [topq +strideq*1+1]
+-    movq           xm6, [dstq +strideq*1-1]
+-    movq          xm10, [dstq +stride3q -1]
+-    movq          xm11, [dst4q+strideq*1-1]
+-    pinsrd         xm5, [dstq +strideq*0+1], 1
+-    movhps         xm6, [dstq +strideq*2-1]
+-    movhps        xm10, [dst4q+strideq*0-1]
+-    movhps        xm11, [dst4q+strideq*2-1]
+-    psrldq         xm9, xm6, 2
+-    shufps         xm5, xm9, q2010   ; -1 +0 +1 +2
+-    shufps         xm6, xm10, q2020  ; +1 +2 +3 +4
+-    psrldq         xm9, xm11, 2
+-    psrldq        xm10, 2
+-    shufps        xm10, xm9, q2020   ; +3 +4 +5 +6
+-    movd           xm9, [dst4q+stride3q -1]
+-    pinsrd         xm9, [botq           -1], 1
+-    shufps        xm11, xm9, q1020   ; +5 +6 +7 +8
+-    pmovzxbw        m9, [leftq+3]
+-    vinserti128     m6, xm11, 1
+-    movu           m11, [blend_4x8_0+4]
+-    vinserti128     m5, xm10, 1
+-    vpblendvb       m6, m9, m11
+- %endif
+-%else
+-    lea            r13, [blend_8x8_0+16]
+-    movq           xm5, [top2q         +1]
+-    vbroadcasti128 m10, [dstq+strideq*1-1]
+-    vbroadcasti128 m11, [dstq+strideq*2-1]
+-    movhps         xm5, [dstq+strideq*0+1]
+-    vinserti128     m6, m10, [dstq+stride3q-1], 1
+-    vinserti128     m9, m11, [botq         -1], 1
+-    psrldq         m10, 2
+-    psrldq         m11, 2
+-    punpcklqdq      m6, m9
+-    movu            m9, [r13+hq*2*1+16*1]
+-    punpcklqdq     m10, m11
+-    vpblendd        m5, m10, 0xF0
+-    vpblendvb       m6, [rsp+gprsize+0x60+hq*8+64+8*1], m9
+-%endif
+-    ret
+-.d1k0:
+-.d2k0:
+-.d3k0:
+-%if %1 == 4
+- %if %2 == 4
+-    movq           xm6, [dstq+strideq*0-1]
+-    movq           xm9, [dstq+strideq*1-1]
+-    vinserti128     m6, [dstq+strideq*2-1], 1
+-    vinserti128     m9, [dstq+stride3q -1], 1
+-    movu           m11, [rsp+gprsize+0x10]
+-    pcmpeqd        m12, m12
+-    psrldq          m5, m6, 2
+-    psrldq         m10, m9, 2
+-    psrld          m12, 24
+-    punpckldq       m6, m9
+-    punpckldq       m5, m10
+-    vpblendvb       m6, m11, m12
+- %else
+-    movq           xm6, [dstq +strideq*0-1]
+-    movq           xm9, [dstq +strideq*2-1]
+-    movhps         xm6, [dstq +strideq*1-1]
+-    movhps         xm9, [dstq +stride3q -1]
+-    movq          xm10, [dst4q+strideq*0-1]
+-    movhps        xm10, [dst4q+strideq*1-1]
+-    psrldq         xm5, xm6, 2
+-    psrldq        xm11, xm9, 2
+-    shufps         xm5, xm11, q2020
+-    movq          xm11, [dst4q+strideq*2-1]
+-    movhps        xm11, [dst4q+stride3q -1]
+-    shufps         xm6, xm9, q2020
+-    shufps         xm9, xm10, xm11, q2020
+-    vinserti128     m6, xm9, 1
+-    pmovzxbw        m9, [leftq+1]
+-    psrldq        xm10, 2
+-    psrldq        xm11, 2
+-    shufps        xm10, xm11, q2020
+-    vpbroadcastd   m11, [blend_4x8_0+4]
+-    vinserti128     m5, xm10, 1
+-    vpblendvb       m6, m9, m11
+- %endif
+-%else
+-    movu           xm5, [dstq+strideq*0-1]
+-    movu           xm9, [dstq+strideq*1-1]
+-    vinserti128     m5, [dstq+strideq*2-1], 1
+-    vinserti128     m9, [dstq+stride3q -1], 1
+-    movu           m10, [blend_8x8_0+16]
+-    punpcklqdq      m6, m5, m9
+-    vpblendvb       m6, [rsp+gprsize+0x60+hq*8+64], m10
+-    psrldq          m5, 2
+-    psrldq          m9, 2
+-    punpcklqdq      m5, m9
+-%endif
+-    ret
+-.d4k0:
+-%if %1 == 4
+- %if %2 == 4
+-    vpbroadcastq   m10, [dstq+strideq*1-1]
+-    vpbroadcastq   m11, [dstq+strideq*2-1]
+-    movd           xm6, [topq+strideq*1-1]
+-    movd           xm9, [dstq+strideq*0-1]
+-    psrldq          m5, m10, 2
+-    psrldq         m12, m11, 2
+-    vpblendd        m6, m10, 0x10
+-    vpblendd        m9, m11, 0x10
+-    movu           m10, [blend_4x4]
+-    vinserti128     m5, [dstq+stride3q +1], 1
+-    vinserti128    m12, [botq          +1], 1
+-    punpckldq       m6, m9
+-    punpckldq       m5, m12
+-    vpblendvb       m6, [rsp+gprsize+0x40], m10
+- %else
+-    movd           xm6, [topq +strideq*1-1]
+-    movq           xm9, [dstq +strideq*1-1]
+-    movq          xm10, [dstq +stride3q -1]
+-    movq          xm11, [dst4q+strideq*1-1]
+-    pinsrd         xm6, [dstq +strideq*0-1], 1
+-    movhps         xm9, [dstq +strideq*2-1]
+-    movhps        xm10, [dst4q+strideq*0-1]
+-    movhps        xm11, [dst4q+strideq*2-1]
+-    psrldq         xm5, xm9, 2
+-    shufps         xm6, xm9, q2010
+-    psrldq         xm9, xm10, 2
+-    shufps         xm5, xm9, q2020
+-    shufps        xm10, xm11, q2020
+-    movd           xm9, [dst4q+stride3q +1]
+-    vinserti128     m6, xm10, 1
+-    pinsrd         xm9, [botq           +1], 1
+-    psrldq        xm11, 2
+-    pmovzxbw       m10, [leftq-1]
+-    shufps        xm11, xm9, q1020
+-    movu            m9, [blend_4x8_0]
+-    vinserti128     m5, xm11, 1
+-    vpblendvb       m6, m10, m9
+- %endif
+-%else
+-    lea            r13, [blend_8x8_0+8]
+-    movq           xm6, [top2q         -1]
+-    vbroadcasti128  m5, [dstq+strideq*1-1]
+-    vbroadcasti128  m9, [dstq+strideq*2-1]
+-    movhps         xm6, [dstq+strideq*0-1]
+-    movu           m11, [r13+hq*2*1+16*1]
+-    punpcklqdq     m10, m5, m9
+-    vinserti128     m5, [dstq+stride3q -1], 1
+-    vinserti128     m9, [botq          -1], 1
+-    vpblendd        m6, m10, 0xF0
+-    vpblendvb       m6, [rsp+gprsize+0x60+hq*8+64-8*1], m11
+-    psrldq          m5, 2
+-    psrldq          m9, 2
+-    punpcklqdq      m5, m9
+-%endif
+-    ret
+-.d5k0:
+-.d6k0:
+-.d7k0:
+-%if %1 == 4
+- %if %2 == 4
+-    movd           xm6, [topq+strideq*1  ]
+-    vpbroadcastd    m5, [dstq+strideq*1  ]
+-    vpbroadcastd    m9, [dstq+strideq*2  ]
+-    vpblendd       xm6, [dstq+strideq*0-4], 0x2
+-    vpblendd        m5, m9, 0x22
+-    vpblendd        m6, m5, 0x30
+-    vinserti128     m5, [dstq+stride3q   ], 1
+-    vpblendd        m5, [botq         -20], 0x20
+- %else
+-    movd           xm6, [topq +strideq*1]
+-    movd           xm5, [dstq +strideq*1]
+-    movd           xm9, [dstq +stride3q ]
+-    movd          xm10, [dst4q+strideq*1]
+-    movd          xm11, [dst4q+stride3q ]
+-    pinsrd         xm6, [dstq +strideq*0], 1
+-    pinsrd         xm5, [dstq +strideq*2], 1
+-    pinsrd         xm9, [dst4q+strideq*0], 1
+-    pinsrd        xm10, [dst4q+strideq*2], 1
+-    pinsrd        xm11, [botq           ], 1
+-    punpcklqdq     xm6, xm5
+-    punpcklqdq     xm5, xm9
+-    punpcklqdq     xm9, xm10
+-    punpcklqdq    xm10, xm11
+-    vinserti128     m6, xm9, 1
+-    vinserti128     m5, xm10, 1
+- %endif
+-%else
+-    movq           xm6, [top2q         ]
+-    movq           xm5, [dstq+strideq*1]
+-    movq           xm9, [dstq+stride3q ]
+-    movhps         xm6, [dstq+strideq*0]
+-    movhps         xm5, [dstq+strideq*2]
+-    movhps         xm9, [botq          ]
+-    vinserti128     m6, xm5, 1
+-    vinserti128     m5, xm9, 1
+-%endif
+-    ret
+-.d0k1:
+-%if %1 == 4
+- %if %2 == 4
+-    movd           xm6, [dstq+strideq*2-2]
+-    movd           xm9, [dstq+stride3q -2]
+-    movd           xm5, [topq+strideq*0+2]
+-    movd          xm10, [topq+strideq*1+2]
+-    pinsrw         xm6, [leftq+4], 0
+-    pinsrw         xm9, [leftq+6], 0
+-    vinserti128     m5, [dstq+strideq*0+2], 1
+-    vinserti128    m10, [dstq+strideq*1+2], 1
+-    vinserti128     m6, [botq+strideq*0-2], 1
+-    vinserti128     m9, [botq+strideq*1-2], 1
+-    punpckldq       m5, m10
+-    punpckldq       m6, m9
+- %else
+-    movq           xm6, [dstq +strideq*2-2]
+-    movd          xm10, [dst4q+strideq*2-2]
+-    movd           xm5, [topq +strideq*0+2]
+-    movq           xm9, [dst4q+strideq*0-2]
+-    movhps         xm6, [dstq +stride3q -2]
+-    pinsrw        xm10, [dst4q+stride3q   ], 3
+-    pinsrd         xm5, [topq +strideq*1+2], 1
+-    movhps         xm9, [dst4q+strideq*1-2]
+-    pinsrd        xm10, [botq +strideq*0-2], 2
+-    pinsrd         xm5, [dstq +strideq*0+2], 2
+-    pinsrd        xm10, [botq +strideq*1-2], 3
+-    pinsrd         xm5, [dstq +strideq*1+2], 3
+-    shufps        xm11, xm6, xm9, q3131
+-    shufps         xm6, xm9, q2020
+-    movu            m9, [blend_4x8_3+8]
+-    vinserti128     m6, xm10, 1
+-    vinserti128     m5, xm11, 1
+-    vpblendvb       m6, [rsp+gprsize+0x10+8], m9
+- %endif
+-%else
+-    lea            r13, [blend_8x8_1+16]
+-    movq           xm6, [dstq+strideq*2-2]
+-    movq           xm9, [dstq+stride3q -2]
+-    movq           xm5, [top1q         +2]
+-    movq          xm10, [top2q         +2]
+-    movu           m11, [r13+hq*2*2+16*2]
+-    vinserti128     m6, [botq+strideq*0-2], 1
+-    vinserti128     m9, [botq+strideq*1-2], 1
+-    vinserti128     m5, [dstq+strideq*0+2], 1
+-    vinserti128    m10, [dstq+strideq*1+2], 1
+-    punpcklqdq      m6, m9
+-    punpcklqdq      m5, m10
+-    vpblendvb       m6, [rsp+gprsize+0x20+hq*8+64+8*2], m11
+-%endif
+-    ret
+-.d1k1:
+-%if %1 == 4
+- %if %2 == 4
+-    vpbroadcastq    m6, [dstq+strideq*1-2]
+-    vpbroadcastq    m9, [dstq+strideq*2-2]
+-    movd           xm5, [topq+strideq*1+2]
+-    movd          xm10, [dstq+strideq*0+2]
+-    psrldq         m11, m6, 4
+-    psrldq         m12, m9, 4
+-    vpblendd        m5, m11, 0x10
+-    movq          xm11, [leftq+2]
+-    vinserti128     m6, [dstq+stride3q-2], 1
+-    punpckldq     xm11, xm11
+-    vpblendd       m10, m12, 0x10
+-    pcmpeqd        m12, m12
+-    pmovzxwd       m11, xm11
+-    psrld          m12, 16
+-    punpckldq       m6, m9
+-    vpbroadcastd    m9, [botq-2]
+-    vpblendvb       m6, m11, m12
+-    punpckldq       m5, m10
+-    vpblendd        m6, m9, 0x20
+- %else
+-    movd           xm5, [topq +strideq*1+2]
+-    movq           xm6, [dstq +strideq*1-2]
+-    movq           xm9, [dstq +stride3q -2]
+-    movq          xm10, [dst4q+strideq*1-2]
+-    movd          xm11, [dst4q+stride3q -2]
+-    pinsrd         xm5, [dstq +strideq*0+2], 1
+-    movhps         xm6, [dstq +strideq*2-2]
+-    movhps         xm9, [dst4q+strideq*0-2]
+-    movhps        xm10, [dst4q+strideq*2-2]
+-    pinsrd        xm11, [botq           -2], 1
+-    shufps         xm5, xm6, q3110
+-    shufps         xm6, xm9, q2020
+-    shufps         xm9, xm10, q3131
+-    shufps        xm10, xm11, q1020
+-    movu           m11, [blend_4x8_2+4]
+-    vinserti128     m6, xm10, 1
+-    vinserti128     m5, xm9, 1
+-    vpblendvb       m6, [rsp+gprsize+0x10+4], m11
+- %endif
++%macro CDEF_GEN_KERNELS 1 ; border (0/1)
++%assign CDEF_BORDER %1
++%if %1
++ %xdefine %%SFX _bdr
+ %else
+-    lea            r13, [blend_8x8_1+16]
+-    movq           xm5, [top2q         +2]
+-    vbroadcasti128  m6, [dstq+strideq*1-2]
+-    vbroadcasti128  m9, [dstq+strideq*2-2]
+-    movhps         xm5, [dstq+strideq*0+2]
+-    shufps         m10, m6, m9, q2121
+-    vinserti128     m6, [dstq+stride3q -2], 1
+-    vinserti128     m9, [botq          -2], 1
+-    movu           m11, [r13+hq*2*1+16*1]
+-    vpblendd        m5, m10, 0xF0
+-    punpcklqdq      m6, m9
+-    vpblendvb       m6, [rsp+gprsize+0x20+hq*8+64+8*1], m11
++ %xdefine %%SFX
+ %endif
+-    ret
+-.d2k1:
+-%if %1 == 4
+- %if %2 == 4
+-    movq          xm11, [leftq]
+-    movq           xm6, [dstq+strideq*0-2]
+-    movq           xm9, [dstq+strideq*1-2]
+-    vinserti128     m6, [dstq+strideq*2-2], 1
+-    vinserti128     m9, [dstq+stride3q -2], 1
+-    punpckldq     xm11, xm11
+-    psrldq          m5, m6, 4
+-    psrldq         m10, m9, 4
+-    pmovzxwd       m11, xm11
+-    punpckldq       m6, m9
+-    punpckldq       m5, m10
+-    pblendw         m6, m11, 0x05
+- %else
+-    movq           xm5, [dstq +strideq*0-2]
+-    movq           xm9, [dstq +strideq*2-2]
+-    movq          xm10, [dst4q+strideq*0-2]
+-    movq          xm11, [dst4q+strideq*2-2]
+-    movhps         xm5, [dstq +strideq*1-2]
+-    movhps         xm9, [dstq +stride3q -2]
+-    movhps        xm10, [dst4q+strideq*1-2]
+-    movhps        xm11, [dst4q+stride3q -2]
+-    shufps         xm6, xm5, xm9, q2020
+-    shufps         xm5, xm9, q3131
+-    shufps         xm9, xm10, xm11, q2020
+-    shufps        xm10, xm11, q3131
+-    pmovzxwd       m11, [leftq]
+-    vinserti128     m6, xm9, 1
+-    vinserti128     m5, xm10, 1
+-    pblendw         m6, m11, 0x55
+- %endif
++
++; ---- PRI + SEC (5 direction kernels) ----
++ALIGN function_align
++.ps_d04 %+ %%SFX:
++    CDEF_LOAD_PX    1
++    CDEF_PS_TAP_P   +dyq,    1, 1, 1
++    neg             dyq
++    CDEF_PS_TAP_P   +dyq,   -1, 0, 1
++    CDEF_PRI_MID    m15, m6
++    CDEF_PS_TAP_P   +dyq*2, -2, 0, 1
++    neg             dyq
++    CDEF_PS_TAP_P   +dyq*2,  2, 0, 1
++    CDEF_PRI_END    m15, m6
++    CDEF_PS_TAP_S   +dyq,    0, 1, 1
++    CDEF_PS_TAP_S   +0,      1, 1, 1
++    CDEF_PS_TAP_S   +0,     -1, 1, 1
++    CDEF_PS_TAP_S   +dyq*2,  0, 0, 1
++    CDEF_PS_TAP_S   +0,      2, 0, 1
++    CDEF_PS_TAP_S   +0,     -2, 0, 1
++    neg             dyq
++    CDEF_PS_TAP_S   +dyq,    0, 1, 1
++    CDEF_PS_TAP_S   +dyq*2,  0, 0, 1
++    neg             dyq
++    CDEF_EPILOGUE_PIXEL m15, m6, 1
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .ps_d04 %+ %%SFX, .pri_sec_done
++
++ALIGN function_align
++.ps_d13 %+ %%SFX:
++    CDEF_LOAD_PX    1
++    ; Fused P0+S0 at (0,+1),(0,-1) -> only 10 taps total instead of 12!
++    CDEF_PS_TAP_PS0 +0,      1, 1
++    CDEF_PS_TAP_PS0 +0,     -1, 0
++    CDEF_PS_TAP_P1  +dyq,    2
++    CDEF_PS_TAP_S   +dyq,    0, 1, 1
++    CDEF_PS_TAP_S   +dyq,   -2, 0, 1
++    CDEF_PS_TAP_S   +dyq*2,  1, 0, 1
++    neg             dyq
++    CDEF_PS_TAP_P1  +dyq,   -2
++    CDEF_PS_TAP_S   +dyq,    0, 1, 1
++    CDEF_PS_TAP_S   +dyq,    2, 0, 1
++    CDEF_PS_TAP_S   +dyq*2, -1, 0, 1
++    neg             dyq
++    CDEF_EPILOGUE_PIXEL m15, m6, 1
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .ps_d13 %+ %%SFX, .pri_sec_done
++
++ALIGN function_align
++.ps_d2 %+ %%SFX:
++    CDEF_LOAD_PX    1
++    CDEF_PS_TAP_P   +0,      1, 1, 1
++    CDEF_PS_TAP_P   +0,     -1, 0, 1
++    CDEF_PRI_MID    m15, m6
++    CDEF_PS_TAP_P   +0,      2, 0, 1
++    CDEF_PS_TAP_P   +0,     -2, 0, 1
++    CDEF_PRI_END    m15, m6
++    CDEF_PS_TAP_S   +CDEF_DY,    1, 1, 1
++    CDEF_PS_TAP_S   +CDEF_DY,   -1, 1, 1
++    CDEF_PS_TAP_S   -CDEF_DY,    1, 1, 1
++    CDEF_PS_TAP_S   -CDEF_DY,   -1, 1, 1
++    CDEF_PS_TAP_S   +CDEF_DY*2,  2, 0, 1
++    CDEF_PS_TAP_S   +CDEF_DY*2, -2, 0, 1
++    CDEF_PS_TAP_S   -CDEF_DY*2,  2, 0, 1
++    CDEF_PS_TAP_S   -CDEF_DY*2, -2, 0, 1
++    CDEF_EPILOGUE_PIXEL m15, m6, 1
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .ps_d2 %+ %%SFX, .pri_sec_done
++
++ALIGN function_align
++.ps_d57 %+ %%SFX:
++    CDEF_LOAD_PX    1
++    ; Fused P0+S0 at (+s,0),(-s,0) -> only 10 taps total instead of 12!
++    CDEF_PS_TAP_PS0 +dyq,    0, 1
++    CDEF_PS_TAP_P1  +dyq*2,  1
++    CDEF_PS_TAP_S   +dyq*2, -1, 0, 1
++    CDEF_PS_TAP_S   +dyq,    2, 0, 1
++    CDEF_PS_TAP_S   +0,      1, 1, 1
++    CDEF_PS_TAP_S   +0,     -1, 1, 1
++    neg             dyq
++    CDEF_PS_TAP_PS0 +dyq,    0, 0
++    CDEF_PS_TAP_P1  +dyq*2, -1
++    CDEF_PS_TAP_S   +dyq*2,  1, 0, 1
++    CDEF_PS_TAP_S   +dyq,   -2, 0, 1
++    neg             dyq
++    CDEF_EPILOGUE_PIXEL m15, m6, 1
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .ps_d57 %+ %%SFX, .pri_sec_done
++
++ALIGN function_align
++.ps_d6 %+ %%SFX:
++    CDEF_LOAD_PX    1
++    CDEF_PS_TAP_P   +CDEF_DY,    0, 1, 1
++    CDEF_PS_TAP_P   -CDEF_DY,    0, 0, 1
++    CDEF_PRI_MID    m15, m6
++    CDEF_PS_TAP_P   +CDEF_DY*2,  0, 0, 1
++    CDEF_PS_TAP_P   -CDEF_DY*2,  0, 0, 1
++    CDEF_PRI_END    m15, m6
++    CDEF_PS_TAP_S   +CDEF_DY,    1, 1, 1
++    CDEF_PS_TAP_S   +CDEF_DY,   -1, 1, 1
++    CDEF_PS_TAP_S   -CDEF_DY,    1, 1, 1
++    CDEF_PS_TAP_S   -CDEF_DY,   -1, 1, 1
++    CDEF_PS_TAP_S   +CDEF_DY*2,  2, 0, 1
++    CDEF_PS_TAP_S   +CDEF_DY*2, -2, 0, 1
++    CDEF_PS_TAP_S   -CDEF_DY*2,  2, 0, 1
++    CDEF_PS_TAP_S   -CDEF_DY*2, -2, 0, 1
++    CDEF_EPILOGUE_PIXEL m15, m6, 1
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .ps_d6 %+ %%SFX, .pri_sec_done
++
++; ---- PRI ONLY (5 direction kernels) ----
++ALIGN function_align
++.p_d04 %+ %%SFX:
++    CDEF_LOAD_PX    0
++    CDEF_P_TAP      +dyq,    1, 1
++    neg             dyq
++    CDEF_P_TAP      +dyq,   -1, 0
++    CDEF_PRI_MID    m7, m6
++    CDEF_P_TAP      +dyq*2, -2, 0
++    neg             dyq
++    CDEF_P_TAP      +dyq*2,  2, 0
++    CDEF_PRI_END    m7, m6
++    CDEF_EPILOGUE_PIXEL m7, m6, 0
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .p_d04 %+ %%SFX, .end
++
++ALIGN function_align
++.p_d13 %+ %%SFX:
++    CDEF_LOAD_PX    0
++    CDEF_P_TAP      +0,      1, 1
++    CDEF_P_TAP      +0,     -1, 0
++    CDEF_PRI_MID    m7, m6
++    CDEF_P_TAP      +dyq,    2, 0
++    neg             dyq
++    CDEF_P_TAP      +dyq,   -2, 0
++    neg             dyq
++    CDEF_PRI_END    m7, m6
++    CDEF_EPILOGUE_PIXEL m7, m6, 0
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .p_d13 %+ %%SFX, .end
++
++ALIGN function_align
++.p_d2 %+ %%SFX:
++    CDEF_LOAD_PX    0
++    CDEF_P_TAP      +0,      1, 1
++    CDEF_P_TAP      +0,     -1, 0
++    CDEF_PRI_MID    m7, m6
++    CDEF_P_TAP      +0,      2, 0
++    CDEF_P_TAP      +0,     -2, 0
++    CDEF_PRI_END    m7, m6
++    CDEF_EPILOGUE_PIXEL m7, m6, 0
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .p_d2 %+ %%SFX, .end
++
++ALIGN function_align
++.p_d57 %+ %%SFX:
++    CDEF_LOAD_PX    0
++    CDEF_P_TAP      +dyq,    0, 1
++    neg             dyq
++    CDEF_P_TAP      +dyq,    0, 0
++    CDEF_PRI_MID    m7, m6
++    CDEF_P_TAP      +dyq*2, -1, 0
++    neg             dyq
++    CDEF_P_TAP      +dyq*2,  1, 0
++    CDEF_PRI_END    m7, m6
++    CDEF_EPILOGUE_PIXEL m7, m6, 0
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .p_d57 %+ %%SFX, .end
++
++ALIGN function_align
++.p_d6 %+ %%SFX:
++    CDEF_LOAD_PX    0
++    CDEF_P_TAP      +CDEF_DY,    0, 1
++    CDEF_P_TAP      -CDEF_DY,    0, 0
++    CDEF_PRI_MID    m7, m6
++    CDEF_P_TAP      +CDEF_DY*2,  0, 0
++    CDEF_P_TAP      -CDEF_DY*2,  0, 0
++    CDEF_PRI_END    m7, m6
++    CDEF_EPILOGUE_PIXEL m7, m6, 0
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .p_d6 %+ %%SFX, .end
++
++; ---- SEC ONLY (3 unique direction kernels) ----
++ALIGN function_align
++.s_d04 %+ %%SFX:
++    CDEF_LOAD_PX    0
++    CDEF_S_TAP      +CDEF_DY,    0, 1
++    CDEF_S_TAP      -CDEF_DY,    0, 0
++    CDEF_S_TAP      +0,          1, 0
++    CDEF_S_TAP      +0,         -1, 0
++    paddb           m7, m7
++    paddb           m6, m6
++    CDEF_S_TAP      +CDEF_DY*2,  0, 0
++    CDEF_S_TAP      -CDEF_DY*2,  0, 0
++    CDEF_S_TAP      +0,          2, 0
++    CDEF_S_TAP      +0,         -2, 0
++    CDEF_EPILOGUE_PIXEL m7, m6, 0
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .s_d04 %+ %%SFX, .end
++
++ALIGN function_align
++.s_d1357 %+ %%SFX:
++    CDEF_LOAD_PX    0
++    CDEF_S_TAP      +CDEF_DY,    0, 1
++    CDEF_S_TAP      -CDEF_DY,    0, 0
++    CDEF_S_TAP      +0,          1, 0
++    CDEF_S_TAP      +0,         -1, 0
++    paddb           m7, m7
++    paddb           m6, m6
++    CDEF_S_TAP      +dyq*2,      1, 0
++    CDEF_S_TAP      +dyq,       -2, 0
++    neg             dyq
++    CDEF_S_TAP      +dyq*2,     -1, 0
++    CDEF_S_TAP      +dyq,        2, 0
++    neg             dyq
++    CDEF_EPILOGUE_PIXEL m7, m6, 0
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .s_d1357 %+ %%SFX, .end
++
++ALIGN function_align
++.s_d26 %+ %%SFX:
++    CDEF_LOAD_PX    0
++    CDEF_S_TAP      +CDEF_DY,    1, 1
++    CDEF_S_TAP      +CDEF_DY,   -1, 0
++    CDEF_S_TAP      -CDEF_DY,    1, 0
++    CDEF_S_TAP      -CDEF_DY,   -1, 0
++    paddb           m7, m7
++    paddb           m6, m6
++    CDEF_S_TAP      +CDEF_DY*2,  2, 0
++    CDEF_S_TAP      +CDEF_DY*2, -2, 0
++    CDEF_S_TAP      -CDEF_DY*2,  2, 0
++    CDEF_S_TAP      -CDEF_DY*2, -2, 0
++    CDEF_EPILOGUE_PIXEL m7, m6, 0
++    CDEF_STORE_RESULT
++    CDEF_LOOP_END   .s_d26 %+ %%SFX, .end
++%endmacro
++
++; ============================================================================
++; Common Dispatch Tail Macro (shared by 8x8, 4x8, 4x4)
++; Expects:
++;   r0 = dstq, r1 = strideq, r2 = tmpq, r3 = oobq (oob_y_ptr, or 0 if !border),
++;   r8 = base (pb_8), r9q = oobx_ptr (if border) or 0 (if interior edge==0xf!)
++; ============================================================================
++%macro CDEF_DISPATCH 3 ; size_tag (8x8/4x8/4x4), dy_step (32/64), init_cnt (2 for 8x8, 0 else)
++%if UNIX64
++    %define pri_m dword [rsp+80]
+ %else
+-    mova           m11, [rsp+gprsize+0x20+hq*8+64]
+-    movu           xm5, [dstq+strideq*0-2]
+-    movu           xm9, [dstq+strideq*1-2]
+-    vinserti128     m5, [dstq+strideq*2-2], 1
+-    vinserti128     m9, [dstq+stride3q -2], 1
+-    shufps          m6, m5, m9, q1010
+-    shufps          m5, m9, q2121
+-    pblendw         m6, m11, 0x11
++    %define pri_m r5m
+ %endif
+-    ret
+-.d3k1:
+-%if %1 == 4
+- %if %2 == 4
+-    vpbroadcastq   m11, [dstq+strideq*1-2]
+-    vpbroadcastq   m12, [dstq+strideq*2-2]
+-    movd           xm6, [topq+strideq*1-2]
+-    movd           xm9, [dstq+strideq*0-2]
+-    pblendw        m11, [leftq-16+2], 0x01
+-    pblendw        m12, [leftq-16+4], 0x01
+-    pinsrw         xm9, [leftq- 0+0], 0
+-    psrldq          m5, m11, 4
+-    psrldq         m10, m12, 4
+-    vinserti128     m5, [dstq+stride3q +2], 1
+-    vinserti128    m10, [botq          +2], 1
+-    vpblendd        m6, m11, 0x10
+-    vpblendd        m9, m12, 0x10
+-    punpckldq       m6, m9
+-    punpckldq       m5, m10
+- %else
+-    movd           xm6, [topq +strideq*1-2]
+-    movq           xm5, [dstq +strideq*1-2]
+-    movq           xm9, [dstq +stride3q -2]
+-    movq          xm10, [dst4q+strideq*1-2]
+-    movd          xm11, [dst4q+stride3q +2]
+-    pinsrw         xm6, [dstq +strideq*0  ], 3
+-    movhps         xm5, [dstq +strideq*2-2]
+-    movhps         xm9, [dst4q+strideq*0-2]
+-    movhps        xm10, [dst4q+strideq*2-2]
+-    pinsrd        xm11, [botq           +2], 1
+-    shufps         xm6, xm5, q2010
+-    shufps         xm5, xm9, q3131
+-    shufps         xm9, xm10, q2020
+-    shufps        xm10, xm11, q1031
+-    movu           m11, [blend_4x8_2]
+-    vinserti128     m6, xm9, 1
+-    vinserti128     m5, xm10, 1
+-    vpblendvb       m6, [rsp+gprsize+0x10-4], m11
+- %endif
+-%else
+-    lea            r13, [blend_8x8_1+8]
+-    movq           xm6, [top2q         -2]
+-    vbroadcasti128  m5, [dstq+strideq*1-2]
+-    vbroadcasti128 m10, [dstq+strideq*2-2]
+-    movhps         xm6, [dstq+strideq*0-2]
+-    punpcklqdq      m9, m5, m10
+-    vinserti128     m5, [dstq+stride3q -2], 1
+-    vinserti128    m10, [botq          -2], 1
+-    movu           m11, [r13+hq*2*1+16*1]
+-    vpblendd        m6, m9, 0xF0
+-    shufps          m5, m10, q2121
+-    vpblendvb       m6, [rsp+gprsize+0x20+hq*8+64-8*1], m11
++    mov            r6d, pri_m           ; pri
++    mov            r7d, r6m             ; sec
++    mov           r10d, r7m             ; dir
++    test           r6d, r6d
++    jz .sec_only
++    test           r7d, r7d
++    jz .pri_only
++
++    ; ---- PRI + SEC ----
++%if WIN64
++    movaps  [rsp+16*0], xmm11
++    movaps  [rsp+16*1], xmm12
++    movaps  [rsp+16*2], xmm13
++    movaps  [rsp+16*3], xmm14
++    movaps  [rsp+16*4], xmm15
+ %endif
+-    ret
+-.d4k1:
+-%if %1 == 4
+- %if %2 == 4
+-    vinserti128     m6, [dstq+strideq*0-2], 1
+-    vinserti128     m9, [dstq+strideq*1-2], 1
+-    movd           xm5, [dstq+strideq*2+2]
+-    movd          xm10, [dstq+stride3q +2]
+-    pblendw         m6, [leftq-16+0], 0x01
+-    pblendw         m9, [leftq-16+2], 0x01
+-    vinserti128     m5, [botq+strideq*0+2], 1
+-    vinserti128    m10, [botq+strideq*1+2], 1
+-    vpblendd        m6, [topq+strideq*0-2], 0x01
+-    vpblendd        m9, [topq+strideq*1-2], 0x01
+-    punpckldq       m5, m10
+-    punpckldq       m6, m9
+- %else
+-    movd           xm6, [topq +strideq*0-2]
+-    movq           xm5, [dstq +strideq*2-2]
+-    movq           xm9, [dst4q+strideq*0-2]
+-    movd          xm10, [dst4q+strideq*2+2]
+-    pinsrd         xm6, [topq +strideq*1-2], 1
+-    movhps         xm5, [dstq +stride3q -2]
+-    movhps         xm9, [dst4q+strideq*1-2]
+-    pinsrd        xm10, [dst4q+stride3q +2], 1
+-    pinsrd         xm6, [dstq +strideq*0-2], 2
+-    pinsrd        xm10, [botq +strideq*0+2], 2
+-    pinsrd         xm6, [dstq +strideq*1-2], 3
+-    pinsrd        xm10, [botq +strideq*1+2], 3
+-    shufps        xm11, xm5, xm9, q2020
+-    shufps         xm5, xm9, q3131
+-    movu            m9, [blend_4x8_3]
+-    vinserti128     m6, xm11, 1
+-    vinserti128     m5, xm10, 1
+-    vpblendvb       m6, [rsp+gprsize+0x10-8], m9
+- %endif
++    movd           xm9, r6d
++    vpbroadcastb    m9, xm9             ; m9 = pri_strength
++    movd          xm11, r7d
++    vpbroadcastb   m11, xm11            ; m11 = sec_strength
++    mov            r4d, r8m             ; damping
++    sub            r4d, 31
++    lzcnt          r5d, r6d
++    add            r5d, r4d
++    mov            r6d, 0               ; preserves SF!
++    cmovs          r5d, r6d
++    lzcnt          r7d, r7d
++    add            r7d, r4d
++    cmovs          r7d, r6d
++    vpbroadcastb   m10, [base+shift_mask+r5]
++    vpbroadcastb   m12, [base+shift_mask+r7]
++    movd          xm13, r5d
++    movd          xm14, r7d
++    movsx          r6q, byte [base+dy_sign_pri%2+r10] ; dyq
++    lea            r7q, [cdef_%1_ps_jt]
++    test           r9q, r9q
++    jz .ps_no_border
++    lea            r7q, [cdef_%1_ps_b_jt]
++.ps_no_border:
++    movsxd        r10q, dword [r7q+r10*4]
++    lea            r7q, [mangle(private_prefix %+ _cdef_filter_%1_8bpc_avx2)]
++    add            r7q, r10
++    mov           r10d, pri_m
++%if %3 > 0
++    mov            r5d, %3
++    lea            r4q, [strideq*3]
++%elif CDEF_IS_4x8
++    lea            r4q, [dstq+strideq*4]
++    lea            r5q, [strideq*3]
+ %else
+-    lea            r13, [blend_8x8_1]
+-    movu           m11, [r13+hq*2*2+16*2]
+-    movq           xm6, [top1q         -2]
+-    movq           xm9, [top2q         -2]
+-    movq           xm5, [dstq+strideq*2+2]
+-    movq          xm10, [dstq+stride3q +2]
+-    vinserti128     m6, [dstq+strideq*0-2], 1
+-    vinserti128     m9, [dstq+strideq*1-2], 1
+-    vinserti128     m5, [botq+strideq*0+2], 1
+-    vinserti128    m10, [botq+strideq*1+2], 1
+-    punpcklqdq      m6, m9
+-    vpblendvb       m6, [rsp+gprsize+0x20+hq*8+64-8*2], m11
+-    punpcklqdq      m5, m10
++    lea            r4q, [strideq*3]
+ %endif
+-    ret
+-.d5k1:
+-%if %1 == 4
+- %if %2 == 4
+-    movd           xm6, [topq+strideq*0-1]
+-    movd           xm9, [topq+strideq*1-1]
+-    movd           xm5, [dstq+strideq*2+1]
+-    movd          xm10, [dstq+stride3q +1]
+-    pcmpeqd        m12, m12
+-    pmovzxbw       m11, [leftq-8+1]
+-    psrld          m12, 24
+-    vinserti128     m6, [dstq+strideq*0-1], 1
+-    vinserti128     m9, [dstq+strideq*1-1], 1
+-    vinserti128     m5, [botq+strideq*0+1], 1
+-    vinserti128    m10, [botq+strideq*1+1], 1
+-    punpckldq       m6, m9
+-    pxor            m9, m9
+-    vpblendd       m12, m9, 0x0F
+-    punpckldq       m5, m10
+-    vpblendvb       m6, m11, m12
+- %else
+-    movd           xm6, [topq +strideq*0-1]
+-    movq           xm5, [dstq +strideq*2-1]
+-    movq           xm9, [dst4q+strideq*0-1]
+-    movd          xm10, [dst4q+strideq*2+1]
+-    pinsrd         xm6, [topq +strideq*1-1], 1
+-    movhps         xm5, [dstq +stride3q -1]
+-    movhps         xm9, [dst4q+strideq*1-1]
+-    pinsrd        xm10, [dst4q+stride3q +1], 1
+-    pinsrd         xm6, [dstq +strideq*0-1], 2
+-    pinsrd        xm10, [botq +strideq*0+1], 2
+-    pinsrd         xm6, [dstq +strideq*1-1], 3
+-    pinsrd        xm10, [botq +strideq*1+1], 3
+-    shufps        xm11, xm5, xm9, q2020
+-    vinserti128     m6, xm11, 1
+-    pmovzxbw       m11, [leftq-3]
+-    psrldq         xm5, 2
+-    psrldq         xm9, 2
+-    shufps         xm5, xm9, q2020
+-    movu            m9, [blend_4x8_1]
+-    vinserti128     m5, xm10, 1
+-    vpblendvb       m6, m11, m9
+- %endif
+-%else
+-    lea            r13, [blend_8x8_0]
+-    movu           m11, [r13+hq*2*2+16*2]
+-    movq           xm6, [top1q         -1]
+-    movq           xm9, [top2q         -1]
+-    movq           xm5, [dstq+strideq*2+1]
+-    movq          xm10, [dstq+stride3q +1]
+-    vinserti128     m6, [dstq+strideq*0-1], 1
+-    vinserti128     m9, [dstq+strideq*1-1], 1
+-    vinserti128     m5, [botq+strideq*0+1], 1
+-    vinserti128    m10, [botq+strideq*1+1], 1
+-    punpcklqdq      m6, m9
+-    punpcklqdq      m5, m10
+-    vpblendvb       m6, [rsp+gprsize+0x60+hq*8+64-8*2], m11
++    jmp            r7q
++
++.pri_sec_done:
++%if WIN64
++    movaps       xmm11, [rsp+16*0]
++    movaps       xmm12, [rsp+16*1]
++    movaps       xmm13, [rsp+16*2]
++    movaps       xmm14, [rsp+16*3]
++    movaps       xmm15, [rsp+16*4]
+ %endif
+-    ret
+-.d6k1:
+-%if %1 == 4
+- %if %2 == 4
+-    movd           xm6, [topq+strideq*0]
+-    movd           xm9, [topq+strideq*1]
+-    movd           xm5, [dstq+strideq*2]
+-    movd          xm10, [dstq+stride3q ]
+-    vinserti128     m6, [dstq+strideq*0], 1
+-    vinserti128     m9, [dstq+strideq*1], 1
+-    vinserti128     m5, [botq+strideq*0], 1
+-    vinserti128    m10, [botq+strideq*1], 1
+-    punpckldq       m6, m9
+-    punpckldq       m5, m10
+- %else
+-    movd           xm5, [dstq +strideq*2]
+-    movd           xm6, [topq +strideq*0]
+-    movd           xm9, [dst4q+strideq*2]
+-    pinsrd         xm5, [dstq +stride3q ], 1
+-    pinsrd         xm6, [topq +strideq*1], 1
+-    pinsrd         xm9, [dst4q+stride3q ], 1
+-    pinsrd         xm5, [dst4q+strideq*0], 2
+-    pinsrd         xm6, [dstq +strideq*0], 2
+-    pinsrd         xm9, [botq +strideq*0], 2
+-    pinsrd         xm5, [dst4q+strideq*1], 3
+-    pinsrd         xm6, [dstq +strideq*1], 3
+-    pinsrd         xm9, [botq +strideq*1], 3
+-    vinserti128     m6, xm5, 1
+-    vinserti128     m5, xm9, 1
+- %endif
++    jmp .end
++
++.pri_only:
++    movd           xm8, r6d
++    vpbroadcastb    m8, xm8
++    mov            r4d, r8m
++    sub            r4d, 31
++    lzcnt          r5d, r6d
++    add            r5d, r4d
++    cmovs          r5d, r7d             ; r7d == 0
++    vpbroadcastb    m9, [base+shift_mask+r5]
++    movd          xm10, r5d
++    movsx          r6q, byte [base+dy_sign_pri%2+r10]
++    lea            r7q, [cdef_%1_p_jt]
++    test           r9q, r9q
++    jz .p_no_border
++    lea            r7q, [cdef_%1_p_b_jt]
++.p_no_border:
++    movsxd        r10q, dword [r7q+r10*4]
++    lea            r7q, [mangle(private_prefix %+ _cdef_filter_%1_8bpc_avx2)]
++    add            r7q, r10
++    mov           r10d, pri_m
++%if %3 > 0
++    mov            r5d, %3
++    lea            r4q, [strideq*3]
++%elif CDEF_IS_4x8
++    lea            r4q, [dstq+strideq*4]
++    lea            r5q, [strideq*3]
+ %else
+-    movq           xm5, [dstq+strideq*2]
+-    movq           xm9, [botq+strideq*0]
+-    movq           xm6, [top1q         ]
+-    movq          xm10, [dstq+strideq*0]
+-    movhps         xm5, [dstq+stride3q ]
+-    movhps         xm9, [botq+strideq*1]
+-    movhps         xm6, [top2q         ]
+-    movhps        xm10, [dstq+strideq*1]
+-    vinserti128     m5, xm9, 1
+-    vinserti128     m6, xm10, 1
++    lea            r4q, [strideq*3]
+ %endif
+-    ret
+-.d7k1:
+-%if %1 == 4
+- %if %2 == 4
+-    movd           xm5, [dstq+strideq*2-1]
+-    movd           xm9, [dstq+stride3q -1]
+-    movd           xm6, [topq+strideq*0+1]
+-    movd          xm10, [topq+strideq*1+1]
+-    pinsrb         xm5, [leftq+ 5], 0
+-    pinsrb         xm9, [leftq+ 7], 0
+-    vinserti128     m6, [dstq+strideq*0+1], 1
+-    vinserti128    m10, [dstq+strideq*1+1], 1
+-    vinserti128     m5, [botq+strideq*0-1], 1
+-    vinserti128     m9, [botq+strideq*1-1], 1
+-    punpckldq       m6, m10
+-    punpckldq       m5, m9
+- %else
+-    movd           xm6, [topq +strideq*0+1]
+-    movq           xm9, [dstq +strideq*2-1]
+-    movq          xm10, [dst4q+strideq*0-1]
+-    movd          xm11, [dst4q+strideq*2-1]
+-    pinsrd         xm6, [topq +strideq*1+1], 1
+-    movhps         xm9, [dstq +stride3q -1]
+-    movhps        xm10, [dst4q+strideq*1-1]
+-    pinsrd        xm11, [dst4q+stride3q -1], 1
+-    pinsrd         xm6, [dstq +strideq*0+1], 2
+-    pinsrd        xm11, [botq +strideq*0-1], 2
+-    pinsrd         xm6, [dstq +strideq*1+1], 3
+-    pinsrd        xm11, [botq +strideq*1-1], 3
+-    shufps         xm5, xm9, xm10, q2020
+-    vinserti128     m5, xm11, 1
+-    pmovzxbw       m11, [leftq+5]
+-    psrldq         xm9, 2
+-    psrldq        xm10, 2
+-    shufps         xm9, xm10, q2020
+-    movu           m10, [blend_4x8_1+8]
+-    vinserti128     m6, xm9, 1
+-    vpblendvb       m5, m11, m10
+- %endif
++    jmp            r7q
++
++.sec_only:
++    movd           xm8, r7d
++    vpbroadcastb    m8, xm8
++    mov            r4d, r8m
++    sub            r4d, 31
++    lzcnt          r5d, r7d
++    add            r5d, r4d
++    cmovs          r5d, r6d             ; r6d == 0
++    vpbroadcastb    m9, [base+shift_mask+r5]
++    movd          xm10, r5d
++    movsx          r6q, byte [base+dy_sign_sec%2+r10]
++    lea            r7q, [cdef_%1_s_jt]
++    test           r9q, r9q
++    jz .s_no_border
++    lea            r7q, [cdef_%1_s_b_jt]
++.s_no_border:
++    movsxd        r10q, dword [r7q+r10*4]
++    lea            r7q, [mangle(private_prefix %+ _cdef_filter_%1_8bpc_avx2)]
++    add            r7q, r10
++%if %3 > 0
++    mov            r5d, %3
++    lea            r4q, [strideq*3]
++%elif CDEF_IS_4x8
++    lea            r4q, [dstq+strideq*4]
++    lea            r5q, [strideq*3]
+ %else
+-    lea            r13, [blend_8x8_0+16]
+-    movq           xm5, [dstq+strideq*2-1]
+-    movq           xm9, [botq+strideq*0-1]
+-    movq           xm6, [top1q         +1]
+-    movq          xm10, [dstq+strideq*0+1]
+-    movhps         xm5, [dstq+stride3q -1]
+-    movhps         xm9, [botq+strideq*1-1]
+-    movhps         xm6, [top2q         +1]
+-    movhps        xm10, [dstq+strideq*1+1]
+-    movu           m11, [r13+hq*2*2+16*2]
+-    vinserti128     m5, xm9, 1
+-    vinserti128     m6, xm10, 1
+-    vpblendvb       m5, [rsp+gprsize+0x60+hq*8+64+8*2], m11
++    lea            r4q, [strideq*3]
+ %endif
+-    ret
++    jmp            r7q
++%endmacro
+ 
+-.border_block:
+- DEFINE_ARGS dst, stride, left, top, bot, pri, sec, stride3, dst4, edge
+-    RESET_STACK_STATE
+-    %assign stack_offset stack_offset - (regs_used - 11) * gprsize
+-    %assign regs_used 11
+-    ALLOC_STACK 2*16+(%2+4)*32, 16
+-%define px rsp+2*16+2*32
++; ============================================================================
++; 1. cdef_filter_8x8_8bpc_avx2
++; Stack (448B = 14*32 — shrunk by 352B via RODATA OOB tables!):
++;   [rsp +   0 ..  79] : Win64 saved xmm11..xmm15 (pri_sec only)
++;   [rsp +  96 .. 447] : buf[0..10] (11 * 32B)
++; ============================================================================
+ 
+-    pcmpeqw        m14, m14
+-    psllw          m14, 15                  ; 0x8000
++%macro CDEF8x8_PAD_BODY_PAIR 4 ; src_reg, slot_even, slot_odd, shuf_sym
++    movu           xm2, [%1+strideq*0]
++    vinserti128     m2, m2, [%1+strideq*1], 1
++    pslldq          m2, 2
++    pshufb          m3, m7, [base+%4]
++    por             m2, m3
++    vperm2i128      m4, m0, m2, 0x21
++    mova   [buf_stk+32*%3], m4
++    mova   [buf_stk+32*%2], m2
++    mova            m0, m2
++%endmacro
+ 
+-    ; prepare pixel buffers - body/right
+-%if %1 == 4
+-    INIT_XMM avx2
+-%endif
+-%if %2 == 8
+-    lea          dst4q, [dstq+strideq*4]
+-%endif
+-    lea       stride3q, [strideq*3]
+-    test         edgeb, 2                   ; have_right
+-    jz .no_right
+-    pmovzxbw        m1, [dstq+strideq*0]
+-    pmovzxbw        m2, [dstq+strideq*1]
+-    pmovzxbw        m3, [dstq+strideq*2]
+-    pmovzxbw        m4, [dstq+stride3q]
+-    mova     [px+0*32], m1
+-    mova     [px+1*32], m2
+-    mova     [px+2*32], m3
+-    mova     [px+3*32], m4
+-%if %2 == 8
+-    pmovzxbw        m1, [dst4q+strideq*0]
+-    pmovzxbw        m2, [dst4q+strideq*1]
+-    pmovzxbw        m3, [dst4q+strideq*2]
+-    pmovzxbw        m4, [dst4q+stride3q]
+-    mova     [px+4*32], m1
+-    mova     [px+5*32], m2
+-    mova     [px+6*32], m3
+-    mova     [px+7*32], m4
+-%endif
+-    jmp .body_done
+-.no_right:
+-%if %1 == 4
+-    movd           xm1, [dstq+strideq*0]
+-    movd           xm2, [dstq+strideq*1]
+-    movd           xm3, [dstq+strideq*2]
+-    movd           xm4, [dstq+stride3q]
+-    pmovzxbw       xm1, xm1
+-    pmovzxbw       xm2, xm2
+-    pmovzxbw       xm3, xm3
+-    pmovzxbw       xm4, xm4
+-    movq     [px+0*32], xm1
+-    movq     [px+1*32], xm2
+-    movq     [px+2*32], xm3
+-    movq     [px+3*32], xm4
++%macro CDEF8x8_PAD_BODY_PAIR_B 5 ; src_reg, slot_even, slot_odd, shuf_sym, have_right (0/1)
++%if %5
++    movu           xm2, [%1+strideq*0]
++    vinserti128     m2, m2, [%1+strideq*1], 1
+ %else
+-    pmovzxbw       xm1, [dstq+strideq*0]
+-    pmovzxbw       xm2, [dstq+strideq*1]
+-    pmovzxbw       xm3, [dstq+strideq*2]
+-    pmovzxbw       xm4, [dstq+stride3q]
+-    mova     [px+0*32], xm1
+-    mova     [px+1*32], xm2
+-    mova     [px+2*32], xm3
+-    mova     [px+3*32], xm4
++    movq           xm2, [%1+strideq*0]
++    vinserti128     m2, m2, [%1+strideq*1], 1
+ %endif
+-    movd [px+0*32+%1*2], xm14
+-    movd [px+1*32+%1*2], xm14
+-    movd [px+2*32+%1*2], xm14
+-    movd [px+3*32+%1*2], xm14
+-%if %2 == 8
+- %if %1 == 4
+-    movd           xm1, [dst4q+strideq*0]
+-    movd           xm2, [dst4q+strideq*1]
+-    movd           xm3, [dst4q+strideq*2]
+-    movd           xm4, [dst4q+stride3q]
+-    pmovzxbw       xm1, xm1
+-    pmovzxbw       xm2, xm2
+-    pmovzxbw       xm3, xm3
+-    pmovzxbw       xm4, xm4
+-    movq     [px+4*32], xm1
+-    movq     [px+5*32], xm2
+-    movq     [px+6*32], xm3
+-    movq     [px+7*32], xm4
+- %else
+-    pmovzxbw       xm1, [dst4q+strideq*0]
+-    pmovzxbw       xm2, [dst4q+strideq*1]
+-    pmovzxbw       xm3, [dst4q+strideq*2]
+-    pmovzxbw       xm4, [dst4q+stride3q]
+-    mova     [px+4*32], xm1
+-    mova     [px+5*32], xm2
+-    mova     [px+6*32], xm3
+-    mova     [px+7*32], xm4
+- %endif
+-    movd [px+4*32+%1*2], xm14
+-    movd [px+5*32+%1*2], xm14
+-    movd [px+6*32+%1*2], xm14
+-    movd [px+7*32+%1*2], xm14
+-%endif
+-.body_done:
+-
+-    ; top
+-    test         edgeb, 4                    ; have_top
+-    jz .no_top
+-    test         edgeb, 1                    ; have_left
+-    jz .top_no_left
+-    test         edgeb, 2                    ; have_right
+-    jz .top_no_right
+-    pmovzxbw        m1, [topq+strideq*0-(%1/2)]
+-    pmovzxbw        m2, [topq+strideq*1-(%1/2)]
+-    movu  [px-2*32-%1], m1
+-    movu  [px-1*32-%1], m2
+-    jmp .top_done
+-.top_no_right:
+-    pmovzxbw        m1, [topq+strideq*0-%1]
+-    pmovzxbw        m2, [topq+strideq*1-%1]
+-    movu [px-2*32-%1*2], m1
+-    movu [px-1*32-%1*2], m2
+-    movd [px-2*32+%1*2], xm14
+-    movd [px-1*32+%1*2], xm14
+-    jmp .top_done
+-.top_no_left:
+-    test         edgeb, 2                   ; have_right
+-    jz .top_no_left_right
+-    pmovzxbw        m1, [topq+strideq*0]
+-    pmovzxbw        m2, [topq+strideq*1]
+-    mova   [px-2*32+0], m1
+-    mova   [px-1*32+0], m2
+-    movd   [px-2*32-4], xm14
+-    movd   [px-1*32-4], xm14
+-    jmp .top_done
+-.top_no_left_right:
+-%if %1 == 4
+-    movd           xm1, [topq+strideq*0]
+-    pinsrd         xm1, [topq+strideq*1], 1
+-    pmovzxbw       xm1, xm1
+-    movq   [px-2*32+0], xm1
+-    movhps [px-1*32+0], xm1
+-%else
+-    pmovzxbw       xm1, [topq+strideq*0]
+-    pmovzxbw       xm2, [topq+strideq*1]
+-    mova   [px-2*32+0], xm1
+-    mova   [px-1*32+0], xm2
+-%endif
+-    movd   [px-2*32-4], xm14
+-    movd   [px-1*32-4], xm14
+-    movd [px-2*32+%1*2], xm14
+-    movd [px-1*32+%1*2], xm14
+-    jmp .top_done
+-.no_top:
+-    movu   [px-2*32-%1], m14
+-    movu   [px-1*32-%1], m14
+-.top_done:
+-
+-    ; left
+-    test         edgeb, 1                   ; have_left
+-    jz .no_left
+-    pmovzxbw       xm1, [leftq+ 0]
+-%if %2 == 8
+-    pmovzxbw       xm2, [leftq+ 8]
+-%endif
+-    movd   [px+0*32-4], xm1
+-    pextrd [px+1*32-4], xm1, 1
+-    pextrd [px+2*32-4], xm1, 2
+-    pextrd [px+3*32-4], xm1, 3
+-%if %2 == 8
+-    movd   [px+4*32-4], xm2
+-    pextrd [px+5*32-4], xm2, 1
+-    pextrd [px+6*32-4], xm2, 2
+-    pextrd [px+7*32-4], xm2, 3
+-%endif
+-    jmp .left_done
+-.no_left:
+-    movd   [px+0*32-4], xm14
+-    movd   [px+1*32-4], xm14
+-    movd   [px+2*32-4], xm14
+-    movd   [px+3*32-4], xm14
+-%if %2 == 8
+-    movd   [px+4*32-4], xm14
+-    movd   [px+5*32-4], xm14
+-    movd   [px+6*32-4], xm14
+-    movd   [px+7*32-4], xm14
+-%endif
+-.left_done:
+-
+-    ; bottom
+- DEFINE_ARGS dst, stride, _, _, bot, pri, sec, stride3, _, edge
+-    test         edgeb, 8                   ; have_bottom
+-    jz .no_bottom
+-    test         edgeb, 1                   ; have_left
+-    jz .bottom_no_left
+-    test         edgeb, 2                   ; have_right
+-    jz .bottom_no_right
+-    pmovzxbw        m1, [botq+strideq*0-(%1/2)]
+-    pmovzxbw        m2, [botq+strideq*1-(%1/2)]
+-    movu   [px+(%2+0)*32-%1], m1
+-    movu   [px+(%2+1)*32-%1], m2
+-    jmp .bottom_done
+-.bottom_no_right:
+-    pmovzxbw        m1, [botq+strideq*0-%1]
+-    pmovzxbw        m2, [botq+strideq*1-%1]
+-    movu  [px+(%2+0)*32-%1*2], m1
+-    movu  [px+(%2+1)*32-%1*2], m2
+-%if %1 == 8
+-    movd  [px+(%2-1)*32+%1*2], xm14                ; overwritten by previous movu
+-%endif
+-    movd  [px+(%2+0)*32+%1*2], xm14
+-    movd  [px+(%2+1)*32+%1*2], xm14
+-    jmp .bottom_done
+-.bottom_no_left:
+-    test          edgeb, 2                  ; have_right
+-    jz .bottom_no_left_right
+-    pmovzxbw        m1, [botq+strideq*0]
+-    pmovzxbw        m2, [botq+strideq*1]
+-    mova   [px+(%2+0)*32+0], m1
+-    mova   [px+(%2+1)*32+0], m2
+-    movd   [px+(%2+0)*32-4], xm14
+-    movd   [px+(%2+1)*32-4], xm14
+-    jmp .bottom_done
+-.bottom_no_left_right:
+-%if %1 == 4
+-    movd           xm1, [botq+strideq*0]
+-    pinsrd         xm1, [botq+strideq*1], 1
+-    pmovzxbw       xm1, xm1
+-    movq   [px+(%2+0)*32+0], xm1
+-    movhps [px+(%2+1)*32+0], xm1
+-%else
+-    pmovzxbw       xm1, [botq+strideq*0]
+-    pmovzxbw       xm2, [botq+strideq*1]
+-    mova   [px+(%2+0)*32+0], xm1
+-    mova   [px+(%2+1)*32+0], xm2
+-%endif
+-    movd   [px+(%2+0)*32-4], xm14
+-    movd   [px+(%2+1)*32-4], xm14
+-    movd  [px+(%2+0)*32+%1*2], xm14
+-    movd  [px+(%2+1)*32+%1*2], xm14
+-    jmp .bottom_done
+-.no_bottom:
+-    movu   [px+(%2+0)*32-%1], m14
+-    movu   [px+(%2+1)*32-%1], m14
+-.bottom_done:
+-
+-    ; actual filter
+- INIT_YMM avx2
+- DEFINE_ARGS dst, stride, _, pridmp, damping, pri, secdmp, stride3, zero
+-%undef edged
+-    ; register to shuffle values into after packing
+-    vbroadcasti128 m12, [shufb_lohi]
+-
+-    mov       dampingd, r8m
+-    xor          zerod, zerod
+-    movifnidn     prid, prim
+-    sub       dampingd, 31
+-    movifnidn  secdmpd, secdmpm
+-    test          prid, prid
+-    jz .border_sec_only
+-    movd           xm0, prid
+-    lzcnt      pridmpd, prid
+-    add        pridmpd, dampingd
+-    cmovs      pridmpd, zerod
+-    mov        [rsp+0], pridmpq                 ; pri_shift
+-    test       secdmpd, secdmpd
+-    jz .border_pri_only
+-    movd           xm1, secdmpd
+-    lzcnt      secdmpd, secdmpd
+-    add        secdmpd, dampingd
+-    mov        [rsp+8], secdmpq                 ; sec_shift
+-
+- DEFINE_ARGS dst, stride, _, pridmp, table, pri, secdmp, stride3
+-    lea         tableq, [tap_table]
+-    vpbroadcastb   m13, [tableq+pridmpq]        ; pri_shift_mask
+-    vpbroadcastb   m14, [tableq+secdmpq]        ; sec_shift_mask
+-
+-    ; pri/sec_taps[k] [4 total]
+- DEFINE_ARGS dst, stride, _, dir, table, pri, sec, stride3
+-    vpbroadcastb    m0, xm0                     ; pri_strength
+-    vpbroadcastb    m1, xm1                     ; sec_strength
+-    and           prid, 1
+-    lea           priq, [tableq+priq*2+8]       ; pri_taps
+-    lea           secq, [tableq+12]             ; sec_taps
+-
+-    BORDER_PREP_REGS %1, %2
+-%if %1*%2*2/mmsize > 1
+-.border_v_loop:
+-%endif
+-    BORDER_LOAD_BLOCK %1, %2, 1
+-.border_k_loop:
+-    vpbroadcastb    m2, [priq+kq]               ; pri_taps
+-    vpbroadcastb    m3, [secq+kq]               ; sec_taps
+-    ACCUMULATE_TAP_WORD 0*2, [rsp+0], m13, m0, m2, %1, 1
+-    ACCUMULATE_TAP_WORD 2*2, [rsp+8], m14, m1, m3, %1, 1
+-    ACCUMULATE_TAP_WORD 6*2, [rsp+8], m14, m1, m3, %1, 1
+-    dec             kq
+-    jge .border_k_loop
+-
+-    vpbroadcastd   m10, [pw_2048]
+-    BORDER_ADJUST_PIXEL %1, m10, 1
+-%if %1*%2*2/mmsize > 1
+- %define vloop_lines (mmsize/(%1*2))
+-    lea           dstq, [dstq+strideq*vloop_lines]
+-    add           stkq, 32*vloop_lines
+-    dec             hd
+-    jg .border_v_loop
++    pslldq          m2, 2
++    pshufb          m3, m7, [base+%4]
++    por             m2, m3
++    pandn           m2, m6, m2
++    vperm2i128      m4, m0, m2, 0x21
++    mova   [buf_stk+32*%3], m4
++    mova   [buf_stk+32*%2], m2
++    mova            m0, m2
++%endmacro
++
++INIT_YMM avx2
++cglobal cdef_filter_8x8_8bpc, 5, 11, 11, 448, dst, stride, left, top, bot, \
++                                              pri, sec, dir, damping, edge
++%define buf_stk rsp+96
++%define base    r8-pb_8
++%assign CDEF_IS_8x8 1
++%assign CDEF_IS_4x8 0
++%assign CDEF_IS_4x4 0
++%assign CDEF_DY     32
++%if UNIX64
++    mov       [rsp+80], r5d             ; preserve reg arg pri across padding
+ %endif
++    lea             r8, [pb_8]
++    mov            r9d, r9m             ; edge
++    cmp            r9d, 0xf
++    jne .border_pad
++
++    ; ---- FAST INTERIOR PADDING (edge == 0xf) ----
++    movu           xm0, [topq+strideq*0-2]
++    vinserti128     m0, m0, [topq+strideq*1-2], 1
++    mova [buf_stk+32*0], m0
++    vbroadcasti128  m7, [leftq]
++    CDEF8x8_PAD_BODY_PAIR dstq, 2, 1, shuf_left_01
++    lea            r5q, [dstq+strideq*2]
++    CDEF8x8_PAD_BODY_PAIR r5q,  4, 3, shuf_left_23
++    lea            r5q, [r5q+strideq*2]
++    CDEF8x8_PAD_BODY_PAIR r5q,  6, 5, shuf_left_45
++    lea            r5q, [r5q+strideq*2]
++    CDEF8x8_PAD_BODY_PAIR r5q,  8, 7, shuf_left_67
++    movu           xm2, [botq+strideq*0-2]
++    vinserti128     m2, m2, [botq+strideq*1-2], 1
++    vperm2i128      m4, m0, m2, 0x21
++    mova [buf_stk+32*9], m4
++    mova [buf_stk+32*10], m2
++    xor            r9d, r9d             ; oobx_ptr = 0 (interior!)
++    jmp .pad_done
++
++.border_pad:
++    mov            r5d, r9d
++    and            r5d, 3
++    shl            r5d, 4
++    vbroadcasti128  m6, [base+oob_lr_lut8+r5] ; m6 = row padding mask
++
++    ; TOP (rows -2, -1) -> m0
++    test           r9b, 4               ; HAVE_TOP
++    jz .b8_no_top
++    test           r9b, 1               ; HAVE_LEFT
++    jz .b8_top_no_l
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b8_top_l_nor
++    movu           xm0, [topq+strideq*0-2]
++    vinserti128     m0, m0, [topq+strideq*1-2], 1
++    jmp .b8_top_mask
++.b8_top_l_nor:
++    movq           xm0, [topq+strideq*0]
++    pslldq         xm0, 2
++    pinsrw         xm0, [topq+strideq*0-2], 0
++    movq           xm1, [topq+strideq*1]
++    pslldq         xm1, 2
++    pinsrw         xm1, [topq+strideq*1-2], 0
++    vinserti128     m0, m0, xm1, 1
++    jmp .b8_top_mask
++.b8_top_no_l:
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b8_top_nol_nor
++    movu           xm0, [topq+strideq*0]
++    vinserti128     m0, m0, [topq+strideq*1], 1
++    pslldq          m0, 2
++    jmp .b8_top_mask
++.b8_top_nol_nor:
++    movq           xm0, [topq+strideq*0]
++    vinserti128     m0, m0, [topq+strideq*1], 1
++    pslldq          m0, 2
++.b8_top_mask:
++    pandn           m0, m6, m0
++    jmp .b8_top_store
++.b8_no_top:
++    pxor            m0, m0
++.b8_top_store:
++    mova [buf_stk+32*0], m0
++
++    ; LEFT
++    test           r9b, 1               ; HAVE_LEFT
++    jz .b8_no_left
++    vbroadcasti128  m7, [leftq]
++    jmp .b8_body
++.b8_no_left:
++    pxor            m7, m7
++.b8_body:
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b8_body_nor
++    CDEF8x8_PAD_BODY_PAIR_B dstq, 2, 1, shuf_left_01, 1
++    lea            r5q, [dstq+strideq*2]
++    CDEF8x8_PAD_BODY_PAIR_B r5q,  4, 3, shuf_left_23, 1
++    lea            r5q, [r5q+strideq*2]
++    CDEF8x8_PAD_BODY_PAIR_B r5q,  6, 5, shuf_left_45, 1
++    lea            r5q, [r5q+strideq*2]
++    CDEF8x8_PAD_BODY_PAIR_B r5q,  8, 7, shuf_left_67, 1
++    jmp .b8_bottom
++.b8_body_nor:
++    CDEF8x8_PAD_BODY_PAIR_B dstq, 2, 1, shuf_left_01, 0
++    lea            r5q, [dstq+strideq*2]
++    CDEF8x8_PAD_BODY_PAIR_B r5q,  4, 3, shuf_left_23, 0
++    lea            r5q, [r5q+strideq*2]
++    CDEF8x8_PAD_BODY_PAIR_B r5q,  6, 5, shuf_left_45, 0
++    lea            r5q, [r5q+strideq*2]
++    CDEF8x8_PAD_BODY_PAIR_B r5q,  8, 7, shuf_left_67, 0
++
++.b8_bottom:
++    test           r9b, 8               ; HAVE_BOTTOM
++    jz .b8_no_bot
++    test           r9b, 1               ; HAVE_LEFT
++    jz .b8_bot_no_l
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b8_bot_l_nor
++    movu           xm2, [botq+strideq*0-2]
++    vinserti128     m2, m2, [botq+strideq*1-2], 1
++    jmp .b8_bot_mask
++.b8_bot_l_nor:
++    movq           xm2, [botq+strideq*0]
++    pslldq         xm2, 2
++    pinsrw         xm2, [botq+strideq*0-2], 0
++    movq           xm1, [botq+strideq*1]
++    pslldq         xm1, 2
++    pinsrw         xm1, [botq+strideq*1-2], 0
++    vinserti128     m2, m2, xm1, 1
++    jmp .b8_bot_mask
++.b8_bot_no_l:
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b8_bot_nol_nor
++    movu           xm2, [botq+strideq*0]
++    vinserti128     m2, m2, [botq+strideq*1], 1
++    pslldq          m2, 2
++    jmp .b8_bot_mask
++.b8_bot_nol_nor:
++    movq           xm2, [botq+strideq*0]
++    vinserti128     m2, m2, [botq+strideq*1], 1
++    pslldq          m2, 2
++.b8_bot_mask:
++    pandn           m2, m6, m2
++    jmp .b8_bot_store
++.b8_no_bot:
++    pxor            m2, m2
++.b8_bot_store:
++    vperm2i128      m4, m0, m2, 0x21
++    mova [buf_stk+32*9], m4
++    mova [buf_stk+32*10], m2
++
++    ; Set up RODATA OOB pointers: r3 = oob_y (Half 0, dy=0), r9q = oob_x
++    mov            r5d, r9d
++    shr            r5d, 2               ; edge_tb (0..3)
++    imul           r5d, r5d, 320        ; 10 * 32B per edge_tb
++    lea            r3q, [base+oob_y_lut8+64+r5]
++    and            r9d, 3
++    shl            r9d, 5               ; 32B per edge_lr
++    lea            r9q, [base+oob_x_lut8+r9]
++
++.pad_done:
++    DEFINE_ARGS dst, stride, tmp, oob, stride3, cnt, dy
++    lea           tmpq, [buf_stk+32*2]
++    CDEF_DISPATCH   8x8, 32, 2
++.end:
+     RET
++    CDEF_GEN_KERNELS 0
++    CDEF_GEN_KERNELS 1
+ 
+-.border_pri_only:
+- DEFINE_ARGS dst, stride, _, pridmp, table, pri, _, stride3
+-    lea         tableq, [tap_table]
+-    vpbroadcastb   m13, [tableq+pridmpq]        ; pri_shift_mask
+- DEFINE_ARGS dst, stride, _, dir, table, pri, _, stride3
+-    vpbroadcastb    m0, xm0                     ; pri_strength
+-    and           prid, 1
+-    lea           priq, [tableq+priq*2+8]       ; pri_taps
+-    BORDER_PREP_REGS %1, %2
+-    vpbroadcastd    m1, [pw_2048]
+-%if %1*%2*2/mmsize > 1
+-.border_pri_v_loop:
+-%endif
+-    BORDER_LOAD_BLOCK %1, %2
+-.border_pri_k_loop:
+-    vpbroadcastb    m2, [priq+kq]               ; pri_taps
+-    ACCUMULATE_TAP_WORD 0*2, [rsp+0], m13, m0, m2, %1
+-    dec             kq
+-    jge .border_pri_k_loop
+-    BORDER_ADJUST_PIXEL %1, m1
+-%if %1*%2*2/mmsize > 1
+- %define vloop_lines (mmsize/(%1*2))
+-    lea           dstq, [dstq+strideq*vloop_lines]
+-    add           stkq, 32*vloop_lines
+-    dec             hd
+-    jg .border_pri_v_loop
++; ============================================================================
++; 2. cdef_filter_4x8_8bpc_avx2
++; Stack (416B = 13*32 — shrunk by 320B via RODATA OOB tables!):
++;   [rsp +   0 ..  79] : Win64 saved xmm11..xmm15 (pri_sec only)
++;   [rsp +  96 .. 415] : buf_q[0..4] (5 * 64B = 320B)
++; ============================================================================
++
++INIT_YMM avx2
++cglobal cdef_filter_4x8_8bpc, 5, 11, 11, 416, dst, stride, left, top, bot, \
++                                              pri, sec, dir, damping, edge
++%define buf_q rsp+96
++%define base  r8-pb_8
++%assign CDEF_IS_8x8 0
++%assign CDEF_IS_4x8 1
++%assign CDEF_IS_4x4 0
++%assign CDEF_DY     64
++%if UNIX64
++    mov       [rsp+80], r5d             ; preserve reg arg pri across padding
+ %endif
++    lea             r8, [pb_8]
++    lea            r5q, [strideq*3]     ; stride3
++    lea            r6q, [dstq+strideq*4] ; dst4
++    mov            r9d, r9m             ; edge
++    cmp            r9d, 0xf
++    jne .border_pad
++
++    ; ---- FAST INTERIOR PADDING (edge == 0xf) ----
++    movq           xm0, [topq+strideq*0-2]
++    movhps         xm0, [topq+strideq*1-2]
++    movq           xm1, [dstq+strideq*0]
++    movhps         xm1, [dstq+strideq*1]
++    movq           xm2, [dstq+strideq*2]
++    movhps         xm2, [dstq+r5q      ]
++    vinserti128     m1, m1, xm2, 1
++    psllq           m1, 16
++    pmovzxwq        m4, [leftq+0]
++    por             m1, m4
++
++    movq           xm2, [r6q+strideq*0]
++    movhps         xm2, [r6q+strideq*1]
++    movq           xm3, [r6q+strideq*2]
++    movhps         xm3, [r6q+r5q      ]
++    vinserti128     m2, m2, xm3, 1
++    psllq           m2, 16
++    pmovzxwq        m4, [leftq+8]
++    por             m2, m4
++
++    movq           xm3, [botq+strideq*0-2]
++    movhps         xm3, [botq+strideq*1-2]
++
++    vinserti128     m0, m0, xm1, 1
++    vperm2i128      m4, m1, m2, 0x21
++    vperm2i128      m3, m2, m3, 0x21
++
++    mova [buf_q+64*0+ 0], m0
++    mova [buf_q+64*0+32], m4
++    vpalignr        m5, m1, m0, 8
++    vpalignr        m6, m2, m4, 8
++    mova [buf_q+64*1+ 0], m5
++    mova [buf_q+64*1+32], m6
++    mova [buf_q+64*2+ 0], m1
++    mova [buf_q+64*2+32], m2
++    vpalignr        m5, m4, m1, 8
++    vpalignr        m6, m3, m2, 8
++    mova [buf_q+64*3+ 0], m5
++    mova [buf_q+64*3+32], m6
++    mova [buf_q+64*4+ 0], m4
++    mova [buf_q+64*4+32], m3
++    xor            r9d, r9d
++    jmp .pad_done
++
++.border_pad:
++    mov            r7d, r9d
++    and            r7d, 3
++    vpbroadcastq    m7, [base+oob_lr_lut4+r7*8]
++
++    ; TOP -> xm0
++    test           r9b, 4               ; HAVE_TOP
++    jz .b48_no_top
++    test           r9b, 1               ; HAVE_LEFT
++    jz .b48_top_no_l
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b48_top_l_nor
++    movq           xm0, [topq+strideq*0-2]
++    movhps         xm0, [topq+strideq*1-2]
++    jmp .b48_top_mask
++.b48_top_l_nor:
++    movd           xm0, [topq+strideq*0]
++    pinsrd         xm0, [topq+strideq*1], 2
++    psllq          xm0, 16
++    pinsrw         xm0, [topq+strideq*0-2], 0
++    pinsrw         xm0, [topq+strideq*1-2], 4
++    jmp .b48_top_mask
++.b48_top_no_l:
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b48_top_nol_nor
++    movq           xm0, [topq+strideq*0]
++    movhps         xm0, [topq+strideq*1]
++    psllq          xm0, 16
++    jmp .b48_top_mask
++.b48_top_nol_nor:
++    movd           xm0, [topq+strideq*0]
++    pinsrd         xm0, [topq+strideq*1], 2
++    psllq          xm0, 16
++.b48_top_mask:
++    pandn          xm0, xm7, xm0
++    jmp .b48_body
++.b48_no_top:
++    pxor           xm0, xm0
++
++.b48_body:
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b48_body_nor
++    movq           xm1, [dstq+strideq*0]
++    movhps         xm1, [dstq+strideq*1]
++    movq           xm2, [dstq+strideq*2]
++    movhps         xm2, [dstq+r5q      ]
++    vinserti128     m1, m1, xm2, 1
++    movq           xm2, [r6q+strideq*0]
++    movhps         xm2, [r6q+strideq*1]
++    movq           xm3, [r6q+strideq*2]
++    movhps         xm3, [r6q+r5q      ]
++    vinserti128     m2, m2, xm3, 1
++    jmp .b48_body_left
++.b48_body_nor:
++    movd           xm1, [dstq+strideq*0]
++    pinsrd         xm1, [dstq+strideq*1], 2
++    movd           xm2, [dstq+strideq*2]
++    pinsrd         xm2, [dstq+r5q      ], 2
++    vinserti128     m1, m1, xm2, 1
++    movd           xm2, [r6q+strideq*0]
++    pinsrd         xm2, [r6q+strideq*1], 2
++    movd           xm3, [r6q+strideq*2]
++    pinsrd         xm3, [r6q+r5q      ], 2
++    vinserti128     m2, m2, xm3, 1
++.b48_body_left:
++    psllq           m1, 16
++    psllq           m2, 16
++    test           r9b, 1               ; HAVE_LEFT
++    jz .b48_body_mask
++    pmovzxwq        m4, [leftq+0]
++    pmovzxwq        m5, [leftq+8]
++    por             m1, m4
++    por             m2, m5
++.b48_body_mask:
++    pandn           m1, m7, m1
++    pandn           m2, m7, m2
++
++    ; BOTTOM -> xm3
++    test           r9b, 8               ; HAVE_BOTTOM
++    jz .b48_no_bot
++    test           r9b, 1               ; HAVE_LEFT
++    jz .b48_bot_no_l
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b48_bot_l_nor
++    movq           xm3, [botq+strideq*0-2]
++    movhps         xm3, [botq+strideq*1-2]
++    jmp .b48_bot_mask
++.b48_bot_l_nor:
++    movd           xm3, [botq+strideq*0]
++    pinsrd         xm3, [botq+strideq*1], 2
++    psllq          xm3, 16
++    pinsrw         xm3, [botq+strideq*0-2], 0
++    pinsrw         xm3, [botq+strideq*1-2], 4
++    jmp .b48_bot_mask
++.b48_bot_no_l:
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b48_bot_nol_nor
++    movq           xm3, [botq+strideq*0]
++    movhps         xm3, [botq+strideq*1]
++    psllq          xm3, 16
++    jmp .b48_bot_mask
++.b48_bot_nol_nor:
++    movd           xm3, [botq+strideq*0]
++    pinsrd         xm3, [botq+strideq*1], 2
++    psllq          xm3, 16
++.b48_bot_mask:
++    pandn          xm3, xm7, xm3
++    jmp .b48_store_all
++.b48_no_bot:
++    pxor           xm3, xm3
++
++.b48_store_all:
++    vinserti128     m0, m0, xm1, 1
++    vperm2i128      m4, m1, m2, 0x21
++    vperm2i128      m3, m2, m3, 0x21
++    mova [buf_q+64*0+ 0], m0
++    mova [buf_q+64*0+32], m4
++    vpalignr        m5, m1, m0, 8
++    vpalignr        m6, m2, m4, 8
++    mova [buf_q+64*1+ 0], m5
++    mova [buf_q+64*1+32], m6
++    mova [buf_q+64*2+ 0], m1
++    mova [buf_q+64*2+32], m2
++    vpalignr        m5, m4, m1, 8
++    vpalignr        m6, m3, m2, 8
++    mova [buf_q+64*3+ 0], m5
++    mova [buf_q+64*3+32], m6
++    mova [buf_q+64*4+ 0], m4
++    mova [buf_q+64*4+32], m3
++
++    ; RODATA OOB pointers: r3 = oob_y_lut48[edge_tb] + 128 (dy=0), r9q = oob_x_lut4[edge_lr]
++    mov            r5d, r9d
++    shr            r5d, 2
++    imul           r5d, r5d, 320        ; 5 * 64B per edge_tb
++    lea            r3q, [base+oob_y_lut48+128+r5]
++    and            r9d, 3
++    shl            r9d, 4               ; 16B per edge_lr
++    lea            r9q, [base+oob_x_lut4+r9]
++
++.pad_done:
++    DEFINE_ARGS dst, stride, tmp, oob, dst4, stride3, dy
++    lea           tmpq, [buf_q+64*2]
++    CDEF_DISPATCH   4x8, 64, 0
++.end:
+     RET
++    CDEF_GEN_KERNELS 0
++    CDEF_GEN_KERNELS 1
+ 
+-.border_sec_only:
+- DEFINE_ARGS dst, stride, _, _, damping, _, secdmp, stride3
+-    movd           xm1, secdmpd
+-    lzcnt      secdmpd, secdmpd
+-    add        secdmpd, dampingd
+-    mov        [rsp+8], secdmpq                 ; sec_shift
+- DEFINE_ARGS dst, stride, _, _, table, _, secdmp, stride3
+-    lea         tableq, [tap_table]
+-    vpbroadcastb   m14, [tableq+secdmpq]        ; sec_shift_mask
+- DEFINE_ARGS dst, stride, _, dir, table, _, sec, stride3
+-    vpbroadcastb    m1, xm1                     ; sec_strength
+-    lea           secq, [tableq+12]             ; sec_taps
+-    BORDER_PREP_REGS %1, %2
+-    vpbroadcastd    m0, [pw_2048]
+-%if %1*%2*2/mmsize > 1
+-.border_sec_v_loop:
+-%endif
+-    BORDER_LOAD_BLOCK %1, %2
+-.border_sec_k_loop:
+-    vpbroadcastb    m3, [secq+kq]               ; sec_taps
+-    ACCUMULATE_TAP_WORD 2*2, [rsp+8], m14, m1, m3, %1
+-    ACCUMULATE_TAP_WORD 6*2, [rsp+8], m14, m1, m3, %1
+-    dec             kq
+-    jge .border_sec_k_loop
+-    BORDER_ADJUST_PIXEL %1, m0
+-%if %1*%2*2/mmsize > 1
+- %define vloop_lines (mmsize/(%1*2))
+-    lea           dstq, [dstq+strideq*vloop_lines]
+-    add           stkq, 32*vloop_lines
+-    dec             hd
+-    jg .border_sec_v_loop
++; ============================================================================
++; 3. cdef_filter_4x4_8bpc_avx2
++; Stack (256B = 8*32 — shrunk by 160B via RODATA OOB tables!):
++;   [rsp +   0 ..  79] : Win64 saved xmm11..xmm15 (pri_sec only)
++;   [rsp +  96 .. 255] : buf_q[0..4] (5 * 32B = 160B)
++; ============================================================================
++
++INIT_YMM avx2
++cglobal cdef_filter_4x4_8bpc, 5, 11, 11, 256, dst, stride, left, top, bot, \
++                                              pri, sec, dir, damping, edge
++%define buf_q rsp+96
++%define base  r8-pb_8
++%assign CDEF_IS_8x8 0
++%assign CDEF_IS_4x8 0
++%assign CDEF_IS_4x4 1
++%assign CDEF_DY     32
++%if UNIX64
++    mov       [rsp+80], r5d             ; preserve reg arg pri across padding
+ %endif
++    lea             r8, [pb_8]
++    lea            r5q, [strideq*3]
++    mov            r9d, r9m             ; edge
++    cmp            r9d, 0xf
++    jne .border_pad
++
++    ; ---- FAST INTERIOR PADDING (edge == 0xf) ----
++    movq           xm0, [topq+strideq*0-2]
++    movhps         xm0, [topq+strideq*1-2]
++    movq           xm1, [dstq+strideq*0]
++    movhps         xm1, [dstq+strideq*1]
++    movq           xm2, [dstq+strideq*2]
++    movhps         xm2, [dstq+r5q      ]
++    vinserti128     m1, m1, xm2, 1
++    psllq           m1, 16
++    pmovzxwq        m4, [leftq+0]
++    por             m1, m4
++    movq           xm3, [botq+strideq*0-2]
++    movhps         xm3, [botq+strideq*1-2]
++
++    vinserti128     m0, m0, xm1, 1
++    vperm2i128      m3, m1, m3, 0x21
++    mova  [buf_q+32*0], m0
++    vpalignr        m4, m1, m0, 8
++    mova  [buf_q+32*1], m4
++    mova  [buf_q+32*2], m1
++    vpalignr        m4, m3, m1, 8
++    mova  [buf_q+32*3], m4
++    mova  [buf_q+32*4], m3
++    xor            r9d, r9d
++    jmp .pad_done
++
++.border_pad:
++    mov            r7d, r9d
++    and            r7d, 3
++    vpbroadcastq    m7, [base+oob_lr_lut4+r7*8]
++
++    ; TOP -> xm0
++    test           r9b, 4               ; HAVE_TOP
++    jz .b44_no_top
++    test           r9b, 1               ; HAVE_LEFT
++    jz .b44_top_no_l
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b44_top_l_nor
++    movq           xm0, [topq+strideq*0-2]
++    movhps         xm0, [topq+strideq*1-2]
++    jmp .b44_top_mask
++.b44_top_l_nor:
++    movd           xm0, [topq+strideq*0]
++    pinsrd         xm0, [topq+strideq*1], 2
++    psllq          xm0, 16
++    pinsrw         xm0, [topq+strideq*0-2], 0
++    pinsrw         xm0, [topq+strideq*1-2], 4
++    jmp .b44_top_mask
++.b44_top_no_l:
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b44_top_nol_nor
++    movq           xm0, [topq+strideq*0]
++    movhps         xm0, [topq+strideq*1]
++    psllq          xm0, 16
++    jmp .b44_top_mask
++.b44_top_nol_nor:
++    movd           xm0, [topq+strideq*0]
++    pinsrd         xm0, [topq+strideq*1], 2
++    psllq          xm0, 16
++.b44_top_mask:
++    pandn          xm0, xm7, xm0
++    jmp .b44_body
++.b44_no_top:
++    pxor           xm0, xm0
++
++.b44_body:
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b44_body_nor
++    movq           xm1, [dstq+strideq*0]
++    movhps         xm1, [dstq+strideq*1]
++    movq           xm2, [dstq+strideq*2]
++    movhps         xm2, [dstq+r5q      ]
++    vinserti128     m1, m1, xm2, 1
++    jmp .b44_body_left
++.b44_body_nor:
++    movd           xm1, [dstq+strideq*0]
++    pinsrd         xm1, [dstq+strideq*1], 2
++    movd           xm2, [dstq+strideq*2]
++    pinsrd         xm2, [dstq+r5q      ], 2
++    vinserti128     m1, m1, xm2, 1
++.b44_body_left:
++    psllq           m1, 16
++    test           r9b, 1               ; HAVE_LEFT
++    jz .b44_body_mask
++    pmovzxwq        m4, [leftq+0]
++    por             m1, m4
++.b44_body_mask:
++    pandn           m1, m7, m1
++
++    ; BOTTOM -> xm3
++    test           r9b, 8               ; HAVE_BOTTOM
++    jz .b44_no_bot
++    test           r9b, 1               ; HAVE_LEFT
++    jz .b44_bot_no_l
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b44_bot_l_nor
++    movq           xm3, [botq+strideq*0-2]
++    movhps         xm3, [botq+strideq*1-2]
++    jmp .b44_bot_mask
++.b44_bot_l_nor:
++    movd           xm3, [botq+strideq*0]
++    pinsrd         xm3, [botq+strideq*1], 2
++    psllq          xm3, 16
++    pinsrw         xm3, [botq+strideq*0-2], 0
++    pinsrw         xm3, [botq+strideq*1-2], 4
++    jmp .b44_bot_mask
++.b44_bot_no_l:
++    test           r9b, 2               ; HAVE_RIGHT
++    jz .b44_bot_nol_nor
++    movq           xm3, [botq+strideq*0]
++    movhps         xm3, [botq+strideq*1]
++    psllq          xm3, 16
++    jmp .b44_bot_mask
++.b44_bot_nol_nor:
++    movd           xm3, [botq+strideq*0]
++    pinsrd         xm3, [botq+strideq*1], 2
++    psllq          xm3, 16
++.b44_bot_mask:
++    pandn          xm3, xm7, xm3
++    jmp .b44_store_all
++.b44_no_bot:
++    pxor           xm3, xm3
++
++.b44_store_all:
++    vinserti128     m0, m0, xm1, 1
++    vperm2i128      m3, m1, m3, 0x21
++    mova  [buf_q+32*0], m0
++    vpalignr        m4, m1, m0, 8
++    mova  [buf_q+32*1], m4
++    mova  [buf_q+32*2], m1
++    vpalignr        m4, m3, m1, 8
++    mova  [buf_q+32*3], m4
++    mova  [buf_q+32*4], m3
++
++    ; RODATA OOB pointers: r3 = oob_y_lut44[edge_tb] + 64 (dy=0), r9q = oob_x_lut4[edge_lr]
++    mov            r5d, r9d
++    shr            r5d, 2
++    imul           r5d, r5d, 160        ; 5 * 32B per edge_tb
++    lea            r3q, [base+oob_y_lut44+64+r5]
++    and            r9d, 3
++    shl            r9d, 4               ; 16B per edge_lr
++    lea            r9q, [base+oob_x_lut4+r9]
++
++.pad_done:
++    INIT_XMM avx2
++    DEFINE_ARGS dst, stride, tmp, oob, stride3, dummy, dy
++    lea           tmpq, [buf_q+32*2]
++    CDEF_DISPATCH   4x4, 32, 0
++.end:
++    INIT_YMM avx2
+     RET
+-%endmacro
++    INIT_XMM avx2
++    CDEF_GEN_KERNELS 0
++    CDEF_GEN_KERNELS 1
+ 
+-CDEF_FILTER 8, 8
+-CDEF_FILTER 4, 8
+-CDEF_FILTER 4, 4
++; ============================================================================
++; 4. cdef_dir_8bpc_avx2 (also shared via .main by cdef_dir_16bpc_avx2!)
++; Eliminates all 7 vphaddw + 3 vphaddd while keeping low Port-5 load prologue!
++; ============================================================================
+ 
+ INIT_YMM avx2
+ cglobal cdef_dir_8bpc, 3, 4, 6, src, stride, var, stride3
+@@ -1599,34 +1566,14 @@ cglobal_label .main
+     vperm2i128      m5, m2, m2, 0x01
+     vperm2i128      m4, m3, m3, 0x01
+ 
+-    ; start with partial_sum_hv[0-1]
++    ; partial_sum_hv[1] (column sums) into xm8
+     paddw           m8, m0, m1
+     paddw           m9, m2, m3
+-    phaddw         m10, m0, m1
+-    phaddw         m11, m2, m3
+     paddw           m8, m9
+-    phaddw         m10, m11
+     vextracti128   xm9, m8, 1
+-    vextracti128  xm11, m10, 1
+     paddw          xm8, xm9                 ; partial_sum_hv[1]
+-    phaddw        xm10, xm11                ; partial_sum_hv[0]
+-    vinserti128     m8, xm10, 1
+-    vpbroadcastd    m9, [div_table+44]
+-    pmaddwd         m8, m8
+-    pmulld          m8, m9                  ; cost6[2a-d] | cost2[a-d]
+-
+-    ; create aggregates [lower half]:
+-    ; m9 = m0:01234567+m1:x0123456+m2:xx012345+m3:xxx01234+
+-    ;      m4:xxxx0123+m5:xxxxx012+m6:xxxxxx01+m7:xxxxxxx0
+-    ; m10=             m1:7xxxxxxx+m2:67xxxxxx+m3:567xxxxx+
+-    ;      m4:4567xxxx+m5:34567xxx+m6:234567xx+m7:1234567x
+-    ; and [upper half]:
+-    ; m9 = m0:xxxxxxx0+m1:xxxxxx01+m2:xxxxx012+m3:xxxx0123+
+-    ;      m4:xxx01234+m5:xx012345+m6:x0123456+m7:01234567
+-    ; m10= m0:1234567x+m1:234567xx+m2:34567xxx+m3:4567xxxx+
+-    ;      m4:567xxxxx+m5:67xxxxxx+m6:7xxxxxxx
+-    ; and then shuffle m11 [shufw_6543210x], unpcklwd, pmaddwd, pmulld, paddd
+ 
++    ; partial_sum_diag[0-1] -> m9 = cost0[a-d] | cost4[a-d]
+     pslldq          m9, m1, 2
+     psrldq         m10, m1, 14
+     pslldq         m11, m2, 4
+@@ -1666,24 +1613,38 @@ cglobal_label .main
+     pmulld          m9, m12
+     paddd           m9, m11                 ; cost0[a-d] | cost4[a-d]
+ 
+-    ; merge horizontally and vertically for partial_sum_alt[0-3]
++    ; merge vertically (for alt[2-3]) and horizontally via pmaddwd pw_1 (for alt[0-1] AND hv[0]!)
+     paddw          m10, m0, m1
+     paddw          m11, m2, m3
+     paddw          m12, m4, m5
+     paddw          m13, m6, m7
+-    phaddw          m0, m4
+-    phaddw          m1, m5
+-    phaddw          m2, m6
+-    phaddw          m3, m7
+-
+-    ; create aggregates [lower half]:
+-    ; m4 = m10:01234567+m11:x0123456+m12:xx012345+m13:xxx01234
+-    ; m11=              m11:7xxxxxxx+m12:67xxxxxx+m13:567xxxxx
+-    ; and [upper half]:
+-    ; m4 = m10:xxx01234+m11:xx012345+m12:x0123456+m13:01234567
+-    ; m11= m10:567xxxxx+m11:67xxxxxx+m12:7xxxxxxx
+-    ; and then pshuflw m11 3012, unpcklwd, pmaddwd, pmulld, paddd
++    vpbroadcastd   m14, [pw_1]
++    pmaddwd         m0, m14
++    pmaddwd         m4, m14
++    packssdw        m0, m4
++    pmaddwd         m1, m14
++    pmaddwd         m5, m14
++    packssdw        m1, m5
++    pmaddwd         m2, m14
++    pmaddwd         m6, m14
++    packssdw        m2, m6
++    pmaddwd         m3, m14
++    pmaddwd         m7, m14
++    packssdw        m3, m7
+ 
++    ; Reuse horizontal pair sums m0 & m1 to finish partial_sum_hv[0] with ZERO phaddw!
++    pmaddwd         m4, m0, m14
++    pmaddwd         m5, m1, m14
++    packssdw        m4, m5
++    pmaddwd         m4, m14
++    vextracti128   xm5, m4, 1
++    packssdw       xm4, xm5                 ; partial_sum_hv[0] (8 row sums)
++    vinserti128     m8, m8, xm4, 1
++    vpbroadcastd    m4, [div_table+44]
++    pmaddwd         m8, m8
++    pmulld          m8, m4                  ; cost6[a-d] | cost2[a-d]
++
++    ; partial_sum_alt[2-3] -> m4 = cost7[a-d] | cost5[a-d]
+     pslldq          m4, m11, 2
+     psrldq         m11, 14
+     pslldq          m5, m12, 4
+@@ -1706,14 +1667,7 @@ cglobal_label .main
+     pmulld          m4, m13
+     paddd           m4, m6                  ; cost7[a-d] | cost5[a-d]
+ 
+-    ; create aggregates [lower half]:
+-    ; m5 = m0:01234567+m1:x0123456+m2:xx012345+m3:xxx01234
+-    ; m1 =             m1:7xxxxxxx+m2:67xxxxxx+m3:567xxxxx
+-    ; and [upper half]:
+-    ; m5 = m0:xxx01234+m1:xx012345+m2:x0123456+m3:01234567
+-    ; m1 = m0:567xxxxx+m1:67xxxxxx+m2:7xxxxxxx
+-    ; and then pshuflw m1 3012, unpcklwd, pmaddwd, pmulld, paddd
+-
++    ; partial_sum_alt[0-1] -> m5 = cost1[a-d] | cost3[a-d]
+     pslldq          m5, m1, 2
+     psrldq          m1, 14
+     pslldq          m6, m2, 4
+@@ -1734,24 +1688,29 @@ cglobal_label .main
+     pmulld          m5, m13
+     paddd           m5, m1                  ; cost1[a-d] | cost3[a-d]
+ 
+-    mova           xm0, [pd_47130256+ 16]
++    ; 4x4 transpose-add (replaces 3x vphaddd!) -> [c0, c6, c1, c7 | c4, c2, c3, c5]
++    punpckldq       m0, m9, m8
++    punpckhdq       m1, m9, m8
++    paddd           m0, m1
++    punpckldq       m2, m5, m4
++    punpckhdq       m3, m5, m4
++    paddd           m2, m3
++    punpcklqdq      m9, m0, m2
++    punpckhqdq      m0, m0, m2
++    paddd           m9, m0
++
++    ; Run best-cost reduction on m9 IN PARALLEL with vpermd + vextracti128 (-3 cyc crit path!)
+     mova            m1, [pd_47130256]
+-    phaddd          m9, m8
+-    phaddd          m5, m4
+-    phaddd          m9, m5
+-    vpermd          m0, m9                  ; cost[0-3]
+-    vpermd          m1, m9                  ; cost[4-7] | cost[0-3]
+-
+-    ; now find the best cost
+-    pmaxsd         xm2, xm0, xm1
++    vextracti128   xm2, m9, 1
++    vpermd          m1, m1, m9              ; cost[4-7] | cost[0-3]
++    pmaxsd         xm2, xm9
++    vextracti128   xm0, m1, 1               ; cost[0-3]
+     pshufd         xm3, xm2, q1032
+     pmaxsd         xm2, xm3
+     pshufd         xm3, xm2, q2301
+-    pmaxsd         xm2, xm3 ; best cost
++    pmaxsd         xm2, xm3                 ; best cost
+ 
+     ; find the idx using minpos
+-    ; make everything other than the best cost negative via subtraction
+-    ; find the min of unsigned 16-bit ints to sort out the negative values
+     psubd          xm4, xm1, xm2
+     psubd          xm3, xm0, xm2
+     packssdw       xm3, xm4

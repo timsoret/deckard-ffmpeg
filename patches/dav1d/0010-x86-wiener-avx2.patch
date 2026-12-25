@@ -1,0 +1,2186 @@
+diff --git a/src/x86/looprestoration16_avx2.asm b/src/x86/looprestoration16_avx2.asm
+index cfe9159..cd6db17 100644
+--- a/src/x86/looprestoration16_avx2.asm
++++ b/src/x86/looprestoration16_avx2.asm
+@@ -32,15 +32,8 @@ SECTION_RODATA 32
+ 
+ sgr_lshuf3:    db  0,  1,  0,  1,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11
+ sgr_lshuf5:    db  0,  1,  0,  1,  0,  1,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9
+-wiener_lshuf5: db  4,  5,  4,  5,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
+-               db  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
+-wiener_lshuf7: db  8,  9,  8,  9,  8,  9,  8,  9,  8,  9, 10, 11, 12, 13, 14, 15
+-               db  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
+-wiener_shufA:  db  2,  3,  4,  5,  4,  5,  6,  7,  6,  7,  8,  9,  8,  9, 10, 11
+-wiener_shufB:  db  6,  7,  4,  5,  8,  9,  6,  7, 10, 11,  8,  9, 12, 13, 10, 11
+-wiener_shufC:  db  6,  7,  8,  9,  8,  9, 10, 11, 10, 11, 12, 13, 12, 13, 14, 15
+-wiener_shufD:  db  2,  3, -1, -1,  4,  5, -1, -1,  6,  7, -1, -1,  8,  9, -1, -1
+-wiener_shufE:  db  0,  1,  8,  9,  2,  3, 10, 11,  4,  5, 12, 13,  6,  7, 14, 15
++wiener_r_mask: times 64 db -1
++               times 64 db  0
+ 
+ wiener_hshift: dw 4, 4, 1, 1
+ wiener_vshift: dw 1024, 1024, 4096, 4096
+@@ -69,8 +62,194 @@ SECTION .text
+ 
+ DECLARE_REG_TMP 8, 7, 9, 11, 12, 13, 14 ; wiener ring buffer pointers
+ 
++%macro WIENER7_H_FINISH_16BPC 0
++    punpcklwd       m4, m0, m1
++    punpckhwd       m0, m1
++    pmaddwd         m4, m12
++    pmaddwd         m0, m12
++    punpcklwd       m1, m2, m3
++    punpckhwd       m2, m3
++    pmaddwd         m1, m13
++    pmaddwd         m2, m13
++    paddd           m4, m1
++    paddd           m0, m2
++    paddd           m4, m9
++    paddd           m0, m9
++    psrad           m4, 4
++    psrad           m0, 4
++    packssdw        m0, m4, m0
++    psraw           m0, 1
++%endmacro
++
++%macro WIENER7_H_INTERIOR_16BPC_BASE 1 ; base_reg
++    movu            m0, [%1+r10-6]
++    paddw           m0, [%1+r10+6]
++    movu            m1, [%1+r10-4]
++    paddw           m1, [%1+r10+4]
++    movu            m2, [%1+r10-2]
++    paddw           m2, [%1+r10+2]
++    mova            m3, [%1+r10+0]
++    WIENER7_H_FINISH_16BPC
++%endmacro
++
++%macro WIENER7_H_INTERIOR_16BPC 0
++    WIENER7_H_INTERIOR_16BPC_BASE lpfq
++%endmacro
++
++%macro WIENER7_H_CHUNK0_FAST_16BPC_BASE 1 ; base_reg (m3=L(0), m5=left_pad)
++    vpalignr        m0, m3, m5, 10
++    vpalignr        m1, m3, m5, 12
++    vpalignr        m2, m3, m5, 14
++    paddw           m0, [%1+r10+6]
++    paddw           m1, [%1+r10+4]
++    paddw           m2, [%1+r10+2]
++    WIENER7_H_FINISH_16BPC
++%endmacro
++
++%macro WIENER7_H_CHUNK0_FAST_16BPC 0
++    WIENER7_H_CHUNK0_FAST_16BPC_BASE lpfq
++%endmacro
++
++%macro WIENER7_V_ROW0_OF_2_16BPC 0
++    ; m0 = h0; outputs Row y to [dstq+r10], stores h0 to [t6+r10]
++    ; leaves m5 = t1+t3, m6 = t2, m7 = h0+t4, m8 = t5 for Row y+1
++    mova            m8, [t5+r10]
++    mova            m5, [t1+r10]
++    mova            m6, [t2+r10]
++    mova            m7, [t4+r10]
++    mova            m2, [t3+r10]
++    paddw           m3, m0, [t6+r10]
++    mova      [t6+r10], m0
++    paddw           m1, m6, m7          ; t2+t4
++    paddw           m4, m5, m8          ; t1+t5
++    paddw           m7, m0              ; h0+t4 (for Row y+1)
++    paddw           m5, m2              ; t1+t3 (for Row y+1)
++    punpcklwd       m0, m1, m2
++    pmaddwd         m0, m15
++    punpckhwd       m1, m2
++    pmaddwd         m1, m15
++    punpcklwd       m2, m3, m4
++    pmaddwd         m2, m14
++    punpckhwd       m3, m4
++    pmaddwd         m3, m14
++    paddd           m0, m10
++    paddd           m1, m10
++    paddd           m0, m2
++    paddd           m1, m3
++    psrad           m0, 5
++    psrad           m1, 5
++    packusdw        m0, m1
++    pmulhuw         m0, m11
++    mova    [dstq+r10], m0
++%endmacro
++
++%macro WIENER7_V_ROW1_OF_2_16BPC 0
++    ; m0 = h1; m5 = t1+t3, m6 = t2, m7 = h0+t4, m8 = t5; stores h1 to [t5+r10], out to [hq+r10]
++    paddw           m3, m0, m8          ; h1+t5
++    mova      [t5+r10], m0
++    punpcklwd       m0, m5, m6
++    pmaddwd         m0, m15
++    punpckhwd       m2, m5, m6
++    pmaddwd         m2, m15
++    punpcklwd       m1, m3, m7
++    pmaddwd         m1, m14
++    punpckhwd       m3, m3, m7
++    pmaddwd         m3, m14
++    paddd           m0, m10
++    paddd           m2, m10
++    paddd           m0, m1
++    paddd           m2, m3
++    psrad           m0, 5
++    psrad           m2, 5
++    packusdw        m0, m2
++    pmulhuw         m0, m11
++    mova      [hq+r10], m0
++%endmacro
++
++%macro WIENER7_H_CHUNK0_CLAMP_16BPC 0
++    mov       [rsp+16], t6
++    lea             t6, [wiener_r_mask+64]
++    add             t6, r10
++    vpalignr        m0, m3, m5, 10
++    vpalignr        m1, m3, m5, 12
++    vpalignr        m2, m3, m5, 14
++    vpbroadcastw    m6, [lpfq-2]
++    movu            m7, [t6-6]
++    vpblendvb       m0, m6, m0, m7
++    movu            m7, [t6+6]
++    vpblendvb       m8, m6, [lpfq+r10+6], m7
++    paddw           m0, m8
++    movu            m7, [t6-4]
++    vpblendvb       m1, m6, m1, m7
++    movu            m7, [t6+4]
++    vpblendvb       m8, m6, [lpfq+r10+4], m7
++    paddw           m1, m8
++    movu            m7, [t6-2]
++    vpblendvb       m2, m6, m2, m7
++    movu            m7, [t6+2]
++    vpblendvb       m8, m6, [lpfq+r10+2], m7
++    paddw           m2, m8
++    movu            m7, [t6+0]
++    vpblendvb       m3, m6, m3, m7
++    mov             t6, [rsp+16]
++    WIENER7_H_FINISH_16BPC
++%endmacro
++
++%macro WIENER7_H_RIGHT_CLAMP_16BPC 0
++    mov       [rsp+16], t6
++    lea             t6, [wiener_r_mask+64]
++    add             t6, r10
++    vpbroadcastw    m6, [lpfq-2]
++    movu            m7, [t6-6]
++    vpblendvb       m0, m6, [lpfq+r10-6], m7
++    movu            m7, [t6+6]
++    vpblendvb       m8, m6, [lpfq+r10+6], m7
++    paddw           m0, m8
++    movu            m7, [t6-4]
++    vpblendvb       m1, m6, [lpfq+r10-4], m7
++    movu            m7, [t6+4]
++    vpblendvb       m8, m6, [lpfq+r10+4], m7
++    paddw           m1, m8
++    movu            m7, [t6-2]
++    vpblendvb       m2, m6, [lpfq+r10-2], m7
++    movu            m7, [t6+2]
++    vpblendvb       m8, m6, [lpfq+r10+2], m7
++    paddw           m2, m8
++    movu            m7, [t6+0]
++    vpblendvb       m3, m6, [lpfq+r10+0], m7
++    mov             t6, [rsp+16]
++    WIENER7_H_FINISH_16BPC
++%endmacro
++
++%macro WIENER7_V_STORE_16BPC 0
++    mova            m2, [t4+r10]
++    paddw           m2, [t2+r10]
++    mova            m5, [t3+r10]
++    mova            m4, [t5+r10]
++    paddw           m4, [t1+r10]
++    paddw           m3, m0, [t6+r10]
++    mova      [t0+r10], m0
++    punpcklwd       m0, m2, m5
++    pmaddwd         m0, m15
++    punpckhwd       m2, m5
++    pmaddwd         m2, m15
++    punpcklwd       m1, m3, m4
++    pmaddwd         m1, m14
++    punpckhwd       m3, m4
++    pmaddwd         m3, m14
++    paddd           m0, m10
++    paddd           m2, m10
++    paddd           m0, m1
++    paddd           m2, m3
++    psrad           m0, 5
++    psrad           m2, 5
++    packusdw        m0, m2
++    pmulhuw         m0, m11
++    mova    [dstq+r10], m0
++%endmacro
++
+ INIT_YMM avx2
+-cglobal wiener_filter7_16bpc, 4, 15, 16, -384*12-16, dst, stride, left, lpf, \
++cglobal wiener_filter7_16bpc, 4, 15, 16, -384*12-32, dst, stride, left, lpf, \
+                                                      w, h, edge, flt
+ %define base t4-wiener_hshift
+     mov           fltq, r6mp
+@@ -78,10 +257,8 @@ cglobal wiener_filter7_16bpc, 4, 15, 16, -384*12-16, dst, stride, left, lpf, \
+     movifnidn       hd, hm
+     mov          edged, r7m
+     mov            t3d, r8m ; pixel_max
+-    vbroadcasti128  m6, [wiener_shufA]
+     vpbroadcastd   m12, [fltq+ 0] ; x0 x1
+     lea             t4, [wiener_hshift]
+-    vbroadcasti128  m7, [wiener_shufB]
+     add             wd, wd
+     vpbroadcastd   m13, [fltq+ 4] ; x2 x3
+     shr            t3d, 11
+@@ -89,11 +266,10 @@ cglobal wiener_filter7_16bpc, 4, 15, 16, -384*12-16, dst, stride, left, lpf, \
+     add           lpfq, wq
+     vpbroadcastd   m15, [fltq+20] ; y2 y3
+     add           dstq, wq
+-    vbroadcasti128  m8, [wiener_shufC]
+-    lea             t1, [rsp+wq+16]
+-    vbroadcasti128  m9, [wiener_shufD]
++    lea             t1, [rsp+wq+32]
+     neg             wq
+     vpbroadcastd    m0, [base+wiener_hshift+t3*4]
++    vpbroadcastd    m9, [base+pd_m262128]
+     vpbroadcastd   m10, [base+wiener_round+t3*4]
+     vpbroadcastd   m11, [base+wiener_vshift+t3*4]
+     pmullw         m12, m0 ; upshift filter coefs to make the
+@@ -130,10 +306,23 @@ cglobal wiener_filter7_16bpc, 4, 15, 16, -384*12-16, dst, stride, left, lpf, \
+     jz .v3
+ .main:
+     lea             t0, [t1+384*2]
++    call .hv
++    dec             hd
++    jz .main_done
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jz .main_loop
++.main_loop2:
++    cmp             hd, 2
++    jl .main_loop
++    call .hv2
++    sub             hd, 2
++    jnz .main_loop2
++    jmp .main_done
+ .main_loop:
+     call .hv
+     dec             hd
+     jnz .main_loop
++.main_done:
+     test         edgeb, 8 ; LR_HAVE_BOTTOM
+     jz .v3
+     mov           lpfq, [rsp]
+@@ -180,162 +369,93 @@ cglobal wiener_filter7_16bpc, 4, 15, 16, -384*12-16, dst, stride, left, lpf, \
+ .v2:
+     call .v
+     jmp .v1
+-.extend_right:
+-    movd           xm1, r10d
+-    vpbroadcastd    m0, [pb_6_7]
+-    mova            m2, [pb_0to63]
+-    vpbroadcastb    m1, xm1
+-    psubb           m0, m1
+-    pminub          m0, m2
+-    pshufb          m3, m0
+-    vpbroadcastd    m0, [pb_m2_m1]
+-    psubb           m0, m1
+-    pminub          m0, m2
+-    pshufb          m4, m0
+-    vpbroadcastd    m0, [pb_m10_m9]
+-    psubb           m0, m1
+-    pminub          m0, m2
+-    pshufb          m5, m0
+-    ret
+ .h:
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .h_extend_left
+-    movq           xm3, [leftq]
+-    vpblendd        m3, [lpfq+r10-8], 0xfc
++    jz .h_no_left
++    movq           xm5, [leftq]
+     add          leftq, 8
+-    jmp .h_main
+-.h_extend_left:
+-    vbroadcasti128  m3, [lpfq+r10] ; avoid accessing memory located
+-    mova            m4, [lpfq+r10] ; before the start of the buffer
+-    shufpd          m3, m4, 0x05
+-    pshufb          m3, [wiener_lshuf7]
+-    jmp .h_main2
++    pslldq         xm5, 8
++    jmp .h_left_ready
++.h_no_left:
++    vpbroadcastw   xm5, [lpfq+r10]
++.h_left_ready:
++    mova            m3, [lpfq+r10]
++    vinserti128     m5, m5, xm3, 1
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jz .h_chunk0_chk_r
++.h_chunk0_fast:
++    WIENER7_H_CHUNK0_FAST_16BPC
++    mova      [t1+r10], m0
++    add            r10, 32
++    jge .h_done
++    test         edgeb, 2
++    jz .h_re_check
++.h_fast_loop:
++    WIENER7_H_INTERIOR_16BPC
++    mova      [t1+r10], m0
++    add            r10, 32
++    jl .h_fast_loop
++.h_done:
++    ret
+ .h_top:
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .h_extend_left
+-.h_loop:
+-    movu            m3, [lpfq+r10-8]
+-.h_main:
+-    mova            m4, [lpfq+r10+0]
+-.h_main2:
+-    movu            m5, [lpfq+r10+8]
++    jz .h_no_left
+     test         edgeb, 2 ; LR_HAVE_RIGHT
+-    jnz .h_have_right
++    jnz .h_fast_loop
++    jmp .h_re_check
++.h_chunk0_chk_r:
+     cmp           r10d, -36
+-    jl .h_have_right
+-    call .extend_right
+-.h_have_right:
+-    pshufb          m0, m3, m6
+-    pshufb          m1, m4, m7
+-    paddw           m0, m1
+-    pshufb          m3, m8
+-    pmaddwd         m0, m12
+-    pshufb          m1, m4, m9
+-    paddw           m3, m1
+-    pshufb          m1, m4, m6
+-    pmaddwd         m3, m13
+-    pshufb          m2, m5, m7
+-    paddw           m1, m2
+-    vpbroadcastd    m2, [pd_m262128] ; (1 << 4) - (1 << 18)
+-    pshufb          m4, m8
+-    pmaddwd         m1, m12
+-    pshufb          m5, m9
+-    paddw           m4, m5
+-    pmaddwd         m4, m13
+-    paddd           m0, m2
+-    paddd           m1, m2
+-    paddd           m0, m3
+-    paddd           m1, m4
+-    psrad           m0, 4
+-    psrad           m1, 4
+-    packssdw        m0, m1
+-    psraw           m0, 1
++    jl .h_chunk0_fast
++    WIENER7_H_CHUNK0_CLAMP_16BPC
+     mova      [t1+r10], m0
+     add            r10, 32
+-    jl .h_loop
++    jge .h_done
++    jmp .h_re_tail
++.h_re_check:
++    cmp           r10d, -36
++    jge .h_re_tail
++.h_re_loop:
++    WIENER7_H_INTERIOR_16BPC
++    mova      [t1+r10], m0
++    add            r10, 32
++    cmp           r10d, -36
++    jl .h_re_loop
++.h_re_tail:
++    WIENER7_H_RIGHT_CLAMP_16BPC
++    mova      [t1+r10], m0
++    add            r10, 32
++    jl .h_re_tail
+     ret
+ ALIGN function_align
+ .hv:
+     add           lpfq, strideq
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .hv_extend_left
+-    movq           xm3, [leftq]
+-    vpblendd        m3, [lpfq+r10-8], 0xfc
++    jz .hv_no_left
++    movq           xm5, [leftq]
+     add          leftq, 8
+-    jmp .hv_main
+-.hv_extend_left:
+-    movu            m3, [lpfq+r10-8]
+-    pshufb          m3, [wiener_lshuf7]
+-    jmp .hv_main
+-.hv_bottom:
+-    mov            r10, wq
+-    test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .hv_extend_left
+-.hv_loop:
+-    movu            m3, [lpfq+r10-8]
+-.hv_main:
+-    mova            m4, [lpfq+r10+0]
+-    movu            m5, [lpfq+r10+8]
++    pslldq         xm5, 8
++    jmp .hv_left_ready
++.hv_no_left:
++    vpbroadcastw   xm5, [lpfq+r10]
++.hv_left_ready:
++    mova            m3, [lpfq+r10]
++    vinserti128     m5, m5, xm3, 1
+     test         edgeb, 2 ; LR_HAVE_RIGHT
+-    jnz .hv_have_right
+-    cmp           r10d, -36
+-    jl .hv_have_right
+-    call .extend_right
+-.hv_have_right:
+-    pshufb          m0, m3, m6
+-    pshufb          m1, m4, m7
+-    paddw           m0, m1
+-    pshufb          m3, m8
+-    pmaddwd         m0, m12
+-    pshufb          m1, m4, m9
+-    paddw           m3, m1
+-    pshufb          m1, m4, m6
+-    pmaddwd         m3, m13
+-    pshufb          m2, m5, m7
+-    paddw           m1, m2
+-    vpbroadcastd    m2, [pd_m262128]
+-    pshufb          m4, m8
+-    pmaddwd         m1, m12
+-    pshufb          m5, m9
+-    paddw           m4, m5
+-    pmaddwd         m4, m13
+-    paddd           m0, m2
+-    paddd           m1, m2
+-    mova            m2, [t4+r10]
+-    paddw           m2, [t2+r10]
+-    mova            m5, [t3+r10]
+-    paddd           m0, m3
+-    paddd           m1, m4
+-    psrad           m0, 4
+-    psrad           m1, 4
+-    packssdw        m0, m1
+-    mova            m4, [t5+r10]
+-    paddw           m4, [t1+r10]
+-    psraw           m0, 1
+-    paddw           m3, m0, [t6+r10]
+-    mova      [t0+r10], m0
+-    punpcklwd       m0, m2, m5
+-    pmaddwd         m0, m15
+-    punpckhwd       m2, m5
+-    pmaddwd         m2, m15
+-    punpcklwd       m1, m3, m4
+-    pmaddwd         m1, m14
+-    punpckhwd       m3, m4
+-    pmaddwd         m3, m14
+-    paddd           m0, m10
+-    paddd           m2, m10
+-    paddd           m0, m1
+-    paddd           m2, m3
+-    psrad           m0, 5
+-    psrad           m2, 5
+-    packusdw        m0, m2
+-    pmulhuw         m0, m11
+-    mova    [dstq+r10], m0
++    jz .hv_chunk0_chk_r
++    WIENER7_H_CHUNK0_FAST_16BPC
++    WIENER7_V_STORE_16BPC
+     add            r10, 32
+-    jl .hv_loop
++    jge .hv_done
++ALIGN 32
++.hv_fast_loop:
++    WIENER7_H_INTERIOR_16BPC
++    WIENER7_V_STORE_16BPC
++    add            r10, 32
++    jl .hv_fast_loop
++.hv_done:
+     mov             t6, t5
+     mov             t5, t4
+     mov             t4, t3
+@@ -345,6 +465,114 @@ ALIGN function_align
+     mov             t0, t6
+     add           dstq, strideq
+     ret
++.hv_bottom:
++    mov            r10, wq
++    test         edgeb, 1 ; LR_HAVE_LEFT
++    jz .hv_no_left
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jnz .hv_fast_loop
++    jmp .hv_re_check
++.hv_chunk0_chk_r:
++    cmp           r10d, -36
++    jge .hv_chunk0_clamp
++    WIENER7_H_CHUNK0_FAST_16BPC
++    WIENER7_V_STORE_16BPC
++    add            r10, 32
++    jmp .hv_re_check
++.hv_chunk0_clamp:
++    WIENER7_H_CHUNK0_CLAMP_16BPC
++    WIENER7_V_STORE_16BPC
++    add            r10, 32
++    jge .hv_done
++    jmp .hv_re_tail
++.hv_re_check:
++    cmp           r10d, -36
++    jge .hv_re_tail
++.hv_re_loop:
++    WIENER7_H_INTERIOR_16BPC
++    WIENER7_V_STORE_16BPC
++    add            r10, 32
++    cmp           r10d, -36
++    jl .hv_re_loop
++.hv_re_tail:
++    WIENER7_H_RIGHT_CLAMP_16BPC
++    WIENER7_V_STORE_16BPC
++    add            r10, 32
++    jl .hv_re_tail
++    jmp .hv_done
++ALIGN function_align
++.hv2:
++    ; Steady-state 2-row fused HV pass (LR_HAVE_RIGHT set, all 6 ring slots distinct, t0 == t6)
++    mov       [rsp+16], hq
++    add           lpfq, strideq
++    lea             t0, [lpfq+strideq]  ; row y+1 lpf pointer
++    lea             hq, [dstq+strideq]  ; row y+1 dst pointer
++    mov            r10, wq
++    ; Chunk 0 for row y
++    mova            m3, [lpfq+r10]
++    test         edgeb, 1 ; LR_HAVE_LEFT
++    jz .hv2_c0_no_left
++    movq           xm5, [leftq]
++    pslldq         xm5, 8
++    vinserti128     m5, m5, xm3, 1
++    WIENER7_H_CHUNK0_FAST_16BPC_BASE lpfq
++    WIENER7_V_ROW0_OF_2_16BPC
++    ; Chunk 0 for row y+1 (using leftq+8)
++    mova            m3, [t0+r10]
++    movq           xm4, [leftq+8]
++    add          leftq, 16
++    pslldq         xm4, 8
++    vinserti128     m4, m4, xm3, 1
++    vpalignr        m0, m3, m4, 10
++    vpalignr        m1, m3, m4, 12
++    vpalignr        m2, m3, m4, 14
++    paddw           m0, [t0+r10+6]
++    paddw           m1, [t0+r10+4]
++    paddw           m2, [t0+r10+2]
++    WIENER7_H_FINISH_16BPC
++    WIENER7_V_ROW1_OF_2_16BPC
++    jmp .hv2_c0_done
++.hv2_c0_no_left:
++    vpbroadcastw   xm5, [lpfq+r10]
++    vinserti128     m5, m5, xm3, 1
++    WIENER7_H_CHUNK0_FAST_16BPC_BASE lpfq
++    WIENER7_V_ROW0_OF_2_16BPC
++    mova            m3, [t0+r10]
++    vpbroadcastw   xm4, [t0+r10]
++    vinserti128     m4, m4, xm3, 1
++    vpalignr        m0, m3, m4, 10
++    vpalignr        m1, m3, m4, 12
++    vpalignr        m2, m3, m4, 14
++    paddw           m0, [t0+r10+6]
++    paddw           m1, [t0+r10+4]
++    paddw           m2, [t0+r10+2]
++    WIENER7_H_FINISH_16BPC
++    WIENER7_V_ROW1_OF_2_16BPC
++.hv2_c0_done:
++    add            r10, 32
++    jge .hv2_done
++ALIGN 32
++.hv2_fast_loop:
++    WIENER7_H_INTERIOR_16BPC_BASE lpfq
++    WIENER7_V_ROW0_OF_2_16BPC
++    WIENER7_H_INTERIOR_16BPC_BASE t0
++    WIENER7_V_ROW1_OF_2_16BPC
++    add            r10, 32
++    jl .hv2_fast_loop
++.hv2_done:
++    mov           lpfq, t0
++    mov             hq, [rsp+16]
++    lea           dstq, [dstq+strideq*2]
++    mov            r10, t6
++    mov             t6, t4
++    mov             t4, t2
++    mov             t2, r10
++    mov            r10, t5
++    mov             t5, t3
++    mov             t3, t1
++    mov             t1, r10
++    mov             t0, t6
++    ret
+ .v:
+     mov            r10, wq
+ .v_loop:
+@@ -381,7 +609,169 @@ ALIGN function_align
+     add           dstq, strideq
+     ret
+ 
+-cglobal wiener_filter5_16bpc, 4, 13, 16, 384*8+16, dst, stride, left, lpf, \
++%macro WIENER5_H_FINISH_16BPC 0
++    punpcklwd       m4, m0, m1
++    punpckhwd       m0, m1
++    pmaddwd         m4, m11
++    pmaddwd         m0, m11
++    punpcklwd       m1, m2, m3
++    punpckhwd       m2, m3
++    pmaddwd         m1, m12
++    pmaddwd         m2, m12
++    paddd           m4, m1
++    paddd           m0, m2
++    paddd           m4, m8
++    paddd           m0, m8
++    psrad           m4, 4
++    psrad           m0, 4
++    packssdw        m0, m4, m0
++    psraw           m0, 1
++%endmacro
++
++%macro WIENER5_H_INTERIOR_16BPC_BASE 1 ; base_reg
++    movu            m0, [%1+r10-4]
++    movu            m1, [%1+r10+4]
++    movu            m2, [%1+r10-2]
++    paddw           m2, [%1+r10+2]
++    mova            m3, [%1+r10+0]
++    WIENER5_H_FINISH_16BPC
++%endmacro
++
++%macro WIENER5_H_INTERIOR_16BPC 0
++    WIENER5_H_INTERIOR_16BPC_BASE lpfq
++%endmacro
++
++%macro WIENER5_H_CHUNK0_FAST_16BPC_BASE 1 ; base_reg
++    vpalignr        m0, m3, m5, 12
++    vpalignr        m2, m3, m5, 14
++    movu            m1, [%1+r10+4]
++    paddw           m2, [%1+r10+2]
++    WIENER5_H_FINISH_16BPC
++%endmacro
++
++%macro WIENER5_H_CHUNK0_FAST_16BPC 0
++    WIENER5_H_CHUNK0_FAST_16BPC_BASE lpfq
++%endmacro
++
++%macro WIENER5_V_ROW0_OF_2_16BPC 0
++    ; m0 = h0; outputs Row y to [dstq+r10], stores h0 to [t4+r10]
++    ; leaves m5 = t1, m6 = h0+t2, m7 = t3 for Row y+1
++    mova            m5, [t1+r10]
++    mova            m6, [t2+r10]
++    mova            m7, [t3+r10]
++    mova            m4, [t4+r10]
++    mova      [t4+r10], m0
++    paddw           m2, m5, m7          ; t1+t3
++    punpckhwd       m3, m2, m6
++    pmaddwd         m3, m14
++    punpcklwd       m2, m6
++    pmaddwd         m2, m14
++    paddw           m6, m0              ; h0+t2 (for Row y+1)
++    punpckhwd       m1, m0, m4
++    pmaddwd         m1, m13
++    punpcklwd       m0, m4
++    pmaddwd         m0, m13
++    paddd           m3, m9
++    paddd           m2, m9
++    paddd           m1, m3
++    paddd           m0, m2
++    psrad           m1, 5
++    psrad           m0, 5
++    packusdw        m0, m1
++    pmulhuw         m0, m10
++    mova    [dstq+r10], m0
++%endmacro
++
++%macro WIENER5_V_ROW1_OF_2_16BPC 0
++    ; m0 = h1; m5 = t1, m6 = h0+t2, m7 = t3; stores h1 to [t3+r10], out to [hq+r10]
++    mova      [t3+r10], m0
++    punpckhwd       m3, m6, m5
++    pmaddwd         m3, m14
++    punpcklwd       m2, m6, m5
++    pmaddwd         m2, m14
++    punpckhwd       m1, m0, m7
++    pmaddwd         m1, m13
++    punpcklwd       m0, m0, m7
++    pmaddwd         m0, m13
++    paddd           m3, m9
++    paddd           m2, m9
++    paddd           m1, m3
++    paddd           m0, m2
++    psrad           m1, 5
++    psrad           m0, 5
++    packusdw        m0, m1
++    pmulhuw         m0, m10
++    mova      [hq+r10], m0
++%endmacro
++
++%macro WIENER5_H_CHUNK0_CLAMP_16BPC 0
++    mov       [rsp+16], t4
++    lea             t4, [wiener_r_mask+64]
++    add             t4, r10
++    vpalignr        m0, m3, m5, 12
++    vpalignr        m2, m3, m5, 14
++    vpbroadcastw    m6, [lpfq-2]
++    movu            m7, [t4-4]
++    vpblendvb       m0, m6, m0, m7
++    movu            m7, [t4+4]
++    vpblendvb       m1, m6, [lpfq+r10+4], m7
++    movu            m7, [t4-2]
++    vpblendvb       m2, m6, m2, m7
++    movu            m7, [t4+2]
++    vpblendvb       m15, m6, [lpfq+r10+2], m7
++    paddw           m2, m15
++    movu            m7, [t4+0]
++    vpblendvb       m3, m6, m3, m7
++    mov             t4, [rsp+16]
++    WIENER5_H_FINISH_16BPC
++%endmacro
++
++%macro WIENER5_H_RIGHT_CLAMP_16BPC 0
++    mov       [rsp+16], t4
++    lea             t4, [wiener_r_mask+64]
++    add             t4, r10
++    vpbroadcastw    m6, [lpfq-2]
++    movu            m7, [t4-4]
++    vpblendvb       m0, m6, [lpfq+r10-4], m7
++    movu            m7, [t4+4]
++    vpblendvb       m1, m6, [lpfq+r10+4], m7
++    movu            m7, [t4-2]
++    vpblendvb       m2, m6, [lpfq+r10-2], m7
++    movu            m7, [t4+2]
++    vpblendvb       m15, m6, [lpfq+r10+2], m7
++    paddw           m2, m15
++    movu            m7, [t4+0]
++    vpblendvb       m3, m6, [lpfq+r10+0], m7
++    mov             t4, [rsp+16]
++    WIENER5_H_FINISH_16BPC
++%endmacro
++
++%macro WIENER5_V_STORE_16BPC 0
++    mova            m2, [t3+r10]
++    paddw           m2, [t1+r10]
++    mova            m4, [t2+r10]
++    punpckhwd       m3, m2, m4
++    pmaddwd         m3, m14
++    punpcklwd       m2, m4
++    mova            m4, [t4+r10]
++    pmaddwd         m2, m14
++    mova      [t0+r10], m0
++    punpckhwd       m1, m0, m4
++    pmaddwd         m1, m13
++    punpcklwd       m0, m4
++    pmaddwd         m0, m13
++    paddd           m3, m9
++    paddd           m2, m9
++    paddd           m1, m3
++    paddd           m0, m2
++    psrad           m1, 5
++    psrad           m0, 5
++    packusdw        m0, m1
++    pmulhuw         m0, m10
++    mova    [dstq+r10], m0
++%endmacro
++
++cglobal wiener_filter5_16bpc, 4, 13, 16, 384*8+32, dst, stride, left, lpf, \
+                                                    w, h, edge, flt
+ %define base t4-wiener_hshift
+     mov           fltq, r6mp
+@@ -389,25 +779,21 @@ cglobal wiener_filter5_16bpc, 4, 13, 16, 384*8+16, dst, stride, left, lpf, \
+     movifnidn       hd, hm
+     mov          edged, r7m
+     mov            t3d, r8m ; pixel_max
+-    vbroadcasti128  m5, [wiener_shufE]
+     vpbroadcastw   m11, [fltq+ 2] ; x1
+-    vbroadcasti128  m6, [wiener_shufB]
+     lea             t4, [wiener_hshift]
+-    vbroadcasti128  m7, [wiener_shufD]
+     add             wd, wd
+     vpbroadcastd   m12, [fltq+ 4] ; x2 x3
+     shr            t3d, 11
+-    vpbroadcastd    m8, [pd_m262128] ; (1 << 4) - (1 << 18)
++    vpbroadcastd    m8, [base+pd_m262128] ; (1 << 4) - (1 << 18)
+     add           lpfq, wq
+     vpbroadcastw   m13, [fltq+18] ; y1
+     add           dstq, wq
+     vpbroadcastd   m14, [fltq+20] ; y2 y3
+-    lea             t1, [rsp+wq+16]
++    lea             t1, [rsp+wq+32]
+     neg             wq
+     vpbroadcastd    m0, [base+wiener_hshift+t3*4]
+     vpbroadcastd    m9, [base+wiener_round+t3*4]
+     vpbroadcastd   m10, [base+wiener_vshift+t3*4]
+-    mova           m15, [wiener_lshuf5]
+     pmullw         m11, m0
+     pmullw         m12, m0
+     test         edgeb, 4 ; LR_HAVE_TOP
+@@ -434,10 +820,20 @@ cglobal wiener_filter5_16bpc, 4, 13, 16, 384*8+16, dst, stride, left, lpf, \
+     jz .v2
+ .main:
+     mov             t0, t4
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jz .main_loop
++.main_loop2:
++    cmp             hd, 2
++    jl .main_loop
++    call .hv2
++    sub             hd, 2
++    jnz .main_loop2
++    jmp .main_done
+ .main_loop:
+     call .hv
+     dec             hd
+     jnz .main_loop
++.main_done:
+     test         edgeb, 8 ; LR_HAVE_BOTTOM
+     jz .v2
+     mov           lpfq, [rsp]
+@@ -479,143 +875,93 @@ cglobal wiener_filter5_16bpc, 4, 13, 16, 384*8+16, dst, stride, left, lpf, \
+ .v1:
+     call .v
+     jmp .end
+-.extend_right:
+-    movd           xm2, r10d
+-    vpbroadcastd    m0, [pb_2_3]
+-    vpbroadcastd    m1, [pb_m6_m5]
+-    vpbroadcastb    m2, xm2
+-    psubb           m0, m2
+-    psubb           m1, m2
+-    mova            m2, [pb_0to63]
+-    pminub          m0, m2
+-    pminub          m1, m2
+-    pshufb          m3, m0
+-    pshufb          m4, m1
+-    ret
+ .h:
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .h_extend_left
+-    movd           xm3, [leftq+4]
+-    vpblendd        m3, [lpfq+r10-4], 0xfe
++    jz .h_no_left
++    movd           xm5, [leftq+4]
+     add          leftq, 8
+-    jmp .h_main
+-.h_extend_left:
+-    vbroadcasti128  m4, [lpfq+r10] ; avoid accessing memory located
+-    mova            m3, [lpfq+r10] ; before the start of the buffer
+-    palignr         m3, m4, 12
+-    pshufb          m3, m15
+-    jmp .h_main
++    pslldq         xm5, 12
++    jmp .h_left_ready
++.h_no_left:
++    vpbroadcastw   xm5, [lpfq+r10]
++.h_left_ready:
++    mova            m3, [lpfq+r10]
++    vinserti128     m5, m5, xm3, 1
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jz .h_chunk0_chk_r
++.h_chunk0_fast:
++    WIENER5_H_CHUNK0_FAST_16BPC
++    mova      [t1+r10], m0
++    add            r10, 32
++    jge .h_done
++    test         edgeb, 2
++    jz .h_re_check
++.h_fast_loop:
++    WIENER5_H_INTERIOR_16BPC
++    mova      [t1+r10], m0
++    add            r10, 32
++    jl .h_fast_loop
++.h_done:
++    ret
+ .h_top:
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .h_extend_left
+-.h_loop:
+-    movu            m3, [lpfq+r10-4]
+-.h_main:
+-    movu            m4, [lpfq+r10+4]
++    jz .h_no_left
+     test         edgeb, 2 ; LR_HAVE_RIGHT
+-    jnz .h_have_right
++    jnz .h_fast_loop
++    jmp .h_re_check
++.h_chunk0_chk_r:
+     cmp           r10d, -34
+-    jl .h_have_right
+-    call .extend_right
+-.h_have_right:
+-    pshufb          m0, m3, m5
+-    pmaddwd         m0, m11
+-    pshufb          m1, m4, m5
+-    pmaddwd         m1, m11
+-    pshufb          m2, m3, m6
+-    pshufb          m3, m7
+-    paddw           m2, m3
+-    pshufb          m3, m4, m6
+-    pmaddwd         m2, m12
+-    pshufb          m4, m7
+-    paddw           m3, m4
+-    pmaddwd         m3, m12
+-    paddd           m0, m8
+-    paddd           m1, m8
+-    paddd           m0, m2
+-    paddd           m1, m3
+-    psrad           m0, 4
+-    psrad           m1, 4
+-    packssdw        m0, m1
+-    psraw           m0, 1
++    jl .h_chunk0_fast
++    WIENER5_H_CHUNK0_CLAMP_16BPC
+     mova      [t1+r10], m0
+     add            r10, 32
+-    jl .h_loop
++    jge .h_done
++    jmp .h_re_tail
++.h_re_check:
++    cmp           r10d, -34
++    jge .h_re_tail
++.h_re_loop:
++    WIENER5_H_INTERIOR_16BPC
++    mova      [t1+r10], m0
++    add            r10, 32
++    cmp           r10d, -34
++    jl .h_re_loop
++.h_re_tail:
++    WIENER5_H_RIGHT_CLAMP_16BPC
++    mova      [t1+r10], m0
++    add            r10, 32
++    jl .h_re_tail
+     ret
+ ALIGN function_align
+ .hv:
+     add           lpfq, strideq
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .hv_extend_left
+-    movd           xm3, [leftq+4]
+-    vpblendd        m3, [lpfq+r10-4], 0xfe
++    jz .hv_no_left
++    movd           xm5, [leftq+4]
+     add          leftq, 8
+-    jmp .hv_main
+-.hv_extend_left:
+-    movu            m3, [lpfq+r10-4]
+-    pshufb          m3, m15
+-    jmp .hv_main
+-.hv_bottom:
+-    mov            r10, wq
+-    test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .hv_extend_left
+-.hv_loop:
+-    movu            m3, [lpfq+r10-4]
+-.hv_main:
+-    movu            m4, [lpfq+r10+4]
++    pslldq         xm5, 12
++    jmp .hv_left_ready
++.hv_no_left:
++    vpbroadcastw   xm5, [lpfq+r10]
++.hv_left_ready:
++    mova            m3, [lpfq+r10]
++    vinserti128     m5, m5, xm3, 1
+     test         edgeb, 2 ; LR_HAVE_RIGHT
+-    jnz .hv_have_right
+-    cmp           r10d, -34
+-    jl .hv_have_right
+-    call .extend_right
+-.hv_have_right:
+-    pshufb          m0, m3, m5
+-    pmaddwd         m0, m11
+-    pshufb          m1, m4, m5
+-    pmaddwd         m1, m11
+-    pshufb          m2, m3, m6
+-    pshufb          m3, m7
+-    paddw           m2, m3
+-    pshufb          m3, m4, m6
+-    pmaddwd         m2, m12
+-    pshufb          m4, m7
+-    paddw           m3, m4
+-    pmaddwd         m3, m12
+-    paddd           m0, m8
+-    paddd           m1, m8
+-    paddd           m0, m2
+-    mova            m2, [t3+r10]
+-    paddw           m2, [t1+r10]
+-    paddd           m1, m3
+-    mova            m4, [t2+r10]
+-    punpckhwd       m3, m2, m4
+-    pmaddwd         m3, m14
+-    punpcklwd       m2, m4
+-    mova            m4, [t4+r10]
+-    psrad           m0, 4
+-    psrad           m1, 4
+-    packssdw        m0, m1
+-    pmaddwd         m2, m14
+-    psraw           m0, 1
+-    mova      [t0+r10], m0
+-    punpckhwd       m1, m0, m4
+-    pmaddwd         m1, m13
+-    punpcklwd       m0, m4
+-    pmaddwd         m0, m13
+-    paddd           m3, m9
+-    paddd           m2, m9
+-    paddd           m1, m3
+-    paddd           m0, m2
+-    psrad           m1, 5
+-    psrad           m0, 5
+-    packusdw        m0, m1
+-    pmulhuw         m0, m10
+-    mova    [dstq+r10], m0
++    jz .hv_chunk0_chk_r
++    WIENER5_H_CHUNK0_FAST_16BPC
++    WIENER5_V_STORE_16BPC
+     add            r10, 32
+-    jl .hv_loop
++    jge .hv_done
++ALIGN 32
++.hv_fast_loop:
++    WIENER5_H_INTERIOR_16BPC
++    WIENER5_V_STORE_16BPC
++    add            r10, 32
++    jl .hv_fast_loop
++.hv_done:
+     mov             t4, t3
+     mov             t3, t2
+     mov             t2, t1
+@@ -623,6 +969,105 @@ ALIGN function_align
+     mov             t0, t4
+     add           dstq, strideq
+     ret
++.hv_bottom:
++    mov            r10, wq
++    test         edgeb, 1 ; LR_HAVE_LEFT
++    jz .hv_no_left
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jnz .hv_fast_loop
++    jmp .hv_re_check
++.hv_chunk0_chk_r:
++    cmp           r10d, -34
++    jge .hv_chunk0_clamp
++    WIENER5_H_CHUNK0_FAST_16BPC
++    WIENER5_V_STORE_16BPC
++    add            r10, 32
++    jmp .hv_re_check
++.hv_chunk0_clamp:
++    WIENER5_H_CHUNK0_CLAMP_16BPC
++    WIENER5_V_STORE_16BPC
++    add            r10, 32
++    jge .hv_done
++    jmp .hv_re_tail
++.hv_re_check:
++    cmp           r10d, -34
++    jge .hv_re_tail
++.hv_re_loop:
++    WIENER5_H_INTERIOR_16BPC
++    WIENER5_V_STORE_16BPC
++    add            r10, 32
++    cmp           r10d, -34
++    jl .hv_re_loop
++.hv_re_tail:
++    WIENER5_H_RIGHT_CLAMP_16BPC
++    WIENER5_V_STORE_16BPC
++    add            r10, 32
++    jl .hv_re_tail
++    jmp .hv_done
++ALIGN function_align
++.hv2:
++    mov       [rsp+16], hq
++    add           lpfq, strideq
++    lea             t0, [lpfq+strideq]
++    lea             hq, [dstq+strideq]
++    mov            r10, wq
++    mova            m3, [lpfq+r10]
++    test         edgeb, 1 ; LR_HAVE_LEFT
++    jz .hv2_c0_no_left
++    movd           xm5, [leftq+4]
++    pslldq         xm5, 12
++    vinserti128     m5, m5, xm3, 1
++    WIENER5_H_CHUNK0_FAST_16BPC_BASE lpfq
++    WIENER5_V_ROW0_OF_2_16BPC
++    mova            m3, [t0+r10]
++    movd           xm4, [leftq+12]
++    add          leftq, 16
++    pslldq         xm4, 12
++    vinserti128     m4, m4, xm3, 1
++    vpalignr        m0, m3, m4, 12
++    vpalignr        m2, m3, m4, 14
++    movu            m1, [t0+r10+4]
++    paddw           m2, [t0+r10+2]
++    WIENER5_H_FINISH_16BPC
++    WIENER5_V_ROW1_OF_2_16BPC
++    jmp .hv2_c0_done
++.hv2_c0_no_left:
++    vpbroadcastw   xm5, [lpfq+r10]
++    vinserti128     m5, m5, xm3, 1
++    WIENER5_H_CHUNK0_FAST_16BPC_BASE lpfq
++    WIENER5_V_ROW0_OF_2_16BPC
++    mova            m3, [t0+r10]
++    vpbroadcastw   xm4, [t0+r10]
++    vinserti128     m4, m4, xm3, 1
++    vpalignr        m0, m3, m4, 12
++    vpalignr        m2, m3, m4, 14
++    movu            m1, [t0+r10+4]
++    paddw           m2, [t0+r10+2]
++    WIENER5_H_FINISH_16BPC
++    WIENER5_V_ROW1_OF_2_16BPC
++.hv2_c0_done:
++    add            r10, 32
++    jge .hv2_done
++ALIGN 32
++.hv2_fast_loop:
++    WIENER5_H_INTERIOR_16BPC_BASE lpfq
++    WIENER5_V_ROW0_OF_2_16BPC
++    WIENER5_H_INTERIOR_16BPC_BASE t0
++    WIENER5_V_ROW1_OF_2_16BPC
++    add            r10, 32
++    jl .hv2_fast_loop
++.hv2_done:
++    mov           lpfq, t0
++    mov             hq, [rsp+16]
++    lea           dstq, [dstq+strideq*2]
++    mov            r10, t4
++    mov             t4, t2
++    mov             t2, r10
++    mov            r10, t3
++    mov             t3, t1
++    mov             t1, r10
++    mov             t0, t4
++    ret
+ .v:
+     mov            r10, wq
+ .v_loop:
+diff --git a/src/x86/looprestoration_avx2.asm b/src/x86/looprestoration_avx2.asm
+index 59ebf07..6a38bcb 100644
+--- a/src/x86/looprestoration_avx2.asm
++++ b/src/x86/looprestoration_avx2.asm
+@@ -30,25 +30,23 @@
+ 
+ SECTION_RODATA 32
+ 
+-wiener_l_shuf: db  4,  4,  4,  4,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
+-               db  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
+-wiener_shufA:  db  1,  7,  2,  8,  3,  9,  4, 10,  5, 11,  6, 12,  7, 13,  8, 14
+-wiener_shufB:  db  2,  3,  3,  4,  4,  5,  5,  6,  6,  7,  7,  8,  8,  9,  9, 10
+-wiener_shufC:  db  6,  5,  7,  6,  8,  7,  9,  8, 10,  9, 11, 10, 12, 11, 13, 12
++wiener_r_mask: times 64 db -1
++               times 64 db  0
++wiener_shuf7:  db  0,  1,  2,  3,  2,  1,  0, -1,  0,  0,  0,  0,  0,  0,  0,  0
+ sgr_l_shuf:    db  0,  0,  0,  0,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11
+ sgr_r_ext:     times 16 db 1
+                times 16 db 9
++wiener_shuf5:  db  1,  2,  3,  2,  1, -1,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
+ sgr_shuf:      db  1, -1,  2, -1,  3, -1,  4, -1,  5, -1,  6, -1,  7, -1,  8, -1
+                db  9, -1, 10, -1, 11, -1, 12, -1
+ 
+-pb_m5:         times 4 db -5
+-pb_3:          times 4 db 3
+ pw_5_6:        dw 5, 6
+ pw_164_24:     dw 164, 24
+ pw_455_24:     dw 455, 24
+ pw_256:        times 2 dw 256
+ pw_2056:       times 2 dw 2056
+ pw_m16380:     times 2 dw -16380
++pw_ff00:       times 2 dw 0xff00
+ pd_25:         dd 25
+ pd_34816:      dd 34816
+ pd_m4096:      dd -4096
+@@ -60,27 +58,216 @@ SECTION .text
+ 
+ DECLARE_REG_TMP 8, 7, 9, 11, 12, 13, 14 ; ring buffer pointers
+ 
++%macro WIENER7_H_FINISH_8BPC 0
++    pandn           m2, m12, m4
++    pand            m4, m12
++    psllw           m2, 7
++    psrlw           m4, 1
++    paddw           m2, m10
++    paddw           m4, m10
++    paddsw          m0, m2
++    paddsw          m1, m4
++    psraw           m0, 3
++    psraw           m1, 3
++    paddw           m0, m11
++    paddw           m1, m11
++%endmacro
++
++%macro WIENER7_H_INTERIOR_8BPC 0
++    movu            m0, [lpfq+r10-3]
++    movu            m1, [lpfq+r10-2]
++    pmaddubsw       m0, m6
++    pmaddubsw       m1, m6
++    movu            m2, [lpfq+r10-1]
++    movu            m4, [lpfq+r10+0]
++    pmaddubsw       m2, m7
++    pmaddubsw       m3, m4, m7
++    paddw           m0, m2
++    paddw           m1, m3
++    movu            m2, [lpfq+r10+1]
++    movu            m3, [lpfq+r10+2]
++    pmaddubsw       m2, m8
++    pmaddubsw       m3, m8
++    paddw           m0, m2
++    paddw           m1, m3
++    movu            m5, [lpfq+r10+3]
++    pmaddubsw       m2, m5, m9
++    pmaddubsw       m3, m5, m13
++    paddw           m0, m2
++    paddw           m1, m3
++    WIENER7_H_FINISH_8BPC
++%endmacro
++
++%macro WIENER7_H_CHUNK0_FAST_8BPC 0
++    vpalignr        m0, m4, m5, 13
++    vpalignr        m1, m4, m5, 14
++    vpalignr        m2, m4, m5, 15
++    pmaddubsw       m0, m6
++    pmaddubsw       m1, m6
++    pmaddubsw       m2, m7
++    pmaddubsw       m3, m4, m7
++    paddw           m0, m2
++    paddw           m1, m3
++    movu            m2, [lpfq+r10+1]
++    movu            m3, [lpfq+r10+2]
++    pmaddubsw       m2, m8
++    pmaddubsw       m3, m8
++    paddw           m0, m2
++    paddw           m1, m3
++    movu            m5, [lpfq+r10+3]
++    pmaddubsw       m2, m5, m9
++    pmaddubsw       m3, m5, m13
++    paddw           m0, m2
++    paddw           m1, m3
++    WIENER7_H_FINISH_8BPC
++%endmacro
++
++%macro WIENER7_H_CHUNK0_CLAMP_8BPC 0
++    mov       [rsp+16], t6
++    lea             t6, [wiener_r_mask+64]
++    add             t6, r10
++    vpalignr        m0, m4, m5, 13
++    vpalignr        m1, m4, m5, 14
++    vpalignr        m2, m4, m5, 15
++    vpbroadcastb    m5, [lpfq-1]
++    movu            m3, [t6-3]
++    vpblendvb       m0, m5, m0, m3
++    pmaddubsw       m0, m6
++    movu            m3, [t6-2]
++    vpblendvb       m1, m5, m1, m3
++    pmaddubsw       m1, m6
++    movu            m3, [t6-1]
++    vpblendvb       m2, m5, m2, m3
++    pmaddubsw       m2, m7
++    paddw           m0, m2
++    movu            m3, [t6+0]
++    vpblendvb       m4, m5, m4, m3
++    pmaddubsw       m3, m4, m7
++    paddw           m1, m3
++    movu            m3, [t6+1]
++    vpblendvb       m2, m5, [lpfq+r10+1], m3
++    pmaddubsw       m2, m8
++    paddw           m0, m2
++    movu            m3, [t6+2]
++    vpblendvb       m2, m5, [lpfq+r10+2], m3
++    pmaddubsw       m2, m8
++    paddw           m1, m2
++    movu            m3, [t6+3]
++    vpblendvb       m2, m5, [lpfq+r10+3], m3
++    pmaddubsw       m5, m2, m9
++    pmaddubsw       m2, m2, m13
++    paddw           m0, m5
++    paddw           m1, m2
++    mov             t6, [rsp+16]
++    WIENER7_H_FINISH_8BPC
++%endmacro
++
++%macro WIENER7_H_RIGHT_CLAMP_8BPC 0
++    mov       [rsp+16], t6
++    lea             t6, [wiener_r_mask+64]
++    add             t6, r10
++    vpbroadcastb    m5, [lpfq-1]
++    movu            m3, [t6-3]
++    vpblendvb       m0, m5, [lpfq+r10-3], m3
++    pmaddubsw       m0, m6
++    movu            m3, [t6-2]
++    vpblendvb       m1, m5, [lpfq+r10-2], m3
++    pmaddubsw       m1, m6
++    movu            m3, [t6-1]
++    vpblendvb       m2, m5, [lpfq+r10-1], m3
++    pmaddubsw       m2, m7
++    paddw           m0, m2
++    movu            m3, [t6+0]
++    vpblendvb       m4, m5, [lpfq+r10+0], m3
++    pmaddubsw       m3, m4, m7
++    paddw           m1, m3
++    movu            m3, [t6+1]
++    vpblendvb       m2, m5, [lpfq+r10+1], m3
++    pmaddubsw       m2, m8
++    paddw           m0, m2
++    movu            m3, [t6+2]
++    vpblendvb       m2, m5, [lpfq+r10+2], m3
++    pmaddubsw       m2, m8
++    paddw           m1, m2
++    movu            m3, [t6+3]
++    vpblendvb       m2, m5, [lpfq+r10+3], m3
++    pmaddubsw       m5, m2, m9
++    pmaddubsw       m2, m2, m13
++    paddw           m0, m5
++    paddw           m1, m2
++    mov             t6, [rsp+16]
++    WIENER7_H_FINISH_8BPC
++%endmacro
++
++%macro WIENER7_V_STORE_8BPC 0
++    mova            m2, [t4+r10*2]
++    paddw           m2, [t2+r10*2]
++    mova            m3, [t3+r10*2]
++    mova            m5, [t5+r10*2]
++    paddw           m5, [t1+r10*2]
++    paddw           m4, m0, [t6+r10*2]
++    mova    [t0+r10*2], m0
++    punpcklwd       m0, m2, m3
++    pmaddwd         m0, m15
++    punpckhwd       m2, m3
++    pmaddwd         m2, m15
++    punpcklwd       m3, m4, m5
++    pmaddwd         m3, m14
++    punpckhwd       m4, m5
++    pmaddwd         m4, m14
++    paddd           m0, m3
++    paddd           m4, m2
++    mova            m2, [t4+r10*2+32]
++    paddw           m2, [t2+r10*2+32]
++    mova            m3, [t3+r10*2+32]
++    mova            m5, [t5+r10*2+32]
++    paddw           m5, [t1+r10*2+32]
++    packuswb        m0, m4
++    paddw           m4, m1, [t6+r10*2+32]
++    mova [t0+r10*2+32], m1
++    punpcklwd       m1, m2, m3
++    pmaddwd         m1, m15
++    punpckhwd       m2, m3
++    pmaddwd         m2, m15
++    punpcklwd       m3, m4, m5
++    pmaddwd         m3, m14
++    punpckhwd       m4, m5
++    pmaddwd         m4, m14
++    paddd           m1, m3
++    paddd           m2, m4
++    packuswb        m1, m2
++    psrlw           m0, 8
++    pand            m1, m12
++    por             m0, m1
++    mova    [dstq+r10], m0
++%endmacro
++
+ INIT_YMM avx2
+-cglobal wiener_filter7_8bpc, 4, 15, 16, -384*12-16, dst, stride, left, lpf, \
++cglobal wiener_filter7_8bpc, 4, 15, 16, -384*12-32, dst, stride, left, lpf, \
+                                                     w, h, edge, flt
+     mov           fltq, r6mp
+     movifnidn       hd, hm
+     mov          edged, r7m
+     mov             wd, wm
+-    vbroadcasti128  m6, [wiener_shufA]
+-    vpbroadcastb   m11, [fltq+ 0] ; x0 x0
+-    vbroadcasti128  m7, [wiener_shufB]
+-    vpbroadcastd   m12, [fltq+ 2]
+-    vbroadcasti128  m8, [wiener_shufC]
+-    packsswb       m12, m12       ; x1 x2
+-    vpbroadcastw   m13, [fltq+ 6] ; x3
+-    vbroadcasti128  m9, [sgr_shuf+6]
++    movq           xm0, [fltq+ 0] ; x0 x1 x2 x3_rem
++    packsswb       xm0, xm0
++    pshufb         xm0, [wiener_shuf7]
++    vpbroadcastw    m6, xm0       ; [x0, x1]
++    psrldq         xm0, 2
++    vpbroadcastw    m7, xm0       ; [x2, x3_rem]
++    psrldq         xm0, 2
++    vpbroadcastw    m8, xm0       ; [x2, x1]
++    psrldq         xm0, 2
++    vpbroadcastw    m9, xm0       ; [x0, 0]
++    psllw          m13, m9, 8     ; [0, x0]
+     add           lpfq, wq
+     vpbroadcastd   m10, [pw_m16380]
++    vpbroadcastd   m11, [pw_2056]
++    vpbroadcastd   m12, [pw_ff00]
+     vpbroadcastd   m14, [fltq+16] ; y0 y1
+     add           dstq, wq
+     vpbroadcastd   m15, [fltq+20] ; y2 y3
+-    lea             t1, [rsp+wq*2+16]
++    lea             t1, [rsp+wq*2+32]
+     psllw          m14, 5
+     neg             wq
+     psllw          m15, 5
+@@ -166,188 +353,98 @@ cglobal wiener_filter7_8bpc, 4, 15, 16, -384*12-16, dst, stride, left, lpf, \
+ .v2:
+     call .v
+     jmp .v1
+-.extend_right:
+-    movd           xm2, r10d
+-    vpbroadcastd    m0, [pb_3]
+-    vpbroadcastd    m1, [pb_m5]
+-    vpbroadcastb    m2, xm2
+-    mova            m3, [pb_0to63]
+-    psubb           m0, m2
+-    psubb           m1, m2
+-    pminub          m0, m3
+-    pminub          m1, m3
+-    pshufb          m4, m0
+-    pshufb          m5, m1
+-    ret
+ .h:
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .h_extend_left
+-    movd           xm4, [leftq]
+-    vpblendd        m4, [lpfq+r10-4], 0xfe
++    jz .h_no_left
++    movd           xm5, [leftq]
+     add          leftq, 4
+-    jmp .h_main
+-.h_extend_left:
+-    vbroadcasti128  m5, [lpfq+r10] ; avoid accessing memory located
+-    mova            m4, [lpfq+r10] ; before the start of the buffer
+-    palignr         m4, m5, 12
+-    pshufb          m4, [wiener_l_shuf]
+-    jmp .h_main
++    pslldq         xm5, 12
++    jmp .h_left_ready
++.h_no_left:
++    vpbroadcastb   xm5, [lpfq+r10]
++.h_left_ready:
++    movu            m4, [lpfq+r10]
++    vinserti128     m5, m5, xm4, 1
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jz .h_chunk0_chk_r
++.h_chunk0_fast:
++    WIENER7_H_CHUNK0_FAST_8BPC
++    mova [t1+r10*2+ 0], m0
++    mova [t1+r10*2+32], m1
++    add            r10, 32
++    jge .h_done
++    test         edgeb, 2
++    jz .h_re_check
++.h_fast_loop:
++    WIENER7_H_INTERIOR_8BPC
++    mova [t1+r10*2+ 0], m0
++    mova [t1+r10*2+32], m1
++    add            r10, 32
++    jl .h_fast_loop
++.h_done:
++    ret
+ .h_top:
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .h_extend_left
+-.h_loop:
+-    movu            m4, [lpfq+r10-4]
+-.h_main:
+-    movu            m5, [lpfq+r10+4]
++    jz .h_no_left
+     test         edgeb, 2 ; LR_HAVE_RIGHT
+-    jnz .h_have_right
++    jnz .h_fast_loop
++    jmp .h_re_check
++.h_chunk0_chk_r:
+     cmp           r10d, -34
+-    jl .h_have_right
+-    call .extend_right
+-.h_have_right:
+-    pshufb          m0, m4, m6
+-    pmaddubsw       m0, m11
+-    pshufb          m1, m5, m6
+-    pmaddubsw       m1, m11
+-    pshufb          m2, m4, m7
+-    pmaddubsw       m2, m12
+-    pshufb          m3, m5, m7
+-    pmaddubsw       m3, m12
+-    paddw           m0, m2
+-    pshufb          m2, m4, m8
+-    pmaddubsw       m2, m12
+-    paddw           m1, m3
+-    pshufb          m3, m5, m8
+-    pmaddubsw       m3, m12
+-    pshufb          m4, m9
+-    paddw           m0, m2
+-    pmullw          m2, m4, m13
+-    pshufb          m5, m9
+-    paddw           m1, m3
+-    pmullw          m3, m5, m13
+-    psllw           m4, 7
+-    psllw           m5, 7
+-    paddw           m4, m10
+-    paddw           m5, m10
+-    paddw           m0, m2
+-    vpbroadcastd    m2, [pw_2056]
+-    paddw           m1, m3
+-    paddsw          m0, m4
+-    paddsw          m1, m5
+-    psraw           m0, 3
+-    psraw           m1, 3
+-    paddw           m0, m2
+-    paddw           m1, m2
++    jl .h_chunk0_fast
++    WIENER7_H_CHUNK0_CLAMP_8BPC
+     mova [t1+r10*2+ 0], m0
+     mova [t1+r10*2+32], m1
+     add            r10, 32
+-    jl .h_loop
++    jge .h_done
++    jmp .h_re_tail
++.h_re_check:
++    cmp           r10d, -34
++    jge .h_re_tail
++.h_re_loop:
++    WIENER7_H_INTERIOR_8BPC
++    mova [t1+r10*2+ 0], m0
++    mova [t1+r10*2+32], m1
++    add            r10, 32
++    cmp           r10d, -34
++    jl .h_re_loop
++.h_re_tail:
++    WIENER7_H_RIGHT_CLAMP_8BPC
++    mova [t1+r10*2+ 0], m0
++    mova [t1+r10*2+32], m1
++    add            r10, 32
++    jl .h_re_tail
+     ret
+ ALIGN function_align
+ .hv:
+     add           lpfq, strideq
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .hv_extend_left
+-    movd           xm4, [leftq]
+-    vpblendd        m4, [lpfq+r10-4], 0xfe
++    jz .hv_no_left
++    movd           xm5, [leftq]
+     add          leftq, 4
+-    jmp .hv_main
+-.hv_extend_left:
+-    movu            m4, [lpfq+r10-4]
+-    pshufb          m4, [wiener_l_shuf]
+-    jmp .hv_main
+-.hv_bottom:
+-    mov            r10, wq
+-    test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .hv_extend_left
+-.hv_loop:
+-    movu            m4, [lpfq+r10-4]
+-.hv_main:
+-    movu            m5, [lpfq+r10+4]
++    pslldq         xm5, 12
++    jmp .hv_left_ready
++.hv_no_left:
++    vpbroadcastb   xm5, [lpfq+r10]
++.hv_left_ready:
++    movu            m4, [lpfq+r10]
++    vinserti128     m5, m5, xm4, 1
+     test         edgeb, 2 ; LR_HAVE_RIGHT
+-    jnz .hv_have_right
+-    cmp           r10d, -34
+-    jl .hv_have_right
+-    call .extend_right
+-.hv_have_right:
+-    pshufb          m0, m4, m6
+-    pmaddubsw       m0, m11
+-    pshufb          m1, m5, m6
+-    pmaddubsw       m1, m11
+-    pshufb          m2, m4, m7
+-    pmaddubsw       m2, m12
+-    pshufb          m3, m5, m7
+-    pmaddubsw       m3, m12
+-    paddw           m0, m2
+-    pshufb          m2, m4, m8
+-    pmaddubsw       m2, m12
+-    paddw           m1, m3
+-    pshufb          m3, m5, m8
+-    pmaddubsw       m3, m12
+-    pshufb          m4, m9
+-    paddw           m0, m2
+-    pmullw          m2, m4, m13
+-    pshufb          m5, m9
+-    paddw           m1, m3
+-    pmullw          m3, m5, m13
+-    psllw           m4, 7
+-    psllw           m5, 7
+-    paddw           m4, m10
+-    paddw           m5, m10
+-    paddw           m0, m2
+-    paddw           m1, m3
+-    mova            m2, [t4+r10*2]
+-    paddw           m2, [t2+r10*2]
+-    mova            m3, [t3+r10*2]
+-    paddsw          m0, m4
+-    vpbroadcastd    m4, [pw_2056]
+-    paddsw          m1, m5
+-    mova            m5, [t5+r10*2]
+-    paddw           m5, [t1+r10*2]
+-    psraw           m0, 3
+-    psraw           m1, 3
+-    paddw           m0, m4
+-    paddw           m1, m4
+-    paddw           m4, m0, [t6+r10*2]
+-    mova    [t0+r10*2], m0
+-    punpcklwd       m0, m2, m3
+-    pmaddwd         m0, m15
+-    punpckhwd       m2, m3
+-    pmaddwd         m2, m15
+-    punpcklwd       m3, m4, m5
+-    pmaddwd         m3, m14
+-    punpckhwd       m4, m5
+-    pmaddwd         m4, m14
+-    paddd           m0, m3
+-    paddd           m4, m2
+-    mova            m2, [t4+r10*2+32]
+-    paddw           m2, [t2+r10*2+32]
+-    mova            m3, [t3+r10*2+32]
+-    mova            m5, [t5+r10*2+32]
+-    paddw           m5, [t1+r10*2+32]
+-    packuswb        m0, m4
+-    paddw           m4, m1, [t6+r10*2+32]
+-    mova [t0+r10*2+32], m1
+-    punpcklwd       m1, m2, m3
+-    pmaddwd         m1, m15
+-    punpckhwd       m2, m3
+-    pmaddwd         m2, m15
+-    punpcklwd       m3, m4, m5
+-    pmaddwd         m3, m14
+-    punpckhwd       m4, m5
+-    pmaddwd         m4, m14
+-    paddd           m1, m3
+-    paddd           m2, m4
+-    packuswb        m1, m2
+-    psrlw           m0, 8
+-    psrlw           m1, 8
+-    packuswb        m0, m1
+-    mova    [dstq+r10], m0
++    jz .hv_chunk0_chk_r
++    WIENER7_H_CHUNK0_FAST_8BPC
++    WIENER7_V_STORE_8BPC
+     add            r10, 32
+-    jl .hv_loop
++    jge .hv_done
++ALIGN 32
++.hv_fast_loop:
++    WIENER7_H_INTERIOR_8BPC
++    WIENER7_V_STORE_8BPC
++    add            r10, 32
++    jl .hv_fast_loop
++.hv_done:
+     mov             t6, t5
+     mov             t5, t4
+     mov             t4, t3
+@@ -357,6 +454,41 @@ ALIGN function_align
+     mov             t0, t6
+     add           dstq, strideq
+     ret
++.hv_bottom:
++    mov            r10, wq
++    test         edgeb, 1 ; LR_HAVE_LEFT
++    jz .hv_no_left
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jnz .hv_fast_loop
++    jmp .hv_re_check
++.hv_chunk0_chk_r:
++    cmp           r10d, -34
++    jge .hv_chunk0_clamp
++    WIENER7_H_CHUNK0_FAST_8BPC
++    WIENER7_V_STORE_8BPC
++    add            r10, 32
++    jmp .hv_re_check
++.hv_chunk0_clamp:
++    WIENER7_H_CHUNK0_CLAMP_8BPC
++    WIENER7_V_STORE_8BPC
++    add            r10, 32
++    jge .hv_done
++    jmp .hv_re_tail
++.hv_re_check:
++    cmp           r10d, -34
++    jge .hv_re_tail
++.hv_re_loop:
++    WIENER7_H_INTERIOR_8BPC
++    WIENER7_V_STORE_8BPC
++    add            r10, 32
++    cmp           r10d, -34
++    jl .hv_re_loop
++.hv_re_tail:
++    WIENER7_H_RIGHT_CLAMP_8BPC
++    WIENER7_V_STORE_8BPC
++    add            r10, 32
++    jl .hv_re_tail
++    jmp .hv_done
+ .v:
+     mov            r10, wq
+ .v_loop:
+@@ -395,8 +527,8 @@ ALIGN function_align
+     packuswb        m0, m2
+     packuswb        m1, m3
+     psrlw           m0, 8
+-    psrlw           m1, 8
+-    packuswb        m0, m1
++    pand            m1, m12
++    por             m0, m1
+     mova    [dstq+r10], m0
+     add            r10, 32
+     jl .v_loop
+@@ -408,27 +540,167 @@ ALIGN function_align
+     add           dstq, strideq
+     ret
+ 
+-cglobal wiener_filter5_8bpc, 4, 13, 16, 384*8+16, dst, stride, left, lpf, \
+-                                                  w, h, edge, flt
++%macro WIENER5_H_INTERIOR_8BPC 0
++    movu            m0, [lpfq+r10-2]
++    movu            m1, [lpfq+r10-1]
++    pmaddubsw       m0, m6
++    pmaddubsw       m1, m6
++    movu            m4, [lpfq+r10+0]
++    movu            m3, [lpfq+r10+1]
++    pmaddubsw       m2, m4, m7
++    pmaddubsw       m3, m7
++    paddw           m0, m2
++    paddw           m1, m3
++    movu            m5, [lpfq+r10+2]
++    pmaddubsw       m2, m5, m8
++    pmaddubsw       m3, m5, m9
++    paddw           m0, m2
++    paddw           m1, m3
++    WIENER7_H_FINISH_8BPC
++%endmacro
++
++%macro WIENER5_H_CHUNK0_FAST_8BPC 0
++    vpalignr        m0, m4, m5, 14
++    vpalignr        m1, m4, m5, 15
++    pmaddubsw       m0, m6
++    pmaddubsw       m1, m6
++    movu            m3, [lpfq+r10+1]
++    pmaddubsw       m2, m4, m7
++    pmaddubsw       m3, m7
++    paddw           m0, m2
++    paddw           m1, m3
++    movu            m5, [lpfq+r10+2]
++    pmaddubsw       m2, m5, m8
++    pmaddubsw       m3, m5, m9
++    paddw           m0, m2
++    paddw           m1, m3
++    WIENER7_H_FINISH_8BPC
++%endmacro
++
++%macro WIENER5_H_CHUNK0_CLAMP_8BPC 0
++    mov       [rsp+16], t4
++    lea             t4, [wiener_r_mask+64]
++    add             t4, r10
++    vpalignr        m0, m4, m5, 14
++    vpalignr        m1, m4, m5, 15
++    vpbroadcastb    m5, [lpfq-1]
++    movu            m3, [t4-2]
++    vpblendvb       m0, m5, m0, m3
++    pmaddubsw       m0, m6
++    movu            m3, [t4-1]
++    vpblendvb       m1, m5, m1, m3
++    pmaddubsw       m1, m6
++    movu            m3, [t4+0]
++    vpblendvb       m4, m5, m4, m3
++    pmaddubsw       m2, m4, m7
++    paddw           m0, m2
++    movu            m3, [t4+1]
++    vpblendvb       m2, m5, [lpfq+r10+1], m3
++    pmaddubsw       m2, m7
++    paddw           m1, m2
++    movu            m3, [t4+2]
++    vpblendvb       m2, m5, [lpfq+r10+2], m3
++    pmaddubsw       m5, m2, m8
++    pmaddubsw       m2, m2, m9
++    paddw           m0, m5
++    paddw           m1, m2
++    mov             t4, [rsp+16]
++    WIENER7_H_FINISH_8BPC
++%endmacro
++
++%macro WIENER5_H_RIGHT_CLAMP_8BPC 0
++    mov       [rsp+16], t4
++    lea             t4, [wiener_r_mask+64]
++    add             t4, r10
++    vpbroadcastb    m5, [lpfq-1]
++    movu            m3, [t4-2]
++    vpblendvb       m0, m5, [lpfq+r10-2], m3
++    pmaddubsw       m0, m6
++    movu            m3, [t4-1]
++    vpblendvb       m1, m5, [lpfq+r10-1], m3
++    pmaddubsw       m1, m6
++    movu            m3, [t4+0]
++    vpblendvb       m4, m5, [lpfq+r10+0], m3
++    pmaddubsw       m2, m4, m7
++    paddw           m0, m2
++    movu            m3, [t4+1]
++    vpblendvb       m2, m5, [lpfq+r10+1], m3
++    pmaddubsw       m2, m7
++    paddw           m1, m2
++    movu            m3, [t4+2]
++    vpblendvb       m2, m5, [lpfq+r10+2], m3
++    pmaddubsw       m5, m2, m8
++    pmaddubsw       m2, m2, m9
++    paddw           m0, m5
++    paddw           m1, m2
++    mov             t4, [rsp+16]
++    WIENER7_H_FINISH_8BPC
++%endmacro
++
++%macro WIENER5_V_STORE_8BPC 0
++    mova            m2, [t3+r10*2]
++    paddw           m2, [t1+r10*2]
++    mova            m3, [t2+r10*2]
++    mova            m4, [t4+r10*2]
++    paddw           m4, m0
++    mova    [t0+r10*2], m0
++    mova            m5, [t4+r10*2+32]
++    paddw           m5, m1
++    mova [t0+r10*2+32], m1
++    punpcklwd       m0, m2, m3
++    pmaddwd         m0, m15
++    punpckhwd       m2, m3
++    pmaddwd         m2, m15
++    punpcklwd       m3, m5, m4
++    punpckhwd       m5, m4
++    pmaddwd         m4, m3, m14
++    pmaddwd         m1, m5, m14
++    paddd           m0, m4
++    paddd           m2, m1
++    packuswb        m0, m2
++    pmaddwd         m3, m13
++    pmaddwd         m5, m13
++    mova            m2, [t3+r10*2+32]
++    paddw           m2, [t1+r10*2+32]
++    mova            m4, [t2+r10*2+32]
++    punpcklwd       m1, m2, m4
++    pmaddwd         m1, m15
++    punpckhwd       m2, m4
++    pmaddwd         m2, m15
++    paddd           m1, m3
++    paddd           m2, m5
++    packuswb        m1, m2
++    psrlw           m0, 8
++    pand            m1, m12
++    por             m0, m1
++    mova    [dstq+r10], m0
++%endmacro
++
++cglobal wiener_filter5_8bpc, 4, 13, 16, 384*8+32, dst, stride, left, lpf, \
++                                                 w, h, edge, flt
+     mov           fltq, r6mp
+     movifnidn       hd, hm
+     mov          edged, r7m
+     mov             wd, wm
+-    vbroadcasti128  m6, [wiener_shufB]
+-    vpbroadcastd   m12, [fltq+ 2]
+-    vbroadcasti128  m7, [wiener_shufC]
+-    packsswb       m12, m12       ; x1 x2
+-    vpbroadcastw   m13, [fltq+ 6] ; x3
+-    vbroadcasti128  m8, [sgr_shuf+6]
++    movq           xm0, [fltq+ 0] ; 0 x1 x2 x3_rem
++    packsswb       xm0, xm0
++    pshufb         xm0, [wiener_shuf5]
++    vpbroadcastw    m6, xm0       ; [x1, x2]
++    psrldq         xm0, 2
++    vpbroadcastw    m7, xm0       ; [x3_rem, x2]
++    psrldq         xm0, 2
++    vpbroadcastw    m8, xm0       ; [x1, 0]
++    psllw           m9, m8, 8     ; [0, x1]
+     add           lpfq, wq
+-    vpbroadcastd    m9, [pw_m16380]
+-    vpbroadcastd   m10, [pw_2056]
+-    mova           m11, [wiener_l_shuf]
++    vpbroadcastd   m10, [pw_m16380]
++    vpbroadcastd   m11, [pw_2056]
++    vpbroadcastd   m12, [pw_ff00]
+     vpbroadcastd   m14, [fltq+16] ; __ y1
+     add           dstq, wq
+     vpbroadcastd   m15, [fltq+20] ; y2 y3
+-    lea             t1, [rsp+wq*2+16]
++    lea             t1, [rsp+wq*2+32]
+     psllw          m14, 5
++    psrld          m13, m14, 16   ; y1 __
+     neg             wq
+     psllw          m15, 5
+     test         edgeb, 4 ; LR_HAVE_TOP
+@@ -503,154 +775,95 @@ cglobal wiener_filter5_8bpc, 4, 13, 16, 384*8+16, dst, stride, left, lpf, \
+ .h:
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .h_extend_left
+-    movd           xm4, [leftq]
+-    vpblendd        m4, [lpfq+r10-4], 0xfe
++    jz .h_no_left
++    movd           xm5, [leftq]
+     add          leftq, 4
+-    jmp .h_main
+-.h_extend_left:
+-    vbroadcasti128  m5, [lpfq+r10] ; avoid accessing memory located
+-    mova            m4, [lpfq+r10] ; before the start of the buffer
+-    palignr         m4, m5, 12
+-    pshufb          m4, m11
+-    jmp .h_main
++    pslldq         xm5, 12
++    jmp .h_left_ready
++.h_no_left:
++    vpbroadcastb   xm5, [lpfq+r10]
++.h_left_ready:
++    movu            m4, [lpfq+r10]
++    vinserti128     m5, m5, xm4, 1
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jz .h_chunk0_chk_r
++.h_chunk0_fast:
++    WIENER5_H_CHUNK0_FAST_8BPC
++    mova [t1+r10*2+ 0], m0
++    mova [t1+r10*2+32], m1
++    add            r10, 32
++    jge .h_done
++    test         edgeb, 2
++    jz .h_re_check
++.h_fast_loop:
++    WIENER5_H_INTERIOR_8BPC
++    mova [t1+r10*2+ 0], m0
++    mova [t1+r10*2+32], m1
++    add            r10, 32
++    jl .h_fast_loop
++.h_done:
++    ret
+ .h_top:
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .h_extend_left
+-.h_loop:
+-    movu            m4, [lpfq+r10-4]
+-.h_main:
+-    movu            m5, [lpfq+r10+4]
++    jz .h_no_left
+     test         edgeb, 2 ; LR_HAVE_RIGHT
+-    jnz .h_have_right
++    jnz .h_fast_loop
++    jmp .h_re_check
++.h_chunk0_chk_r:
+     cmp           r10d, -33
+-    jl .h_have_right
+-    call mangle(private_prefix %+ _wiener_filter7_8bpc_avx2).extend_right
+-.h_have_right:
+-    pshufb          m0, m4, m6
+-    pmaddubsw       m0, m12
+-    pshufb          m1, m5, m6
+-    pmaddubsw       m1, m12
+-    pshufb          m2, m4, m7
+-    pmaddubsw       m2, m12
+-    pshufb          m3, m5, m7
+-    pmaddubsw       m3, m12
+-    pshufb          m4, m8
+-    paddw           m0, m2
+-    pmullw          m2, m4, m13
+-    pshufb          m5, m8
+-    paddw           m1, m3
+-    pmullw          m3, m5, m13
+-    psllw           m4, 7
+-    psllw           m5, 7
+-    paddw           m4, m9
+-    paddw           m5, m9
+-    paddw           m0, m2
+-    paddw           m1, m3
+-    paddsw          m0, m4
+-    paddsw          m1, m5
+-    psraw           m0, 3
+-    psraw           m1, 3
+-    paddw           m0, m10
+-    paddw           m1, m10
++    jl .h_chunk0_fast
++    WIENER5_H_CHUNK0_CLAMP_8BPC
+     mova [t1+r10*2+ 0], m0
+     mova [t1+r10*2+32], m1
+     add            r10, 32
+-    jl .h_loop
++    jge .h_done
++    jmp .h_re_tail
++.h_re_check:
++    cmp           r10d, -33
++    jge .h_re_tail
++.h_re_loop:
++    WIENER5_H_INTERIOR_8BPC
++    mova [t1+r10*2+ 0], m0
++    mova [t1+r10*2+32], m1
++    add            r10, 32
++    cmp           r10d, -33
++    jl .h_re_loop
++.h_re_tail:
++    WIENER5_H_RIGHT_CLAMP_8BPC
++    mova [t1+r10*2+ 0], m0
++    mova [t1+r10*2+32], m1
++    add            r10, 32
++    jl .h_re_tail
+     ret
+ ALIGN function_align
+ .hv:
+     add           lpfq, strideq
+     mov            r10, wq
+     test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .hv_extend_left
+-    movd           xm4, [leftq]
+-    vpblendd        m4, [lpfq+r10-4], 0xfe
++    jz .hv_no_left
++    movd           xm5, [leftq]
+     add          leftq, 4
+-    jmp .hv_main
+-.hv_extend_left:
+-    movu            m4, [lpfq+r10-4]
+-    pshufb          m4, m11
+-    jmp .hv_main
+-.hv_bottom:
+-    mov            r10, wq
+-    test         edgeb, 1 ; LR_HAVE_LEFT
+-    jz .hv_extend_left
+-.hv_loop:
+-    movu            m4, [lpfq+r10-4]
+-.hv_main:
+-    movu            m5, [lpfq+r10+4]
++    pslldq         xm5, 12
++    jmp .hv_left_ready
++.hv_no_left:
++    vpbroadcastb   xm5, [lpfq+r10]
++.hv_left_ready:
++    movu            m4, [lpfq+r10]
++    vinserti128     m5, m5, xm4, 1
+     test         edgeb, 2 ; LR_HAVE_RIGHT
+-    jnz .hv_have_right
+-    cmp           r10d, -33
+-    jl .hv_have_right
+-    call mangle(private_prefix %+ _wiener_filter7_8bpc_avx2).extend_right
+-.hv_have_right:
+-    pshufb          m0, m4, m6
+-    pmaddubsw       m0, m12
+-    pshufb          m1, m5, m6
+-    pmaddubsw       m1, m12
+-    pshufb          m2, m4, m7
+-    pmaddubsw       m2, m12
+-    pshufb          m3, m5, m7
+-    pmaddubsw       m3, m12
+-    pshufb          m4, m8
+-    paddw           m0, m2
+-    pmullw          m2, m4, m13
+-    pshufb          m5, m8
+-    paddw           m1, m3
+-    pmullw          m3, m5, m13
+-    psllw           m4, 7
+-    psllw           m5, 7
+-    paddw           m4, m9
+-    paddw           m5, m9
+-    paddw           m0, m2
+-    paddw           m1, m3
+-    mova            m2, [t3+r10*2]
+-    paddw           m2, [t1+r10*2]
+-    mova            m3, [t2+r10*2]
+-    paddsw          m0, m4
+-    paddsw          m1, m5
+-    psraw           m0, 3
+-    psraw           m1, 3
+-    paddw           m0, m10
+-    paddw           m1, m10
+-    paddw           m4, m0, [t4+r10*2]
+-    mova    [t0+r10*2], m0
+-    punpcklwd       m0, m2, m3
+-    pmaddwd         m0, m15
+-    punpckhwd       m2, m3
+-    pmaddwd         m2, m15
+-    punpcklwd       m3, m4, m4
+-    pmaddwd         m3, m14
+-    punpckhwd       m4, m4
+-    pmaddwd         m4, m14
+-    paddd           m0, m3
+-    paddd           m4, m2
+-    mova            m2, [t3+r10*2+32]
+-    paddw           m2, [t1+r10*2+32]
+-    mova            m3, [t2+r10*2+32]
+-    packuswb        m0, m4
+-    paddw           m4, m1, [t4+r10*2+32]
+-    mova [t0+r10*2+32], m1
+-    punpcklwd       m1, m2, m3
+-    pmaddwd         m1, m15
+-    punpckhwd       m2, m3
+-    pmaddwd         m2, m15
+-    punpcklwd       m3, m4, m4
+-    pmaddwd         m3, m14
+-    punpckhwd       m4, m4
+-    pmaddwd         m4, m14
+-    paddd           m1, m3
+-    paddd           m2, m4
+-    packuswb        m1, m2
+-    psrlw           m0, 8
+-    psrlw           m1, 8
+-    packuswb        m0, m1
+-    mova    [dstq+r10], m0
++    jz .hv_chunk0_chk_r
++    WIENER5_H_CHUNK0_FAST_8BPC
++    WIENER5_V_STORE_8BPC
+     add            r10, 32
+-    jl .hv_loop
++    jge .hv_done
++ALIGN 32
++.hv_fast_loop:
++    WIENER5_H_INTERIOR_8BPC
++    WIENER5_V_STORE_8BPC
++    add            r10, 32
++    jl .hv_fast_loop
++.hv_done:
+     mov             t4, t3
+     mov             t3, t2
+     mov             t2, t1
+@@ -658,9 +871,43 @@ ALIGN function_align
+     mov             t0, t4
+     add           dstq, strideq
+     ret
++.hv_bottom:
++    mov            r10, wq
++    test         edgeb, 1 ; LR_HAVE_LEFT
++    jz .hv_no_left
++    test         edgeb, 2 ; LR_HAVE_RIGHT
++    jnz .hv_fast_loop
++    jmp .hv_re_check
++.hv_chunk0_chk_r:
++    cmp           r10d, -33
++    jge .hv_chunk0_clamp
++    WIENER5_H_CHUNK0_FAST_8BPC
++    WIENER5_V_STORE_8BPC
++    add            r10, 32
++    jmp .hv_re_check
++.hv_chunk0_clamp:
++    WIENER5_H_CHUNK0_CLAMP_8BPC
++    WIENER5_V_STORE_8BPC
++    add            r10, 32
++    jge .hv_done
++    jmp .hv_re_tail
++.hv_re_check:
++    cmp           r10d, -33
++    jge .hv_re_tail
++.hv_re_loop:
++    WIENER5_H_INTERIOR_8BPC
++    WIENER5_V_STORE_8BPC
++    add            r10, 32
++    cmp           r10d, -33
++    jl .hv_re_loop
++.hv_re_tail:
++    WIENER5_H_RIGHT_CLAMP_8BPC
++    WIENER5_V_STORE_8BPC
++    add            r10, 32
++    jl .hv_re_tail
++    jmp .hv_done
+ .v:
+     mov            r10, wq
+-    psrld          m13, m14, 16 ; y1 __
+ .v_loop:
+     mova            m6, [t1+r10*2+ 0]
+     paddw           m2, m6, [t3+r10*2+ 0]
+@@ -691,8 +938,8 @@ ALIGN function_align
+     packuswb        m0, m2
+     packuswb        m1, m3
+     psrlw           m0, 8
+-    psrlw           m1, 8
+-    packuswb        m0, m1
++    pand            m1, m12
++    por             m0, m1
+     mova    [dstq+r10], m0
+     add            r10, 32
+     jl .v_loop

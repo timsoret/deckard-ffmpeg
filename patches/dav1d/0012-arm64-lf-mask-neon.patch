@@ -1,0 +1,491 @@
+From 53c45af68a5d9a89b172bf108421633e5f57c630 Mon Sep 17 00:00:00 2001
+From: Tim Soret <timsoret@Tims-Mac-mini-2.local>
+Date: Fri, 25 Dec 2026 02:19:45 +0000
+Subject: [PATCH] arm64: add NEON/SWAR mask_edges_inter_outer
+
+---
+ src/arm/64/lf_mask.S | 440 +++++++++++++++++++++++++++++++++++++++++++
+ src/arm/lf_mask.h    |   5 +-
+ 2 files changed, 444 insertions(+), 1 deletion(-)
+
+diff --git a/src/arm/64/lf_mask.S b/src/arm/64/lf_mask.S
+index 1fe35f69..6b1c6540 100644
+--- a/src/arm/64/lf_mask.S
++++ b/src/arm/64/lf_mask.S
+@@ -27,6 +27,11 @@
+ #include "src/arm/asm.S"
+ #include "util.S"
+ 
++const lf_mask_bit_weights, align=4
++        .byte           1, 2, 4, 8, 16, 32, 64, 128
++        .byte           1, 2, 4, 8, 16, 32, 64, 128
++endconst
++
+ .macro LC_PTR_LOOP label
+         add             x0,  x0,  x1,  lsl #1
+         subs            w3,  w3,  #1
+@@ -113,3 +118,438 @@ jumptable fill_levelcache_block_tbl
+         .word 20b  - fill_levelcache_block_tbl
+         .word 10b  - fill_levelcache_block_tbl
+ endjumptable
++
++// SWAR 8-lane min(a, b) for byte values in {0, 1, 2}.
++// Requires x8 = 0x0101010101010101, x9 = 0x0102040810204080.
++// Outputs:
++//   out_nz: 8-bit bitmask of lanes where min(a, b) >= 1
++//   out_2:  8-bit bitmask of lanes where min(a, b) == 2
++// Clobbers: t1. Does NOT modify regA or regB.
++.macro SWAR_MIN8 out_nz, out_2, regA, regB, t1
++        orr             \out_nz, \regA,   \regA, lsr #1
++        orr             \t1,     \regB,   \regB, lsr #1
++        and             \out_2,  \regA,   \regB
++        and             \out_nz, \out_nz, \t1
++        and             \out_2,  x8,      \out_2, lsr #1
++        and             \out_nz, \out_nz, x8
++        mul             \out_nz, \out_nz, x9
++        mul             \out_2,  \out_2,  x9
++        lsr             \out_nz, \out_nz, #56
++        lsr             \out_2,  \out_2,  #56
++.endm
++
++// SWAR 2-lane min(a, b) without mul or constants.
++.macro SWAR_MIN2 out_nz, out_2, regA, regB, t1
++        orr             \out_nz, \regA,   \regA, lsr #1
++        orr             \t1,     \regB,   \regB, lsr #1
++        and             \out_2,  \regA,   \regB
++        and             \out_nz, \out_nz, \t1
++        and             \out_nz, \out_nz, #0x01010101
++        and             \out_2,  \out_2,  #0x02020202
++        orr             \out_nz, \out_nz, \out_nz, lsr #7
++        lsr             \out_2,  \out_2,  #1
++        orr             \out_2,  \out_2,  \out_2,  lsr #7
++        and             \out_nz, \out_nz, #3
++        and             \out_2,  \out_2,  #3
++.endm
++
++.macro LOAD_SWAR_CONSTS
++        mov             x8,  #0x0101010101010101
++        movz            x9,  #0x4080
++        movk            x9,  #0x1020, lsl #16
++        movk            x9,  #0x0408, lsl #32
++        movk            x9,  #0x0102, lsl #48
++.endm
++
++.macro PACK8_STRIDE32 dst, ptr, t1, t2, t3
++        ldrb            w\dst, [\ptr, #0*32]
++        ldrb            w\t1,  [\ptr, #1*32]
++        ldrb            w\t2,  [\ptr, #2*32]
++        ldrb            w\t3,  [\ptr, #3*32]
++        orr             x\dst, x\dst, x\t1, lsl #8
++        orr             x\t2,  x\t2,  x\t3, lsl #8
++        orr             x\dst, x\dst, x\t2, lsl #16
++        ldrb            w\t1,  [\ptr, #4*32]
++        ldrb            w\t2,  [\ptr, #5*32]
++        ldrb            w\t3,  [\ptr, #6*32]
++        orr             x\t1,  x\t1,  x\t2, lsl #8
++        ldrb            w\t2,  [\ptr, #7*32]
++        orr             x\t3,  x\t3,  x\t2, lsl #8
++        orr             x\t1,  x\t1,  x\t3, lsl #16
++        orr             x\dst, x\dst, x\t1, lsl #32
++.endm
++
++.macro PACK4_STRIDE32 dst, ptr, t1, t2, t3
++        ldrb            w\dst, [\ptr, #0*32]
++        ldrb            w\t1,  [\ptr, #1*32]
++        ldrb            w\t2,  [\ptr, #2*32]
++        ldrb            w\t3,  [\ptr, #3*32]
++        orr             w\dst, w\dst, w\t1, lsl #8
++        orr             w\t2,  w\t2,  w\t3, lsl #8
++        orr             w\dst, w\dst, w\t2, lsl #16
++.endm
++
++// Store top masks from mask_nz (w10) and mask_2 (w11).
++.macro TOP_STORE_MASKS_NZ
++        mov             w14, #-1
++        neg             w15, w4
++        lsr             w14, w14, w15               // valid_w = (1ULL << w4) - 1
++        and             w10, w10, w14               // mask_nz &= valid_w
++        and             w11, w11, w14               // mask_2  &= valid_w
++        bic             w12, w14, w10               // mask_0  = valid_w & ~mask_nz
++        eor             w10, w10, w11               // mask_1  = mask_nz ^ mask_2
++        add             w13, w2,  w2, lsl #1        // by4 * 3
++        add             x13, x6,  x13, lsl #2       // masks + by4 * 12
++        add             x13, x13, #384              // &masks[1][by4][0][0]
++        lsl             w12, w12, w3                // mask_0 << bx4
++        lsl             w10, w10, w3                // mask_1 << bx4
++        lsl             w11, w11, w3                // mask_2 << bx4
++        ldr             w14, [x13, #0]
++        ldr             w15, [x13, #4]
++        ldr             w16, [x13, #8]
++        orr             w14, w14, w12
++        orr             w15, w15, w10
++        orr             w16, w16, w11
++        str             w14, [x13, #0]
++        str             w15, [x13, #4]
++        str             w16, [x13, #8]
++.endm
++
++// void mask_edges_inter_outer_neon(uint8_t *a, uint8_t *l, int by4, int bx4,
++//                                  int w4, int h4, uint16_t (*masks)[32][3][2],
++//                                  const uint8_t txa[2][2][32][32])
++function mask_edges_inter_outer_neon, export=1
++        add             x10, x7,  #2048             // &txa[1][0][0][0]
++        sub             w11, w5,  #1                // h4 - 1 (zero-extended)
++        add             x11, x10, x11, lsl #5       // &txa[1][0][h4 - 1][0]
++
++        cmp             w4,  #2
++        b.ls            L(top_le2)
++        cmp             w4,  #8
++        b.hi            L(top_gt8)
++
++        LOAD_SWAR_CONSTS
++        cmp             w4,  #4
++        b.hi            L(top_8)
++
++        // w4 in {3, 4}
++        ldr             w12, [x0]
++        ldr             w13, [x10]
++        ldr             w14, [x11]
++        str             w14, [x0]
++        SWAR_MIN8       x10, x11, x12, x13, x14
++        TOP_STORE_MASKS_NZ
++        b               L(left_edge_have_consts)
++
++L(top_8):
++        // w4 in {5..8}
++        ldr             x12, [x0]
++        ldr             x13, [x10]
++        ldr             x14, [x11]
++        str             x14, [x0]
++        SWAR_MIN8       x10, x11, x12, x13, x14
++        TOP_STORE_MASKS_NZ
++        b               L(left_edge_have_consts)
++
++L(top_gt8):
++        // Use NEON for top edge (16B or 32B) and hide fmov latency behind
++        // left-edge pointer setup & SWAR const materialization!
++        ldrel           q7,  x12, lf_mask_bit_weights
++        movi            v6.16b, #2
++        cmp             w4,  #16
++        b.hi            L(top_32)
++
++        // w4 in {9..16}
++        ldr             q0,  [x0]
++        ldr             q2,  [x10]
++        ldr             q4,  [x11]
++        str             q4,  [x0]
++        umin            v0.16b, v0.16b, v2.16b
++        cmeq            v2.16b, v0.16b, #0
++        cmeq            v4.16b, v0.16b, v6.16b
++        and             v2.16b, v2.16b, v7.16b
++        and             v4.16b, v4.16b, v7.16b
++        addp            v2.16b, v2.16b, v4.16b
++        addp            v2.16b, v2.16b, v2.16b
++        addp            v2.16b, v2.16b, v2.16b
++        fmov            w10, s2                     // low16 = m0, hi16 = m2
++        LOAD_SWAR_CONSTS
++        mov             w14, #-1
++        neg             w15, w4
++        lsr             w14, w14, w15               // valid_w (<= 0xffff)
++        add             w13, w2,  w2, lsl #1        // by4 * 3
++        add             x13, x6,  x13, lsl #2
++        add             x13, x13, #384              // &masks[1][by4][0][0]
++        and             w12, w10, w14               // mask_0
++        and             w11, w14, w10, lsr #16      // mask_2
++        eor             w10, w12, w11
++        eor             w10, w10, w14               // mask_1 = valid_w ^ mask_0 ^ mask_2
++        lsl             w12, w12, w3
++        lsl             w10, w10, w3
++        lsl             w11, w11, w3
++        ldr             w14, [x13, #0]
++        ldr             w15, [x13, #4]
++        ldr             w16, [x13, #8]
++        orr             w14, w14, w12
++        orr             w15, w15, w10
++        orr             w16, w16, w11
++        str             w14, [x13, #0]
++        str             w15, [x13, #4]
++        str             w16, [x13, #8]
++        b               L(left_edge_have_consts)
++
++L(top_32):
++        // w4 in {17..32}
++        ldp             q0,  q1,  [x0]
++        ldp             q2,  q3,  [x10]
++        ldp             q4,  q5,  [x11]
++        stp             q4,  q5,  [x0]
++        umin            v0.16b, v0.16b, v2.16b
++        umin            v1.16b, v1.16b, v3.16b
++        cmeq            v2.16b, v0.16b, #0
++        cmeq            v3.16b, v1.16b, #0
++        cmeq            v4.16b, v0.16b, v6.16b
++        cmeq            v5.16b, v1.16b, v6.16b
++        and             v2.16b, v2.16b, v7.16b
++        and             v3.16b, v3.16b, v7.16b
++        and             v4.16b, v4.16b, v7.16b
++        and             v5.16b, v5.16b, v7.16b
++        addp            v2.16b, v2.16b, v3.16b
++        addp            v4.16b, v4.16b, v5.16b
++        addp            v2.16b, v2.16b, v4.16b
++        addp            v2.16b, v2.16b, v2.16b
++        fmov            x10, d2                     // low32 = m0, hi32 = m2
++        LOAD_SWAR_CONSTS
++        mov             w14, #-1
++        neg             w15, w4
++        lsr             w14, w14, w15               // valid_w
++        add             w13, w2,  w2, lsl #1        // by4 * 3
++        add             x13, x6,  x13, lsl #2
++        add             x13, x13, #384
++        lsr             x11, x10, #32               // mask_2 raw
++        and             w12, w10, w14               // mask_0
++        and             w11, w11, w14               // mask_2
++        eor             w10, w12, w11
++        eor             w10, w10, w14               // mask_1
++        lsl             w12, w12, w3
++        lsl             w10, w10, w3
++        lsl             w11, w11, w3
++        ldr             w14, [x13, #0]
++        ldr             w15, [x13, #4]
++        ldr             w16, [x13, #8]
++        orr             w14, w14, w12
++        orr             w15, w15, w10
++        orr             w16, w16, w11
++        str             w14, [x13, #0]
++        str             w15, [x13, #4]
++        str             w16, [x13, #8]
++        b               L(left_edge_have_consts)
++
++L(top_le2):
++        cmp             w4,  #1
++        b.eq            L(top_1)
++
++        // w4 == 2 (zero mul, zero constants!)
++        ldrh            w12, [x0]
++        ldrh            w13, [x10]
++        ldrh            w14, [x11]
++        strh            w14, [x0]
++        SWAR_MIN2       w10, w11, w12, w13, w14
++        mov             w14, #3
++        bic             w12, w14, w10               // mask_0
++        eor             w10, w10, w11               // mask_1
++        add             w13, w2,  w2, lsl #1
++        add             x13, x6,  x13, lsl #2
++        add             x13, x13, #384
++        lsl             w12, w12, w3
++        lsl             w10, w10, w3
++        lsl             w11, w11, w3
++        ldr             w14, [x13, #0]
++        ldr             w15, [x13, #4]
++        ldr             w16, [x13, #8]
++        orr             w14, w14, w12
++        orr             w15, w15, w10
++        orr             w16, w16, w11
++        str             w14, [x13, #0]
++        str             w15, [x13, #4]
++        str             w16, [x13, #8]
++        b               L(left_edge_no_consts)
++
++L(top_1):
++        ldrb            w12, [x0]
++        ldrb            w13, [x10]
++        ldrb            w14, [x11]
++        cmp             w12, w13
++        csel            w12, w12, w13, lo
++        strb            w14, [x0]
++        add             w13, w2,  w2, lsl #1
++        add             x13, x6,  x13, lsl #2
++        add             x13, x13, #384
++        mov             w14, #1
++        lsl             w14, w14, w3
++        ldr             w15, [x13, x12, lsl #2]
++        orr             w15, w15, w14
++        str             w15, [x13, x12, lsl #2]
++
++L(left_edge_no_consts):
++        sub             w10, w4,  #1
++        add             x10, x7,  x10               // &txa[0][0][0][w4 - 1]
++        cmp             w5,  #2
++        b.ls            L(left_le2)
++        LOAD_SWAR_CONSTS
++        b               L(left_swar_start)
++
++L(left_edge_have_consts):
++        sub             w10, w4,  #1                // w4 - 1 (zero-extended)
++        add             x10, x7,  x10               // &txa[0][0][0][w4 - 1]
++        cmp             w5,  #2
++        b.ls            L(left_le2)
++
++L(left_swar_start):
++        mov             w0,  #0                     // mask_nz
++        mov             w4,  #0                     // mask_2
++        mov             w11, w5                     // rem = h4
++        mov             w12, #0                     // bit shift
++
++        cmp             w11, #8
++        b.lo            L(left_tail)
++
++L(left_loop8):
++        PACK8_STRIDE32  13, x10, 14, 15, 16         // x13 = right[0..7]
++        ldr             x14, [x1]                   // x14 = l[0..7]
++        str             x13, [x1], #8               // l[0..7] = right[0..7]
++        PACK8_STRIDE32  13, x7,  15, 16, 17         // x13 = left[0..7]
++        SWAR_MIN8       x15, x16, x13, x14, x17
++        lsl             w15, w15, w12
++        lsl             w16, w16, w12
++        orr             w0,  w0,  w15
++        orr             w4,  w4,  w16
++        add             x7,  x7,  #256
++        add             x10, x10, #256
++        add             w12, w12, #8
++        sub             w11, w11, #8
++        cmp             w11, #8
++        b.hs            L(left_loop8)
++
++L(left_tail):
++        tbz             w11, #2, L(left_tail2)
++        PACK4_STRIDE32  13, x10, 14, 15, 16
++        ldr             w14, [x1]
++        str             w13, [x1], #4
++        PACK4_STRIDE32  13, x7,  15, 16, 17
++        SWAR_MIN8       x15, x16, x13, x14, x17
++        lsl             w15, w15, w12
++        lsl             w16, w16, w12
++        orr             w0,  w0,  w15
++        orr             w4,  w4,  w16
++        add             x7,  x7,  #128
++        add             x10, x10, #128
++        add             w12, w12, #4
++
++L(left_tail2):
++        tbz             w11, #1, L(left_tail1)
++        ldrb            w13, [x10, #0]
++        ldrb            w15, [x10, #32]
++        ldrh            w14, [x1]
++        orr             w13, w13, w15, lsl #8
++        strh            w13, [x1], #2
++        ldrb            w13, [x7,  #0]
++        ldrb            w15, [x7,  #32]
++        orr             w13, w13, w15, lsl #8
++        SWAR_MIN2       w15, w16, w13, w14, w17
++        lsl             w15, w15, w12
++        lsl             w16, w16, w12
++        orr             w0,  w0,  w15
++        orr             w4,  w4,  w16
++        add             x7,  x7,  #64
++        add             x10, x10, #64
++        add             w12, w12, #2
++
++L(left_tail1):
++        tbz             w11, #0, L(left_store_masks)
++        ldrb            w13, [x10]
++        ldrb            w14, [x1]
++        strb            w13, [x1]
++        ldrb            w13, [x7]
++        orr             w15, w13, w13, lsr #1
++        orr             w16, w14, w14, lsr #1
++        and             w15, w15, w16
++        and             w15, w15, #1
++        and             w16, w13, w14
++        lsr             w16, w16, #1
++        lsl             w15, w15, w12
++        lsl             w16, w16, w12
++        orr             w0,  w0,  w15
++        orr             w4,  w4,  w16
++
++L(left_store_masks):
++        mov             w14, #-1
++        neg             w15, w5
++        lsr             w14, w14, w15               // valid_h = (1ULL << h4) - 1
++        bic             w12, w14, w0                // mask_0 = valid_h & ~mask_nz
++        eor             w10, w0,  w4                // mask_1 = mask_nz ^ mask_2
++        add             w13, w3,  w3, lsl #1        // bx4 * 3
++        add             x13, x6,  x13, lsl #2       // &masks[0][bx4][0][0]
++        lsl             w12, w12, w2                // mask_0 << by4
++        lsl             w10, w10, w2                // mask_1 << by4
++        lsl             w11, w4,  w2                // mask_2 << by4
++        ldr             w14, [x13, #0]
++        ldr             w15, [x13, #4]
++        ldr             w16, [x13, #8]
++        orr             w14, w14, w12
++        orr             w15, w15, w10
++        orr             w16, w16, w11
++        str             w14, [x13, #0]
++        str             w15, [x13, #4]
++        str             w16, [x13, #8]
++        ret
++
++L(left_le2):
++        cmp             w5,  #1
++        b.eq            L(left_1)
++
++        // h4 == 2 (zero mul, zero constants!)
++        ldrb            w13, [x10, #0]
++        ldrb            w15, [x10, #32]
++        ldrh            w14, [x1]
++        orr             w13, w13, w15, lsl #8
++        strh            w13, [x1]
++        ldrb            w13, [x7,  #0]
++        ldrb            w15, [x7,  #32]
++        orr             w13, w13, w15, lsl #8
++        SWAR_MIN2       w0,  w4,  w13, w14, w17
++        mov             w14, #3
++        bic             w12, w14, w0
++        eor             w10, w0,  w4
++        add             w13, w3,  w3, lsl #1
++        add             x13, x6,  x13, lsl #2
++        lsl             w12, w12, w2
++        lsl             w10, w10, w2
++        lsl             w11, w4,  w2
++        ldr             w14, [x13, #0]
++        ldr             w15, [x13, #4]
++        ldr             w16, [x13, #8]
++        orr             w14, w14, w12
++        orr             w15, w15, w10
++        orr             w16, w16, w11
++        str             w14, [x13, #0]
++        str             w15, [x13, #4]
++        str             w16, [x13, #8]
++        ret
++
++L(left_1):
++        ldrb            w13, [x1]
++        ldrb            w14, [x7]
++        ldrb            w15, [x10]
++        cmp             w13, w14
++        csel            w13, w13, w14, lo
++        strb            w15, [x1]
++        add             w14, w3,  w3, lsl #1
++        add             x14, x6,  x14, lsl #2
++        mov             w15, #1
++        lsl             w15, w15, w2
++        ldr             w16, [x14, x13, lsl #2]
++        orr             w16, w16, w15
++        str             w16, [x14, x13, lsl #2]
++        ret
++endfunc
+diff --git a/src/arm/lf_mask.h b/src/arm/lf_mask.h
+index 5b7b6bbd..b536e752 100644
+--- a/src/arm/lf_mask.h
++++ b/src/arm/lf_mask.h
+@@ -29,6 +29,9 @@
+ #if ARCH_AARCH64
+ void dav1d_fill_levelcache_block_neon(uint8_t (*level_cache_ptr)[2], ptrdiff_t b_stride,
+                                       int bw, int bh, unsigned v0, unsigned v1);
++void dav1d_mask_edges_inter_outer_neon(uint8_t *a, uint8_t *l, int by4, int bx4,
++                                       int w4, int h4, uint16_t (*masks)[32][3][2],
++                                       const uint8_t txa[2][2][32][32]);
+ 
+ static ALWAYS_INLINE void lf_mask_dsp_init_arm(Dav1dLfMaskDSPContext *const s)
+ {
+@@ -36,7 +39,7 @@ static ALWAYS_INLINE void lf_mask_dsp_init_arm(Dav1dLfMaskDSPContext *const s)
+ 
+     if (flags & DAV1D_ARM_CPU_FLAG_NEON) {
+         s->fill_levelcache_block = dav1d_fill_levelcache_block_neon;
++        s->mask_edges_inter_outer = dav1d_mask_edges_inter_outer_neon;
+     }
+ }
+ #endif
+-
+-- 
+2.54.0 (Apple Git-157)
+
