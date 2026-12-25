@@ -160,7 +160,7 @@ static const CheckasmTest tests[] = {
     #if CONFIG_IDCTDSP
         { "idctdsp", checkasm_check_idctdsp },
     #endif
-    #if CONFIG_JPEG2000_DECODER
+    #if CONFIG_JPEG2000DSP
         { "jpeg2000dsp", checkasm_check_jpeg2000dsp },
     #endif
     #if CONFIG_LLAUDDSP

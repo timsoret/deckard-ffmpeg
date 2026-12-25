@@ -64,7 +64,7 @@ endconst
         rshrn2          \t0\().4s, \t1\().2d, #16
     .if \add_sum
         add             \t1\().4s, \a\().4s, \b\().4s
-        add             \dst\().4s, \dst\().4s, \t1\().4s
+        \op             \dst\().4s, \dst\().4s, \t1\().4s
     .endif
         \op             \dst\().4s, \dst\().4s, \t0\().4s
 .endm
@@ -88,21 +88,21 @@ endconst
     .if \add_sum
         add             \t1\().4s, \a0\().4s, \b0\().4s
         add             \t3\().4s, \a1\().4s, \b1\().4s
-        add             \dst0\().4s, \dst0\().4s, \t1\().4s
-        add             \dst1\().4s, \dst1\().4s, \t3\().4s
+        \op             \dst0\().4s, \dst0\().4s, \t1\().4s
+        \op             \dst1\().4s, \dst1\().4s, \t3\().4s
     .endif
         \op             \dst0\().4s, \dst0\().4s, \t0\().4s
         \op             \dst1\().4s, \dst1\().4s, \t2\().4s
 .endm
 
 /* Exact 64-bit scalar fixed-point 9/7 lifting step.
- * \dst_w = \dst_w \op ((coeff * (sxtw(\a_w) + sxtw(\b_w)) + 32768) >> 16) [+ (\a_w + \b_w)]
+ * \dst_w = \dst_w \op ((coeff * (sxtw(\a_w) + sxtw(\b_w)) + 32768) >> 16) [\op (\a_w + \b_w)]
  */
 .macro lift97_int_s dst_w, a_w, b_w, coeff_x, rnd_x, op, add_sum, tx, tw
         sxtw            \tx, \a_w
         add             \tx, \tx, \b_w, sxtw
     .if \add_sum
-        add             \dst_w, \dst_w, \tw
+        \op             \dst_w, \dst_w, \tw
     .endif
         madd            \tx, \tx, \coeff_x, \rnd_x
         asr             \tx, \tx, #16
@@ -2040,6 +2040,1610 @@ function ff_dwt_ver_97_int_loop_neon, export=1
         add             x3, x3, x4, lsl #1
         add             x9, x9, x4, lsl #1
         subs            w7, w7, #1
+        b.ne            1b
+99:
+        ret
+endfunc
+
+/* ============================================================================
+ * Forward DWT & Encoder DSP Kernels (AArch64 NEON, zero callee-saved regs)
+ * ============================================================================ */
+
+/* void ff_dwt_hor_fwd_53_neon(int32_t *data, int32_t *tmp, int len, int cas);
+ * x0: data, x1: tmp, w2: len, w3: cas
+ * Uses ldp + uzp1/uzp2 + stp deinterleave, fused O' store to obuf & data+n_even,
+ * and ssra for E' update. Zero callee-saved registers.
+ */
+function ff_dwt_hor_fwd_53_neon, export=1
+        cmp             w2, #1
+        b.lt            99f
+        b.gt            1f
+        cbz             w3, 99f
+        ldr             w4, [x0]
+        lsl             w4, w4, #1
+        str             w4, [x0]
+        ret
+1:
+        sxtw            x2, w2
+        and             x3, x3, #1
+        add             x4, x2, #1
+        sub             x4, x4, x3
+        lsr             x4, x4, #1                  // n_even
+        add             x5, x2, x3
+        lsr             x5, x5, #1                  // n_odd
+        add             x6, x1, #32                 // ebuf = tmp + 8 ints
+        add             x8, x4, #15
+        and             x8, x8, #~7
+        add             x8, x6, x8, lsl #2          // obuf
+        add             x7, x0, x4, lsl #2          // data_o = data + 4 * n_even
+
+        // Pass 1: deinterleave data[0..len-1] -> ebuf, obuf
+        mov             x13, x0
+        lsr             x12, x2, #1                 // pairs = len >> 1
+        cbnz            x3, 10f
+
+        mov             x14, x6                     // ebuf
+        mov             x15, x8                     // obuf
+        b               11f
+10:
+        mov             x14, x8                     // first goes to obuf when cas=1
+        mov             x15, x6                     // second goes to ebuf when cas=1
+11:
+        cmp             x12, #8
+        b.lt            13f
+12:
+        ldp             q0, q1, [x13], #32
+        ldp             q2, q3, [x13], #32
+        uzp1            v4.4s, v0.4s, v1.4s
+        uzp2            v6.4s, v0.4s, v1.4s
+        uzp1            v5.4s, v2.4s, v3.4s
+        uzp2            v7.4s, v2.4s, v3.4s
+        stp             q4, q5, [x14], #32
+        stp             q6, q7, [x15], #32
+        sub             x12, x12, #8
+        cmp             x12, #8
+        b.ge            12b
+13:
+        cmp             x12, #4
+        b.lt            14f
+        ldp             q0, q1, [x13], #32
+        uzp1            v4.4s, v0.4s, v1.4s
+        uzp2            v6.4s, v0.4s, v1.4s
+        str             q4, [x14], #16
+        str             q6, [x15], #16
+        sub             x12, x12, #4
+14:
+        cbz             x12, 16f
+15:
+        ldp             w16, w17, [x13], #8
+        str             w16, [x14], #4
+        str             w17, [x15], #4
+        subs            x12, x12, #1
+        b.ne            15b
+16:
+        tbz             x2, #0, 17f
+        ldr             w16, [x13]
+        str             w16, [x14]
+17:
+        // Mirror ebuf[-1] = ebuf[0], ebuf[n_even] = ebuf[n_even - 1]
+        ldr             w16, [x6]
+        stur            w16, [x6, #-4]
+        add             x9,  x6, x4, lsl #2
+        ldur            w16, [x9, #-4]
+        str             w16, [x9]
+
+        // Pass 2: obuf[k] -= (eleft[k] + eleft[k+1]) >> 1 -> obuf & data_o
+        sub             x14, x6, #4
+        cmp             x3, #0
+        csel            x14, x14, x6, ne            // eleft
+        add             x9,  x14, #4                // eleft + 1
+        mov             x13, x8                     // obuf
+        mov             x15, x7                     // data_o
+        mov             x12, x5                     // n_odd
+        cmp             x12, #16
+        b.lt            22f
+21:
+        ldp             q0,  q1,  [x13]
+        ldp             q2,  q3,  [x13, #32]
+        ldp             q4,  q5,  [x14], #32
+        ldp             q6,  q7,  [x14], #32
+        ldp             q16, q17, [x9],  #32
+        ldp             q18, q19, [x9],  #32
+        add             v4.4s, v4.4s, v16.4s
+        add             v5.4s, v5.4s, v17.4s
+        add             v6.4s, v6.4s, v18.4s
+        add             v7.4s, v7.4s, v19.4s
+        sshr            v4.4s, v4.4s, #1
+        sshr            v5.4s, v5.4s, #1
+        sshr            v6.4s, v6.4s, #1
+        sshr            v7.4s, v7.4s, #1
+        sub             v0.4s, v0.4s, v4.4s
+        sub             v1.4s, v1.4s, v5.4s
+        sub             v2.4s, v2.4s, v6.4s
+        sub             v3.4s, v3.4s, v7.4s
+        stp             q0,  q1,  [x13], #32
+        stp             q2,  q3,  [x13], #32
+        stp             q0,  q1,  [x15], #32
+        stp             q2,  q3,  [x15], #32
+        sub             x12, x12, #16
+        cmp             x12, #16
+        b.ge            21b
+22:
+        cmp             x12, #4
+        b.lt            24f
+23:
+        ldr             q0,  [x13]
+        ldr             q4,  [x14], #16
+        ldr             q16, [x9],  #16
+        add             v4.4s, v4.4s, v16.4s
+        sshr            v4.4s, v4.4s, #1
+        sub             v0.4s, v0.4s, v4.4s
+        str             q0,  [x13], #16
+        str             q0,  [x15], #16
+        sub             x12, x12, #4
+        cmp             x12, #4
+        b.ge            23b
+24:
+        cbz             x12, 26f
+25:
+        ldr             w16, [x14], #4
+        ldr             w17, [x9],  #4
+        add             w16, w16, w17
+        ldr             w1,  [x13]
+        sub             w1,  w1,  w16, asr #1
+        str             w1,  [x13], #4
+        str             w1,  [x15], #4
+        subs            x12, x12, #1
+        b.ne            25b
+26:
+        // Mirror obuf[-1] = obuf[0], obuf[n_odd] = obuf[n_odd - 1]
+        ldr             w16, [x8]
+        stur            w16, [x8, #-4]
+        ldur            w16, [x13, #-4]
+        str             w16, [x13]
+
+        // Pass 3: data[k] = ebuf[k] + ((oleft[k] + oleft[k+1] + 2) >> 2)
+        sub             x14, x8, #4
+        cmp             x3, #0
+        csel            x14, x8, x14, ne            // oleft
+        add             x9,  x14, #4                // oleft + 1
+        mov             x13, x6                     // ebuf
+        mov             x15, x0                     // data
+        mov             x12, x4                     // n_even
+        movi            v31.4s, #2
+        cmp             x12, #16
+        b.lt            32f
+31:
+        ldp             q0,  q1,  [x13], #32
+        ldp             q2,  q3,  [x13], #32
+        ldp             q4,  q5,  [x14], #32
+        ldp             q6,  q7,  [x14], #32
+        ldp             q16, q17, [x9],  #32
+        ldp             q18, q19, [x9],  #32
+        add             v4.4s, v4.4s, v16.4s
+        add             v5.4s, v5.4s, v17.4s
+        add             v6.4s, v6.4s, v18.4s
+        add             v7.4s, v7.4s, v19.4s
+        add             v4.4s, v4.4s, v31.4s
+        add             v5.4s, v5.4s, v31.4s
+        add             v6.4s, v6.4s, v31.4s
+        add             v7.4s, v7.4s, v31.4s
+        ssra            v0.4s, v4.4s, #2
+        ssra            v1.4s, v5.4s, #2
+        ssra            v2.4s, v6.4s, #2
+        ssra            v3.4s, v7.4s, #2
+        stp             q0,  q1,  [x15], #32
+        stp             q2,  q3,  [x15], #32
+        sub             x12, x12, #16
+        cmp             x12, #16
+        b.ge            31b
+32:
+        cmp             x12, #4
+        b.lt            34f
+33:
+        ldr             q0,  [x13], #16
+        ldr             q4,  [x14], #16
+        ldr             q16, [x9],  #16
+        add             v4.4s, v4.4s, v16.4s
+        add             v4.4s, v4.4s, v31.4s
+        ssra            v0.4s, v4.4s, #2
+        str             q0,  [x15], #16
+        sub             x12, x12, #4
+        cmp             x12, #4
+        b.ge            33b
+34:
+        cbz             x12, 99f
+35:
+        ldr             w16, [x14], #4
+        ldr             w17, [x9],  #4
+        add             w16, w16, w17
+        add             w16, w16, #2
+        ldr             w1,  [x13], #4
+        add             w1,  w1,  w16, asr #2
+        str             w1,  [x15], #4
+        subs            x12, x12, #1
+        b.ne            35b
+99:
+        ret
+endfunc
+
+/* void ff_dwt_hor_fwd_97_int_neon(int32_t *data, int32_t *tmp, int len, int cas);
+ * x0: data, x1: tmp, w2: len, w3: cas
+ * Exact 64-bit intermediate fixed-point forward 9/7 lifting. Zero callee-saved regs.
+ */
+function ff_dwt_hor_fwd_97_int_neon, export=1
+        cmp             w2, #1
+        b.lt            99f
+        b.gt            1f
+        ldrsw           x4, [x0]
+        cbnz            w3, 100f
+        movz            w5, #15085
+        movk            w5, #1, lsl #16             // I_LFTG_K = 80621
+        mov             x6, #32768
+        madd            x4, x4, x5, x6
+        asr             x4, x4, #16
+        str             w4, [x0]
+        ret
+100:
+        mov             w5, #53274                  // I_LFTG_X = 53274
+        mov             x6, #16384
+        madd            x4, x4, x5, x6
+        asr             x4, x4, #15
+        str             w4, [x0]
+        ret
+1:
+        movrel          x16, j2k_dwt97_int_params
+        ldr             q4, [x16]
+        dup             v3.4s, v4.s[0]              // DELTA  = 29066
+        dup             v2.4s, v4.s[1]              // GAMMA  = 57862
+        dup             v1.4s, v4.s[2]              // BETA   = 3472
+        dup             v0.4s, v4.s[3]              // ALPHA' = 38413
+        sxtw            x2, w2
+        and             x3, x3, #1
+        add             x4, x2, #1
+        sub             x4, x4, x3
+        lsr             x4, x4, #1                  // n_even
+        add             x5, x2, x3
+        lsr             x5, x5, #1                  // n_odd
+        add             x6, x1, #32                 // ebuf
+        add             x8, x4, #15
+        and             x8, x8, #~7
+        add             x8, x6, x8, lsl #2          // obuf
+        add             x7, x0, x4, lsl #2          // data_o = data + 4 * n_even
+        mov             x11, #32768
+
+        // Deinterleave data -> ebuf, obuf
+        mov             x13, x0
+        lsr             x12, x2, #1
+        cbnz            x3, 10f
+        mov             x14, x6
+        mov             x15, x8
+        b               11f
+10:
+        mov             x14, x8
+        mov             x15, x6
+11:
+        cmp             x12, #8
+        b.lt            13f
+12:
+        ldp             q16, q17, [x13], #32
+        ldp             q18, q19, [x13], #32
+        uzp1            v4.4s, v16.4s, v17.4s
+        uzp2            v6.4s, v16.4s, v17.4s
+        uzp1            v5.4s, v18.4s, v19.4s
+        uzp2            v7.4s, v18.4s, v19.4s
+        stp             q4, q5, [x14], #32
+        stp             q6, q7, [x15], #32
+        sub             x12, x12, #8
+        cmp             x12, #8
+        b.ge            12b
+13:
+        cmp             x12, #4
+        b.lt            14f
+        ldp             q16, q17, [x13], #32
+        uzp1            v4.4s, v16.4s, v17.4s
+        uzp2            v6.4s, v16.4s, v17.4s
+        str             q4, [x14], #16
+        str             q6, [x15], #16
+        sub             x12, x12, #4
+14:
+        cbz             x12, 16f
+15:
+        ldp             w16, w17, [x13], #8
+        str             w16, [x14], #4
+        str             w17, [x15], #4
+        subs            x12, x12, #1
+        b.ne            15b
+16:
+        tbz             x2, #0, 17f
+        ldr             w16, [x13]
+        str             w16, [x14]
+17:
+        // Step 1: ALPHA (obuf -= sum + ((38413 * sum + 32768) >> 16))
+        ldr             w16, [x6]
+        stur            w16, [x6, #-4]
+        add             x9,  x6, x4, lsl #2
+        ldur            w16, [x9, #-4]
+        str             w16, [x9]
+
+        sub             x14, x6, #4
+        cmp             x3, #0
+        csel            x14, x14, x6, ne            // eleft
+        add             x9,  x14, #4
+        mov             x13, x8                     // obuf
+        mov             x12, x5                     // n_odd
+        cmp             x12, #8
+        b.lt            22f
+21:
+        ldp             q16, q17, [x13]
+        ldp             q4,  q5,  [x14], #32
+        ldp             q6,  q7,  [x9],  #32
+        lift97_int_8s   v16, v4, v6, v17, v5, v7, v0, sub, 1, v18, v19, v20, v21
+        stp             q16, q17, [x13], #32
+        sub             x12, x12, #8
+        cmp             x12, #8
+        b.ge            21b
+22:
+        cmp             x12, #4
+        b.lt            23f
+        ldr             q16, [x13]
+        ldr             q4,  [x14], #16
+        ldr             q6,  [x9],  #16
+        lift97_int_4s   v16, v4, v6, v0, sub, 1, v18, v19
+        str             q16, [x13], #16
+        sub             x12, x12, #4
+23:
+        cbz             x12, 25f
+        mov             x10, #38413
+24:
+        ldr             w16, [x14], #4
+        ldr             w17, [x9],  #4
+        ldr             w1,  [x13]
+        lift97_int_s    w1,  w16, w17, x10, x11, sub, 1, x16, w16
+        str             w1,  [x13], #4
+        subs            x12, x12, #1
+        b.ne            24b
+25:
+        // Step 2: BETA (ebuf -= ((3472 * sum + 32768) >> 16))
+        ldr             w16, [x8]
+        stur            w16, [x8, #-4]
+        ldur            w16, [x13, #-4]
+        str             w16, [x13]
+
+        sub             x14, x8, #4
+        cmp             x3, #0
+        csel            x14, x8, x14, ne            // oleft
+        add             x9,  x14, #4
+        mov             x13, x6                     // ebuf
+        mov             x12, x4                     // n_even
+        cmp             x12, #8
+        b.lt            32f
+31:
+        ldp             q16, q17, [x13]
+        ldp             q4,  q5,  [x14], #32
+        ldp             q6,  q7,  [x9],  #32
+        lift97_int_8s   v16, v4, v6, v17, v5, v7, v1, sub, 0, v18, v19, v20, v21
+        stp             q16, q17, [x13], #32
+        sub             x12, x12, #8
+        cmp             x12, #8
+        b.ge            31b
+32:
+        cmp             x12, #4
+        b.lt            33f
+        ldr             q16, [x13]
+        ldr             q4,  [x14], #16
+        ldr             q6,  [x9],  #16
+        lift97_int_4s   v16, v4, v6, v1, sub, 0, v18, v19
+        str             q16, [x13], #16
+        sub             x12, x12, #4
+33:
+        cbz             x12, 35f
+        mov             x10, #3472
+34:
+        ldr             w16, [x14], #4
+        ldr             w17, [x9],  #4
+        ldr             w1,  [x13]
+        lift97_int_s    w1,  w16, w17, x10, x11, sub, 0, x16, w16
+        str             w1,  [x13], #4
+        subs            x12, x12, #1
+        b.ne            34b
+35:
+        // Step 3: GAMMA (obuf += ((57862 * sum + 32768) >> 16)), store to obuf & data_o
+        ldr             w16, [x6]
+        stur            w16, [x6, #-4]
+        ldur            w16, [x13, #-4]
+        str             w16, [x13]
+
+        sub             x14, x6, #4
+        cmp             x3, #0
+        csel            x14, x14, x6, ne            // eleft
+        add             x9,  x14, #4
+        mov             x13, x8                     // obuf
+        mov             x15, x7                     // data_o
+        mov             x12, x5                     // n_odd
+        cmp             x12, #8
+        b.lt            42f
+41:
+        ldp             q16, q17, [x13]
+        ldp             q4,  q5,  [x14], #32
+        ldp             q6,  q7,  [x9],  #32
+        lift97_int_8s   v16, v4, v6, v17, v5, v7, v2, add, 0, v18, v19, v20, v21
+        stp             q16, q17, [x13], #32
+        stp             q16, q17, [x15], #32
+        sub             x12, x12, #8
+        cmp             x12, #8
+        b.ge            41b
+42:
+        cmp             x12, #4
+        b.lt            43f
+        ldr             q16, [x13]
+        ldr             q4,  [x14], #16
+        ldr             q6,  [x9],  #16
+        lift97_int_4s   v16, v4, v6, v2, add, 0, v18, v19
+        str             q16, [x13], #16
+        str             q16, [x15], #16
+        sub             x12, x12, #4
+43:
+        cbz             x12, 45f
+        mov             x10, #57862
+44:
+        ldr             w16, [x14], #4
+        ldr             w17, [x9],  #4
+        ldr             w1,  [x13]
+        lift97_int_s    w1,  w16, w17, x10, x11, add, 0, x16, w16
+        str             w1,  [x13], #4
+        str             w1,  [x15], #4
+        subs            x12, x12, #1
+        b.ne            44b
+45:
+        // Step 4: DELTA (data[k] = ebuf[k] + ((29066 * sum + 32768) >> 16))
+        ldr             w16, [x8]
+        stur            w16, [x8, #-4]
+        ldur            w16, [x13, #-4]
+        str             w16, [x13]
+
+        sub             x14, x8, #4
+        cmp             x3, #0
+        csel            x14, x8, x14, ne            // oleft
+        add             x9,  x14, #4
+        mov             x13, x6                     // ebuf
+        mov             x15, x0                     // data
+        mov             x12, x4                     // n_even
+        cmp             x12, #8
+        b.lt            52f
+51:
+        ldp             q16, q17, [x13], #32
+        ldp             q4,  q5,  [x14], #32
+        ldp             q6,  q7,  [x9],  #32
+        lift97_int_8s   v16, v4, v6, v17, v5, v7, v3, add, 0, v18, v19, v20, v21
+        stp             q16, q17, [x15], #32
+        sub             x12, x12, #8
+        cmp             x12, #8
+        b.ge            51b
+52:
+        cmp             x12, #4
+        b.lt            53f
+        ldr             q16, [x13], #16
+        ldr             q4,  [x14], #16
+        ldr             q6,  [x9],  #16
+        lift97_int_4s   v16, v4, v6, v3, add, 0, v18, v19
+        str             q16, [x15], #16
+        sub             x12, x12, #4
+53:
+        cbz             x12, 99f
+        mov             x10, #29066
+54:
+        ldr             w16, [x14], #4
+        ldr             w17, [x9],  #4
+        ldr             w1,  [x13], #4
+        lift97_int_s    w1,  w16, w17, x10, x11, add, 0, x16, w16
+        str             w1,  [x15], #4
+        subs            x12, x12, #1
+        b.ne            54b
+99:
+        ret
+endfunc
+
+/* Helper macros for 4-row register-blocked forward vertical DWT loops (NEON, 8 cols/iter) */
+.macro ver_fwd53_row_8s s0a, s1a, loa, lea, s0b, s1b, lob, leb
+        ldp             q\loa, q\lob, [x12]
+        ldp             q\lea, q\leb, [x13]
+        add             v4.4s,  v\s0a\().4s, v\lea\().4s
+        add             v20.4s, v\s0b\().4s, v\leb\().4s
+        sshr            v4.4s,  v4.4s,  #1
+        sshr            v20.4s, v20.4s, #1
+        sub             v\loa\().4s, v\loa\().4s, v4.4s
+        sub             v\lob\().4s, v\lob\().4s, v20.4s
+        add             v5.4s,  v\s1a\().4s, v\loa\().4s
+        add             v21.4s, v\s1b\().4s, v\lob\().4s
+        add             v5.4s,  v5.4s,  v31.4s
+        add             v21.4s, v21.4s, v31.4s
+        ssra            v\s0a\().4s, v5.4s,  #2
+        ssra            v\s0b\().4s, v21.4s, #2
+        stp             q\s0a, q\s0b, [x14]
+        stp             q\loa, q\lob, [x16]
+.endm
+
+.macro ver_fwd97i_row_8s s0a, s1a, s2a, s3a, loa, lea, s0b, s1b, s2b, s3b, lob, leb
+        ldp             q\loa, q\lob, [x12]
+        ldp             q\lea, q\leb, [x13]
+        lift97_int_4s   v\loa, v\s0a, v\lea, v26, sub, 1, v7,  v24
+        lift97_int_4s   v\lob, v\s0b, v\leb, v26, sub, 1, v23, v25
+        lift97_int_4s   v\s0a, v\s1a, v\loa, v27, sub, 0, v7,  v24
+        lift97_int_4s   v\s0b, v\s1b, v\lob, v27, sub, 0, v23, v25
+        lift97_int_4s   v\s1a, v\s2a, v\s0a, v28, add, 0, v7,  v24
+        lift97_int_4s   v\s1b, v\s2b, v\s0b, v28, add, 0, v23, v25
+        lift97_int_4s   v\s2a, v\s3a, v\s1a, v29, add, 0, v7,  v24
+        lift97_int_4s   v\s2b, v\s3b, v\s1b, v29, add, 0, v23, v25
+        stp             q\s2a, q\s2b, [x14]
+        stp             q\s1a, q\s1b, [x16]
+.endm
+
+/* void ff_dwt_ver_fwd_53_loop_neon(src, src_stride, dst_e, dst_o, dst_stride, state, width, n_iters);
+ * x0: src, x1: src_stride, x2: dst_e, x3: dst_o, x4: dst_stride, x5: state, w6: width, w7: n_iters
+ * 4-row register-blocked (8 cols x 4 rows/iter) + ssra, zero callee-saved regs.
+ */
+function ff_dwt_ver_fwd_53_loop_neon, export=1
+        cmp             w7, #0
+        b.le            99f
+        cmp             w6, #0
+        b.le            99f
+        movi            v31.4s, #2
+        lsl             x8, x1, #1                  // 2 * src_stride
+        tst             w6, #7
+        b.ne            10f
+        cmp             w7, #4
+        b.lt            10f
+100:
+        mov             x10, #0
+        mov             w11, w6
+101:
+        add             x12, x0, x10
+        add             x13, x12, x1
+        add             x14, x2, x10
+        add             x16, x3, x10
+        add             x15, x5, x10
+        ldp             q2, q18, [x15, #0]
+        ldp             q3, q19, [x15, #256]
+
+        ver_fwd53_row_8s 2, 3, 0, 1, 18, 19, 16, 17
+        add             x12, x12, x8
+        add             x13, x13, x8
+        add             x14, x14, x4
+        add             x16, x16, x4
+
+        ver_fwd53_row_8s 1, 0, 2, 3, 17, 16, 18, 19
+        add             x12, x12, x8
+        add             x13, x13, x8
+        add             x14, x14, x4
+        add             x16, x16, x4
+
+        ver_fwd53_row_8s 3, 2, 1, 0, 19, 18, 17, 16
+        add             x12, x12, x8
+        add             x13, x13, x8
+        add             x14, x14, x4
+        add             x16, x16, x4
+
+        ver_fwd53_row_8s 0, 1, 3, 2, 16, 17, 19, 18
+
+        stp             q2, q18, [x15, #0]
+        stp             q3, q19, [x15, #256]
+        add             x10, x10, #32
+        subs            w11, w11, #8
+        b.ne            101b
+
+        add             x0, x0, x8, lsl #2
+        add             x2, x2, x4, lsl #2
+        add             x3, x3, x4, lsl #2
+        sub             w7, w7, #4
+        cmp             w7, #4
+        b.ge            100b
+        cbz             w7, 99f
+10:
+        add             x9, x0, x1
+1:
+        mov             x10, x0
+        mov             x11, x9
+        mov             x12, x2
+        mov             x13, x3
+        mov             x14, x5
+        mov             w15, w6
+        cmp             w15, #8
+        b.lt            3f
+2:
+        ldp             q0,  q16, [x10], #32
+        ldp             q1,  q17, [x11], #32
+        ldp             q2,  q18, [x14, #0]
+        ldp             q3,  q19, [x14, #256]
+        add             v4.4s,  v2.4s,  v1.4s
+        add             v20.4s, v18.4s, v17.4s
+        sshr            v4.4s,  v4.4s,  #1
+        sshr            v20.4s, v20.4s, #1
+        sub             v0.4s,  v0.4s,  v4.4s
+        sub             v16.4s, v16.4s, v20.4s
+        add             v5.4s,  v3.4s,  v0.4s
+        add             v21.4s, v19.4s, v16.4s
+        add             v5.4s,  v5.4s,  v31.4s
+        add             v21.4s, v21.4s, v31.4s
+        ssra            v2.4s,  v5.4s,  #2
+        ssra            v18.4s, v21.4s, #2
+        stp             q2,  q18, [x12], #32
+        stp             q0,  q16, [x13], #32
+        stp             q1,  q17, [x14, #0]
+        stp             q0,  q16, [x14, #256]
+        add             x14, x14, #32
+        sub             w15, w15, #8
+        cmp             w15, #8
+        b.ge            2b
+3:
+        cmp             w15, #4
+        b.lt            4f
+        ldr             q0, [x10], #16
+        ldr             q1, [x11], #16
+        ldr             q2, [x14, #0]
+        ldr             q3, [x14, #256]
+        add             v4.4s, v2.4s, v1.4s
+        sshr            v4.4s, v4.4s, #1
+        sub             v0.4s, v0.4s, v4.4s
+        add             v5.4s, v3.4s, v0.4s
+        add             v5.4s, v5.4s, v31.4s
+        ssra            v2.4s, v5.4s, #2
+        str             q2, [x12], #16
+        str             q0, [x13], #16
+        str             q1, [x14, #0]
+        str             q0, [x14, #256]
+        add             x14, x14, #16
+        sub             w15, w15, #4
+4:
+        cbz             w15, 6f
+5:
+        ldr             w16, [x14, #0]
+        ldr             w17, [x11], #4
+        str             w17, [x14, #0]
+        add             w17, w16, w17
+        ldr             w1,  [x10], #4
+        sub             w1,  w1,  w17, asr #1
+        ldr             w17, [x14, #256]
+        str             w1,  [x14, #256]
+        add             w17, w17, w1
+        add             w17, w17, #2
+        add             w16, w16, w17, asr #2
+        str             w16, [x12], #4
+        str             w1,  [x13], #4
+        add             x14, x14, #4
+        subs            w15, w15, #1
+        b.ne            5b
+6:
+        add             x0, x0, x8
+        add             x9, x9, x8
+        add             x2, x2, x4
+        add             x3, x3, x4
+        subs            w7, w7, #1
+        b.ne            1b
+99:
+        ret
+endfunc
+
+/* void ff_dwt_ver_fwd_97_int_loop_neon(src, src_stride, dst_e, dst_o, dst_stride, state, width, n_iters);
+ * 4-row register-blocked (8 cols x 4 rows/iter), exact 64-bit intermediate fixed-point.
+ */
+function ff_dwt_ver_fwd_97_int_loop_neon, export=1
+        cmp             w7, #0
+        b.le            99f
+        cmp             w6, #0
+        b.le            99f
+        movrel          x8, j2k_dwt97_int_params
+        ldr             q0, [x8]                    // [DELTA, GAMMA, BETA, ALPHA_PRIME]
+        dup             v26.4s, v0.s[3]             // ALPHA_PRIME
+        dup             v27.4s, v0.s[2]             // BETA
+        dup             v28.4s, v0.s[1]             // GAMMA
+        dup             v29.4s, v0.s[0]             // DELTA
+        lsl             x8, x1, #1                  // 2 * src_stride
+        tst             w6, #7
+        b.ne            10f
+        cmp             w7, #4
+        b.lt            10f
+100:
+        mov             x10, #0
+        mov             w11, w6
+101:
+        add             x12, x0, x10
+        add             x13, x12, x1
+        add             x14, x2, x10
+        add             x16, x3, x10
+        add             x15, x5, x10
+        ldp             q2, q18, [x15, #0]
+        ldp             q3, q19, [x15, #256]
+        ldp             q4, q20, [x15, #512]
+        ldp             q5, q21, [x15, #768]
+
+        ver_fwd97i_row_8s 2, 3, 4, 5, 6, 1, 18, 19, 20, 21, 22, 17
+        add             x12, x12, x8
+        add             x13, x13, x8
+        add             x14, x14, x4
+        add             x16, x16, x4
+
+        ver_fwd97i_row_8s 1, 6, 2, 3, 4, 5, 17, 22, 18, 19, 20, 21
+        add             x12, x12, x8
+        add             x13, x13, x8
+        add             x14, x14, x4
+        add             x16, x16, x4
+
+        ver_fwd97i_row_8s 5, 4, 1, 6, 2, 3, 21, 20, 17, 22, 18, 19
+        add             x12, x12, x8
+        add             x13, x13, x8
+        add             x14, x14, x4
+        add             x16, x16, x4
+
+        ver_fwd97i_row_8s 3, 2, 5, 4, 1, 6, 19, 18, 21, 20, 17, 22
+
+        stp             q6, q22, [x15, #0]
+        stp             q1, q17, [x15, #256]
+        stp             q3, q19, [x15, #512]
+        stp             q2, q18, [x15, #768]
+        add             x10, x10, #32
+        subs            w11, w11, #8
+        b.ne            101b
+
+        add             x0, x0, x8, lsl #2
+        add             x2, x2, x4, lsl #2
+        add             x3, x3, x4, lsl #2
+        sub             w7, w7, #4
+        cmp             w7, #4
+        b.ge            100b
+        cbz             w7, 99f
+10:
+        add             x9, x0, x1
+1:
+        mov             x10, x0
+        mov             x11, x9
+        mov             x12, x2
+        mov             x13, x3
+        mov             x14, x5
+        mov             w15, w6
+        cmp             w15, #8
+        b.lt            3f
+2:
+        ldp             q6,  q22, [x10], #32
+        ldp             q1,  q17, [x11], #32
+        ldp             q2,  q18, [x14, #0]
+        ldp             q3,  q19, [x14, #256]
+        ldp             q4,  q20, [x14, #512]
+        ldp             q5,  q21, [x14, #768]
+        lift97_int_4s   v6,  v2,  v1,  v26, sub, 1, v7,  v24
+        lift97_int_4s   v22, v18, v17, v26, sub, 1, v23, v25
+        lift97_int_4s   v2,  v3,  v6,  v27, sub, 0, v7,  v24
+        lift97_int_4s   v18, v19, v22, v27, sub, 0, v23, v25
+        lift97_int_4s   v3,  v4,  v2,  v28, add, 0, v7,  v24
+        lift97_int_4s   v19, v20, v18, v28, add, 0, v23, v25
+        lift97_int_4s   v4,  v5,  v3,  v29, add, 0, v7,  v24
+        lift97_int_4s   v20, v21, v19, v29, add, 0, v23, v25
+        stp             q4,  q20, [x12], #32
+        stp             q3,  q19, [x13], #32
+        stp             q1,  q17, [x14, #0]
+        stp             q6,  q22, [x14, #256]
+        stp             q2,  q18, [x14, #512]
+        stp             q3,  q19, [x14, #768]
+        add             x14, x14, #32
+        sub             w15, w15, #8
+        cmp             w15, #8
+        b.ge            2b
+3:
+        cmp             w15, #4
+        b.lt            4f
+        ldr             q6, [x10], #16
+        ldr             q1, [x11], #16
+        ldr             q2, [x14, #0]
+        ldr             q3, [x14, #256]
+        ldr             q4, [x14, #512]
+        ldr             q5, [x14, #768]
+        lift97_int_4s   v6, v2, v1, v26, sub, 1, v7, v24
+        lift97_int_4s   v2, v3, v6, v27, sub, 0, v7, v24
+        lift97_int_4s   v3, v4, v2, v28, add, 0, v7, v24
+        lift97_int_4s   v4, v5, v3, v29, add, 0, v7, v24
+        str             q4, [x12], #16
+        str             q3, [x13], #16
+        str             q1, [x14, #0]
+        str             q6, [x14, #256]
+        str             q2, [x14, #512]
+        str             q3, [x14, #768]
+        add             x14, x14, #16
+        sub             w15, w15, #4
+4:
+        cbz             w15, 6f
+        mov             x16, #32768
+5:
+        ldrsw           x17, [x14, #0]
+        ldrsw           x1,  [x11], #4
+        str             w1,  [x14, #0]
+        fmov            s1,  w17
+        add             x1,  x17, x1
+        mov             x17, #38413
+        madd            x17, x1,  x17, x16
+        asr             x17, x17, #16
+        add             w17, w17, w1
+        ldr             w1,  [x10], #4
+        sub             w17, w1,  w17
+        ldrsw           x1,  [x14, #256]
+        str             w17, [x14, #256]
+        fmov            s2,  w1
+        sxtw            x17, w17
+        add             x1,  x1,  x17
+        mov             x17, #3472
+        madd            x1,  x1,  x17, x16
+        asr             x1,  x1,  #16
+        fmov            w17, s1
+        sub             w17, w17, w1
+        ldrsw           x1,  [x14, #512]
+        str             w17, [x14, #512]
+        fmov            s1,  w1
+        sxtw            x17, w17
+        add             x1,  x1,  x17
+        mov             x17, #57862
+        madd            x1,  x1,  x17, x16
+        asr             x1,  x1,  #16
+        fmov            w17, s2
+        add             w17, w17, w1
+        str             w17, [x13], #4
+        ldrsw           x1,  [x14, #768]
+        str             w17, [x14, #768]
+        sxtw            x17, w17
+        add             x1,  x1,  x17
+        mov             x17, #29066
+        madd            x1,  x1,  x17, x16
+        asr             x1,  x1,  #16
+        fmov            w17, s1
+        add             w17, w17, w1
+        str             w17, [x12], #4
+        add             x14, x14, #4
+        subs            w15, w15, #1
+        b.ne            5b
+6:
+        add             x0, x0, x8
+        add             x9, x9, x8
+        add             x2, x2, x4
+        add             x3, x3, x4
+        subs            w7, w7, #1
+        b.ne            1b
+99:
+        ret
+endfunc
+
+/* void ff_dwt_preshift_97_neon(int32_t *data, ptrdiff_t stride, int width, int height); */
+function ff_dwt_preshift_97_neon, export=1
+        cmp             w3, #0
+        b.le            99f
+        cmp             w2, #0
+        b.le            99f
+1:
+        mov             x4, x0
+        mov             w5, w2
+        cmp             w5, #32
+        b.lt            20f
+2:
+        ldp             q0, q1, [x4]
+        ldp             q2, q3, [x4, #32]
+        ldp             q4, q5, [x4, #64]
+        ldp             q6, q7, [x4, #96]
+        shl             v0.4s, v0.4s, #8
+        shl             v1.4s, v1.4s, #8
+        shl             v2.4s, v2.4s, #8
+        shl             v3.4s, v3.4s, #8
+        shl             v4.4s, v4.4s, #8
+        shl             v5.4s, v5.4s, #8
+        shl             v6.4s, v6.4s, #8
+        shl             v7.4s, v7.4s, #8
+        stp             q0, q1, [x4]
+        stp             q2, q3, [x4, #32]
+        stp             q4, q5, [x4, #64]
+        stp             q6, q7, [x4, #96]
+        add             x4, x4, #128
+        sub             w5, w5, #32
+        cmp             w5, #32
+        b.ge            2b
+20:
+        cmp             w5, #16
+        b.lt            3f
+        ldp             q0, q1, [x4]
+        ldp             q2, q3, [x4, #32]
+        shl             v0.4s, v0.4s, #8
+        shl             v1.4s, v1.4s, #8
+        shl             v2.4s, v2.4s, #8
+        shl             v3.4s, v3.4s, #8
+        stp             q0, q1, [x4]
+        stp             q2, q3, [x4, #32]
+        add             x4, x4, #64
+        sub             w5, w5, #16
+3:
+        cmp             w5, #4
+        b.lt            5f
+4:
+        ldr             q0, [x4]
+        shl             v0.4s, v0.4s, #8
+        str             q0, [x4], #16
+        sub             w5, w5, #4
+        cmp             w5, #4
+        b.ge            4b
+5:
+        cbz             w5, 7f
+6:
+        ldr             w6, [x4]
+        lsl             w6, w6, #8
+        str             w6, [x4], #4
+        subs            w5, w5, #1
+        b.ne            6b
+7:
+        add             x0, x0, x1
+        subs            w3, w3, #1
+        b.ne            1b
+99:
+        ret
+endfunc
+
+/* void ff_dwt_unshift_97_neon(int32_t *data, int len); */
+function ff_dwt_unshift_97_neon, export=1
+        cmp             w1, #0
+        b.le            99f
+        cmp             w1, #32
+        b.lt            10f
+1:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        ldp             q4, q5, [x0, #64]
+        ldp             q6, q7, [x0, #96]
+        srshr           v0.4s, v0.4s, #8
+        srshr           v1.4s, v1.4s, #8
+        srshr           v2.4s, v2.4s, #8
+        srshr           v3.4s, v3.4s, #8
+        srshr           v4.4s, v4.4s, #8
+        srshr           v5.4s, v5.4s, #8
+        srshr           v6.4s, v6.4s, #8
+        srshr           v7.4s, v7.4s, #8
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x0, #32]
+        stp             q4, q5, [x0, #64]
+        stp             q6, q7, [x0, #96]
+        add             x0, x0, #128
+        sub             w1, w1, #32
+        cmp             w1, #32
+        b.ge            1b
+10:
+        cmp             w1, #16
+        b.lt            2f
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        srshr           v0.4s, v0.4s, #8
+        srshr           v1.4s, v1.4s, #8
+        srshr           v2.4s, v2.4s, #8
+        srshr           v3.4s, v3.4s, #8
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x0, #32]
+        add             x0, x0, #64
+        sub             w1, w1, #16
+2:
+        cmp             w1, #4
+        b.lt            4f
+3:
+        ldr             q0, [x0]
+        srshr           v0.4s, v0.4s, #8
+        str             q0, [x0], #16
+        sub             w1, w1, #4
+        cmp             w1, #4
+        b.ge            3b
+4:
+        cbz             w1, 99f
+5:
+        ldr             w2, [x0]
+        add             w2, w2, #128
+        asr             w2, w2, #8
+        str             w2, [x0], #4
+        subs            w1, w1, #1
+        b.ne            5b
+99:
+        ret
+endfunc
+
+/* int ff_cblk_quant_prep_53_neon(dst_data, dst_flags, col_or, t1_stride,
+ *                                src, src_stride, width, height);
+ * Uses uzp2.8h + and 0x8000 for 2-instruction 8-wide sign extraction!
+ */
+function ff_cblk_quant_prep_53_neon, export=1
+        cmp             w6, #0
+        b.le            98f
+        cmp             w7, #0
+        b.le            98f
+        lsl             x5, x5, #2
+        lsl             x9, x3, #1
+        lsl             x3, x3, #2
+        add             w10, w7, #1
+        uxtw            x10, w10
+        madd            x10, x10, x9, x1
+        movi            v31.8h, #0x80, lsl #8
+        movi            v30.4s, #0
+        movi            v29.4s, #0
+
+        cmp             w6, #16
+        b.ne            30f
+
+        stp             q29, q29, [x1]
+        str             wzr, [x1, #32]
+        stp             q29, q29, [x10]
+        str             wzr, [x10, #32]
+        add             x1, x1, x9
+1:
+        mov             w11, #4
+        cmp             w7, #4
+        csel            w11, w7, w11, lt
+        sub             w7, w7, w11
+        movi            v24.4s, #0
+        movi            v25.4s, #0
+        movi            v26.4s, #0
+        movi            v27.4s, #0
+2:
+        ldp             q0, q1, [x4]
+        ldp             q2, q3, [x4, #32]
+        shl             v0.4s, v0.4s, #6
+        shl             v1.4s, v1.4s, #6
+        shl             v2.4s, v2.4s, #6
+        shl             v3.4s, v3.4s, #6
+        uzp2            v4.8h, v0.8h, v1.8h
+        uzp2            v5.8h, v2.8h, v3.8h
+        and             v4.16b, v4.16b, v31.16b
+        and             v5.16b, v5.16b, v31.16b
+        strh            wzr, [x1]
+        add             x13, x1, #2
+        stp             q4, q5, [x13]
+        strh            wzr, [x1, #34]
+        abs             v0.4s, v0.4s
+        abs             v1.4s, v1.4s
+        abs             v2.4s, v2.4s
+        abs             v3.4s, v3.4s
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x0, #32]
+        orr             v24.16b, v24.16b, v0.16b
+        orr             v25.16b, v25.16b, v1.16b
+        orr             v26.16b, v26.16b, v2.16b
+        orr             v27.16b, v27.16b, v3.16b
+        smax            v0.4s, v0.4s, v1.4s
+        smax            v2.4s, v2.4s, v3.4s
+        smax            v0.4s, v0.4s, v2.4s
+        smax            v30.4s, v30.4s, v0.4s
+        add             x4, x4, x5
+        add             x0, x0, x3
+        add             x1, x1, x9
+        subs            w11, w11, #1
+        b.ne            2b
+        stp             q24, q25, [x2]
+        stp             q26, q27, [x2, #32]
+        add             x2, x2, #256
+        cbnz            w7, 1b
+        smaxv           s30, v30.4s
+        fmov            w0, s30
+        ret
+
+30:
+        add             w12, w6, #2
+        mov             x13, x1
+        mov             x14, x10
+31:
+        cmp             w12, #8
+        b.lt            32f
+        str             q29, [x13], #16
+        str             q29, [x14], #16
+        sub             w12, w12, #8
+        b               31b
+32:
+        cbz             w12, 34f
+33:
+        strh            wzr, [x13], #2
+        strh            wzr, [x14], #2
+        subs            w12, w12, #1
+        b.ne            33b
+34:
+        add             x1, x1, x9
+        mov             w10, #0
+        uxtw            x17, w6
+40:
+        mov             w11, #4
+        cmp             w7, #4
+        csel            w11, w7, w11, lt
+        sub             w7, w7, w11
+        mov             x13, x2
+        mov             w12, w6
+41:
+        cmp             w12, #4
+        b.lt            42f
+        str             q29, [x13], #16
+        sub             w12, w12, #4
+        b               41b
+42:
+        cbz             w12, 44f
+43:
+        str             wzr, [x13], #4
+        subs            w12, w12, #1
+        b.ne            43b
+44:
+        strh            wzr, [x1]
+        add             x13, x1, x17, lsl #1
+        strh            wzr, [x13, #2]
+        mov             x12, x4
+        mov             x13, x0
+        add             x14, x1, #2
+        mov             x15, x2
+        mov             w16, w6
+        cmp             w16, #8
+        b.lt            46f
+45:
+        ldp             q0, q1, [x12], #32
+        shl             v0.4s, v0.4s, #6
+        shl             v1.4s, v1.4s, #6
+        uzp2            v4.8h, v0.8h, v1.8h
+        and             v4.16b, v4.16b, v31.16b
+        str             q4, [x14], #16
+        abs             v0.4s, v0.4s
+        abs             v1.4s, v1.4s
+        stp             q0, q1, [x13], #32
+        ldp             q2, q3, [x15]
+        orr             v2.16b, v2.16b, v0.16b
+        orr             v3.16b, v3.16b, v1.16b
+        stp             q2, q3, [x15], #32
+        smax            v0.4s, v0.4s, v1.4s
+        smax            v30.4s, v30.4s, v0.4s
+        sub             w16, w16, #8
+        cmp             w16, #8
+        b.ge            45b
+46:
+        cmp             w16, #4
+        b.lt            47f
+        ldr             q0, [x12], #16
+        shl             v0.4s, v0.4s, #6
+        uzp2            v4.8h, v0.8h, v0.8h
+        and             v4.16b, v4.16b, v31.16b
+        str             d4, [x14], #8
+        abs             v0.4s, v0.4s
+        str             q0, [x13], #16
+        ldr             q2, [x15]
+        orr             v2.16b, v2.16b, v0.16b
+        str             q2, [x15], #16
+        smax            v30.4s, v30.4s, v0.4s
+        sub             w16, w16, #4
+47:
+        cbz             w16, 49f
+        mov             w8, #0x8000
+48:
+        ldr             w2, [x12], #4
+        lsl             w2, w2, #6
+        cmp             w2, #0
+        csel            w6, w8, wzr, lt
+        strh            w6, [x14], #2
+        cneg            w2, w2, lt
+        str             w2, [x13], #4
+        ldr             w6, [x15]
+        orr             w6, w6, w2
+        str             w6, [x15], #4
+        cmp             w2, w10
+        csel            w10, w2, w10, gt
+        subs            w16, w16, #1
+        b.ne            48b
+        mov             w6, w17
+        sub             x2, x15, x17, lsl #2
+49:
+        add             x4, x4, x5
+        add             x0, x0, x3
+        add             x1, x1, x9
+        subs            w11, w11, #1
+        b.ne            44b
+        add             x2, x2, #256
+        cbnz            w7, 40b
+        smaxv           s30, v30.4s
+        fmov            w0, s30
+        cmp             w10, w0
+        csel            w0, w10, w0, gt
+        ret
+98:
+        mov             w0, #0
+        ret
+endfunc
+
+/* int ff_cblk_quant_prep_97_neon(dst_data, dst_flags, col_or, t1_stride,
+ *                                src, src_stride, width, height, multiplier);
+ * [sp, #0]: int32_t multiplier
+ */
+function ff_cblk_quant_prep_97_neon, export=1
+        cmp             w6, #0
+        b.le            98f
+        cmp             w7, #0
+        b.le            98f
+        ldrsw           x8, [sp]
+        dup             v28.4s, w8
+        lsl             x5, x5, #2
+        lsl             x9, x3, #1
+        lsl             x3, x3, #2
+        add             w10, w7, #1
+        uxtw            x10, w10
+        madd            x10, x10, x9, x1
+        movi            v31.8h, #0x80, lsl #8
+        movi            v30.4s, #0
+        movi            v29.4s, #0
+
+        cmp             w6, #16
+        b.ne            30f
+
+        stp             q29, q29, [x1]
+        str             wzr, [x1, #32]
+        stp             q29, q29, [x10]
+        str             wzr, [x10, #32]
+        add             x1, x1, x9
+1:
+        mov             w11, #4
+        cmp             w7, #4
+        csel            w11, w7, w11, lt
+        sub             w7, w7, w11
+        movi            v24.4s, #0
+        movi            v25.4s, #0
+        movi            v26.4s, #0
+        movi            v27.4s, #0
+2:
+        ldp             q0, q1, [x4]
+        ldp             q2, q3, [x4, #32]
+        smull           v16.2d, v0.2s, v28.2s
+        smull2          v17.2d, v0.4s, v28.4s
+        smull           v18.2d, v1.2s, v28.2s
+        smull2          v19.2d, v1.4s, v28.4s
+        shrn            v0.2s,  v16.2d, #9
+        shrn2           v0.4s,  v17.2d, #9
+        shrn            v1.2s,  v18.2d, #9
+        shrn2           v1.4s,  v19.2d, #9
+        smull           v16.2d, v2.2s, v28.2s
+        smull2          v17.2d, v2.4s, v28.4s
+        smull           v18.2d, v3.2s, v28.2s
+        smull2          v19.2d, v3.4s, v28.4s
+        shrn            v2.2s,  v16.2d, #9
+        shrn2           v2.4s,  v17.2d, #9
+        shrn            v3.2s,  v18.2d, #9
+        shrn2           v3.4s,  v19.2d, #9
+        uzp2            v4.8h, v0.8h, v1.8h
+        uzp2            v5.8h, v2.8h, v3.8h
+        and             v4.16b, v4.16b, v31.16b
+        and             v5.16b, v5.16b, v31.16b
+        strh            wzr, [x1]
+        add             x13, x1, #2
+        stp             q4, q5, [x13]
+        strh            wzr, [x1, #34]
+        abs             v0.4s, v0.4s
+        abs             v1.4s, v1.4s
+        abs             v2.4s, v2.4s
+        abs             v3.4s, v3.4s
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x0, #32]
+        orr             v24.16b, v24.16b, v0.16b
+        orr             v25.16b, v25.16b, v1.16b
+        orr             v26.16b, v26.16b, v2.16b
+        orr             v27.16b, v27.16b, v3.16b
+        smax            v0.4s, v0.4s, v1.4s
+        smax            v2.4s, v2.4s, v3.4s
+        smax            v0.4s, v0.4s, v2.4s
+        smax            v30.4s, v30.4s, v0.4s
+        add             x4, x4, x5
+        add             x0, x0, x3
+        add             x1, x1, x9
+        subs            w11, w11, #1
+        b.ne            2b
+        stp             q24, q25, [x2]
+        stp             q26, q27, [x2, #32]
+        add             x2, x2, #256
+        cbnz            w7, 1b
+        smaxv           s30, v30.4s
+        fmov            w0, s30
+        ret
+
+30:
+        add             w12, w6, #2
+        mov             x13, x1
+        mov             x14, x10
+31:
+        cmp             w12, #8
+        b.lt            32f
+        str             q29, [x13], #16
+        str             q29, [x14], #16
+        sub             w12, w12, #8
+        b               31b
+32:
+        cbz             w12, 34f
+33:
+        strh            wzr, [x13], #2
+        strh            wzr, [x14], #2
+        subs            w12, w12, #1
+        b.ne            33b
+34:
+        add             x1, x1, x9
+        mov             w10, #0
+        uxtw            x17, w6
+40:
+        mov             w11, #4
+        cmp             w7, #4
+        csel            w11, w7, w11, lt
+        sub             w7, w7, w11
+        mov             x13, x2
+        mov             w12, w6
+41:
+        cmp             w12, #4
+        b.lt            42f
+        str             q29, [x13], #16
+        sub             w12, w12, #4
+        b               41b
+42:
+        cbz             w12, 44f
+43:
+        str             wzr, [x13], #4
+        subs            w12, w12, #1
+        b.ne            43b
+44:
+        strh            wzr, [x1]
+        add             x13, x1, x17, lsl #1
+        strh            wzr, [x13, #2]
+        mov             x12, x4
+        mov             x13, x0
+        add             x14, x1, #2
+        mov             x15, x2
+        mov             w16, w6
+        cmp             w16, #8
+        b.lt            46f
+45:
+        ldp             q0, q1, [x12], #32
+        smull           v16.2d, v0.2s, v28.2s
+        smull2          v17.2d, v0.4s, v28.4s
+        smull           v18.2d, v1.2s, v28.2s
+        smull2          v19.2d, v1.4s, v28.4s
+        shrn            v0.2s,  v16.2d, #9
+        shrn2           v0.4s,  v17.2d, #9
+        shrn            v1.2s,  v18.2d, #9
+        shrn2           v1.4s,  v19.2d, #9
+        uzp2            v4.8h, v0.8h, v1.8h
+        and             v4.16b, v4.16b, v31.16b
+        str             q4, [x14], #16
+        abs             v0.4s, v0.4s
+        abs             v1.4s, v1.4s
+        stp             q0, q1, [x13], #32
+        ldp             q2, q3, [x15]
+        orr             v2.16b, v2.16b, v0.16b
+        orr             v3.16b, v3.16b, v1.16b
+        stp             q2, q3, [x15], #32
+        smax            v0.4s, v0.4s, v1.4s
+        smax            v30.4s, v30.4s, v0.4s
+        sub             w16, w16, #8
+        cmp             w16, #8
+        b.ge            45b
+46:
+        cmp             w16, #4
+        b.lt            47f
+        ldr             q0, [x12], #16
+        smull           v16.2d, v0.2s, v28.2s
+        smull2          v17.2d, v0.4s, v28.4s
+        shrn            v0.2s,  v16.2d, #9
+        shrn2           v0.4s,  v17.2d, #9
+        uzp2            v4.8h, v0.8h, v0.8h
+        and             v4.16b, v4.16b, v31.16b
+        str             d4, [x14], #8
+        abs             v0.4s, v0.4s
+        str             q0, [x13], #16
+        ldr             q2, [x15]
+        orr             v2.16b, v2.16b, v0.16b
+        str             q2, [x15], #16
+        smax            v30.4s, v30.4s, v0.4s
+        sub             w16, w16, #4
+47:
+        cbz             w16, 49f
+        fmov            s24, w10
+        fmov            d25, x2
+        mov             w6, #0x8000
+48:
+        ldrsw           x2, [x12], #4
+        mul             x2, x2, x8
+        asr             x2, x2, #9
+        cmp             w2, #0
+        csel            w10, w6, wzr, lt
+        strh            w10, [x14], #2
+        cneg            w2, w2, lt
+        str             w2, [x13], #4
+        ldr             w10, [x15]
+        orr             w10, w10, w2
+        str             w10, [x15], #4
+        fmov            w10, s24
+        cmp             w2, w10
+        csel            w10, w2, w10, gt
+        fmov            s24, w10
+        subs            w16, w16, #1
+        b.ne            48b
+        mov             w6, w17
+        fmov            x2, d25
+49:
+        add             x4, x4, x5
+        add             x0, x0, x3
+        add             x1, x1, x9
+        subs            w11, w11, #1
+        b.ne            44b
+        add             x2, x2, #256
+        cbnz            w7, 40b
+        smaxv           s30, v30.4s
+        fmov            w0, s30
+        cmp             w10, w0
+        csel            w0, w10, w0, gt
+        ret
+98:
+        mov             w0, #0
+        ret
+endfunc
+
+/* void ff_copy_plane_8_neon(int32_t *dst, const uint8_t *src,
+ *                           ptrdiff_t src_linesize, int width, int height, int bias);
+ */
+function ff_copy_plane_8_neon, export=1
+        cmp             w3, #0
+        b.le            99f
+        cmp             w4, #0
+        b.le            99f
+        dup             v31.4s, w5
+1:
+        mov             x6, x1
+        mov             w7, w3
+        cmp             w7, #32
+        b.lt            20f
+2:
+        ldp             q0, q1, [x6], #32
+        uxtl            v2.8h, v0.8b
+        uxtl2           v3.8h, v0.16b
+        uxtl            v4.8h, v1.8b
+        uxtl2           v5.8h, v1.16b
+        uxtl            v16.4s, v2.4h
+        uxtl2           v17.4s, v2.8h
+        uxtl            v18.4s, v3.4h
+        uxtl2           v19.4s, v3.8h
+        uxtl            v20.4s, v4.4h
+        uxtl2           v21.4s, v4.8h
+        uxtl            v22.4s, v5.4h
+        uxtl2           v23.4s, v5.8h
+        sub             v16.4s, v16.4s, v31.4s
+        sub             v17.4s, v17.4s, v31.4s
+        sub             v18.4s, v18.4s, v31.4s
+        sub             v19.4s, v19.4s, v31.4s
+        sub             v20.4s, v20.4s, v31.4s
+        sub             v21.4s, v21.4s, v31.4s
+        sub             v22.4s, v22.4s, v31.4s
+        sub             v23.4s, v23.4s, v31.4s
+        stp             q16, q17, [x0]
+        stp             q18, q19, [x0, #32]
+        stp             q20, q21, [x0, #64]
+        stp             q22, q23, [x0, #96]
+        add             x0, x0, #128
+        sub             w7, w7, #32
+        cmp             w7, #32
+        b.ge            2b
+20:
+        cmp             w7, #16
+        b.lt            3f
+        ldr             q0, [x6], #16
+        uxtl            v1.8h, v0.8b
+        uxtl2           v2.8h, v0.16b
+        uxtl            v3.4s, v1.4h
+        uxtl2           v4.4s, v1.8h
+        uxtl            v5.4s, v2.4h
+        uxtl2           v6.4s, v2.8h
+        sub             v3.4s, v3.4s, v31.4s
+        sub             v4.4s, v4.4s, v31.4s
+        sub             v5.4s, v5.4s, v31.4s
+        sub             v6.4s, v6.4s, v31.4s
+        stp             q3, q4, [x0]
+        stp             q5, q6, [x0, #32]
+        add             x0, x0, #64
+        sub             w7, w7, #16
+3:
+        cmp             w7, #4
+        b.lt            5f
+4:
+        ldr             s0, [x6], #4
+        uxtl            v1.8h, v0.8b
+        uxtl            v3.4s, v1.4h
+        sub             v3.4s, v3.4s, v31.4s
+        str             q3, [x0], #16
+        sub             w7, w7, #4
+        cmp             w7, #4
+        b.ge            4b
+5:
+        cbz             w7, 7f
+6:
+        ldrb            w8, [x6], #1
+        sub             w8, w8, w5
+        str             w8, [x0], #4
+        subs            w7, w7, #1
+        b.ne            6b
+7:
+        add             x1, x1, x2
+        subs            w4, w4, #1
+        b.ne            1b
+99:
+        ret
+endfunc
+
+/* void ff_copy_plane_16_neon(int32_t *dst, const uint16_t *src,
+ *                            ptrdiff_t src_linesize, int width, int height, int bias);
+ */
+function ff_copy_plane_16_neon, export=1
+        cmp             w3, #0
+        b.le            99f
+        cmp             w4, #0
+        b.le            99f
+        dup             v31.4s, w5
+1:
+        mov             x6, x1
+        mov             w7, w3
+        cmp             w7, #32
+        b.lt            20f
+2:
+        ldp             q0, q1, [x6], #32
+        ldp             q2, q3, [x6], #32
+        uxtl            v16.4s, v0.4h
+        uxtl2           v17.4s, v0.8h
+        uxtl            v18.4s, v1.4h
+        uxtl2           v19.4s, v1.8h
+        uxtl            v20.4s, v2.4h
+        uxtl2           v21.4s, v2.8h
+        uxtl            v22.4s, v3.4h
+        uxtl2           v23.4s, v3.8h
+        sub             v16.4s, v16.4s, v31.4s
+        sub             v17.4s, v17.4s, v31.4s
+        sub             v18.4s, v18.4s, v31.4s
+        sub             v19.4s, v19.4s, v31.4s
+        sub             v20.4s, v20.4s, v31.4s
+        sub             v21.4s, v21.4s, v31.4s
+        sub             v22.4s, v22.4s, v31.4s
+        sub             v23.4s, v23.4s, v31.4s
+        stp             q16, q17, [x0]
+        stp             q18, q19, [x0, #32]
+        stp             q20, q21, [x0, #64]
+        stp             q22, q23, [x0, #96]
+        add             x0, x0, #128
+        sub             w7, w7, #32
+        cmp             w7, #32
+        b.ge            2b
+20:
+        cmp             w7, #16
+        b.lt            3f
+        ldp             q0, q1, [x6], #32
+        uxtl            v2.4s, v0.4h
+        uxtl2           v3.4s, v0.8h
+        uxtl            v4.4s, v1.4h
+        uxtl2           v5.4s, v1.8h
+        sub             v2.4s, v2.4s, v31.4s
+        sub             v3.4s, v3.4s, v31.4s
+        sub             v4.4s, v4.4s, v31.4s
+        sub             v5.4s, v5.4s, v31.4s
+        stp             q2, q3, [x0]
+        stp             q4, q5, [x0, #32]
+        add             x0, x0, #64
+        sub             w7, w7, #16
+3:
+        cmp             w7, #4
+        b.lt            5f
+4:
+        ldr             d0, [x6], #8
+        uxtl            v2.4s, v0.4h
+        sub             v2.4s, v2.4s, v31.4s
+        str             q2, [x0], #16
+        sub             w7, w7, #4
+        cmp             w7, #4
+        b.ge            4b
+5:
+        cbz             w7, 7f
+6:
+        ldrh            w8, [x6], #2
+        sub             w8, w8, w5
+        str             w8, [x0], #4
+        subs            w7, w7, #1
+        b.ne            6b
+7:
+        add             x1, x1, x2
+        subs            w4, w4, #1
         b.ne            1b
 99:
         ret

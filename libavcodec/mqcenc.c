@@ -28,44 +28,54 @@
 #include <string.h>
 
 #include "libavutil/avassert.h"
+#include "libavutil/intmath.h"
 #include "mqc.h"
 
-static void byteout(MqcState *mqc)
+static av_always_inline void byteout_reg(unsigned int *pc, unsigned int *pct, uint8_t **pbp)
 {
+    unsigned int c = *pc;
+    uint8_t *bp = *pbp;
 retry:
-    if (*mqc->bp == 0xff){
-        mqc->bp++;
-        *mqc->bp = mqc->c >> 20;
-        mqc->c &= 0xfffff;
-        mqc->ct = 7;
-    } else if ((mqc->c & 0x8000000)){
-        (*mqc->bp)++;
-        mqc->c &= 0x7ffffff;
+    if (*bp == 0xff) {
+        bp++;
+        *bp = c >> 20;
+        c &= 0xfffff;
+        *pct = 7;
+    } else if (c & 0x8000000) {
+        (*bp)++;
+        c &= 0x7ffffff;
         goto retry;
-    } else{
-        mqc->bp++;
-        *mqc->bp = mqc->c >> 19;
-        mqc->c &= 0x7ffff;
-        mqc->ct = 8;
+    } else {
+        bp++;
+        *bp = c >> 19;
+        c &= 0x7ffff;
+        *pct = 8;
     }
+    *pc = c;
+    *pbp = bp;
 }
 
-static void renorme(MqcState *mqc)
+static av_always_inline void renorme(MqcState *mqc)
 {
-    do{
-        mqc->a += mqc->a;
-        mqc->c += mqc->c;
-        if (!--mqc->ct)
-            byteout(mqc);
-    } while (!(mqc->a & 0x8000));
-}
-
-static void setbits(MqcState *mqc)
-{
-    int tmp = mqc->c + mqc->a;
-    mqc->c |= 0xffff;
-    if (mqc->c >= tmp)
-        mqc->c -= 0x8000;
+    unsigned int a  = mqc->a;
+    unsigned int n  = 15 - av_log2(a);
+    unsigned int c  = mqc->c;
+    unsigned int ct = mqc->ct;
+    mqc->a = a << n;
+    if (n < ct) {
+        mqc->c  = c << n;
+        mqc->ct = ct - n;
+    } else {
+        uint8_t *bp = mqc->bp;
+        do {
+            c <<= ct;
+            n -= ct;
+            byteout_reg(&c, &ct, &bp);
+        } while (n >= ct);
+        mqc->c  = c << n;
+        mqc->ct = ct - n;
+        mqc->bp = bp;
+    }
 }
 
 void ff_mqc_initenc(MqcState *mqc, uint8_t *bp)
@@ -80,57 +90,57 @@ void ff_mqc_initenc(MqcState *mqc, uint8_t *bp)
 
 void ff_mqc_encode(MqcState *mqc, uint8_t *cxstate, int d)
 {
-    int qe;
+    unsigned int st = *cxstate;
+    unsigned int qe = ff_mqc_qe[st];
+    unsigned int a  = mqc->a - qe;
 
-    qe = ff_mqc_qe[*cxstate];
-    mqc->a -= qe;
-    if ((*cxstate & 1) == d){
-        if (!(mqc->a & 0x8000)){
-            if (mqc->a < qe)
+    mqc->a = a;
+    if ((st & 1) == (unsigned int)d) {
+        if (!(a & 0x8000)) {
+            if (a < qe)
                 mqc->a = qe;
             else
                 mqc->c += qe;
-            *cxstate = ff_mqc_nmps[*cxstate];
+            *cxstate = ff_mqc_nmps[st];
             renorme(mqc);
         } else
             mqc->c += qe;
-    } else{
-        if (mqc->a < qe)
+    } else {
+        if (a < qe)
             mqc->c += qe;
         else
             mqc->a = qe;
-        *cxstate = ff_mqc_nlps[*cxstate];
+        *cxstate = ff_mqc_nlps[st];
         renorme(mqc);
     }
 }
 
-static int mqc_flush(MqcState *mqc)
-{
-    setbits(mqc);
-    mqc->c = mqc->c << mqc->ct;
-    byteout(mqc);
-    mqc->c = mqc->c << mqc->ct;
-    byteout(mqc);
-    if (*mqc->bp != 0xff)
-        mqc->bp++;
-    return mqc->bp - mqc->bpstart;
-}
-
 int ff_mqc_flush_to(MqcState *mqc, uint8_t *dst, int *dst_len)
 {
-    MqcState mqc2 = *mqc;
-    mqc2.bpstart=
-    mqc2.bp = dst;
-    *mqc2.bp = *mqc->bp;
-    mqc_flush(&mqc2);
-    *dst_len = mqc2.bp - dst;
+    unsigned int a   = mqc->a;
+    unsigned int c   = mqc->c;
+    unsigned int ct  = mqc->ct;
+    unsigned int tmp = c + a;
+    uint8_t *bp      = dst;
+
+    *bp = *mqc->bp;
+    c |= 0xffff;
+    if (c >= tmp)
+        c -= 0x8000;
+    c <<= ct;
+    byteout_reg(&c, &ct, &bp);
+    c <<= ct;
+    byteout_reg(&c, &ct, &bp);
+    if (*bp != 0xff)
+        bp++;
+    *dst_len = (int)(bp - dst);
     if (mqc->bp < mqc->bpstart) {
         av_assert1(mqc->bpstart - mqc->bp == 1);
         av_assert1(*dst_len > 0);
         av_assert1(mqc->bp[0] == 0 && dst[0] == 0);
-        (*dst_len) --;
-        memmove(dst, dst+1, *dst_len);
-        return mqc->bp - mqc->bpstart + 1 + *dst_len;
+        (*dst_len)--;
+        memmove(dst, dst + 1, *dst_len);
+        return (int)(mqc->bp - mqc->bpstart) + 1 + *dst_len;
     }
-    return mqc->bp - mqc->bpstart + *dst_len;
+    return (int)(mqc->bp - mqc->bpstart) + *dst_len;
 }

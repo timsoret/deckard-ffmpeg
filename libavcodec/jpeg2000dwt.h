@@ -81,6 +81,19 @@ typedef struct DWTContext {
                                 ptrdiff_t src_stride, int32_t *dst,
                                 ptrdiff_t dst_stride, int32_t *state,
                                 int width, int n_iters);
+    void (*dwt_hor_fwd_53)(int32_t *data, int32_t *tmp, int len, int cas);
+    void (*dwt_hor_fwd_97_int)(int32_t *data, int32_t *tmp, int len, int cas);
+    void (*dwt_ver_fwd_53_loop)(const int32_t *src, ptrdiff_t src_stride,
+                                int32_t *dst_e, int32_t *dst_o,
+                                ptrdiff_t dst_stride, int32_t *state,
+                                int width, int n_iters);
+    void (*dwt_ver_fwd_97_int_loop)(const int32_t *src, ptrdiff_t src_stride,
+                                    int32_t *dst_e, int32_t *dst_o,
+                                    ptrdiff_t dst_stride, int32_t *state,
+                                    int width, int n_iters);
+    void (*dwt_preshift_97)(int32_t *data, ptrdiff_t stride,
+                            int width, int height);
+    void (*dwt_unshift_97)(int32_t *data, int len);
 } DWTContext;
 
 /**

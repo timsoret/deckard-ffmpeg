@@ -70,10 +70,12 @@
 #include "encode.h"
 #include "bytestream.h"
 #include "jpeg2000.h"
+#include "jpeg2000dsp.h"
 #include "version.h"
 #include "libavutil/attributes.h"
 #include "libavutil/common.h"
 #include "libavutil/mem.h"
+#include "libavutil/mem_internal.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/opt.h"
 #include "libavutil/intreadwrite.h"
@@ -93,6 +95,11 @@ static int lut_nmsedec_ref [1<<NMSEDEC_BITS],
            lut_nmsedec_sig [1<<NMSEDEC_BITS],
            lut_nmsedec_sig0[1<<NMSEDEC_BITS];
 
+static uint32_t mqc_enc_lut[2 * 47];
+static uint8_t  sigctx_by_band[4][256];
+static uint8_t  sgn_ctx_lut[256];
+static uint8_t  mqc_init_cx[19];
+
 static const int dwt_norms[2][4][10] = { // [dwt_type][band][rlevel] (multiplied by 10000)
     {{10000, 19650, 41770,  84030, 169000, 338400,  676900, 1353000, 2706000, 5409000},
      {20220, 39890, 83550, 170400, 342700, 686300, 1373000, 2746000, 5490000},
@@ -105,9 +112,46 @@ static const int dwt_norms[2][4][10] = { // [dwt_type][band][rlevel] (multiplied
      { 7186,  9218, 15860, 30430,  60190, 120100, 240000, 479700,  959300}}
 };
 
+#define J2K_SLAB_SIZE (1024 * 1024)
+
+typedef struct J2kSlabChunk {
+    uint8_t *data;
+    size_t   size;
+} J2kSlabChunk;
+
+typedef struct J2kSlabArena {
+    J2kSlabChunk *chunks;
+    int           nb_chunks;
+    int           cap_chunks;
+    int           cur_chunk;
+    size_t        cur_off;
+} J2kSlabArena;
+
+typedef struct J2kEncWorker {
+    Jpeg2000T1Context t1;
+    DECLARE_ALIGNED(64, int32_t, col_or[16 * FF_J2K_COL_OR_STRIDE]);
+    uint8_t           mqc_buf[1 + 8192];
+    Jpeg2000Pass      passes_buf[JPEG2000_MAX_PASSES];
+    J2kSlabArena      arena;
+    int               error;
+} J2kEncWorker;
+
+typedef struct J2kCblkTask {
+    Jpeg2000Component *comp;
+    Jpeg2000Cblk      *cblk;
+    int32_t            multiplier;
+    uint16_t           xx0;
+    uint16_t           yy0;
+    uint8_t            w;
+    uint8_t            h;
+    uint8_t            bandpos;
+} J2kCblkTask;
+
 typedef struct {
-   Jpeg2000Component *comp;
-   double *layer_rates;
+    Jpeg2000Component *comp;
+    double *layer_rates;
+    int task_start;
+    int task_count;
 } Jpeg2000Tile;
 
 typedef struct {
@@ -133,8 +177,14 @@ typedef struct {
 
     Jpeg2000CodingStyle codsty;
     Jpeg2000QuantStyle  qntsty;
+    Jpeg2000DSPContext  dsp;
 
     Jpeg2000Tile *tile;
+    J2kEncWorker *workers;
+    int           nb_workers;
+    J2kCblkTask  *cblk_tasks;
+    int           nb_cblk_tasks;
+    int           cblk_chunk;
     int layer_rates[100];
     uint8_t compression_rate_enc; ///< Is compression done using compression ratio?
 
@@ -147,28 +197,140 @@ typedef struct {
     char *lr_str;
 } Jpeg2000EncoderContext;
 
+static void j2k_arena_reset(J2kSlabArena *a)
+{
+    a->cur_chunk = 0;
+    a->cur_off   = 0;
+}
+
+static av_noinline uint8_t *j2k_arena_alloc_slow(J2kSlabArena *a, size_t size)
+{
+    size_t alloc_sz;
+    uint8_t *buf;
+
+    if (a->cur_chunk < a->nb_chunks) {
+        a->cur_chunk++;
+        a->cur_off = 0;
+        while (a->cur_chunk < a->nb_chunks) {
+            J2kSlabChunk *ch = &a->chunks[a->cur_chunk];
+            if (ch->size >= size) {
+                a->cur_off = size;
+                return ch->data;
+            }
+            a->cur_chunk++;
+        }
+    }
+
+    if (a->nb_chunks == a->cap_chunks) {
+        int new_cap = a->cap_chunks ? a->cap_chunks * 2 : 8;
+        J2kSlabChunk *nc = av_realloc_array(a->chunks, new_cap, sizeof(*nc));
+        if (!nc)
+            return NULL;
+        a->chunks     = nc;
+        a->cap_chunks = new_cap;
+    }
+
+    alloc_sz = FFMAX((size_t)J2K_SLAB_SIZE, size);
+    buf = av_malloc(alloc_sz);
+    if (!buf)
+        return NULL;
+    a->chunks[a->nb_chunks].data = buf;
+    a->chunks[a->nb_chunks].size = alloc_sz;
+    a->cur_chunk = a->nb_chunks;
+    a->nb_chunks++;
+    a->cur_off = size;
+    return buf;
+}
+
+static av_always_inline uint8_t *j2k_arena_alloc(J2kSlabArena *a, size_t size)
+{
+    size = FFALIGN(size, 8);
+    if (a->cur_chunk < a->nb_chunks) {
+        J2kSlabChunk *ch = &a->chunks[a->cur_chunk];
+        if (ch->size - a->cur_off >= size) {
+            uint8_t *ptr = ch->data + a->cur_off;
+            a->cur_off += size;
+            return ptr;
+        }
+    }
+    return j2k_arena_alloc_slow(a, size);
+}
+
+static void j2k_arena_free(J2kSlabArena *a)
+{
+    for (int i = 0; i < a->nb_chunks; i++)
+        av_freep(&a->chunks[i].data);
+    av_freep(&a->chunks);
+    a->nb_chunks  = 0;
+    a->cap_chunks = 0;
+    a->cur_chunk  = 0;
+    a->cur_off    = 0;
+}
+
 
 /* bitstream routines */
 
 /** put n times val bit */
-static void put_bits(Jpeg2000EncoderContext *s, int val, int n) // TODO: optimize
+static av_always_inline void put_bits(Jpeg2000EncoderContext *s, int val, int n)
 {
-    val <<= 7;
-    while (n-- > 0){
-        if (s->bit_index == 8)
-        {
-            s->bit_index = *s->buf == 0xff;
-            *(++s->buf) = 0;
+    uint8_t *buf = s->buf;
+    int bit_index = s->bit_index;
+    unsigned int cur = *buf;
+
+    if (val) {
+        while (n-- > 0) {
+            if (bit_index == 8) {
+                *buf = (uint8_t)cur;
+                bit_index = (cur == 0xff);
+                buf++;
+                cur = 0;
+            }
+            cur |= 128u >> bit_index++;
         }
-        *s->buf |= val >> s->bit_index++;
+    } else {
+        while (n > 0) {
+            int rem = 8 - bit_index;
+            if (n <= rem) {
+                bit_index += n;
+                break;
+            }
+            n -= rem;
+            *buf = (uint8_t)cur;
+            bit_index = (cur == 0xff);
+            buf++;
+            cur = 0;
+        }
     }
+    *buf = (uint8_t)cur;
+    s->buf = buf;
+    s->bit_index = bit_index;
 }
 
 /** put n least significant bits of a number num */
-static void put_num(Jpeg2000EncoderContext *s, int num, int n)
+static av_always_inline void put_num(Jpeg2000EncoderContext *s, int num, int n)
 {
-    while(--n >= 0)
-        put_bits(s, (num >> n) & 1, 1);
+    uint8_t *buf = s->buf;
+    int bit_index = s->bit_index;
+    unsigned int cur = *buf;
+
+    while (n > 0) {
+        if (bit_index == 8) {
+            *buf = (uint8_t)cur;
+            bit_index = (cur == 0xff);
+            buf++;
+            cur = 0;
+        }
+        {
+            int rem = 8 - bit_index;
+            int take = n < rem ? n : rem;
+            n -= take;
+            cur |= ((unsigned int)(num >> n) & ((1u << take) - 1u)) << (rem - take);
+            bit_index += take;
+        }
+    }
+    *buf = (uint8_t)cur;
+    s->buf = buf;
+    s->bit_index = bit_index;
 }
 
 /** flush the bitstream */
@@ -432,53 +594,147 @@ static int init_tiles(Jpeg2000EncoderContext *s)
             }
         }
     compute_rates(s);
+
+    /* Precompute flat codeblock task descriptors for all tiles/components */
+    {
+        int nb_tiles = s->numXtiles * s->numYtiles;
+        int total_tasks = 0, task_idx = 0;
+
+        for (tileno = 0; tileno < nb_tiles; tileno++) {
+            Jpeg2000Tile *tile = s->tile + tileno;
+            for (compno = 0; compno < s->ncomponents; compno++) {
+                Jpeg2000Component *comp = tile->comp + compno;
+                for (int reslevelno = 0; reslevelno < codsty->nreslevels; reslevelno++) {
+                    Jpeg2000ResLevel *reslevel = comp->reslevel + reslevelno;
+                    for (int bandno = 0; bandno < reslevel->nbands; bandno++) {
+                        Jpeg2000Band *band = reslevel->band + bandno;
+                        Jpeg2000Prec *prec = band->prec;
+                        if (band->coord[0][0] == band->coord[0][1] ||
+                            band->coord[1][0] == band->coord[1][1])
+                            continue;
+                        total_tasks += prec->nb_codeblocks_width * prec->nb_codeblocks_height;
+                    }
+                }
+            }
+        }
+
+        s->nb_cblk_tasks = total_tasks;
+        if (total_tasks > 0) {
+            s->cblk_tasks = av_malloc_array(total_tasks, sizeof(*s->cblk_tasks));
+            if (!s->cblk_tasks)
+                return AVERROR(ENOMEM);
+        }
+
+        for (tileno = 0; tileno < nb_tiles; tileno++) {
+            Jpeg2000Tile *tile = s->tile + tileno;
+            tile->task_start = task_idx;
+            for (compno = 0; compno < s->ncomponents; compno++) {
+                Jpeg2000Component *comp = tile->comp + compno;
+                for (int reslevelno = 0; reslevelno < codsty->nreslevels; reslevelno++) {
+                    Jpeg2000ResLevel *reslevel = comp->reslevel + reslevelno;
+                    for (int bandno = 0; bandno < reslevel->nbands; bandno++) {
+                        Jpeg2000Band *band = reslevel->band + bandno;
+                        Jpeg2000Prec *prec = band->prec;
+                        int cblkx, cblky, cblkno = 0, xx0, x0, xx1, y0, yy0, yy1, bandpos;
+                        int32_t multiplier;
+
+                        if (band->coord[0][0] == band->coord[0][1] ||
+                            band->coord[1][0] == band->coord[1][1])
+                            continue;
+
+                        yy0 = bandno == 0 ? 0 : comp->reslevel[reslevelno - 1].coord[1][1] - comp->reslevel[reslevelno - 1].coord[1][0];
+                        y0  = yy0;
+                        yy1 = FFMIN(ff_jpeg2000_ceildivpow2(band->coord[1][0] + 1, band->log2_cblk_height) << band->log2_cblk_height,
+                                    band->coord[1][1]) - band->coord[1][0] + yy0;
+                        bandpos = bandno + (reslevelno > 0);
+                        multiplier = (codsty->transform == FF_DWT53) ? 0 : (int32_t)(16384 * 65536 / band->i_stepsize);
+
+                        for (cblky = 0; cblky < prec->nb_codeblocks_height; cblky++) {
+                            if (reslevelno == 0 || bandno == 1)
+                                xx0 = 0;
+                            else
+                                xx0 = comp->reslevel[reslevelno - 1].coord[0][1] - comp->reslevel[reslevelno - 1].coord[0][0];
+                            x0  = xx0;
+                            xx1 = FFMIN(ff_jpeg2000_ceildivpow2(band->coord[0][0] + 1, band->log2_cblk_width) << band->log2_cblk_width,
+                                        band->coord[0][1]) - band->coord[0][0] + xx0;
+
+                            for (cblkx = 0; cblkx < prec->nb_codeblocks_width; cblkx++, cblkno++) {
+                                J2kCblkTask *task = &s->cblk_tasks[task_idx++];
+                                task->comp       = comp;
+                                task->cblk       = prec->cblk + cblkno;
+                                task->multiplier = multiplier;
+                                task->xx0        = (uint16_t)xx0;
+                                task->yy0        = (uint16_t)yy0;
+                                task->w          = (uint8_t)(xx1 - xx0);
+                                task->h          = (uint8_t)(yy1 - yy0);
+                                task->bandpos    = (uint8_t)bandpos;
+
+                                xx0 = xx1;
+                                xx1 = FFMIN(xx1 + (1 << band->log2_cblk_width),
+                                            band->coord[0][1] - band->coord[0][0] + x0);
+                            }
+                            yy0 = yy1;
+                            yy1 = FFMIN(yy1 + (1 << band->log2_cblk_height),
+                                        band->coord[1][1] - band->coord[1][0] + y0);
+                        }
+                    }
+                }
+            }
+            tile->task_count = task_idx - tile->task_start;
+        }
+    }
     return 0;
 }
 
-#define COPY_FRAME(D, PIXEL)                                                                                                \
-    static void copy_frame_ ##D(Jpeg2000EncoderContext *s)                                                                  \
-    {                                                                                                                       \
-        int tileno, compno, i, y, x;                                                                                        \
-        const PIXEL *line;                                                                                                  \
-        for (tileno = 0; tileno < s->numXtiles * s->numYtiles; tileno++){                                                   \
-            Jpeg2000Tile *tile = s->tile + tileno;                                                                          \
-            if (s->planar){                                                                                                 \
-                for (compno = 0; compno < s->ncomponents; compno++){                                                        \
-                    int icompno = s->comp_remap[compno];                                                                    \
-                    Jpeg2000Component *comp = tile->comp + compno;                                                          \
-                    int *dst = comp->i_data;                                                                                \
-                    int cbps = s->cbps[compno];                                                                             \
-                    line = (const PIXEL*)s->picture->data[icompno]                                                           \
-                           + comp->coord[1][0] * (s->picture->linesize[icompno] / sizeof(PIXEL))                             \
-                           + comp->coord[0][0];                                                                             \
-                    for (y = comp->coord[1][0]; y < comp->coord[1][1]; y++){                                                \
-                        const PIXEL *ptr = line;                                                                            \
-                        for (x = comp->coord[0][0]; x < comp->coord[0][1]; x++)                                             \
-                            *dst++ = *ptr++ - (1 << (cbps - 1));                                                            \
-                        line += s->picture->linesize[icompno] / sizeof(PIXEL);                                               \
-                    }                                                                                                       \
-                }                                                                                                           \
-            } else{                                                                                                         \
-                line = (const PIXEL*)(s->picture->data[0] + tile->comp[0].coord[1][0] * s->picture->linesize[0])            \
-                       + tile->comp[0].coord[0][0] * s->ncomponents;                                                        \
-                                                                                                                            \
-                i = 0;                                                                                                      \
-                for (y = tile->comp[0].coord[1][0]; y < tile->comp[0].coord[1][1]; y++){                                    \
-                    const PIXEL *ptr = line;                                                                                \
-                    for (x = tile->comp[0].coord[0][0]; x < tile->comp[0].coord[0][1]; x++, i++){                           \
-                        for (compno = 0; compno < s->ncomponents; compno++){                                                \
-                            int cbps = s->cbps[compno];                                                                     \
-                            tile->comp[compno].i_data[i] = *ptr++  - (1 << (cbps - 1));                                     \
-                        }                                                                                                   \
-                    }                                                                                                       \
-                    line += s->picture->linesize[0] / sizeof(PIXEL);                                                        \
-                }                                                                                                           \
-            }                                                                                                               \
-        }                                                                                                                   \
-    }
+static void copy_comp(const Jpeg2000EncoderContext *s, Jpeg2000Component *comp, int compno)
+{
+    int icompno = s->comp_remap[compno];
+    int w = comp->coord[0][1] - comp->coord[0][0];
+    int h = comp->coord[1][1] - comp->coord[1][0];
+    int bias = 1 << (s->cbps[compno] - 1);
+    ptrdiff_t ls = s->picture->linesize[icompno];
 
-COPY_FRAME(8, uint8_t)
-COPY_FRAME(16, uint16_t)
+    if (s->cbps[0] > 8) {
+        const uint16_t *src = (const uint16_t *)(s->picture->data[icompno] + (ptrdiff_t)comp->coord[1][0] * ls)
+                              + comp->coord[0][0];
+        s->dsp.copy_plane_16(comp->i_data, src, ls, w, h, bias);
+    } else {
+        const uint8_t *src = s->picture->data[icompno] + (ptrdiff_t)comp->coord[1][0] * ls
+                             + comp->coord[0][0];
+        s->dsp.copy_plane_8(comp->i_data, src, ls, w, h, bias);
+    }
+}
+
+static void copy_tile_packed(const Jpeg2000EncoderContext *s, Jpeg2000Tile *tile)
+{
+    int compno, i = 0, y, x;
+    int y0 = tile->comp[0].coord[1][0], y1 = tile->comp[0].coord[1][1];
+    int x0 = tile->comp[0].coord[0][0], x1 = tile->comp[0].coord[0][1];
+    ptrdiff_t ls = s->picture->linesize[0];
+    int ncomp = s->ncomponents;
+
+    if (s->cbps[0] > 8) {
+        const uint8_t *row = s->picture->data[0] + (ptrdiff_t)y0 * ls;
+        for (y = y0; y < y1; y++) {
+            const uint16_t *ptr = (const uint16_t *)row + x0 * ncomp;
+            for (x = x0; x < x1; x++, i++) {
+                for (compno = 0; compno < ncomp; compno++)
+                    tile->comp[compno].i_data[i] = *ptr++ - (1 << (s->cbps[compno] - 1));
+            }
+            row += ls;
+        }
+    } else {
+        const uint8_t *row = s->picture->data[0] + (ptrdiff_t)y0 * ls;
+        for (y = y0; y < y1; y++) {
+            const uint8_t *ptr = row + x0 * ncomp;
+            for (x = x0; x < x1; x++, i++) {
+                for (compno = 0; compno < ncomp; compno++)
+                    tile->comp[compno].i_data[i] = *ptr++ - (1 << (s->cbps[compno] - 1));
+            }
+            row += ls;
+        }
+    }
+}
 
 static void init_quantization(Jpeg2000EncoderContext *s)
 {
@@ -526,172 +782,644 @@ static av_cold void init_luts(void)
                                     << 1, 0);
     }
     ff_jpeg2000_init_tier1_luts();
+    memset(mqc_init_cx, 0, sizeof(mqc_init_cx));
+    mqc_init_cx[0]          = 2 * 4;
+    mqc_init_cx[MQC_CX_UNI] = 2 * 46;
+    mqc_init_cx[MQC_CX_RL]  = 2 * 3;
+    for (i = 0; i < 2 * 47; i++)
+        mqc_enc_lut[i] = (uint32_t)ff_mqc_qe[i] |
+                         ((uint32_t)ff_mqc_nmps[i] << 16) |
+                         ((uint32_t)ff_mqc_nlps[i] << 24);
+    for (i = 0; i < 256; i++) {
+        for (int b = 0; b < 4; b++)
+            sigctx_by_band[b][i] = ff_jpeg2000_sigctxno_lut[i][b];
+    }
+    for (int f0 = 0; f0 < 16; f0++) {
+        for (int f1 = 0; f1 < 16; f1++) {
+            sgn_ctx_lut[(f0 << 4) | f1] =
+                (uint8_t)(ff_jpeg2000_sgnctxno_lut[f0][f1] |
+                          (ff_jpeg2000_xorbit_lut[f0][f1] << 7));
+        }
+    }
 }
 
-/* tier-1 routines */
-static int getnmsedec_sig(int x, int bpno)
+/* Inline register-cached MQ encoder & EBCOT tier-1 routines */
+static av_always_inline void mqc_byteout_reg(unsigned int *pc, unsigned int *pct, uint8_t **pbp)
 {
-    if (bpno > NMSEDEC_FRACBITS)
-        return lut_nmsedec_sig[(x >> (bpno - NMSEDEC_FRACBITS)) & ((1 << NMSEDEC_BITS) - 1)];
-    return lut_nmsedec_sig0[x & ((1 << NMSEDEC_BITS) - 1)];
+    unsigned int c = *pc;
+    uint8_t *bp = *pbp;
+retry:
+    if (*bp == 0xff) {
+        bp++;
+        *bp = c >> 20;
+        c &= 0xfffff;
+        *pct = 7;
+    } else if (c & 0x8000000) {
+        (*bp)++;
+        c &= 0x7ffffff;
+        goto retry;
+    } else {
+        bp++;
+        *bp = c >> 19;
+        c &= 0x7ffff;
+        *pct = 8;
+    }
+    *pc = c;
+    *pbp = bp;
 }
 
-static int getnmsedec_ref(int x, int bpno)
+static av_noinline void mqc_byteout_shift(unsigned int *pc, unsigned int *pct,
+                                          uint8_t **pbp, unsigned int n)
 {
-    if (bpno > NMSEDEC_FRACBITS)
-        return lut_nmsedec_ref[(x >> (bpno - NMSEDEC_FRACBITS)) & ((1 << NMSEDEC_BITS) - 1)];
-    return lut_nmsedec_ref0[x & ((1 << NMSEDEC_BITS) - 1)];
+    unsigned int c  = *pc;
+    unsigned int ct = *pct;
+    uint8_t *bp     = *pbp;
+    do {
+        c <<= ct;
+        n -= ct;
+        mqc_byteout_reg(&c, &ct, &bp);
+    } while (n >= ct);
+    *pc  = c << n;
+    *pct = ct - n;
+    *pbp = bp;
 }
 
-static void encode_sigpass(Jpeg2000T1Context *t1, int width, int height, int bandno, int *nmsedec, int bpno)
+static av_always_inline void mqc_encode_reg(unsigned int *pa, unsigned int *pc,
+                                            unsigned int *pct, uint8_t **pbp,
+                                            uint8_t *cxstate, int d)
 {
-    int y0, x, y, mask = 1 << (bpno + NMSEDEC_FRACBITS);
-    for (y0 = 0; y0 < height; y0 += 4)
-        for (x = 0; x < width; x++)
-            for (y = y0; y < height && y < y0+4; y++){
-                if (!(t1->flags[(y+1) * t1->stride + x+1] & JPEG2000_T1_SIG) && (t1->flags[(y+1) * t1->stride + x+1] & JPEG2000_T1_SIG_NB)){
-                    int ctxno = ff_jpeg2000_getsigctxno(t1->flags[(y+1) * t1->stride + x+1], bandno),
-                        bit = t1->data[(y) * t1->stride + x] & mask ? 1 : 0;
-                    ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + ctxno, bit);
-                    if (bit){
-                        int xorbit;
-                        int ctxno = ff_jpeg2000_getsgnctxno(t1->flags[(y+1) * t1->stride + x+1], &xorbit);
-                        ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + ctxno, (t1->flags[(y+1) * t1->stride + x+1] >> 15) ^ xorbit);
-                        *nmsedec += getnmsedec_sig(t1->data[(y) * t1->stride + x], bpno + NMSEDEC_FRACBITS);
-                        ff_jpeg2000_set_significance(t1, x, y, t1->flags[(y+1) * t1->stride + x+1] >> 15);
+    unsigned int st      = *cxstate;
+    uint32_t     ent     = mqc_enc_lut[st];
+    unsigned int qe      = ent & 0xffff;
+    unsigned int a       = *pa - qe;
+    unsigned int lps     = (st ^ (unsigned int)d) & 1;
+    unsigned int use_qe  = (a < qe) ^ lps;
+    unsigned int c       = *pc + (use_qe ? 0 : qe);
+    unsigned int next_st = lps ? (ent >> 24) : ((ent >> 16) & 0xff);
+    unsigned int n, ct;
+
+    a = use_qe ? qe : a;
+    *cxstate = (uint8_t)((a & 0x8000) ? st : next_st);
+    n  = 15 - av_log2(a);
+    ct = *pct;
+    *pa = a << n;
+    if (n < ct) {
+        *pc  = c << n;
+        *pct = ct - n;
+    } else {
+        *pc = c;
+        mqc_byteout_shift(pc, pct, pbp, n);
+    }
+}
+
+static av_always_inline int getrefctxno_fast(unsigned int f)
+{
+    return (f & JPEG2000_T1_REF) ? 16 : (14 + ((f & JPEG2000_T1_SIG_NB) != 0));
+}
+
+static av_always_inline int mqc_flush_to_fast(const MqcState *mqc, uint8_t *dst, int *dst_len)
+{
+    unsigned int a   = mqc->a;
+    unsigned int c   = mqc->c;
+    unsigned int ct  = mqc->ct;
+    unsigned int tmp = c + a;
+    uint8_t *bp      = dst;
+
+    *bp = *mqc->bp;
+    c |= 0xffff;
+    if (c >= tmp)
+        c -= 0x8000;
+    c <<= ct;
+    mqc_byteout_reg(&c, &ct, &bp);
+    c <<= ct;
+    mqc_byteout_reg(&c, &ct, &bp);
+    if (*bp != 0xff)
+        bp++;
+    *dst_len = (int)(bp - dst);
+    if (mqc->bp < mqc->bpstart) {
+        av_assert1(mqc->bpstart - mqc->bp == 1);
+        av_assert1(*dst_len > 0);
+        av_assert1(mqc->bp[0] == 0 && dst[0] == 0);
+        (*dst_len)--;
+        memmove(dst, dst + 1, *dst_len);
+        return (int)(mqc->bp - mqc->bpstart) + 1 + *dst_len;
+    }
+    return (int)(mqc->bp - mqc->bpstart) + *dst_len;
+}
+
+static av_always_inline void set_significance_inline(uint16_t *fp, int stride, int negative)
+{
+    fp[0] |= JPEG2000_T1_SIG;
+    if (negative) {
+        fp[1]       |= JPEG2000_T1_SIG_W | JPEG2000_T1_SGN_W;
+        fp[-1]      |= JPEG2000_T1_SIG_E | JPEG2000_T1_SGN_E;
+        fp[stride]  |= JPEG2000_T1_SIG_N | JPEG2000_T1_SGN_N;
+        fp[-stride] |= JPEG2000_T1_SIG_S | JPEG2000_T1_SGN_S;
+    } else {
+        fp[1]       |= JPEG2000_T1_SIG_W;
+        fp[-1]      |= JPEG2000_T1_SIG_E;
+        fp[stride]  |= JPEG2000_T1_SIG_N;
+        fp[-stride] |= JPEG2000_T1_SIG_S;
+    }
+    fp[stride + 1]  |= JPEG2000_T1_SIG_NW;
+    fp[stride - 1]  |= JPEG2000_T1_SIG_NE;
+    fp[-stride + 1] |= JPEG2000_T1_SIG_SW;
+    fp[-stride - 1] |= JPEG2000_T1_SIG_SE;
+}
+
+static av_always_inline void encode_sigpass_impl(Jpeg2000T1Context *t1, int width, int height,
+                                                 const uint8_t *sigctx, int *nmsedec_out,
+                                                 int bpno, uint32_t *psig_stripes,
+                                                 uint32_t *pref_stripes, int calc_disto)
+{
+    const int stride = t1->stride;
+    const int s2 = stride * 2;
+    const int s3 = stride * 3;
+    const int mask = 1 << (bpno + NMSEDEC_FRACBITS);
+    const int *const lut = bpno > 0 ? lut_nmsedec_sig : lut_nmsedec_sig0;
+    uint8_t *const cx = t1->mqc.cx_states;
+    unsigned int a  = t1->mqc.a;
+    unsigned int c  = t1->mqc.c;
+    unsigned int ct = t1->mqc.ct;
+    uint8_t *bp     = t1->mqc.bp;
+    uint32_t sig_stripes = *psig_stripes;
+    uint32_t ref_stripes = *pref_stripes;
+    int nmsedec     = 0;
+    int y0, stripe;
+
+    for (y0 = 0, stripe = 0; y0 + 3 < height; y0 += 4, stripe++) {
+        if (!(sig_stripes & (1u << stripe)))
+            continue;
+        uint16_t *fstripe = t1->flags + (y0 + 1) * stride + 1;
+        const int *dstripe = t1->data + y0 * stride;
+        for (int x = 0; x < width; x++) {
+            uint16_t *fp = fstripe + x;
+            unsigned f0 = fp[0], f1 = fp[stride], f2 = fp[s2], f3 = fp[s3];
+            if (!((f0 | f1 | f2 | f3) & JPEG2000_T1_SIG_NB))
+                continue;
+            if ((f0 & f1 & f2 & f3) & JPEG2000_T1_SIG)
+                continue;
+
+            const int *dp = dstripe + x;
+            for (int k = 0; k < 4; k++) {
+                uint16_t *fpk = fp + k * stride;
+                unsigned f = *fpk;
+                if (!(f & JPEG2000_T1_SIG) && (f & JPEG2000_T1_SIG_NB)) {
+                    int val = dp[k * stride];
+                    int bit = (val & mask) != 0;
+                    mqc_encode_reg(&a, &c, &ct, &bp, cx + sigctx[f & 255], bit);
+                    if (bit) {
+                        unsigned sc = sgn_ctx_lut[((f & 15) << 4) | ((f >> 8) & 15)];
+                        int neg = f >> 15;
+                        mqc_encode_reg(&a, &c, &ct, &bp, cx + (sc & 15), neg ^ (sc >> 7));
+                        if (calc_disto)
+                            nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                        set_significance_inline(fpk, stride, neg);
+                        ref_stripes |= (1u << stripe);
+                        sig_stripes |= (7u << stripe) >> 1;
                     }
-                    t1->flags[(y+1) * t1->stride + x+1] |= JPEG2000_T1_VIS;
+                    *fpk |= JPEG2000_T1_VIS;
                 }
             }
-}
+        }
+    }
 
-static void encode_refpass(Jpeg2000T1Context *t1, int width, int height, int *nmsedec, int bpno)
-{
-    int y0, x, y, mask = 1 << (bpno + NMSEDEC_FRACBITS);
-    for (y0 = 0; y0 < height; y0 += 4)
-        for (x = 0; x < width; x++)
-            for (y = y0; y < height && y < y0+4; y++)
-                if ((t1->flags[(y+1) * t1->stride + x+1] & (JPEG2000_T1_SIG | JPEG2000_T1_VIS)) == JPEG2000_T1_SIG){
-                    int ctxno = ff_jpeg2000_getrefctxno(t1->flags[(y+1) * t1->stride + x+1]);
-                    *nmsedec += getnmsedec_ref(t1->data[(y) * t1->stride + x], bpno + NMSEDEC_FRACBITS);
-                    ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + ctxno, t1->data[(y) * t1->stride + x] & mask ? 1:0);
-                    t1->flags[(y+1) * t1->stride + x+1] |= JPEG2000_T1_REF;
+    if (y0 < height && (sig_stripes & (1u << stripe))) {
+        uint16_t *fstripe = t1->flags + (y0 + 1) * stride + 1;
+        const int *dstripe = t1->data + y0 * stride;
+        int rem = height - y0;
+        for (int x = 0; x < width; x++) {
+            uint16_t *fp = fstripe + x;
+            const int *dp = dstripe + x;
+            for (int k = 0; k < rem; k++) {
+                uint16_t *fpk = fp + k * stride;
+                unsigned f = *fpk;
+                if (!(f & JPEG2000_T1_SIG) && (f & JPEG2000_T1_SIG_NB)) {
+                    int val = dp[k * stride];
+                    int bit = (val & mask) != 0;
+                    mqc_encode_reg(&a, &c, &ct, &bp, cx + sigctx[f & 255], bit);
+                    if (bit) {
+                        unsigned sc = sgn_ctx_lut[((f & 15) << 4) | ((f >> 8) & 15)];
+                        int neg = f >> 15;
+                        mqc_encode_reg(&a, &c, &ct, &bp, cx + (sc & 15), neg ^ (sc >> 7));
+                        if (calc_disto)
+                            nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                        set_significance_inline(fpk, stride, neg);
+                        ref_stripes |= (1u << stripe);
+                        sig_stripes |= (7u << stripe) >> 1;
+                    }
+                    *fpk |= JPEG2000_T1_VIS;
                 }
+            }
+        }
+    }
+
+    *psig_stripes = sig_stripes;
+    *pref_stripes = ref_stripes;
+    t1->mqc.a  = a;
+    t1->mqc.c  = c;
+    t1->mqc.ct = ct;
+    t1->mqc.bp = bp;
+    if (calc_disto)
+        *nmsedec_out = nmsedec;
 }
 
-static void encode_clnpass(Jpeg2000T1Context *t1, int width, int height, int bandno, int *nmsedec, int bpno)
+static av_noinline void encode_sigpass_fast(Jpeg2000T1Context *t1, int width, int height,
+                                            const uint8_t *sigctx, int bpno,
+                                            uint32_t *psig_stripes, uint32_t *pref_stripes)
 {
-    int y0, x, y, mask = 1 << (bpno + NMSEDEC_FRACBITS);
-    for (y0 = 0; y0 < height; y0 += 4)
-        for (x = 0; x < width; x++){
-            if (y0 + 3 < height && !(
-            (t1->flags[(y0+1) * t1->stride + x+1] & (JPEG2000_T1_SIG_NB | JPEG2000_T1_VIS | JPEG2000_T1_SIG)) ||
-            (t1->flags[(y0+2) * t1->stride + x+1] & (JPEG2000_T1_SIG_NB | JPEG2000_T1_VIS | JPEG2000_T1_SIG)) ||
-            (t1->flags[(y0+3) * t1->stride + x+1] & (JPEG2000_T1_SIG_NB | JPEG2000_T1_VIS | JPEG2000_T1_SIG)) ||
-            (t1->flags[(y0+4) * t1->stride + x+1] & (JPEG2000_T1_SIG_NB | JPEG2000_T1_VIS | JPEG2000_T1_SIG))))
-            {
+    encode_sigpass_impl(t1, width, height, sigctx, NULL, bpno, psig_stripes, pref_stripes, 0);
+}
+
+static av_noinline void encode_sigpass_disto(Jpeg2000T1Context *t1, int width, int height,
+                                             const uint8_t *sigctx, int *nmsedec_out, int bpno,
+                                             uint32_t *psig_stripes, uint32_t *pref_stripes)
+{
+    encode_sigpass_impl(t1, width, height, sigctx, nmsedec_out, bpno, psig_stripes, pref_stripes, 1);
+}
+
+static av_always_inline void encode_refpass_impl(Jpeg2000T1Context *t1, int width, int height,
+                                                 int *nmsedec_out, int bpno,
+                                                 uint32_t ref_stripes, int calc_disto)
+{
+    const int stride = t1->stride;
+    const int s2 = stride * 2;
+    const int s3 = stride * 3;
+    const int mask = 1 << (bpno + NMSEDEC_FRACBITS);
+    const int *const lut = bpno > 0 ? lut_nmsedec_ref : lut_nmsedec_ref0;
+    uint8_t *const cx = t1->mqc.cx_states;
+    unsigned int a  = t1->mqc.a;
+    unsigned int c  = t1->mqc.c;
+    unsigned int ct = t1->mqc.ct;
+    uint8_t *bp     = t1->mqc.bp;
+    int nmsedec     = 0;
+    int y0, stripe;
+
+    for (y0 = 0, stripe = 0; y0 + 3 < height; y0 += 4, stripe++) {
+        if (!(ref_stripes & (1u << stripe)))
+            continue;
+        uint16_t *fstripe = t1->flags + (y0 + 1) * stride + 1;
+        const int *dstripe = t1->data + y0 * stride;
+        for (int x = 0; x < width; x++) {
+            uint16_t *fp = fstripe + x;
+            unsigned f0 = fp[0], f1 = fp[stride], f2 = fp[s2], f3 = fp[s3];
+            unsigned m0 = f0 & ~(f0 << 1);
+            unsigned m1 = f1 & ~(f1 << 1);
+            unsigned m2 = f2 & ~(f2 << 1);
+            unsigned m3 = f3 & ~(f3 << 1);
+            if (!((m0 | m1 | m2 | m3) & JPEG2000_T1_SIG))
+                continue;
+
+            const int *dp = dstripe + x;
+            if (m0 & JPEG2000_T1_SIG) {
+                int val = dp[0];
+                if (calc_disto)
+                    nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                mqc_encode_reg(&a, &c, &ct, &bp, cx + getrefctxno_fast(f0), (val & mask) != 0);
+                fp[0] = (uint16_t)(f0 | JPEG2000_T1_REF);
+            }
+            if (m1 & JPEG2000_T1_SIG) {
+                int val = dp[stride];
+                if (calc_disto)
+                    nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                mqc_encode_reg(&a, &c, &ct, &bp, cx + getrefctxno_fast(f1), (val & mask) != 0);
+                fp[stride] = (uint16_t)(f1 | JPEG2000_T1_REF);
+            }
+            if (m2 & JPEG2000_T1_SIG) {
+                int val = dp[s2];
+                if (calc_disto)
+                    nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                mqc_encode_reg(&a, &c, &ct, &bp, cx + getrefctxno_fast(f2), (val & mask) != 0);
+                fp[s2] = (uint16_t)(f2 | JPEG2000_T1_REF);
+            }
+            if (m3 & JPEG2000_T1_SIG) {
+                int val = dp[s3];
+                if (calc_disto)
+                    nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                mqc_encode_reg(&a, &c, &ct, &bp, cx + getrefctxno_fast(f3), (val & mask) != 0);
+                fp[s3] = (uint16_t)(f3 | JPEG2000_T1_REF);
+            }
+        }
+    }
+
+    if (y0 < height && (ref_stripes & (1u << stripe))) {
+        uint16_t *fstripe = t1->flags + (y0 + 1) * stride + 1;
+        const int *dstripe = t1->data + y0 * stride;
+        int rem = height - y0;
+        for (int x = 0; x < width; x++) {
+            uint16_t *fp = fstripe + x;
+            const int *dp = dstripe + x;
+            for (int k = 0; k < rem; k++) {
+                uint16_t *fpk = fp + k * stride;
+                unsigned f = *fpk;
+                if ((f & (JPEG2000_T1_SIG | JPEG2000_T1_VIS)) == JPEG2000_T1_SIG) {
+                    int val = dp[k * stride];
+                    if (calc_disto)
+                        nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                    mqc_encode_reg(&a, &c, &ct, &bp, cx + getrefctxno_fast(f), (val & mask) != 0);
+                    *fpk = (uint16_t)(f | JPEG2000_T1_REF);
+                }
+            }
+        }
+    }
+
+    t1->mqc.a  = a;
+    t1->mqc.c  = c;
+    t1->mqc.ct = ct;
+    t1->mqc.bp = bp;
+    if (calc_disto)
+        *nmsedec_out = nmsedec;
+}
+
+static av_noinline void encode_refpass_fast(Jpeg2000T1Context *t1, int width, int height,
+                                            int bpno, uint32_t ref_stripes)
+{
+    encode_refpass_impl(t1, width, height, NULL, bpno, ref_stripes, 0);
+}
+
+static av_noinline void encode_refpass_disto(Jpeg2000T1Context *t1, int width, int height,
+                                             int *nmsedec_out, int bpno, uint32_t ref_stripes)
+{
+    encode_refpass_impl(t1, width, height, nmsedec_out, bpno, ref_stripes, 1);
+}
+
+static av_always_inline void encode_clnpass_impl(Jpeg2000T1Context *t1, const int32_t *col_or,
+                                                 int width, int height, const uint8_t *sigctx,
+                                                 int *nmsedec_out, int bpno,
+                                                 uint32_t *psig_stripes, uint32_t *pref_stripes,
+                                                 int calc_disto)
+{
+    const int stride = t1->stride;
+    const int s2 = stride * 2;
+    const int s3 = stride * 3;
+    const int mask = 1 << (bpno + NMSEDEC_FRACBITS);
+    const int *const lut = bpno > 0 ? lut_nmsedec_sig : lut_nmsedec_sig0;
+    uint8_t *const cx = t1->mqc.cx_states;
+    unsigned int a  = t1->mqc.a;
+    unsigned int c  = t1->mqc.c;
+    unsigned int ct = t1->mqc.ct;
+    uint8_t *bp     = t1->mqc.bp;
+    uint32_t sig_stripes = *psig_stripes;
+    uint32_t ref_stripes = *pref_stripes;
+    int nmsedec     = 0;
+    int y0, stripe;
+
+    for (y0 = 0, stripe = 0; y0 + 3 < height; y0 += 4, stripe++) {
+        uint16_t *fstripe = t1->flags + (y0 + 1) * stride + 1;
+        const int *dstripe = t1->data + y0 * stride;
+        const int32_t *co_row = col_or + stripe * FF_J2K_COL_OR_STRIDE;
+
+        for (int x = 0; x < width; x++) {
+            uint16_t *fp = fstripe + x;
+            unsigned f0 = fp[0], f1 = fp[stride], f2 = fp[s2], f3 = fp[s3];
+            unsigned f_or = f0 | f1 | f2 | f3;
+
+            if (!(f_or & (JPEG2000_T1_SIG_NB | JPEG2000_T1_VIS | JPEG2000_T1_SIG))) {
                 // aggregation mode
-                int rlen;
-                for (rlen = 0; rlen < 4; rlen++)
-                    if (t1->data[(y0+rlen) * t1->stride + x] & mask)
-                        break;
-                ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + MQC_CX_RL, rlen != 4);
-                if (rlen == 4)
+                if (!(co_row[x] & mask)) {
+                    mqc_encode_reg(&a, &c, &ct, &bp, cx + MQC_CX_RL, 0);
                     continue;
-                ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + MQC_CX_UNI, rlen >> 1);
-                ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + MQC_CX_UNI, rlen & 1);
-                for (y = y0 + rlen; y < y0 + 4; y++){
-                    if (!(t1->flags[(y+1) * t1->stride + x+1] & (JPEG2000_T1_SIG | JPEG2000_T1_VIS))){
-                        int ctxno = ff_jpeg2000_getsigctxno(t1->flags[(y+1) * t1->stride + x+1], bandno);
-                        if (y > y0 + rlen)
-                            ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + ctxno, t1->data[(y) * t1->stride + x] & mask ? 1:0);
-                        if (t1->data[(y) * t1->stride + x] & mask){ // newly significant
-                            int xorbit;
-                            int ctxno = ff_jpeg2000_getsgnctxno(t1->flags[(y+1) * t1->stride + x+1], &xorbit);
-                            *nmsedec += getnmsedec_sig(t1->data[(y) * t1->stride + x], bpno + NMSEDEC_FRACBITS);
-                            ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + ctxno, (t1->flags[(y+1) * t1->stride + x+1] >> 15) ^ xorbit);
-                            ff_jpeg2000_set_significance(t1, x, y, t1->flags[(y+1) * t1->stride + x+1] >> 15);
-                        }
-                    }
-                    t1->flags[(y+1) * t1->stride + x+1] &= ~JPEG2000_T1_VIS;
                 }
-            } else{
-                for (y = y0; y < y0 + 4 && y < height; y++){
-                    if (!(t1->flags[(y+1) * t1->stride + x+1] & (JPEG2000_T1_SIG | JPEG2000_T1_VIS))){
-                        int ctxno = ff_jpeg2000_getsigctxno(t1->flags[(y+1) * t1->stride + x+1], bandno);
-                        ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + ctxno, t1->data[(y) * t1->stride + x] & mask ? 1:0);
-                        if (t1->data[(y) * t1->stride + x] & mask){ // newly significant
-                            int xorbit;
-                            int ctxno = ff_jpeg2000_getsgnctxno(t1->flags[(y+1) * t1->stride + x+1], &xorbit);
-                            *nmsedec += getnmsedec_sig(t1->data[(y) * t1->stride + x], bpno + NMSEDEC_FRACBITS);
-                            ff_mqc_encode(&t1->mqc, t1->mqc.cx_states + ctxno, (t1->flags[(y+1) * t1->stride + x+1] >> 15) ^ xorbit);
-                            ff_jpeg2000_set_significance(t1, x, y, t1->flags[(y+1) * t1->stride + x+1] >> 15);
+                const int *dp = dstripe + x;
+                int rlen;
+                if      (dp[0]      & mask) rlen = 0;
+                else if (dp[stride] & mask) rlen = 1;
+                else if (dp[s2]     & mask) rlen = 2;
+                else                        rlen = 3;
+
+                mqc_encode_reg(&a, &c, &ct, &bp, cx + MQC_CX_RL, 1);
+                mqc_encode_reg(&a, &c, &ct, &bp, cx + MQC_CX_UNI, rlen >> 1);
+                mqc_encode_reg(&a, &c, &ct, &bp, cx + MQC_CX_UNI, rlen & 1);
+                for (int k = rlen; k < 4; k++) {
+                    uint16_t *fpk = fp + k * stride;
+                    unsigned fk = *fpk;
+                    int val = dp[k * stride];
+                    if (k > rlen)
+                        mqc_encode_reg(&a, &c, &ct, &bp, cx + sigctx[fk & 255], (val & mask) != 0);
+                    if (val & mask) {
+                        unsigned sc = sgn_ctx_lut[((fk & 15) << 4) | ((fk >> 8) & 15)];
+                        int neg = fk >> 15;
+                        if (calc_disto)
+                            nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                        mqc_encode_reg(&a, &c, &ct, &bp, cx + (sc & 15), neg ^ (sc >> 7));
+                        set_significance_inline(fpk, stride, neg);
+                        ref_stripes |= (1u << stripe);
+                        sig_stripes |= (7u << stripe) >> 1;
+                    }
+                }
+            } else {
+                if ((f0 & (JPEG2000_T1_SIG | JPEG2000_T1_VIS)) &&
+                    (f1 & (JPEG2000_T1_SIG | JPEG2000_T1_VIS)) &&
+                    (f2 & (JPEG2000_T1_SIG | JPEG2000_T1_VIS)) &&
+                    (f3 & (JPEG2000_T1_SIG | JPEG2000_T1_VIS))) {
+                    if (f_or & JPEG2000_T1_VIS) {
+                        fp[0]      = (uint16_t)(f0 & ~JPEG2000_T1_VIS);
+                        fp[stride] = (uint16_t)(f1 & ~JPEG2000_T1_VIS);
+                        fp[s2]     = (uint16_t)(f2 & ~JPEG2000_T1_VIS);
+                        fp[s3]     = (uint16_t)(f3 & ~JPEG2000_T1_VIS);
+                    }
+                    continue;
+                }
+                const int *dp = dstripe + x;
+                for (int k = 0; k < 4; k++) {
+                    uint16_t *fpk = fp + k * stride;
+                    unsigned fk = *fpk;
+                    if (!(fk & (JPEG2000_T1_SIG | JPEG2000_T1_VIS))) {
+                        int val = dp[k * stride];
+                        mqc_encode_reg(&a, &c, &ct, &bp, cx + sigctx[fk & 255], (val & mask) != 0);
+                        if (val & mask) {
+                            unsigned sc = sgn_ctx_lut[((fk & 15) << 4) | ((fk >> 8) & 15)];
+                            int neg = fk >> 15;
+                            if (calc_disto)
+                                nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                            mqc_encode_reg(&a, &c, &ct, &bp, cx + (sc & 15), neg ^ (sc >> 7));
+                            set_significance_inline(fpk, stride, neg);
+                            ref_stripes |= (1u << stripe);
+                            sig_stripes |= (7u << stripe) >> 1;
                         }
                     }
-                    t1->flags[(y+1) * t1->stride + x+1] &= ~JPEG2000_T1_VIS;
+                    *fpk &= ~JPEG2000_T1_VIS;
                 }
             }
         }
+    }
+
+    if (y0 < height) {
+        uint16_t *fstripe = t1->flags + (y0 + 1) * stride + 1;
+        const int *dstripe = t1->data + y0 * stride;
+        int rem = height - y0;
+        for (int x = 0; x < width; x++) {
+            uint16_t *fp = fstripe + x;
+            const int *dp = dstripe + x;
+            for (int k = 0; k < rem; k++) {
+                uint16_t *fpk = fp + k * stride;
+                unsigned fk = *fpk;
+                if (!(fk & (JPEG2000_T1_SIG | JPEG2000_T1_VIS))) {
+                    int val = dp[k * stride];
+                    mqc_encode_reg(&a, &c, &ct, &bp, cx + sigctx[fk & 255], (val & mask) != 0);
+                    if (val & mask) {
+                        unsigned sc = sgn_ctx_lut[((fk & 15) << 4) | ((fk >> 8) & 15)];
+                        int neg = fk >> 15;
+                        if (calc_disto)
+                            nmsedec += lut[(val >> bpno) & ((1 << NMSEDEC_BITS) - 1)];
+                        mqc_encode_reg(&a, &c, &ct, &bp, cx + (sc & 15), neg ^ (sc >> 7));
+                        set_significance_inline(fpk, stride, neg);
+                        ref_stripes |= (1u << stripe);
+                        sig_stripes |= (7u << stripe) >> 1;
+                    }
+                }
+                *fpk &= ~JPEG2000_T1_VIS;
+            }
+        }
+    }
+
+    *psig_stripes = sig_stripes;
+    *pref_stripes = ref_stripes;
+    t1->mqc.a  = a;
+    t1->mqc.c  = c;
+    t1->mqc.ct = ct;
+    t1->mqc.bp = bp;
+    if (calc_disto)
+        *nmsedec_out = nmsedec;
 }
 
-static void encode_cblk(Jpeg2000EncoderContext *s, Jpeg2000T1Context *t1, Jpeg2000Cblk *cblk, Jpeg2000Tile *tile,
-                        int width, int height, int bandpos, int lev)
+static av_noinline void encode_clnpass_fast(Jpeg2000T1Context *t1, const int32_t *col_or,
+                                            int width, int height, const uint8_t *sigctx,
+                                            int bpno, uint32_t *psig_stripes, uint32_t *pref_stripes)
 {
-    int pass_t = 2, passno, x, y, max=0, nmsedec, bpno;
-    int64_t wmsedec = 0;
+    encode_clnpass_impl(t1, col_or, width, height, sigctx, NULL, bpno, psig_stripes, pref_stripes, 0);
+}
 
-    memset(t1->flags, 0, t1->stride * (height + 2) * sizeof(*t1->flags));
+static av_noinline void encode_clnpass_disto(Jpeg2000T1Context *t1, const int32_t *col_or,
+                                             int width, int height, const uint8_t *sigctx,
+                                             int *nmsedec_out, int bpno,
+                                             uint32_t *psig_stripes, uint32_t *pref_stripes)
+{
+    encode_clnpass_impl(t1, col_or, width, height, sigctx, nmsedec_out, bpno, psig_stripes, pref_stripes, 1);
+}
 
-    for (y = 0; y < height; y++){
-        for (x = 0; x < width; x++){
-            if (t1->data[(y) * t1->stride + x] < 0){
-                t1->flags[(y+1) * t1->stride + x+1] |= JPEG2000_T1_SGN;
-                t1->data[(y) * t1->stride + x] = -t1->data[(y) * t1->stride + x];
-            }
-            max = FFMAX(max, t1->data[(y) * t1->stride + x]);
-        }
-    }
+static int encode_cblk_task(const Jpeg2000EncoderContext *s, J2kEncWorker *worker,
+                            const J2kCblkTask *task)
+{
+    Jpeg2000T1Context *t1 = &worker->t1;
+    Jpeg2000Component *comp = task->comp;
+    Jpeg2000Cblk *cblk = task->cblk;
+    int width = task->w;
+    int height = task->h;
+    const uint8_t *sigctx = sigctx_by_band[task->bandpos];
+    int comp_w = comp->coord[0][1] - comp->coord[0][0];
+    const int32_t *src = comp->i_data + (ptrdiff_t)task->yy0 * comp_w + task->xx0;
+    int max, passno, bpno;
+    uint32_t sig_stripes = 0, ref_stripes = 0;
+    int skip_mid_flush = (s->lambda == 0 && !s->compression_rate_enc);
 
-    if (max == 0){
+    if (s->codsty.transform == FF_DWT53)
+        max = s->dsp.cblk_quant_prep_53(t1->data, t1->flags, worker->col_or, t1->stride,
+                                        src, comp_w, width, height);
+    else
+        max = s->dsp.cblk_quant_prep_97(t1->data, t1->flags, worker->col_or, t1->stride,
+                                        src, comp_w, width, height, task->multiplier);
+
+    if (max == 0) {
         cblk->nonzerobits = 0;
-    } else{
-        cblk->nonzerobits = av_log2(max) + 1 - NMSEDEC_FRACBITS;
+        cblk->npasses     = 0;
+        cblk->ninclpasses = 0;
+        cblk->data        = NULL;
+        cblk->passes      = NULL;
+        return 0;
     }
-    bpno = cblk->nonzerobits - 1;
 
-    cblk->data[0] = 0;
-    ff_mqc_initenc(&t1->mqc, cblk->data + 1);
+    cblk->nonzerobits = av_log2(max) + 1 - NMSEDEC_FRACBITS;
+    bpno = (int)cblk->nonzerobits - 1;
+    if (bpno < 0) {
+        cblk->npasses     = 0;
+        cblk->ninclpasses = 0;
+        cblk->data        = NULL;
+        cblk->passes      = NULL;
+        return 0;
+    }
 
-    for (passno = 0; bpno >= 0; passno++){
-        nmsedec=0;
+    worker->mqc_buf[0] = 0;
+    memcpy(t1->mqc.cx_states, mqc_init_cx, sizeof(mqc_init_cx));
+    t1->mqc.a       = 0x8000;
+    t1->mqc.c       = 0;
+    t1->mqc.ct      = 12;
+    t1->mqc.bpstart = worker->mqc_buf + 1;
+    t1->mqc.bp      = worker->mqc_buf;
 
-        switch(pass_t){
-            case 0: encode_sigpass(t1, width, height, bandpos, &nmsedec, bpno);
-                    break;
-            case 1: encode_refpass(t1, width, height, &nmsedec, bpno);
-                    break;
-            case 2: encode_clnpass(t1, width, height, bandpos, &nmsedec, bpno);
-                    break;
+    if (skip_mid_flush) {
+        encode_clnpass_fast(t1, worker->col_or, width, height, sigctx, bpno,
+                            &sig_stripes, &ref_stripes);
+        passno = 1;
+        for (bpno--; bpno >= 0; bpno--) {
+            encode_sigpass_fast(t1, width, height, sigctx, bpno, &sig_stripes, &ref_stripes);
+            encode_refpass_fast(t1, width, height, bpno, ref_stripes);
+            encode_clnpass_fast(t1, worker->col_or, width, height, sigctx, bpno,
+                                &sig_stripes, &ref_stripes);
+            passno += 3;
         }
+        {
+            int rate = mqc_flush_to_fast(&t1->mqc,
+                                         worker->passes_buf[passno - 1].flushed,
+                                         &worker->passes_buf[passno - 1].flushed_len);
+            worker->passes_buf[passno - 1].rate  = rate - worker->passes_buf[passno - 1].flushed_len;
+            worker->passes_buf[passno - 1].disto = 0;
+        }
+    } else {
+        int pass_t = 2, nmsedec;
+        int64_t wmsedec = 0;
 
-        cblk->passes[passno].rate = ff_mqc_flush_to(&t1->mqc, cblk->passes[passno].flushed, &cblk->passes[passno].flushed_len);
-        cblk->passes[passno].rate -= cblk->passes[passno].flushed_len;
+        for (passno = 0; bpno >= 0; passno++) {
+            nmsedec = 0;
+            switch (pass_t) {
+            case 0:
+                encode_sigpass_disto(t1, width, height, sigctx, &nmsedec, bpno,
+                                     &sig_stripes, &ref_stripes);
+                break;
+            case 1:
+                encode_refpass_disto(t1, width, height, &nmsedec, bpno, ref_stripes);
+                break;
+            case 2:
+                encode_clnpass_disto(t1, worker->col_or, width, height, sigctx, &nmsedec, bpno,
+                                     &sig_stripes, &ref_stripes);
+                break;
+            }
+            {
+                int rate = mqc_flush_to_fast(&t1->mqc,
+                                             worker->passes_buf[passno].flushed,
+                                             &worker->passes_buf[passno].flushed_len);
+                worker->passes_buf[passno].rate = rate - worker->passes_buf[passno].flushed_len;
+            }
+            wmsedec += (int64_t)nmsedec << (2 * bpno);
+            worker->passes_buf[passno].disto = wmsedec;
 
-        wmsedec += (int64_t)nmsedec << (2*bpno);
-        cblk->passes[passno].disto = wmsedec;
-
-        if (++pass_t == 3){
-            pass_t = 0;
-            bpno--;
+            if (++pass_t == 3) {
+                pass_t = 0;
+                bpno--;
+            }
         }
     }
-    cblk->npasses = passno;
+
+    cblk->npasses     = passno;
     cblk->ninclpasses = passno;
 
-    if (passno) {
-        cblk->passes[passno-1].rate = ff_mqc_flush_to(&t1->mqc, cblk->passes[passno-1].flushed, &cblk->passes[passno-1].flushed_len);
-        cblk->passes[passno-1].rate -= cblk->passes[passno-1].flushed_len;
+    if (passno > 0) {
+        int final_rate = worker->passes_buf[passno - 1].rate;
+        cblk->data   = j2k_arena_alloc(&worker->arena, (size_t)final_rate + 1);
+        cblk->passes = (Jpeg2000Pass *)j2k_arena_alloc(&worker->arena,
+                                                       (size_t)passno * sizeof(Jpeg2000Pass));
+        if (!cblk->data || !cblk->passes)
+            return AVERROR(ENOMEM);
+        memcpy(cblk->data, worker->mqc_buf, (size_t)final_rate + 1);
+        if (skip_mid_flush)
+            cblk->passes[passno - 1] = worker->passes_buf[passno - 1];
+        else
+            memcpy(cblk->passes, worker->passes_buf, (size_t)passno * sizeof(Jpeg2000Pass));
+    } else {
+        cblk->data   = NULL;
+        cblk->passes = NULL;
     }
+    return 0;
 }
 
 /* tier-2 routines: */
@@ -1323,11 +2051,11 @@ static void truncpasses(Jpeg2000EncoderContext *s, Jpeg2000Tile *tile)
                     Jpeg2000Prec *prec = band->prec + precno;
 
                     int64_t dwt_norm = dwt_norms[codsty->transform == FF_DWT53][bandpos][lev] * (int64_t)band->i_stepsize >> 15;
-                    int64_t lambda_prime = av_rescale(s->lambda, 1 << WMSEDEC_SHIFT, dwt_norm * dwt_norm);
-                    for (cblkno = 0; cblkno < prec->nb_codeblocks_height * prec->nb_codeblocks_width; cblkno++){
+                    int64_t lambda_prime = s->lambda ? av_rescale(s->lambda, 1 << WMSEDEC_SHIFT, dwt_norm * dwt_norm) : 0;
+                    for (cblkno = 0; cblkno < prec->nb_codeblocks_height * prec->nb_codeblocks_width; cblkno++) {
                         Jpeg2000Cblk *cblk = prec->cblk + cblkno;
 
-                        cblk->ninclpasses = getcut(cblk, lambda_prime);
+                        cblk->ninclpasses = s->lambda ? getcut(cblk, lambda_prime) : cblk->npasses;
                         cblk->layers[0].data_start = cblk->data;
                         cblk->layers[0].cum_passes = cblk->ninclpasses;
                         cblk->layers[0].npasses = cblk->ninclpasses;
@@ -1340,95 +2068,89 @@ static void truncpasses(Jpeg2000EncoderContext *s, Jpeg2000Tile *tile)
     }
 }
 
-static int encode_tile(Jpeg2000EncoderContext *s, Jpeg2000Tile *tile, int tileno)
+static int encode_tile_phase1(Jpeg2000EncoderContext *s, int tileno, int threadnr)
 {
-    int compno, reslevelno, bandno, ret;
-    Jpeg2000T1Context t1;
-    Jpeg2000CodingStyle *codsty = &s->codsty;
-    for (compno = 0; compno < s->ncomponents; compno++){
-        Jpeg2000Component *comp = s->tile[tileno].comp + compno;
+    Jpeg2000Tile *tile = s->tile + tileno;
+    J2kEncWorker *worker = &s->workers[threadnr];
+    int compno, ret;
 
-        t1.stride = (1<<codsty->log2_cblk_width) + 2;
+    if (worker->error < 0)
+        return worker->error;
 
-        av_log(s->avctx, AV_LOG_DEBUG,"dwt\n");
-        if ((ret = ff_dwt_encode(&comp->dwt, comp->i_data)) < 0)
+    if (!s->planar && s->ncomponents > 1)
+        copy_tile_packed(s, tile);
+
+    for (compno = 0; compno < s->ncomponents; compno++) {
+        Jpeg2000Component *comp = tile->comp + compno;
+        if (s->planar || s->ncomponents == 1)
+            copy_comp(s, comp, compno);
+        if ((ret = ff_dwt_encode(&comp->dwt, comp->i_data)) < 0) {
+            worker->error = ret;
             return ret;
-        av_log(s->avctx, AV_LOG_DEBUG,"after dwt -> tier1\n");
-
-        for (reslevelno = 0; reslevelno < codsty->nreslevels; reslevelno++){
-            Jpeg2000ResLevel *reslevel = comp->reslevel + reslevelno;
-
-            for (bandno = 0; bandno < reslevel->nbands ; bandno++){
-                Jpeg2000Band *band = reslevel->band + bandno;
-                Jpeg2000Prec *prec = band->prec; // we support only 1 precinct per band ATM in the encoder
-                int cblkx, cblky, cblkno=0, xx0, x0, xx1, y0, yy0, yy1, bandpos;
-                yy0 = bandno == 0 ? 0 : comp->reslevel[reslevelno-1].coord[1][1] - comp->reslevel[reslevelno-1].coord[1][0];
-                y0 = yy0;
-                yy1 = FFMIN(ff_jpeg2000_ceildivpow2(band->coord[1][0] + 1, band->log2_cblk_height) << band->log2_cblk_height,
-                            band->coord[1][1]) - band->coord[1][0] + yy0;
-
-                if (band->coord[0][0] == band->coord[0][1] || band->coord[1][0] == band->coord[1][1])
-                    continue;
-
-                bandpos = bandno + (reslevelno > 0);
-
-                for (cblky = 0; cblky < prec->nb_codeblocks_height; cblky++){
-                    if (reslevelno == 0 || bandno == 1)
-                        xx0 = 0;
-                    else
-                        xx0 = comp->reslevel[reslevelno-1].coord[0][1] - comp->reslevel[reslevelno-1].coord[0][0];
-                    x0 = xx0;
-                    xx1 = FFMIN(ff_jpeg2000_ceildivpow2(band->coord[0][0] + 1, band->log2_cblk_width) << band->log2_cblk_width,
-                                band->coord[0][1]) - band->coord[0][0] + xx0;
-
-                    for (cblkx = 0; cblkx < prec->nb_codeblocks_width; cblkx++, cblkno++){
-                        int y, x;
-                        if (codsty->transform == FF_DWT53){
-                            for (y = yy0; y < yy1; y++){
-                                int *ptr = t1.data + (y-yy0)*t1.stride;
-                                for (x = xx0; x < xx1; x++){
-                                    *ptr++ = comp->i_data[(comp->coord[0][1] - comp->coord[0][0]) * y + x] * (1 << NMSEDEC_FRACBITS);
-                                }
-                            }
-                        } else{
-                            int64_t multiplier = (int64_t)(16384 * 65536 / band->i_stepsize);
-                            for (y = yy0; y < yy1; y++){
-                                int *ptr = t1.data + (y-yy0)*t1.stride;
-                                for (x = xx0; x < xx1; x++){
-                                    *ptr = (comp->i_data[(comp->coord[0][1] - comp->coord[0][0]) * y + x]);
-                                    *ptr = (int64_t)*ptr * multiplier >> 15 - NMSEDEC_FRACBITS;
-                                    ptr++;
-                                }
-                            }
-                        }
-                        if (!prec->cblk[cblkno].data)
-                            prec->cblk[cblkno].data = av_malloc(1 + 8192);
-                        if (!prec->cblk[cblkno].passes)
-                            prec->cblk[cblkno].passes = av_malloc_array(JPEG2000_MAX_PASSES, sizeof (*prec->cblk[cblkno].passes));
-                        if (!prec->cblk[cblkno].data || !prec->cblk[cblkno].passes)
-                            return AVERROR(ENOMEM);
-                        encode_cblk(s, &t1, prec->cblk + cblkno, tile, xx1 - xx0, yy1 - yy0,
-                                    bandpos, codsty->nreslevels - reslevelno - 1);
-                        xx0 = xx1;
-                        xx1 = FFMIN(xx1 + (1 << band->log2_cblk_width), band->coord[0][1] - band->coord[0][0] + x0);
-                    }
-                    yy0 = yy1;
-                    yy1 = FFMIN(yy1 + (1 << band->log2_cblk_height), band->coord[1][1] - band->coord[1][0] + y0);
-                }
-            }
         }
-        av_log(s->avctx, AV_LOG_DEBUG, "after tier1\n");
     }
 
-    av_log(s->avctx, AV_LOG_DEBUG, "rate control\n");
-    if (s->compression_rate_enc)
-        makelayers(s, tile);
-    else
-        truncpasses(s, tile);
+    for (int i = tile->task_start; i < tile->task_start + tile->task_count; i++) {
+        ret = encode_cblk_task(s, worker, &s->cblk_tasks[i]);
+        if (ret < 0) {
+            worker->error = ret;
+            return ret;
+        }
+    }
+    return 0;
+}
 
-    if ((ret = encode_packets(s, tile, tileno, s->nlayers)) < 0)
-        return ret;
-    av_log(s->avctx, AV_LOG_DEBUG, "after rate control\n");
+static int encode_tile_phase1_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    Jpeg2000EncoderContext *s = arg;
+    return encode_tile_phase1(s, jobnr, threadnr);
+}
+
+static int copy_packed_tile_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    Jpeg2000EncoderContext *s = arg;
+    copy_tile_packed(s, s->tile + jobnr);
+    return 0;
+}
+
+static int dwt_comp_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    Jpeg2000EncoderContext *s = arg;
+    J2kEncWorker *worker = &s->workers[threadnr];
+    int tileno = jobnr / s->ncomponents;
+    int compno = jobnr % s->ncomponents;
+    Jpeg2000Component *comp = s->tile[tileno].comp + compno;
+    int ret;
+
+    if (worker->error < 0)
+        return worker->error;
+
+    if (s->planar || s->ncomponents == 1)
+        copy_comp(s, comp, compno);
+
+    ret = ff_dwt_encode(&comp->dwt, comp->i_data);
+    if (ret < 0)
+        worker->error = ret;
+    return ret;
+}
+
+static int encode_cblk_chunk_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    Jpeg2000EncoderContext *s = arg;
+    J2kEncWorker *worker = &s->workers[threadnr];
+    int start = jobnr * s->cblk_chunk;
+    int end   = FFMIN(start + s->cblk_chunk, s->nb_cblk_tasks);
+
+    if (worker->error < 0)
+        return worker->error;
+
+    for (int i = start; i < end; i++) {
+        int ret = encode_cblk_task(s, worker, &s->cblk_tasks[i]);
+        if (ret < 0) {
+            worker->error = ret;
+            return ret;
+        }
+    }
     return 0;
 }
 
@@ -1437,11 +2159,26 @@ static void cleanup(Jpeg2000EncoderContext *s)
     int tileno, compno;
     Jpeg2000CodingStyle *codsty = &s->codsty;
 
+    /* Detach arena-owned pointers before ff_jpeg2000_cleanup() calls av_freep() */
+    for (int i = 0; i < s->nb_cblk_tasks; i++) {
+        s->cblk_tasks[i].cblk->data   = NULL;
+        s->cblk_tasks[i].cblk->passes = NULL;
+    }
+    av_freep(&s->cblk_tasks);
+    s->nb_cblk_tasks = 0;
+
+    if (s->workers) {
+        for (int w = 0; w < s->nb_workers; w++)
+            j2k_arena_free(&s->workers[w].arena);
+        av_freep(&s->workers);
+    }
+    s->nb_workers = 0;
+
     if (!s->tile)
         return;
-    for (tileno = 0; tileno < s->numXtiles * s->numYtiles; tileno++){
+    for (tileno = 0; tileno < s->numXtiles * s->numYtiles; tileno++) {
         if (s->tile[tileno].comp) {
-            for (compno = 0; compno < s->ncomponents; compno++){
+            for (compno = 0; compno < s->ncomponents; compno++) {
                 Jpeg2000Component *comp = s->tile[tileno].comp + compno;
                 ff_jpeg2000_cleanup(comp, codsty);
             }
@@ -1450,16 +2187,6 @@ static void cleanup(Jpeg2000EncoderContext *s)
         av_freep(&s->tile[tileno].layer_rates);
     }
     av_freep(&s->tile);
-}
-
-static void reinit(Jpeg2000EncoderContext *s)
-{
-    int tileno, compno;
-    for (tileno = 0; tileno < s->numXtiles * s->numYtiles; tileno++){
-        Jpeg2000Tile *tile = s->tile + tileno;
-        for (compno = 0; compno < s->ncomponents; compno++)
-            ff_jpeg2000_reinit(tile->comp + compno, &s->codsty);
-    }
 }
 
 static void update_size(uint8_t *size, const uint8_t *end)
@@ -1486,12 +2213,48 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
 
     s->lambda = s->picture->quality * LAMBDA_SCALE;
 
-    if (s->cbps[0] > 8)
-        copy_frame_16(s);
-    else
-        copy_frame_8(s);
+    {
+        int nb_tiles = s->numXtiles * s->numYtiles;
+        for (int w = 0; w < s->nb_workers; w++) {
+            j2k_arena_reset(&s->workers[w].arena);
+            s->workers[w].error = 0;
+        }
 
-    reinit(s);
+        /* Phase 1: Dual-Granularity Slice-MT (Copy + Forward 2D DWT + Tier-1 EBCOT) */
+        if (s->nb_workers <= 1) {
+            for (tileno = 0; tileno < nb_tiles; tileno++) {
+                ret = encode_tile_phase1(s, tileno, 0);
+                if (ret < 0)
+                    return ret;
+            }
+        } else if (nb_tiles >= 2 * s->nb_workers) {
+            avctx->execute2(avctx, encode_tile_phase1_job, s, NULL, nb_tiles);
+            for (int w = 0; w < s->nb_workers; w++)
+                if (s->workers[w].error < 0)
+                    return s->workers[w].error;
+        } else {
+            if (!s->planar && s->ncomponents > 1) {
+                if (nb_tiles > 1)
+                    avctx->execute2(avctx, copy_packed_tile_job, s, NULL, nb_tiles);
+                else
+                    copy_tile_packed(s, s->tile);
+            }
+            avctx->execute2(avctx, dwt_comp_job, s, NULL, nb_tiles * s->ncomponents);
+            for (int w = 0; w < s->nb_workers; w++)
+                if (s->workers[w].error < 0)
+                    return s->workers[w].error;
+
+            if (s->nb_cblk_tasks > 0) {
+                int chunk = (s->nb_cblk_tasks >= 512 * s->nb_workers) ? 32 : 16;
+                int nb_jobs = (s->nb_cblk_tasks + chunk - 1) / chunk;
+                s->cblk_chunk = chunk;
+                avctx->execute2(avctx, encode_cblk_chunk_job, s, NULL, nb_jobs);
+                for (int w = 0; w < s->nb_workers; w++)
+                    if (s->workers[w].error < 0)
+                        return s->workers[w].error;
+            }
+        }
+    }
 
     if (s->format == CODEC_JP2) {
         av_assert0(s->buf == pkt->data);
@@ -1581,14 +2344,19 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     if ((ret = put_com(s, 0)) < 0)
         return ret;
 
-    for (tileno = 0; tileno < s->numXtiles * s->numYtiles; tileno++){
+    for (tileno = 0; tileno < s->numXtiles * s->numYtiles; tileno++) {
+        Jpeg2000Tile *tile = s->tile + tileno;
         uint8_t *psotptr;
         if (!(psotptr = put_sot(s, tileno)))
             return -1;
         if (s->buf_end - s->buf < 2)
             return -1;
         bytestream_put_be16(&s->buf, JPEG2000_SOD);
-        if ((ret = encode_tile(s, s->tile + tileno, tileno)) < 0)
+        if (s->compression_rate_enc)
+            makelayers(s, tile);
+        else
+            truncpasses(s, tile);
+        if ((ret = encode_packets(s, tile, tileno, s->nlayers)) < 0)
             return ret;
         bytestream_put_be32(&psotptr, s->buf - psotptr + 6);
     }
@@ -1723,9 +2491,17 @@ static av_cold int j2kenc_init(AVCodecContext *avctx)
     }
 
     ff_thread_once(&init_static_once, init_luts);
+    ff_jpeg2000dsp_init(&s->dsp);
+
+    s->nb_workers = (avctx->active_thread_type & FF_THREAD_SLICE) ? FFMAX(avctx->thread_count, 1) : 1;
+    s->workers = av_calloc(s->nb_workers, sizeof(*s->workers));
+    if (!s->workers)
+        return AVERROR(ENOMEM);
+    for (i = 0; i < s->nb_workers; i++)
+        s->workers[i].t1.stride = (1 << codsty->log2_cblk_width) + 2;
 
     init_quantization(s);
-    if ((ret=init_tiles(s)) < 0)
+    if ((ret = init_tiles(s)) < 0)
         return ret;
 
     av_log(s->avctx, AV_LOG_DEBUG, "after init\n");
@@ -1779,7 +2555,7 @@ const FFCodec ff_jpeg2000_encoder = {
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_JPEG2000,
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE |
-                      AV_CODEC_CAP_FRAME_THREADS,
+                      AV_CODEC_CAP_FRAME_THREADS | AV_CODEC_CAP_SLICE_THREADS,
     .priv_data_size = sizeof(Jpeg2000EncoderContext),
     .init           = j2kenc_init,
     FF_CODEC_ENCODE_CB(encode_frame),

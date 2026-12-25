@@ -2745,6 +2745,7 @@ CONFIG_EXTRA="
     iso_writer
     itut_t35
     ividsp
+    jpeg2000dsp
     jpegtables
     lgplv3
     libx262
@@ -3183,6 +3184,8 @@ indeo4_decoder_select="ividsp"
 indeo5_decoder_select="ividsp"
 interplay_video_decoder_select="hpeldsp"
 ipu_decoder_select="mpegvideodec"
+jpeg2000_decoder_select="jpeg2000dsp"
+jpeg2000_encoder_select="jpeg2000dsp"
 jpegls_decoder_select="mjpeg_decoder"
 jv_decoder_select="blockdsp"
 lagarith_decoder_select="llviddsp"

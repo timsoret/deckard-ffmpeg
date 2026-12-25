@@ -33,7 +33,7 @@
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
 #include "jpeg2000dwt.h"
-#if CONFIG_JPEG2000_DECODER
+#if CONFIG_JPEG2000DSP
 #include "jpeg2000dsp.h"
 #endif
 
@@ -85,51 +85,174 @@ static void sd_1d53(int *p, int i0, int i1)
 
 static void dwt_encode53(DWTContext *s, int *t)
 {
-    int lev,
-        w = s->linelen[s->ndeclevels-1][0];
-    int *line = s->i_linebuf;
-    line += 3;
+    int lev;
+    int w = s->linelen[s->ndeclevels - 1][0];
+    int strip_w = s->strip_w;
 
-    for (lev = s->ndeclevels-1; lev >= 0; lev--){
+    for (lev = s->ndeclevels - 1; lev >= 0; lev--) {
         int lh = s->linelen[lev][0],
             lv = s->linelen[lev][1],
             mh = s->mod[lev][0],
             mv = s->mod[lev][1],
             lp;
-        int *l;
 
-        // VER_SD
-        l = line + mv;
-        for (lp = 0; lp < lh; lp++) {
-            int i, j = 0;
+        if (lh <= 0 || lv <= 0)
+            continue;
 
-            for (i = 0; i < lv; i++)
-                l[i] = t[w*i + lp];
+        // VER_SD (row-oriented, strictly before HOR_SD for bit-exact parity)
+        if (lv == 1) {
+            if (mv) {
+                for (lp = 0; lp < lh; lp++)
+                    t[lp] = (int32_t)((uint32_t)t[lp] << 1);
+            }
+        } else if (lv == 2) {
+            int32_t *r0 = t;
+            int32_t *r1 = t + w;
+            for (lp = 0; lp < lh; lp++) {
+                uint32_t e0 = mv ? r1[lp] : r0[lp];
+                uint32_t o0 = mv ? r0[lp] : r1[lp];
+                uint32_t o1 = o0 - (uint32_t)((int32_t)(e0 + e0) >> 1);
+                uint32_t e1 = e0 + (uint32_t)((int32_t)(o1 + o1 + 2U) >> 2);
+                r0[lp] = e1;
+                r1[lp] = o1;
+            }
+        } else if (lv == 3) {
+            int32_t *r0 = t;
+            int32_t *r1 = t + w;
+            int32_t *r2 = t + 2 * (ptrdiff_t)w;
+            if (!mv) {
+                for (lp = 0; lp < lh; lp++) {
+                    uint32_t e0  = r0[lp];
+                    uint32_t o0  = r1[lp];
+                    uint32_t e1  = r2[lp];
+                    uint32_t o1  = o0 - (uint32_t)((int32_t)(e0 + e1) >> 1);
+                    uint32_t add = (uint32_t)((int32_t)(o1 + o1 + 2U) >> 2);
+                    r0[lp] = e0 + add;
+                    r1[lp] = e1 + add;
+                    r2[lp] = o1;
+                }
+            } else {
+                for (lp = 0; lp < lh; lp++) {
+                    uint32_t o0   = r0[lp];
+                    uint32_t e0   = r1[lp];
+                    uint32_t o1   = r2[lp];
+                    uint32_t sub  = (uint32_t)((int32_t)(e0 + e0) >> 1);
+                    uint32_t o1_0 = o0 - sub;
+                    uint32_t o1_1 = o1 - sub;
+                    uint32_t e1_0 = e0 + (uint32_t)((int32_t)(o1_0 + o1_1 + 2U) >> 2);
+                    r0[lp] = e1_0;
+                    r1[lp] = o1_0;
+                    r2[lp] = o1_1;
+                }
+            }
+        } else if (s->dwt_ver_fwd_53_loop) {
+            int n_even = (lv + 1 - mv) >> 1;
+            int n_odd  = (lv + mv) >> 1;
+            ptrdiff_t src_stride_b = (ptrdiff_t)w * sizeof(int32_t);
+            ptrdiff_t dst_stride   = strip_w;
+            ptrdiff_t dst_stride_b = dst_stride * sizeof(int32_t);
+            int32_t *tmp_e = s->i_linebuf;
+            int32_t *tmp_o = s->i_linebuf + (ptrdiff_t)n_even * dst_stride;
+            DECLARE_ALIGNED(64, int32_t, state)[2 * FF_DWT_VER_STRIP_MAX];
+            int32_t *st0 = state;
+            int32_t *st1 = state + FF_DWT_VER_STRIP_MAX;
 
-            sd_1d53(line, mv, mv + lv);
+            for (int x0 = 0; x0 < lh; x0 += strip_w) {
+                int bw = FFMIN(strip_w, lh - x0);
+                const int32_t *src = t + x0;
 
-            // copy back and deinterleave
-            for (i =   mv; i < lv; i+=2, j++)
-                t[w*j + lp] = l[i];
-            for (i = 1-mv; i < lv; i+=2, j++)
-                t[w*j + lp] = l[i];
+                if (!mv) {
+                    const int32_t *r1 = src + w;
+                    const int32_t *r2 = src + 2 * (ptrdiff_t)w;
+                    for (int x = 0; x < bw; x++) {
+                        uint32_t e0   = src[x];
+                        uint32_t o0   = r1[x];
+                        uint32_t e1   = r2[x];
+                        uint32_t o1_0 = o0 - (uint32_t)((int32_t)(e0 + e1) >> 1);
+                        uint32_t e1_0 = e0 + (uint32_t)((int32_t)(o1_0 + o1_0 + 2U) >> 2);
+                        tmp_e[x] = e1_0;
+                        tmp_o[x] = o1_0;
+                        st0[x]   = e1;
+                        st1[x]   = o1_0;
+                    }
+                    s->dwt_ver_fwd_53_loop(src + 3 * (ptrdiff_t)w, src_stride_b,
+                                           tmp_e + dst_stride, tmp_o + dst_stride,
+                                           dst_stride_b, state, bw, n_even - 2);
+                } else {
+                    const int32_t *r1 = src + w;
+                    for (int x = 0; x < bw; x++) {
+                        uint32_t o0   = src[x];
+                        uint32_t e0   = r1[x];
+                        uint32_t o1_0 = o0 - (uint32_t)((int32_t)(e0 + e0) >> 1);
+                        tmp_o[x] = o1_0;
+                        st0[x]   = e0;
+                        st1[x]   = o1_0;
+                    }
+                    s->dwt_ver_fwd_53_loop(src + 2 * (ptrdiff_t)w, src_stride_b,
+                                           tmp_e, tmp_o + dst_stride,
+                                           dst_stride_b, state, bw, n_even - 1);
+                }
+
+                if (((mv + lv - 1) & 1) == 0) {
+                    int32_t *out_e_last = tmp_e + (ptrdiff_t)(n_even - 1) * dst_stride;
+                    for (int x = 0; x < bw; x++) {
+                        uint32_t ep  = st0[x];
+                        uint32_t o1p = st1[x];
+                        out_e_last[x] = ep + (uint32_t)((int32_t)(o1p + o1p + 2U) >> 2);
+                    }
+                } else {
+                    const int32_t *o_last = src + (ptrdiff_t)(lv - 1) * w;
+                    int32_t *out_e_last   = tmp_e + (ptrdiff_t)(n_even - 1) * dst_stride;
+                    int32_t *out_o_last   = tmp_o + (ptrdiff_t)(n_odd  - 1) * dst_stride;
+                    for (int x = 0; x < bw; x++) {
+                        uint32_t ep  = st0[x];
+                        uint32_t o1p = st1[x];
+                        uint32_t o1l = (uint32_t)o_last[x] - (uint32_t)((int32_t)(ep + ep) >> 1);
+                        out_o_last[x] = o1l;
+                        out_e_last[x] = ep + (uint32_t)((int32_t)(o1p + o1l + 2U) >> 2);
+                    }
+                }
+
+                for (int y = 0; y < lv; y++)
+                    memcpy(t + (ptrdiff_t)y * w + x0, tmp_e + (ptrdiff_t)y * dst_stride,
+                           bw * sizeof(int32_t));
+            }
+        } else {
+            int *line = s->i_linebuf + 3;
+            int *l = line + mv;
+            for (lp = 0; lp < lh; lp++) {
+                int i, j = 0;
+                for (i = 0; i < lv; i++)
+                    l[i] = t[w * i + lp];
+
+                sd_1d53(line, mv, mv + lv);
+
+                for (i = mv; i < lv; i += 2, j++)
+                    t[w * j + lp] = l[i];
+                for (i = 1 - mv; i < lv; i += 2, j++)
+                    t[w * j + lp] = l[i];
+            }
         }
 
         // HOR_SD
-        l = line + mh;
-        for (lp = 0; lp < lv; lp++){
-            int i, j = 0;
+        if (s->dwt_hor_fwd_53) {
+            for (lp = 0; lp < lv; lp++)
+                s->dwt_hor_fwd_53(t + (ptrdiff_t)w * lp, s->i_linebuf, lh, mh);
+        } else {
+            int *line = s->i_linebuf + 3;
+            int *l = line + mh;
+            for (lp = 0; lp < lv; lp++) {
+                int i, j = 0;
+                for (i = 0; i < lh; i++)
+                    l[i] = t[w * lp + i];
 
-            for (i = 0; i < lh; i++)
-                l[i] = t[w*lp + i];
+                sd_1d53(line, mh, mh + lh);
 
-            sd_1d53(line, mh, mh + lh);
-
-            // copy back and deinterleave
-            for (i =   mh; i < lh; i+=2, j++)
-                t[w*lp + j] = l[i];
-            for (i = 1-mh; i < lh; i+=2, j++)
-                t[w*lp + j] = l[i];
+                for (i = mh; i < lh; i += 2, j++)
+                    t[w * lp + j] = l[i];
+                for (i = 1 - mh; i < lh; i += 2, j++)
+                    t[w * lp + j] = l[i];
+            }
         }
     }
 }
@@ -240,61 +363,263 @@ static void sd_1d97_int(int *p, int i0, int i1)
 static void dwt_encode97_int(DWTContext *s, int *t)
 {
     int lev;
-    int w = s->linelen[s->ndeclevels-1][0];
-    int h = s->linelen[s->ndeclevels-1][1];
-    int i;
-    int *line = s->i_linebuf;
-    line += 5;
+    int w = s->linelen[s->ndeclevels - 1][0];
+    int h = s->linelen[s->ndeclevels - 1][1];
+    int strip_w = s->strip_w;
+    int use_fused_shift = (s->dwt_preshift_97 && s->dwt_unshift_97 && s->dwt_hor_fwd_97_int);
 
-    for (i = 0; i < w * h; i++)
-        t[i] *= 1 << I_PRESHIFT;
+    if (!use_fused_shift) {
+        for (int i = 0; i < w * h; i++)
+            t[i] = (int32_t)((uint32_t)t[i] << I_PRESHIFT);
+    }
 
-    for (lev = s->ndeclevels-1; lev >= 0; lev--){
+    for (lev = s->ndeclevels - 1; lev >= 0; lev--) {
         int lh = s->linelen[lev][0],
             lv = s->linelen[lev][1],
             mh = s->mod[lev][0],
             mv = s->mod[lev][1],
             lp;
-        int *l;
+        int is_first = (lev == s->ndeclevels - 1);
 
-        // VER_SD
-        l = line + mv;
-        for (lp = 0; lp < lh; lp++) {
-            int i, j = 0;
+        if (lh <= 0 || lv <= 0)
+            continue;
 
-            for (i = 0; i < lv; i++)
-                l[i] = t[w*i + lp];
+        // VER_SD (row-oriented, strictly before HOR_SD for bit-exact parity)
+        if (lv == 1) {
+            if (is_first && use_fused_shift)
+                s->dwt_preshift_97(t, 0, lh, 1);
+            if (mv) {
+                for (lp = 0; lp < lh; lp++)
+                    t[lp] = (int32_t)((t[lp] * I_LFTG_X + (1 << 14)) >> 15);
+            } else {
+                for (lp = 0; lp < lh; lp++)
+                    t[lp] = (int32_t)((t[lp] * I_LFTG_K + (1 << 15)) >> 16);
+            }
+        } else if (lv < 6) {
+            int n_even = (lv + 1 - mv) >> 1;
+            int n_odd  = (lv + mv) >> 1;
+            int32_t eb[3][FF_DWT_VER_STRIP_MAX];
+            int32_t ob[3][FF_DWT_VER_STRIP_MAX];
 
-            sd_1d97_int(line, mv, mv + lv);
+            for (int x0 = 0; x0 < lh; x0 += strip_w) {
+                int bw = FFMIN(strip_w, lh - x0);
+                if (is_first && use_fused_shift)
+                    s->dwt_preshift_97(t + x0, (ptrdiff_t)w * sizeof(int32_t), bw, lv);
+                for (int k = 0; k < n_even; k++)
+                    memcpy(eb[k], t + (ptrdiff_t)(2 * k + mv) * w + x0, bw * sizeof(int32_t));
+                for (int k = 0; k < n_odd; k++)
+                    memcpy(ob[k], t + (ptrdiff_t)(2 * k + (1 - mv)) * w + x0, bw * sizeof(int32_t));
 
-            // copy back and deinterleave
-            for (i =   mv; i < lv; i+=2, j++)
-                t[w*j + lp] = l[i];
-            for (i = 1-mv; i < lv; i+=2, j++)
-                t[w*j + lp] = l[i];
+                for (int k = 0; k < n_odd; k++) {
+                    int el = mv ? FFMAX(k - 1, 0) : k;
+                    int er = mv ? FFMIN(k, n_even - 1) : FFMIN(k + 1, n_even - 1);
+                    for (int x = 0; x < bw; x++) {
+                        int64_t sum = eb[el][x] + (int64_t)eb[er][x];
+                        ob[k][x] = (int32_t)((uint32_t)ob[k][x] - (uint32_t)(int32_t)sum
+                                             - (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * sum + (1 << 15)) >> 16));
+                    }
+                }
+                for (int k = 0; k < n_even; k++) {
+                    int ol = mv ? k : FFMAX(k - 1, 0);
+                    int or = mv ? FFMIN(k + 1, n_odd - 1) : FFMIN(k, n_odd - 1);
+                    for (int x = 0; x < bw; x++)
+                        eb[k][x] = (int32_t)((uint32_t)eb[k][x] - (uint32_t)(int32_t)((I_LFTG_BETA * (ob[ol][x] + (int64_t)ob[or][x]) + (1 << 15)) >> 16));
+                }
+                for (int k = 0; k < n_odd; k++) {
+                    int el = mv ? FFMAX(k - 1, 0) : k;
+                    int er = mv ? FFMIN(k, n_even - 1) : FFMIN(k + 1, n_even - 1);
+                    for (int x = 0; x < bw; x++)
+                        ob[k][x] = (int32_t)((uint32_t)ob[k][x] + (uint32_t)(int32_t)((I_LFTG_GAMMA * (eb[el][x] + (int64_t)eb[er][x]) + (1 << 15)) >> 16));
+                }
+                for (int k = 0; k < n_even; k++) {
+                    int ol = mv ? k : FFMAX(k - 1, 0);
+                    int or = mv ? FFMIN(k + 1, n_odd - 1) : FFMIN(k, n_odd - 1);
+                    for (int x = 0; x < bw; x++)
+                        eb[k][x] = (int32_t)((uint32_t)eb[k][x] + (uint32_t)(int32_t)((I_LFTG_DELTA * (ob[ol][x] + (int64_t)ob[or][x]) + (1 << 15)) >> 16));
+                }
+
+                for (int k = 0; k < n_even; k++)
+                    memcpy(t + (ptrdiff_t)k * w + x0, eb[k], bw * sizeof(int32_t));
+                for (int k = 0; k < n_odd; k++)
+                    memcpy(t + (ptrdiff_t)(n_even + k) * w + x0, ob[k], bw * sizeof(int32_t));
+            }
+        } else if (s->dwt_ver_fwd_97_int_loop) {
+            int n_even = (lv + 1 - mv) >> 1;
+            int n_odd  = (lv + mv) >> 1;
+            ptrdiff_t src_stride_b = (ptrdiff_t)w * sizeof(int32_t);
+            ptrdiff_t dst_stride   = strip_w;
+            ptrdiff_t dst_stride_b = dst_stride * sizeof(int32_t);
+            int32_t *tmp_e = s->i_linebuf;
+            int32_t *tmp_o = s->i_linebuf + (ptrdiff_t)n_even * dst_stride;
+            DECLARE_ALIGNED(64, int32_t, state)[4 * FF_DWT_VER_STRIP_MAX];
+            int32_t *st0 = state;
+            int32_t *st1 = state + FF_DWT_VER_STRIP_MAX;
+            int32_t *st2 = state + 2 * FF_DWT_VER_STRIP_MAX;
+            int32_t *st3 = state + 3 * FF_DWT_VER_STRIP_MAX;
+
+            for (int x0 = 0; x0 < lh; x0 += strip_w) {
+                int bw = FFMIN(strip_w, lh - x0);
+                int32_t *src = t + x0;
+
+                if (is_first && use_fused_shift)
+                    s->dwt_preshift_97(src, src_stride_b, bw, lv);
+
+                if (!mv) {
+                    const int32_t *r1 = src + w;
+                    const int32_t *r2 = src + 2 * (ptrdiff_t)w;
+                    const int32_t *r3 = src + 3 * (ptrdiff_t)w;
+                    const int32_t *r4 = src + 4 * (ptrdiff_t)w;
+                    for (int x = 0; x < bw; x++) {
+                        int32_t e00 = src[x];
+                        int32_t o00 = r1[x];
+                        int32_t e01 = r2[x];
+                        int32_t o01 = r3[x];
+                        int32_t e02 = r4[x];
+                        int64_t s0  = e00 + (int64_t)e01;
+                        int32_t o10 = (int32_t)((uint32_t)o00 - (uint32_t)(int32_t)s0 - (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * s0 + (1 << 15)) >> 16));
+                        int32_t e10 = (int32_t)((uint32_t)e00 - (uint32_t)(int32_t)((I_LFTG_BETA * (o10 + (int64_t)o10) + (1 << 15)) >> 16));
+                        int64_t s1  = e01 + (int64_t)e02;
+                        int32_t o11 = (int32_t)((uint32_t)o01 - (uint32_t)(int32_t)s1 - (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * s1 + (1 << 15)) >> 16));
+                        int32_t e11 = (int32_t)((uint32_t)e01 - (uint32_t)(int32_t)((I_LFTG_BETA  * (o10 + (int64_t)o11) + (1 << 15)) >> 16));
+                        int32_t o20 = (int32_t)((uint32_t)o10 + (uint32_t)(int32_t)((I_LFTG_GAMMA * (e10 + (int64_t)e11) + (1 << 15)) >> 16));
+                        int32_t e20 = (int32_t)((uint32_t)e10 + (uint32_t)(int32_t)((I_LFTG_DELTA * (o20 + (int64_t)o20) + (1 << 15)) >> 16));
+                        tmp_e[x] = e20;
+                        tmp_o[x] = o20;
+                        st0[x]   = e02;
+                        st1[x]   = o11;
+                        st2[x]   = e11;
+                        st3[x]   = o20;
+                    }
+                    s->dwt_ver_fwd_97_int_loop(src + 5 * (ptrdiff_t)w, src_stride_b,
+                                               tmp_e + dst_stride, tmp_o + dst_stride,
+                                               dst_stride_b, state, bw, n_even - 3);
+                } else {
+                    const int32_t *r1 = src + w;
+                    const int32_t *r2 = src + 2 * (ptrdiff_t)w;
+                    const int32_t *r3 = src + 3 * (ptrdiff_t)w;
+                    for (int x = 0; x < bw; x++) {
+                        int32_t o00 = src[x];
+                        int32_t e00 = r1[x];
+                        int32_t o01 = r2[x];
+                        int32_t e01 = r3[x];
+                        int64_t s0  = e00 + (int64_t)e00;
+                        int32_t o10 = (int32_t)((uint32_t)o00 - (uint32_t)(int32_t)s0 - (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * s0 + (1 << 15)) >> 16));
+                        int64_t s1  = e00 + (int64_t)e01;
+                        int32_t o11 = (int32_t)((uint32_t)o01 - (uint32_t)(int32_t)s1 - (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * s1 + (1 << 15)) >> 16));
+                        int32_t e10 = (int32_t)((uint32_t)e00 - (uint32_t)(int32_t)((I_LFTG_BETA  * (o10 + (int64_t)o11) + (1 << 15)) >> 16));
+                        int32_t o20 = (int32_t)((uint32_t)o10 + (uint32_t)(int32_t)((I_LFTG_GAMMA * (e10 + (int64_t)e10) + (1 << 15)) >> 16));
+                        tmp_o[x] = o20;
+                        st0[x]   = e01;
+                        st1[x]   = o11;
+                        st2[x]   = e10;
+                        st3[x]   = o20;
+                    }
+                    s->dwt_ver_fwd_97_int_loop(src + 4 * (ptrdiff_t)w, src_stride_b,
+                                               tmp_e, tmp_o + dst_stride,
+                                               dst_stride_b, state, bw, n_even - 2);
+                }
+
+                if (((mv + lv - 1) & 1) == 0) {
+                    int32_t *out_em2 = tmp_e + (ptrdiff_t)(n_even - 2) * dst_stride;
+                    int32_t *out_em1 = tmp_e + (ptrdiff_t)(n_even - 1) * dst_stride;
+                    int32_t *out_om1 = tmp_o + (ptrdiff_t)(n_odd  - 1) * dst_stride;
+                    for (int x = 0; x < bw; x++) {
+                        int32_t ep  = st0[x];
+                        int32_t o1p = st1[x];
+                        int32_t e1p = st2[x];
+                        int32_t o2p = st3[x];
+                        int32_t e1c = (int32_t)((uint32_t)ep  - (uint32_t)(int32_t)((I_LFTG_BETA  * (o1p + (int64_t)o1p) + (1 << 15)) >> 16));
+                        int32_t o2c = (int32_t)((uint32_t)o1p + (uint32_t)(int32_t)((I_LFTG_GAMMA * (e1p + (int64_t)e1c) + (1 << 15)) >> 16));
+                        int32_t e2p = (int32_t)((uint32_t)e1p + (uint32_t)(int32_t)((I_LFTG_DELTA * (o2p + (int64_t)o2c) + (1 << 15)) >> 16));
+                        int32_t e2c = (int32_t)((uint32_t)e1c + (uint32_t)(int32_t)((I_LFTG_DELTA * (o2c + (int64_t)o2c) + (1 << 15)) >> 16));
+                        out_om1[x] = o2c;
+                        out_em2[x] = e2p;
+                        out_em1[x] = e2c;
+                    }
+                } else {
+                    const int32_t *o_last = src + (ptrdiff_t)(lv - 1) * w;
+                    int32_t *out_em2 = tmp_e + (ptrdiff_t)(n_even - 2) * dst_stride;
+                    int32_t *out_em1 = tmp_e + (ptrdiff_t)(n_even - 1) * dst_stride;
+                    int32_t *out_om2 = tmp_o + (ptrdiff_t)(n_odd  - 2) * dst_stride;
+                    int32_t *out_om1 = tmp_o + (ptrdiff_t)(n_odd  - 1) * dst_stride;
+                    for (int x = 0; x < bw; x++) {
+                        int32_t ep  = st0[x];
+                        int32_t o1p = st1[x];
+                        int32_t e1p = st2[x];
+                        int32_t o2p = st3[x];
+                        int64_t sl  = ep + (int64_t)ep;
+                        int32_t o1l = (int32_t)((uint32_t)o_last[x] - (uint32_t)(int32_t)sl - (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * sl + (1 << 15)) >> 16));
+                        int32_t e1c = (int32_t)((uint32_t)ep  - (uint32_t)(int32_t)((I_LFTG_BETA  * (o1p + (int64_t)o1l) + (1 << 15)) >> 16));
+                        int32_t o2c = (int32_t)((uint32_t)o1p + (uint32_t)(int32_t)((I_LFTG_GAMMA * (e1p + (int64_t)e1c) + (1 << 15)) >> 16));
+                        int32_t e2p = (int32_t)((uint32_t)e1p + (uint32_t)(int32_t)((I_LFTG_DELTA * (o2p + (int64_t)o2c) + (1 << 15)) >> 16));
+                        int32_t o2l = (int32_t)((uint32_t)o1l + (uint32_t)(int32_t)((I_LFTG_GAMMA * (e1c + (int64_t)e1c) + (1 << 15)) >> 16));
+                        int32_t e2c = (int32_t)((uint32_t)e1c + (uint32_t)(int32_t)((I_LFTG_DELTA * (o2c + (int64_t)o2l) + (1 << 15)) >> 16));
+                        out_om2[x] = o2c;
+                        out_om1[x] = o2l;
+                        out_em2[x] = e2p;
+                        out_em1[x] = e2c;
+                    }
+                }
+
+                for (int y = 0; y < lv; y++)
+                    memcpy(t + (ptrdiff_t)y * w + x0, tmp_e + (ptrdiff_t)y * dst_stride,
+                           bw * sizeof(int32_t));
+            }
+        } else {
+            int *line = s->i_linebuf + 5;
+            int *l = line + mv;
+            if (is_first && use_fused_shift)
+                s->dwt_preshift_97(t, (ptrdiff_t)w * sizeof(int32_t), lh, lv);
+            for (lp = 0; lp < lh; lp++) {
+                int i, j = 0;
+                for (i = 0; i < lv; i++)
+                    l[i] = t[w * i + lp];
+
+                sd_1d97_int(line, mv, mv + lv);
+
+                for (i = mv; i < lv; i += 2, j++)
+                    t[w * j + lp] = l[i];
+                for (i = 1 - mv; i < lv; i += 2, j++)
+                    t[w * j + lp] = l[i];
+            }
         }
 
-        // HOR_SD
-        l = line + mh;
-        for (lp = 0; lp < lv; lp++){
-            int i, j = 0;
+        // HOR_SD + L1-hot fused unshift of completed high-pass (and final LL) subbands
+        if (s->dwt_hor_fwd_97_int) {
+            int n_even_h = (lh + 1 - mh) >> 1;
+            int n_even_v = (lv + 1 - mv) >> 1;
+            for (lp = 0; lp < lv; lp++) {
+                int32_t *row = t + (ptrdiff_t)w * lp;
+                s->dwt_hor_fwd_97_int(row, s->i_linebuf, lh, mh);
+                if (use_fused_shift) {
+                    if (lev == 0 || lp >= n_even_v)
+                        s->dwt_unshift_97(row, lh);
+                    else if (lh > n_even_h)
+                        s->dwt_unshift_97(row + n_even_h, lh - n_even_h);
+                }
+            }
+        } else {
+            int *line = s->i_linebuf + 5;
+            int *l = line + mh;
+            for (lp = 0; lp < lv; lp++) {
+                int i, j = 0;
+                for (i = 0; i < lh; i++)
+                    l[i] = t[w * lp + i];
 
-            for (i = 0; i < lh; i++)
-                l[i] = t[w*lp + i];
+                sd_1d97_int(line, mh, mh + lh);
 
-            sd_1d97_int(line, mh, mh + lh);
-
-            // copy back and deinterleave
-            for (i =   mh; i < lh; i+=2, j++)
-                t[w*lp + j] = l[i];
-            for (i = 1-mh; i < lh; i+=2, j++)
-                t[w*lp + j] = l[i];
+                for (i = mh; i < lh; i += 2, j++)
+                    t[w * lp + j] = l[i];
+                for (i = 1 - mh; i < lh; i += 2, j++)
+                    t[w * lp + j] = l[i];
+            }
         }
-
     }
 
-    for (i = 0; i < w * h; i++)
-        t[i] = (t[i] + ((1<<(I_PRESHIFT))>>1)) >> (I_PRESHIFT);
+    if (!use_fused_shift) {
+        for (int i = 0; i < w * h; i++)
+            t[i] = (t[i] + ((1 << I_PRESHIFT) >> 1)) >> I_PRESHIFT;
+    }
 }
 
 static void sr_1d53(unsigned *p, int i0, int i1)
@@ -1004,23 +1329,35 @@ int ff_jpeg2000_dwt_init(DWTContext *s, int border[2][2],
 
     s->ndeclevels = decomp_levels;
     s->type       = type;
-    s->dwt_hor_53            = NULL;
-    s->dwt_hor_97_float      = NULL;
-    s->dwt_hor_97_int        = NULL;
-    s->dwt_ver_53_loop       = NULL;
-    s->dwt_ver_97_float_loop = NULL;
-    s->dwt_ver_97_int_loop   = NULL;
+    s->dwt_hor_53              = NULL;
+    s->dwt_hor_97_float        = NULL;
+    s->dwt_hor_97_int          = NULL;
+    s->dwt_ver_53_loop         = NULL;
+    s->dwt_ver_97_float_loop   = NULL;
+    s->dwt_ver_97_int_loop     = NULL;
+    s->dwt_hor_fwd_53          = NULL;
+    s->dwt_hor_fwd_97_int      = NULL;
+    s->dwt_ver_fwd_53_loop     = NULL;
+    s->dwt_ver_fwd_97_int_loop = NULL;
+    s->dwt_preshift_97         = NULL;
+    s->dwt_unshift_97          = NULL;
 
-#if CONFIG_JPEG2000_DECODER
+#if CONFIG_JPEG2000DSP
     {
         Jpeg2000DSPContext dsp;
         ff_jpeg2000dsp_init(&dsp);
-        s->dwt_hor_53            = dsp.dwt_hor_53;
-        s->dwt_hor_97_float      = dsp.dwt_hor_97_float;
-        s->dwt_hor_97_int        = dsp.dwt_hor_97_int;
-        s->dwt_ver_53_loop       = dsp.dwt_ver_53_loop;
-        s->dwt_ver_97_float_loop = dsp.dwt_ver_97_float_loop;
-        s->dwt_ver_97_int_loop   = dsp.dwt_ver_97_int_loop;
+        s->dwt_hor_53              = dsp.dwt_hor_53;
+        s->dwt_hor_97_float        = dsp.dwt_hor_97_float;
+        s->dwt_hor_97_int          = dsp.dwt_hor_97_int;
+        s->dwt_ver_53_loop         = dsp.dwt_ver_53_loop;
+        s->dwt_ver_97_float_loop   = dsp.dwt_ver_97_float_loop;
+        s->dwt_ver_97_int_loop     = dsp.dwt_ver_97_int_loop;
+        s->dwt_hor_fwd_53          = dsp.dwt_hor_fwd_53;
+        s->dwt_hor_fwd_97_int      = dsp.dwt_hor_fwd_97_int;
+        s->dwt_ver_fwd_53_loop     = dsp.dwt_ver_fwd_53_loop;
+        s->dwt_ver_fwd_97_int_loop = dsp.dwt_ver_fwd_97_int_loop;
+        s->dwt_preshift_97         = dsp.dwt_preshift_97;
+        s->dwt_unshift_97          = dsp.dwt_unshift_97;
     }
 #endif
 

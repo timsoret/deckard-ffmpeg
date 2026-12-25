@@ -27,6 +27,8 @@
 #include <stdint.h>
 #include "jpeg2000dwt.h"
 
+#define FF_J2K_COL_OR_STRIDE 64
+
 typedef struct Jpeg2000DSPContext {
     void (*mct_decode[FF_DWT_NB])(void *src0, void *src1, void *src2, int csize);
 
@@ -46,6 +48,38 @@ typedef struct Jpeg2000DSPContext {
                                 ptrdiff_t src_stride, int32_t *dst,
                                 ptrdiff_t dst_stride, int32_t *state,
                                 int width, int n_iters);
+
+    void (*dwt_hor_fwd_53)(int32_t *data, int32_t *tmp, int len, int cas);
+    void (*dwt_hor_fwd_97_int)(int32_t *data, int32_t *tmp, int len, int cas);
+
+    void (*dwt_ver_fwd_53_loop)(const int32_t *src, ptrdiff_t src_stride,
+                                int32_t *dst_e, int32_t *dst_o,
+                                ptrdiff_t dst_stride, int32_t *state,
+                                int width, int n_iters);
+    void (*dwt_ver_fwd_97_int_loop)(const int32_t *src, ptrdiff_t src_stride,
+                                    int32_t *dst_e, int32_t *dst_o,
+                                    ptrdiff_t dst_stride, int32_t *state,
+                                    int width, int n_iters);
+
+    void (*dwt_preshift_97)(int32_t *data, ptrdiff_t stride,
+                            int width, int height);
+    void (*dwt_unshift_97)(int32_t *data, int len);
+
+    int  (*cblk_quant_prep_53)(int32_t *dst_data, uint16_t *dst_flags,
+                               int32_t *col_or, ptrdiff_t t1_stride,
+                               const int32_t *src, ptrdiff_t src_stride,
+                               int width, int height);
+    int  (*cblk_quant_prep_97)(int32_t *dst_data, uint16_t *dst_flags,
+                               int32_t *col_or, ptrdiff_t t1_stride,
+                               const int32_t *src, ptrdiff_t src_stride,
+                               int width, int height, int32_t multiplier);
+
+    void (*copy_plane_8)(int32_t *dst, const uint8_t *src,
+                         ptrdiff_t src_linesize, int width, int height,
+                         int bias);
+    void (*copy_plane_16)(int32_t *dst, const uint16_t *src,
+                          ptrdiff_t src_linesize, int width, int height,
+                          int bias);
 } Jpeg2000DSPContext;
 
 extern const float ff_jpeg2000_f_ict_params[4];
