@@ -23,10 +23,10 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA
+SECTION_RODATA 64
 
 pb_1: times 16 db 1
-pw_1: times  8 dw 1
+pw_1: times 32 dw 1
 
 SECTION .text
 
@@ -233,3 +233,515 @@ INIT_XMM ssse3
 YADIF
 INIT_XMM sse2
 YADIF
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+
+%macro LOAD8_AVX2 3
+%if %3 == 16
+    vpmovzxbw ym%1, %2
+%elif %3 == 8
+    vpmovzxbw xm%1, %2
+%else
+    movzx tmpd, byte %2
+    vmovd xm%1, tmpd
+%endif
+%endmacro
+
+%macro STORE8_AVX2 1
+%if %1 == 16
+    vextracti128 xm2, ym1, 1
+    vpackuswb    xm1, xm1, xm2
+    vmovdqu   [dstq], xm1
+%elif %1 == 8
+    vpackuswb    xm1, xm1, xm1
+    vmovq     [dstq], xm1
+%else
+    vmovd       tmpd, xm1
+    mov       [dstq], tmpb
+%endif
+%endmacro
+
+%macro FILTER_AVX2_BODY 5
+; %1: reg prefix (m or xm), %2: prev2, %3: next2, %4: label suffix, %5: width (16, 8, or 1)
+    LOAD8_AVX2 8,  [curq + t1], %5
+    LOAD8_AVX2 9,  [curq + t0], %5
+    LOAD8_AVX2 2,  [%2], %5
+    LOAD8_AVX2 3,  [%3], %5
+    vpaddw    %1 %+ 10, %1 %+ 2, %1 %+ 3
+    vpsrlw    %1 %+ 10, %1 %+ 10, 1
+    vpsubw    %1 %+ 11, %1 %+ 2, %1 %+ 3
+    vpabsw    %1 %+ 11, %1 %+ 11
+    vpsrlw    %1 %+ 11, %1 %+ 11, 1
+
+    LOAD8_AVX2 3,  [prevq + t1], %5
+    LOAD8_AVX2 4,  [prevq + t0], %5
+    vpsubw    %1 %+ 3, %1 %+ 3, %1 %+ 8
+    vpsubw    %1 %+ 4, %1 %+ 4, %1 %+ 9
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpabsw    %1 %+ 4, %1 %+ 4
+    vpaddw    %1 %+ 3, %1 %+ 3, %1 %+ 4
+    vpsrlw    %1 %+ 3, %1 %+ 3, 1
+    vpmaxsw   %1 %+ 11, %1 %+ 11, %1 %+ 3
+
+    LOAD8_AVX2 3,  [nextq + t1], %5
+    LOAD8_AVX2 4,  [nextq + t0], %5
+    vpsubw    %1 %+ 3, %1 %+ 3, %1 %+ 8
+    vpsubw    %1 %+ 4, %1 %+ 4, %1 %+ 9
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpabsw    %1 %+ 4, %1 %+ 4
+    vpaddw    %1 %+ 3, %1 %+ 3, %1 %+ 4
+    vpsrlw    %1 %+ 3, %1 %+ 3, 1
+    vpmaxsw   %1 %+ 11, %1 %+ 11, %1 %+ 3
+
+    ; Spatial j = 0
+    vpaddw    %1 %+ 1, %1 %+ 8, %1 %+ 9
+    vpsrlw    %1 %+ 1, %1 %+ 1, 1
+    vpsubw    %1 %+ 0, %1 %+ 8, %1 %+ 9
+    vpabsw    %1 %+ 0, %1 %+ 0
+
+    LOAD8_AVX2 12, [curq + t1 - 1], %5
+    LOAD8_AVX2 15, [curq + t0 - 1], %5
+    vpsubw    %1 %+ 2, %1 %+ 12, %1 %+ 15
+    vpabsw    %1 %+ 2, %1 %+ 2
+    vpaddw    %1 %+ 0, %1 %+ 0, %1 %+ 2
+
+    LOAD8_AVX2 14, [curq + t1 + 1], %5
+    LOAD8_AVX2 13, [curq + t0 + 1], %5
+    vpsubw    %1 %+ 3, %1 %+ 14, %1 %+ 13
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpaddw    %1 %+ 0, %1 %+ 0, %1 %+ 3
+    vpsubw    %1 %+ 0, %1 %+ 0, [pw_1]
+
+    ; j = -1 (CHECK1)
+    LOAD8_AVX2 4,  [curq + t1 - 2], %5
+    LOAD8_AVX2 7,  [curq + t0 + 2], %5
+    vpsubw    %1 %+ 2, %1 %+ 4, %1 %+ 9
+    vpabsw    %1 %+ 2, %1 %+ 2
+    vpsubw    %1 %+ 3, %1 %+ 12, %1 %+ 13
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpaddw    %1 %+ 5, %1 %+ 12, %1 %+ 13
+    vpsrlw    %1 %+ 5, %1 %+ 5, 1
+    vpaddw    %1 %+ 2, %1 %+ 2, %1 %+ 3
+    vpsubw    %1 %+ 3, %1 %+ 8, %1 %+ 7
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpaddw    %1 %+ 2, %1 %+ 2, %1 %+ 3
+    vpcmpgtw  %1 %+ 6, %1 %+ 0, %1 %+ 2
+    vpminsw   %1 %+ 0, %1 %+ 0, %1 %+ 2
+    vpblendvb %1 %+ 1, %1 %+ 1, %1 %+ 5, %1 %+ 6
+
+    ; j = -2 (CHECK2)
+    LOAD8_AVX2 2,  [curq + t1 - 3], %5
+    LOAD8_AVX2 3,  [curq + t0 + 3], %5
+    vpsubw    %1 %+ 2, %1 %+ 2, %1 %+ 13
+    vpabsw    %1 %+ 2, %1 %+ 2
+    vpsubw    %1 %+ 3, %1 %+ 12, %1 %+ 3
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpaddw    %1 %+ 2, %1 %+ 2, %1 %+ 3
+    vpsubw    %1 %+ 3, %1 %+ 4, %1 %+ 7
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpaddw    %1 %+ 5, %1 %+ 4, %1 %+ 7
+    vpsrlw    %1 %+ 5, %1 %+ 5, 1
+    vpaddw    %1 %+ 2, %1 %+ 2, %1 %+ 3
+    vpcmpgtw  %1 %+ 3, %1 %+ 0, %1 %+ 2
+    vpand     %1 %+ 3, %1 %+ 3, %1 %+ 6
+    vpblendvb %1 %+ 0, %1 %+ 0, %1 %+ 2, %1 %+ 3
+    vpblendvb %1 %+ 1, %1 %+ 1, %1 %+ 5, %1 %+ 3
+
+    ; j = +1 (CHECK1)
+    LOAD8_AVX2 4,  [curq + t0 - 2], %5
+    LOAD8_AVX2 7,  [curq + t1 + 2], %5
+    vpsubw    %1 %+ 2, %1 %+ 8, %1 %+ 4
+    vpabsw    %1 %+ 2, %1 %+ 2
+    vpsubw    %1 %+ 3, %1 %+ 14, %1 %+ 15
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpaddw    %1 %+ 5, %1 %+ 14, %1 %+ 15
+    vpsrlw    %1 %+ 5, %1 %+ 5, 1
+    vpaddw    %1 %+ 2, %1 %+ 2, %1 %+ 3
+    vpsubw    %1 %+ 3, %1 %+ 7, %1 %+ 9
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpaddw    %1 %+ 2, %1 %+ 2, %1 %+ 3
+    vpcmpgtw  %1 %+ 6, %1 %+ 0, %1 %+ 2
+    vpminsw   %1 %+ 0, %1 %+ 0, %1 %+ 2
+    vpblendvb %1 %+ 1, %1 %+ 1, %1 %+ 5, %1 %+ 6
+
+    ; j = +2 (CHECK2)
+    LOAD8_AVX2 2,  [curq + t0 - 3], %5
+    LOAD8_AVX2 3,  [curq + t1 + 3], %5
+    vpsubw    %1 %+ 2, %1 %+ 14, %1 %+ 2
+    vpabsw    %1 %+ 2, %1 %+ 2
+    vpsubw    %1 %+ 3, %1 %+ 3, %1 %+ 15
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpaddw    %1 %+ 2, %1 %+ 2, %1 %+ 3
+    vpsubw    %1 %+ 3, %1 %+ 7, %1 %+ 4
+    vpabsw    %1 %+ 3, %1 %+ 3
+    vpaddw    %1 %+ 5, %1 %+ 7, %1 %+ 4
+    vpsrlw    %1 %+ 5, %1 %+ 5, 1
+    vpaddw    %1 %+ 2, %1 %+ 2, %1 %+ 3
+    vpcmpgtw  %1 %+ 3, %1 %+ 0, %1 %+ 2
+    vpand     %1 %+ 3, %1 %+ 3, %1 %+ 6
+    vpblendvb %1 %+ 1, %1 %+ 1, %1 %+ 5, %1 %+ 3
+
+    test      moded, 2
+    jnz .end_%4
+    LOAD8_AVX2 2,  [%2 + t1*2], %5
+    LOAD8_AVX2 4,  [%3 + t1*2], %5
+    LOAD8_AVX2 3,  [%2 + t0*2], %5
+    LOAD8_AVX2 5,  [%3 + t0*2], %5
+    vpaddw    %1 %+ 2, %1 %+ 2, %1 %+ 4
+    vpaddw    %1 %+ 3, %1 %+ 3, %1 %+ 5
+    vpsrlw    %1 %+ 2, %1 %+ 2, 1
+    vpsrlw    %1 %+ 3, %1 %+ 3, 1
+    vpsubw    %1 %+ 2, %1 %+ 2, %1 %+ 8
+    vpsubw    %1 %+ 3, %1 %+ 3, %1 %+ 9
+    vpsubw    %1 %+ 4, %1 %+ 10, %1 %+ 8
+    vpsubw    %1 %+ 5, %1 %+ 10, %1 %+ 9
+    vpminsw   %1 %+ 6, %1 %+ 2, %1 %+ 3
+    vpmaxsw   %1 %+ 2, %1 %+ 2, %1 %+ 3
+    vpmaxsw   %1 %+ 6, %1 %+ 6, %1 %+ 4
+    vpminsw   %1 %+ 2, %1 %+ 2, %1 %+ 4
+    vpmaxsw   %1 %+ 6, %1 %+ 6, %1 %+ 5
+    vpminsw   %1 %+ 2, %1 %+ 2, %1 %+ 5
+    vpxor     %1 %+ 4, %1 %+ 4, %1 %+ 4
+    vpmaxsw   %1 %+ 11, %1 %+ 11, %1 %+ 2
+    vpsubw    %1 %+ 4, %1 %+ 4, %1 %+ 6
+    vpmaxsw   %1 %+ 11, %1 %+ 11, %1 %+ 4
+
+.end_%4:
+    vpsubw    %1 %+ 2, %1 %+ 10, %1 %+ 11
+    vpaddw    %1 %+ 3, %1 %+ 10, %1 %+ 11
+    vpmaxsw   %1 %+ 1, %1 %+ 1, %1 %+ 2
+    vpminsw   %1 %+ 1, %1 %+ 1, %1 %+ 3
+    STORE8_AVX2 %5
+%endmacro
+
+%macro FILTER_AVX2 3
+    cmp wq, 16
+    jl .small_%1
+.loop16_%1:
+    FILTER_AVX2_BODY ym, %2, %3, y%1, 16
+    sub wq, 16
+    jle .ret
+    cmp wq, 16
+    jge .adv16_%1
+    add  dstq, wq
+    add prevq, wq
+    add  curq, wq
+    add nextq, wq
+    mov    wq, 16
+    jmp .loop16_%1
+.adv16_%1:
+    add  dstq, 16
+    add prevq, 16
+    add  curq, 16
+    add nextq, 16
+    jmp .loop16_%1
+
+.small_%1:
+    cmp wq, 8
+    jl .loop1_%1
+.loop8_%1:
+    FILTER_AVX2_BODY xm, %2, %3, x%1, 8
+    sub wq, 8
+    jle .ret
+    add  dstq, wq
+    add prevq, wq
+    add  curq, wq
+    add nextq, wq
+    mov    wq, 8
+    jmp .loop8_%1
+
+.loop1_%1:
+    FILTER_AVX2_BODY xm, %2, %3, s%1, 1
+    inc  dstq
+    inc prevq
+    inc  curq
+    inc nextq
+    dec    wq
+    jg .loop1_%1
+%endmacro
+
+INIT_YMM avx2
+cglobal yadif_filter_line, 4, 10, 16, 0, dst, prev, cur, next, w, prefs, \
+                                         mrefs, parity, mode, tmp
+    movsxd       wq, DWORD r4m
+    test         wq, wq
+    jle .ret
+    movsxd       r5, DWORD r5m
+    movsxd       r6, DWORD r6m
+    mov     parityd, DWORD paritym
+    mov       moded, DWORD r8m
+    DECLARE_REG_TMP 5, 6
+
+    test    parityd, parityd
+    jz .parity0
+    FILTER_AVX2 1, prevq, curq
+    jmp .ret
+
+.parity0:
+    FILTER_AVX2 0, curq, nextq
+
+.ret:
+    RET
+
+%if HAVE_AVX512_EXTERNAL
+%macro LOAD8_AVX512 3
+%if %3 == 32
+    vpmovzxbw m%1, %2
+%elif %3 == 16
+    vpmovzxbw ym%1, %2
+%elif %3 == 8
+    vpmovzxbw xm%1, %2
+%else
+    movzx tmpd, byte %2
+    vmovd xm%1, tmpd
+%endif
+%endmacro
+
+%macro STORE8_AVX512 1
+%if %1 == 32
+    vpmovwb   [dstq], m1
+%elif %1 == 16
+    vpmovwb   [dstq], ym1
+%elif %1 == 8
+    vpmovwb   [dstq], xm1
+%else
+    vmovd       tmpd, xm1
+    mov       [dstq], tmpb
+%endif
+%endmacro
+
+%macro FILTER8_AVX512_BODY 5
+; %1: reg prefix (m, ym, or xm), %2: prev2, %3: next2, %4: label suffix, %5: width (32, 16, 8, or 1)
+    LOAD8_AVX512 8,  [curq + t1], %5
+    LOAD8_AVX512 9,  [curq + t0], %5
+    LOAD8_AVX512 2,  [%2], %5
+    LOAD8_AVX512 3,  [%3], %5
+    vpaddw    %1 %+ 10, %1 %+ 2, %1 %+ 3
+    vpsrlw    %1 %+ 10, %1 %+ 10, 1
+    vpsubw    %1 %+ 11, %1 %+ 2, %1 %+ 3
+    vpabsw    %1 %+ 11, %1 %+ 11
+    vpsrlw    %1 %+ 11, %1 %+ 11, 1
+
+    LOAD8_AVX512 3,  [prevq + t1], %5
+    LOAD8_AVX512 4,  [prevq + t0], %5
+    vpsubw    %1 %+ 3,  %1 %+ 3, %1 %+ 8
+    vpsubw    %1 %+ 4,  %1 %+ 4, %1 %+ 9
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpabsw    %1 %+ 4,  %1 %+ 4
+    vpaddw    %1 %+ 3,  %1 %+ 3, %1 %+ 4
+    vpsrlw    %1 %+ 3,  %1 %+ 3, 1
+    vpmaxsw   %1 %+ 11, %1 %+ 11, %1 %+ 3
+
+    LOAD8_AVX512 3,  [nextq + t1], %5
+    LOAD8_AVX512 4,  [nextq + t0], %5
+    vpsubw    %1 %+ 3,  %1 %+ 3, %1 %+ 8
+    vpsubw    %1 %+ 4,  %1 %+ 4, %1 %+ 9
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpabsw    %1 %+ 4,  %1 %+ 4
+    vpaddw    %1 %+ 3,  %1 %+ 3, %1 %+ 4
+    vpsrlw    %1 %+ 3,  %1 %+ 3, 1
+    vpmaxsw   %1 %+ 11, %1 %+ 11, %1 %+ 3
+
+    ; Spatial j = 0
+    vpaddw    %1 %+ 1,  %1 %+ 8, %1 %+ 9
+    vpsrlw    %1 %+ 1,  %1 %+ 1, 1
+    vpsubw    %1 %+ 0,  %1 %+ 8, %1 %+ 9
+    vpabsw    %1 %+ 0,  %1 %+ 0
+
+    LOAD8_AVX512 12, [curq + t1 - 1], %5
+    LOAD8_AVX512 15, [curq + t0 - 1], %5
+    vpsubw    %1 %+ 2,  %1 %+ 12, %1 %+ 15
+    vpabsw    %1 %+ 2,  %1 %+ 2
+    vpaddw    %1 %+ 0,  %1 %+ 0, %1 %+ 2
+
+    LOAD8_AVX512 14, [curq + t1 + 1], %5
+    LOAD8_AVX512 13, [curq + t0 + 1], %5
+    vpsubw    %1 %+ 3,  %1 %+ 14, %1 %+ 13
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpaddw    %1 %+ 0,  %1 %+ 0, %1 %+ 3
+    vpsubw    %1 %+ 0,  %1 %+ 0, [pw_1]
+
+    ; j = -1 (CHECK1)
+    LOAD8_AVX512 4,  [curq + t1 - 2], %5
+    LOAD8_AVX512 7,  [curq + t0 + 2], %5
+    vpsubw    %1 %+ 2,  %1 %+ 4, %1 %+ 9
+    vpabsw    %1 %+ 2,  %1 %+ 2
+    vpsubw    %1 %+ 3,  %1 %+ 12, %1 %+ 13
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpaddw    %1 %+ 5,  %1 %+ 12, %1 %+ 13
+    vpsrlw    %1 %+ 5,  %1 %+ 5, 1
+    vpaddw    %1 %+ 2,  %1 %+ 2, %1 %+ 3
+    vpsubw    %1 %+ 3,  %1 %+ 8, %1 %+ 7
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpaddw    %1 %+ 2,  %1 %+ 2, %1 %+ 3
+    vpcmpgtw  k1,       %1 %+ 0, %1 %+ 2
+    vmovdqu16 %1 %+ 0{k1}, %1 %+ 2
+    vmovdqu16 %1 %+ 1{k1}, %1 %+ 5
+
+    ; j = -2 (CHECK2)
+    LOAD8_AVX512 2,  [curq + t1 - 3], %5
+    LOAD8_AVX512 3,  [curq + t0 + 3], %5
+    vpsubw    %1 %+ 2,  %1 %+ 2, %1 %+ 13
+    vpabsw    %1 %+ 2,  %1 %+ 2
+    vpsubw    %1 %+ 3,  %1 %+ 12, %1 %+ 3
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpaddw    %1 %+ 2,  %1 %+ 2, %1 %+ 3
+    vpsubw    %1 %+ 3,  %1 %+ 4, %1 %+ 7
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpaddw    %1 %+ 5,  %1 %+ 4, %1 %+ 7
+    vpsrlw    %1 %+ 5,  %1 %+ 5, 1
+    vpaddw    %1 %+ 2,  %1 %+ 2, %1 %+ 3
+    vpcmpgtw  k2{k1},   %1 %+ 0, %1 %+ 2
+    vmovdqu16 %1 %+ 0{k2}, %1 %+ 2
+    vmovdqu16 %1 %+ 1{k2}, %1 %+ 5
+
+    ; j = +1 (CHECK1)
+    LOAD8_AVX512 4,  [curq + t0 - 2], %5
+    LOAD8_AVX512 7,  [curq + t1 + 2], %5
+    vpsubw    %1 %+ 2,  %1 %+ 8, %1 %+ 4
+    vpabsw    %1 %+ 2,  %1 %+ 2
+    vpsubw    %1 %+ 3,  %1 %+ 14, %1 %+ 15
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpaddw    %1 %+ 5,  %1 %+ 14, %1 %+ 15
+    vpsrlw    %1 %+ 5,  %1 %+ 5, 1
+    vpaddw    %1 %+ 2,  %1 %+ 2, %1 %+ 3
+    vpsubw    %1 %+ 3,  %1 %+ 7, %1 %+ 9
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpaddw    %1 %+ 2,  %1 %+ 2, %1 %+ 3
+    vpcmpgtw  k1,       %1 %+ 0, %1 %+ 2
+    vmovdqu16 %1 %+ 0{k1}, %1 %+ 2
+    vmovdqu16 %1 %+ 1{k1}, %1 %+ 5
+
+    ; j = +2 (CHECK2)
+    LOAD8_AVX512 2,  [curq + t0 - 3], %5
+    LOAD8_AVX512 3,  [curq + t1 + 3], %5
+    vpsubw    %1 %+ 2,  %1 %+ 14, %1 %+ 2
+    vpabsw    %1 %+ 2,  %1 %+ 2
+    vpsubw    %1 %+ 3,  %1 %+ 3, %1 %+ 15
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpaddw    %1 %+ 2,  %1 %+ 2, %1 %+ 3
+    vpsubw    %1 %+ 3,  %1 %+ 7, %1 %+ 4
+    vpabsw    %1 %+ 3,  %1 %+ 3
+    vpaddw    %1 %+ 5,  %1 %+ 7, %1 %+ 4
+    vpsrlw    %1 %+ 5,  %1 %+ 5, 1
+    vpaddw    %1 %+ 2,  %1 %+ 2, %1 %+ 3
+    vpcmpgtw  k2{k1},   %1 %+ 0, %1 %+ 2
+    vmovdqu16 %1 %+ 1{k2}, %1 %+ 5
+
+    test      moded, 2
+    jnz .end_%4
+    LOAD8_AVX512 2,  [%2 + t1*2], %5
+    LOAD8_AVX512 4,  [%3 + t1*2], %5
+    LOAD8_AVX512 3,  [%2 + t0*2], %5
+    LOAD8_AVX512 5,  [%3 + t0*2], %5
+    vpaddw    %1 %+ 2,  %1 %+ 2, %1 %+ 4
+    vpaddw    %1 %+ 3,  %1 %+ 3, %1 %+ 5
+    vpsrlw    %1 %+ 2,  %1 %+ 2, 1
+    vpsrlw    %1 %+ 3,  %1 %+ 3, 1
+    vpsubw    %1 %+ 2,  %1 %+ 2, %1 %+ 8
+    vpsubw    %1 %+ 3,  %1 %+ 3, %1 %+ 9
+    vpsubw    %1 %+ 4,  %1 %+ 10, %1 %+ 8
+    vpsubw    %1 %+ 5,  %1 %+ 10, %1 %+ 9
+    vpminsw   %1 %+ 6,  %1 %+ 2, %1 %+ 3
+    vpmaxsw   %1 %+ 2,  %1 %+ 2, %1 %+ 3
+    vpmaxsw   %1 %+ 6,  %1 %+ 6, %1 %+ 4
+    vpminsw   %1 %+ 2,  %1 %+ 2, %1 %+ 4
+    vpmaxsw   %1 %+ 6,  %1 %+ 6, %1 %+ 5
+    vpminsw   %1 %+ 2,  %1 %+ 2, %1 %+ 5
+    vpxord    %1 %+ 4,  %1 %+ 4, %1 %+ 4
+    vpmaxsw   %1 %+ 11, %1 %+ 11, %1 %+ 2
+    vpsubw    %1 %+ 4,  %1 %+ 4, %1 %+ 6
+    vpmaxsw   %1 %+ 11, %1 %+ 11, %1 %+ 4
+
+.end_%4:
+    vpsubw    %1 %+ 2,  %1 %+ 10, %1 %+ 11
+    vpaddw    %1 %+ 3,  %1 %+ 10, %1 %+ 11
+    vpmaxsw   %1 %+ 1,  %1 %+ 1, %1 %+ 2
+    vpminsw   %1 %+ 1,  %1 %+ 1, %1 %+ 3
+    STORE8_AVX512 %5
+%endmacro
+
+%macro FILTER8_AVX512 3
+    cmp wq, 32
+    jl .lt32_%1
+.loop32_%1:
+    FILTER8_AVX512_BODY m, %2, %3, z%1, 32
+    sub wq, 32
+    jle .ret
+    cmp wq, 32
+    jge .adv32_%1
+    add  dstq, wq
+    add prevq, wq
+    add  curq, wq
+    add nextq, wq
+    mov    wq, 32
+    jmp .loop32_%1
+.adv32_%1:
+    add  dstq, 32
+    add prevq, 32
+    add  curq, 32
+    add nextq, 32
+    jmp .loop32_%1
+
+.lt32_%1:
+    cmp wq, 16
+    jl .lt16_%1
+.loop16_%1:
+    FILTER8_AVX512_BODY ym, %2, %3, y%1, 16
+    sub wq, 16
+    jle .ret
+    add  dstq, wq
+    add prevq, wq
+    add  curq, wq
+    add nextq, wq
+    mov    wq, 16
+    jmp .loop16_%1
+
+.lt16_%1:
+    cmp wq, 8
+    jl .loop1_%1
+.loop8_%1:
+    FILTER8_AVX512_BODY xm, %2, %3, x%1, 8
+    sub wq, 8
+    jle .ret
+    add  dstq, wq
+    add prevq, wq
+    add  curq, wq
+    add nextq, wq
+    mov    wq, 8
+    jmp .loop8_%1
+
+.loop1_%1:
+    FILTER8_AVX512_BODY xm, %2, %3, s%1, 1
+    inc  dstq
+    inc prevq
+    inc  curq
+    inc nextq
+    dec    wq
+    jg .loop1_%1
+%endmacro
+
+INIT_ZMM avx512
+cglobal yadif_filter_line, 4, 10, 16, 0, dst, prev, cur, next, w, prefs, \
+                                         mrefs, parity, mode, tmp
+    movsxd       wq, DWORD r4m
+    test         wq, wq
+    jle .ret
+    movsxd       r5, DWORD r5m
+    movsxd       r6, DWORD r6m
+    mov     parityd, DWORD paritym
+    mov       moded, DWORD r8m
+    DECLARE_REG_TMP 5, 6
+
+    test    parityd, parityd
+    jz .parity0
+    FILTER8_AVX512 1, prevq, curq
+    jmp .ret
+
+.parity0:
+    FILTER8_AVX512 0, curq, nextq
+
+.ret:
+    RET
+%endif
+%endif

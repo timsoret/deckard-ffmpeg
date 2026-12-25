@@ -24,6 +24,8 @@ SECTION_RODATA 32
 flt2pm31: times 8 dd 4.6566129e-10
 flt2p31 : times 8 dd 2147483648.0
 flt2p15 : times 8 dd 32768.0
+flt2pm15: times 8 dd 3.0517578125e-5
+pd_ffff0000: times 8 dd 0xffff0000
 
 word_unpack_shuf : db  0, 1, 4, 5, 8, 9,12,13, 2, 3, 6, 7,10,11,14,15
 
@@ -704,4 +706,759 @@ CONV float, int32, a, 2, 2, INT32_TO_FLOAT_N, INT32_TO_FLOAT_INIT
 INIT_YMM avx2
 CONV int32, float, u, 2, 2, FLOAT_TO_INT32_N, FLOAT_TO_INT32_INIT
 CONV int32, float, a, 2, 2, FLOAT_TO_INT32_N, FLOAT_TO_INT32_INIT
-%endif
+
+%if ARCH_X86_64
+
+;------------------------------------------------------------------------------
+; 1-channel / same-layout AVX2 conversions (len is always a multiple of 16)
+;------------------------------------------------------------------------------
+
+cglobal int16_to_int32_a, 3, 3, 2, dst, src, len
+    movsxdifnidn lenq, lend
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq + 2*lenq]
+    lea     dstq, [dstq + 4*lenq]
+    neg     lenq
+.next:
+    vpmovzxwd m0, [srcq + 2*lenq]
+    vpmovzxwd m1, [srcq + 2*lenq + 16]
+    vpslld    m0, m0, 16
+    vpslld    m1, m1, 16
+    vmovdqu   [dstq + 4*lenq],      m0
+    vmovdqu   [dstq + 4*lenq + 32], m1
+    add     lenq, 16
+    jl .next
+    RET
+
+cglobal int32_to_int16_a, 3, 3, 2, dst, src, len
+    movsxdifnidn lenq, lend
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq + 4*lenq]
+    lea     dstq, [dstq + 2*lenq]
+    neg     lenq
+.next:
+    vmovdqu   m0, [srcq + 4*lenq]
+    vmovdqu   m1, [srcq + 4*lenq + 32]
+    vpsrad    m0, m0, 16
+    vpsrad    m1, m1, 16
+    vpackssdw m0, m0, m1
+    vpermq    m0, m0, 0xd8
+    vmovdqu   [dstq + 2*lenq], m0
+    add     lenq, 16
+    jl .next
+    RET
+
+cglobal int16_to_float_a, 3, 3, 3, dst, src, len
+    movsxdifnidn lenq, lend
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq + 2*lenq]
+    lea     dstq, [dstq + 4*lenq]
+    neg     lenq
+    vmovaps   m2, [flt2pm15]
+.next:
+    vpmovsxwd m0, [srcq + 2*lenq]
+    vpmovsxwd m1, [srcq + 2*lenq + 16]
+    vcvtdq2ps m0, m0
+    vcvtdq2ps m1, m1
+    vmulps    m0, m0, m2
+    vmulps    m1, m1, m2
+    vmovups   [dstq + 4*lenq],      m0
+    vmovups   [dstq + 4*lenq + 32], m1
+    add     lenq, 16
+    jl .next
+    RET
+
+cglobal float_to_int16_a, 3, 3, 3, dst, src, len
+    movsxdifnidn lenq, lend
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq + 4*lenq]
+    lea     dstq, [dstq + 2*lenq]
+    neg     lenq
+    vmovaps   m2, [flt2p15]
+.next:
+    vmulps    m0, m2, [srcq + 4*lenq]
+    vmulps    m1, m2, [srcq + 4*lenq + 32]
+    vcvtps2dq m0, m0
+    vcvtps2dq m1, m1
+    vpackssdw m0, m0, m1
+    vpermq    m0, m0, 0xd8
+    vmovdqu   [dstq + 2*lenq], m0
+    add     lenq, 16
+    jl .next
+    RET
+
+;------------------------------------------------------------------------------
+; 2-channel stereo PACK_2CH AVX2 conversions (len is always a multiple of 16)
+;------------------------------------------------------------------------------
+
+cglobal pack_2ch_int16_to_int16_a, 3, 4, 4, dst, src, len, src2
+    movsxdifnidn lenq, lend
+    mov    src2q, [srcq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 2*lenq]
+    lea    src2q, [src2q + 2*lenq]
+    lea     dstq, [dstq  + 4*lenq]
+    neg     lenq
+.next:
+    vmovdqu    m0, [srcq  + 2*lenq]
+    vmovdqu    m1, [src2q + 2*lenq]
+    vpunpcklwd m2, m0, m1
+    vpunpckhwd m3, m0, m1
+    vperm2i128 m0, m2, m3, 0x20
+    vperm2i128 m1, m2, m3, 0x31
+    vmovdqu    [dstq + 4*lenq],      m0
+    vmovdqu    [dstq + 4*lenq + 32], m1
+    add      lenq, 16
+    jl .next
+    RET
+
+cglobal pack_2ch_int32_to_int32_a, 3, 4, 4, dst, src, len, src2
+    movsxdifnidn lenq, lend
+    mov    src2q, [srcq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 4*lenq]
+    lea    src2q, [src2q + 4*lenq]
+    lea     dstq, [dstq  + 8*lenq]
+    neg     lenq
+.next:
+    vmovdqu      m0, [srcq  + 4*lenq]
+    vmovdqu      m1, [src2q + 4*lenq]
+    vpunpckldq   m2, m0, m1
+    vpunpckhdq   m3, m0, m1
+    vperm2i128   m0, m2, m3, 0x20
+    vperm2i128   m1, m2, m3, 0x31
+    vmovdqu      [dstq + 8*lenq],      m0
+    vmovdqu      [dstq + 8*lenq + 32], m1
+    vmovdqu      m0, [srcq  + 4*lenq + 32]
+    vmovdqu      m1, [src2q + 4*lenq + 32]
+    vpunpckldq   m2, m0, m1
+    vpunpckhdq   m3, m0, m1
+    vperm2i128   m0, m2, m3, 0x20
+    vperm2i128   m1, m2, m3, 0x31
+    vmovdqu      [dstq + 8*lenq + 64], m0
+    vmovdqu      [dstq + 8*lenq + 96], m1
+    add        lenq, 16
+    jl .next
+    RET
+
+cglobal pack_2ch_int16_to_int32_a, 3, 4, 4, dst, src, len, src2
+    movsxdifnidn lenq, lend
+    mov    src2q, [srcq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 2*lenq]
+    lea    src2q, [src2q + 2*lenq]
+    lea     dstq, [dstq  + 8*lenq]
+    neg     lenq
+.next:
+    vmovdqu    xm0, [srcq  + 2*lenq]
+    vmovdqu    xm1, [src2q + 2*lenq]
+    vpunpcklwd xm2, xm0, xm1
+    vpunpckhwd xm3, xm0, xm1
+    vpmovzxwd   m0, xm2
+    vpmovzxwd   m1, xm3
+    vpslld      m0, m0, 16
+    vpslld      m1, m1, 16
+    vmovdqu    [dstq + 8*lenq],      m0
+    vmovdqu    [dstq + 8*lenq + 32], m1
+    add      lenq, 8
+    jl .next
+    RET
+
+cglobal pack_2ch_int32_to_int16_a, 3, 4, 4, dst, src, len, src2
+    movsxdifnidn lenq, lend
+    mov    src2q, [srcq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 4*lenq]
+    lea    src2q, [src2q + 4*lenq]
+    lea     dstq, [dstq  + 4*lenq]
+    neg     lenq
+.next:
+    vmovdqu    m0, [srcq  + 4*lenq]
+    vmovdqu    m1, [src2q + 4*lenq]
+    vpsrad     m0, m0, 16
+    vpsrad     m1, m1, 16
+    vpunpckldq m2, m0, m1
+    vpunpckhdq m3, m0, m1
+    vpackssdw  m0, m2, m3
+    vmovdqu    [dstq + 4*lenq], m0
+    vmovdqu    m0, [srcq  + 4*lenq + 32]
+    vmovdqu    m1, [src2q + 4*lenq + 32]
+    vpsrad     m0, m0, 16
+    vpsrad     m1, m1, 16
+    vpunpckldq m2, m0, m1
+    vpunpckhdq m3, m0, m1
+    vpackssdw  m0, m2, m3
+    vmovdqu    [dstq + 4*lenq + 32], m0
+    add      lenq, 16
+    jl .next
+    RET
+
+cglobal pack_2ch_int32_to_float_a, 3, 4, 5, dst, src, len, src2
+    movsxdifnidn lenq, lend
+    mov    src2q, [srcq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 4*lenq]
+    lea    src2q, [src2q + 4*lenq]
+    lea     dstq, [dstq  + 8*lenq]
+    neg     lenq
+    vmovaps    m4, [flt2pm31]
+.next:
+    vcvtdq2ps  m0, [srcq  + 4*lenq]
+    vcvtdq2ps  m1, [src2q + 4*lenq]
+    vmulps     m0, m0, m4
+    vmulps     m1, m1, m4
+    vunpcklps  m2, m0, m1
+    vunpckhps  m3, m0, m1
+    vperm2f128 m0, m2, m3, 0x20
+    vperm2f128 m1, m2, m3, 0x31
+    vmovups    [dstq + 8*lenq],      m0
+    vmovups    [dstq + 8*lenq + 32], m1
+    add      lenq, 8
+    jl .next
+    RET
+
+cglobal pack_2ch_float_to_int32_a, 3, 4, 6, dst, src, len, src2
+    movsxdifnidn lenq, lend
+    mov    src2q, [srcq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 4*lenq]
+    lea    src2q, [src2q + 4*lenq]
+    lea     dstq, [dstq  + 8*lenq]
+    neg     lenq
+    vmovaps    m4, [flt2p31]
+.next:
+    vmulps     m0, m4, [srcq  + 4*lenq]
+    vmulps     m1, m4, [src2q + 4*lenq]
+    vcvtps2dq  m5, m0
+    vcmpps     m0, m0, m4, 5
+    vpaddd     m0, m0, m5
+    vcvtps2dq  m5, m1
+    vcmpps     m1, m1, m4, 5
+    vpaddd     m1, m1, m5
+    vpunpckldq m2, m0, m1
+    vpunpckhdq m3, m0, m1
+    vperm2i128 m0, m2, m3, 0x20
+    vperm2i128 m1, m2, m3, 0x31
+    vmovdqu    [dstq + 8*lenq],      m0
+    vmovdqu    [dstq + 8*lenq + 32], m1
+    add      lenq, 8
+    jl .next
+    RET
+
+cglobal pack_2ch_int16_to_float_a, 3, 4, 5, dst, src, len, src2
+    movsxdifnidn lenq, lend
+    mov    src2q, [srcq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 2*lenq]
+    lea    src2q, [src2q + 2*lenq]
+    lea     dstq, [dstq  + 8*lenq]
+    neg     lenq
+    vmovaps    m4, [flt2pm15]
+.next:
+    vmovdqu    xm0, [srcq  + 2*lenq]
+    vmovdqu    xm1, [src2q + 2*lenq]
+    vpunpcklwd xm2, xm0, xm1
+    vpunpckhwd xm3, xm0, xm1
+    vpmovsxwd   m0, xm2
+    vpmovsxwd   m1, xm3
+    vcvtdq2ps   m0, m0
+    vcvtdq2ps   m1, m1
+    vmulps      m0, m0, m4
+    vmulps      m1, m1, m4
+    vmovups    [dstq + 8*lenq],      m0
+    vmovups    [dstq + 8*lenq + 32], m1
+    add      lenq, 8
+    jl .next
+    RET
+
+cglobal pack_2ch_float_to_int16_a, 3, 4, 5, dst, src, len, src2
+    movsxdifnidn lenq, lend
+    mov    src2q, [srcq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 4*lenq]
+    lea    src2q, [src2q + 4*lenq]
+    lea     dstq, [dstq  + 4*lenq]
+    neg     lenq
+    vmovaps    m4, [flt2p15]
+.next:
+    vmulps     m0, m4, [srcq  + 4*lenq]
+    vmulps     m1, m4, [src2q + 4*lenq]
+    vcvtps2dq  m0, m0
+    vcvtps2dq  m1, m1
+    vpunpckldq m2, m0, m1
+    vpunpckhdq m3, m0, m1
+    vpackssdw  m0, m2, m3
+    vmovdqu    [dstq + 4*lenq], m0
+    vmulps     m0, m4, [srcq  + 4*lenq + 32]
+    vmulps     m1, m4, [src2q + 4*lenq + 32]
+    vcvtps2dq  m0, m0
+    vcvtps2dq  m1, m1
+    vpunpckldq m2, m0, m1
+    vpunpckhdq m3, m0, m1
+    vpackssdw  m0, m2, m3
+    vmovdqu    [dstq + 4*lenq + 32], m0
+    add      lenq, 16
+    jl .next
+    RET
+
+;------------------------------------------------------------------------------
+; 2-channel stereo UNPACK_2CH AVX2 conversions (len is always a multiple of 16)
+;------------------------------------------------------------------------------
+
+cglobal unpack_2ch_int16_to_int16_a, 3, 4, 5, dst, src, len, dst2
+    movsxdifnidn lenq, lend
+    mov    dst2q, [dstq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 4*lenq]
+    lea     dstq, [dstq  + 2*lenq]
+    lea    dst2q, [dst2q + 2*lenq]
+    neg     lenq
+    vbroadcasti128 m4, [word_unpack_shuf]
+.next:
+    vmovdqu    m0, [srcq + 4*lenq]
+    vmovdqu    m1, [srcq + 4*lenq + 32]
+    vpshufb    m0, m0, m4
+    vpshufb    m1, m1, m4
+    vpunpcklqdq m2, m0, m1
+    vpunpckhqdq m3, m0, m1
+    vpermq     m2, m2, 0xd8
+    vpermq     m3, m3, 0xd8
+    vmovdqu    [dstq  + 2*lenq], m2
+    vmovdqu    [dst2q + 2*lenq], m3
+    add      lenq, 16
+    jl .next
+    RET
+
+cglobal unpack_2ch_int32_to_int32_a, 3, 4, 4, dst, src, len, dst2
+    movsxdifnidn lenq, lend
+    mov    dst2q, [dstq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 8*lenq]
+    lea     dstq, [dstq  + 4*lenq]
+    lea    dst2q, [dst2q + 4*lenq]
+    neg     lenq
+.next:
+    vmovups    m0, [srcq + 8*lenq]
+    vmovups    m1, [srcq + 8*lenq + 32]
+    vshufps    m2, m0, m1, 0x88
+    vshufps    m3, m0, m1, 0xdd
+    vpermq     m2, m2, 0xd8
+    vpermq     m3, m3, 0xd8
+    vmovups    [dstq  + 4*lenq], m2
+    vmovups    [dst2q + 4*lenq], m3
+    add      lenq, 8
+    jl .next
+    RET
+
+cglobal unpack_2ch_int16_to_int32_a, 3, 4, 3, dst, src, len, dst2
+    movsxdifnidn lenq, lend
+    mov    dst2q, [dstq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 4*lenq]
+    lea     dstq, [dstq  + 4*lenq]
+    lea    dst2q, [dst2q + 4*lenq]
+    neg     lenq
+    vmovdqa    m2, [pd_ffff0000]
+.next:
+    vmovdqu    m0, [srcq + 4*lenq]
+    vpslld     m1, m0, 16
+    vpand      m0, m0, m2
+    vmovdqu    [dstq  + 4*lenq], m1
+    vmovdqu    [dst2q + 4*lenq], m0
+    add      lenq, 8
+    jl .next
+    RET
+
+cglobal unpack_2ch_int32_to_int16_a, 3, 4, 6, dst, src, len, dst2
+    movsxdifnidn lenq, lend
+    mov    dst2q, [dstq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 8*lenq]
+    lea     dstq, [dstq  + 2*lenq]
+    lea    dst2q, [dst2q + 2*lenq]
+    neg     lenq
+.next:
+    vmovdqu    m0, [srcq + 8*lenq +  0]
+    vmovdqu    m1, [srcq + 8*lenq + 64]
+    vperm2i128 m2, m0, m1, 0x20
+    vperm2i128 m3, m0, m1, 0x31
+    vshufps    m4, m2, m3, 0x88
+    vshufps    m5, m2, m3, 0xdd
+    vmovdqu    m0, [srcq + 8*lenq + 32]
+    vmovdqu    m1, [srcq + 8*lenq + 96]
+    vperm2i128 m2, m0, m1, 0x20
+    vperm2i128 m3, m0, m1, 0x31
+    vshufps    m0, m2, m3, 0x88
+    vshufps    m1, m2, m3, 0xdd
+    vpsrad     m4, m4, 16
+    vpsrad     m0, m0, 16
+    vpsrad     m5, m5, 16
+    vpsrad     m1, m1, 16
+    vpackssdw  m4, m4, m0
+    vpackssdw  m5, m5, m1
+    vmovdqu    [dstq  + 2*lenq], m4
+    vmovdqu    [dst2q + 2*lenq], m5
+    add      lenq, 16
+    jl .next
+    RET
+
+cglobal unpack_2ch_int32_to_float_a, 3, 4, 5, dst, src, len, dst2
+    movsxdifnidn lenq, lend
+    mov    dst2q, [dstq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 8*lenq]
+    lea     dstq, [dstq  + 4*lenq]
+    lea    dst2q, [dst2q + 4*lenq]
+    neg     lenq
+    vmovaps    m4, [flt2pm31]
+.next:
+    vmovups    m0, [srcq + 8*lenq]
+    vmovups    m1, [srcq + 8*lenq + 32]
+    vshufps    m2, m0, m1, 0x88
+    vshufps    m3, m0, m1, 0xdd
+    vpermq     m2, m2, 0xd8
+    vpermq     m3, m3, 0xd8
+    vcvtdq2ps  m2, m2
+    vcvtdq2ps  m3, m3
+    vmulps     m2, m2, m4
+    vmulps     m3, m3, m4
+    vmovups    [dstq  + 4*lenq], m2
+    vmovups    [dst2q + 4*lenq], m3
+    add      lenq, 8
+    jl .next
+    RET
+
+cglobal unpack_2ch_float_to_int32_a, 3, 4, 6, dst, src, len, dst2
+    movsxdifnidn lenq, lend
+    mov    dst2q, [dstq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 8*lenq]
+    lea     dstq, [dstq  + 4*lenq]
+    lea    dst2q, [dst2q + 4*lenq]
+    neg     lenq
+    vmovaps    m4, [flt2p31]
+.next:
+    vmovups    m0, [srcq + 8*lenq]
+    vmovups    m1, [srcq + 8*lenq + 32]
+    vshufps    m2, m0, m1, 0x88
+    vshufps    m3, m0, m1, 0xdd
+    vpermq     m2, m2, 0xd8
+    vpermq     m3, m3, 0xd8
+    vmulps     m2, m2, m4
+    vmulps     m3, m3, m4
+    vcvtps2dq  m5, m2
+    vcmpps     m2, m2, m4, 5
+    vpaddd     m2, m2, m5
+    vcvtps2dq  m5, m3
+    vcmpps     m3, m3, m4, 5
+    vpaddd     m3, m3, m5
+    vmovdqu    [dstq  + 4*lenq], m2
+    vmovdqu    [dst2q + 4*lenq], m3
+    add      lenq, 8
+    jl .next
+    RET
+
+cglobal unpack_2ch_int16_to_float_a, 3, 4, 4, dst, src, len, dst2
+    movsxdifnidn lenq, lend
+    mov    dst2q, [dstq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 4*lenq]
+    lea     dstq, [dstq  + 4*lenq]
+    lea    dst2q, [dst2q + 4*lenq]
+    neg     lenq
+    vmovdqa    m2, [pd_ffff0000]
+    vmovaps    m3, [flt2pm31]
+.next:
+    vmovdqu    m0, [srcq + 4*lenq]
+    vpslld     m1, m0, 16
+    vpand      m0, m0, m2
+    vcvtdq2ps  m1, m1
+    vcvtdq2ps  m0, m0
+    vmulps     m1, m1, m3
+    vmulps     m0, m0, m3
+    vmovups    [dstq  + 4*lenq], m1
+    vmovups    [dst2q + 4*lenq], m0
+    add      lenq, 8
+    jl .next
+    RET
+
+cglobal unpack_2ch_float_to_int16_a, 3, 4, 7, dst, src, len, dst2
+    movsxdifnidn lenq, lend
+    mov    dst2q, [dstq + gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    lea     srcq, [srcq  + 8*lenq]
+    lea     dstq, [dstq  + 2*lenq]
+    lea    dst2q, [dst2q + 2*lenq]
+    neg     lenq
+    vmovaps    m6, [flt2p15]
+.next:
+    vmovups    m0, [srcq + 8*lenq +  0]
+    vmovups    m1, [srcq + 8*lenq + 64]
+    vperm2f128 m2, m0, m1, 0x20
+    vperm2f128 m3, m0, m1, 0x31
+    vshufps    m4, m2, m3, 0x88
+    vshufps    m5, m2, m3, 0xdd
+    vmovups    m0, [srcq + 8*lenq + 32]
+    vmovups    m1, [srcq + 8*lenq + 96]
+    vperm2f128 m2, m0, m1, 0x20
+    vperm2f128 m3, m0, m1, 0x31
+    vshufps    m0, m2, m3, 0x88
+    vshufps    m1, m2, m3, 0xdd
+    vmulps     m4, m4, m6
+    vmulps     m0, m0, m6
+    vmulps     m5, m5, m6
+    vmulps     m1, m1, m6
+    vcvtps2dq  m4, m4
+    vcvtps2dq  m0, m0
+    vcvtps2dq  m5, m5
+    vcvtps2dq  m1, m1
+    vpackssdw  m4, m4, m0
+    vpackssdw  m5, m5, m1
+    vmovdqu    [dstq  + 2*lenq], m4
+    vmovdqu    [dst2q + 2*lenq], m5
+    add      lenq, 16
+    jl .next
+    RET
+
+;------------------------------------------------------------------------------
+; 6-channel (5.1) PACK_6CH / UNPACK_6CH AVX2 (8 frames/iter)
+;------------------------------------------------------------------------------
+
+%macro PACK_6CH_AVX2 5
+cglobal pack_6ch_%2_to_%1_a, 2, 8, %3, dst, src, src1, src2, src3, src4, src5, len
+    mov     lend, r2d
+    mov    src1q, [srcq + 1*gprsize]
+    mov    src2q, [srcq + 2*gprsize]
+    mov    src3q, [srcq + 3*gprsize]
+    mov    src4q, [srcq + 4*gprsize]
+    mov    src5q, [srcq + 5*gprsize]
+    mov     srcq, [srcq]
+    mov     dstq, [dstq]
+    sub    src1q, srcq
+    sub    src2q, srcq
+    sub    src3q, srcq
+    sub    src4q, srcq
+    sub    src5q, srcq
+    %5 x,x,x,x,m9,x
+.loop:
+    vmovups    m0, [srcq        ]
+    vmovups    m1, [srcq + src1q]
+    vmovups    m2, [srcq + src2q]
+    vmovups    m3, [srcq + src3q]
+    vmovups    m4, [srcq + src4q]
+    vmovups    m5, [srcq + src5q]
+
+    vunpcklps  m6, m0, m1
+    vunpckhps  m0, m0, m1
+    vunpcklps  m7, m2, m3
+    vunpckhps  m2, m2, m3
+    vunpcklps  m8, m4, m5
+    vunpckhps  m4, m4, m5
+
+    vunpcklpd  m1, m6, m7
+    vblendps   m3, m8, m6, 0xcc
+    vunpckhpd  m5, m7, m8
+    vunpcklpd  m6, m0, m2
+    vblendps   m7, m4, m0, 0xcc
+    vunpckhpd  m8, m2, m4
+
+    %4 m1, m3, x, x, m9, m0
+    %4 m5, m6, x, x, m9, m0
+    %4 m7, m8, x, x, m9, m0
+
+    vmovups      [dstq +   0], xm1
+    vmovups      [dstq +  16], xm3
+    vmovups      [dstq +  32], xm5
+    vmovups      [dstq +  48], xm6
+    vmovups      [dstq +  64], xm7
+    vmovups      [dstq +  80], xm8
+    vextractf128 [dstq +  96], m1, 1
+    vextractf128 [dstq + 112], m3, 1
+    vextractf128 [dstq + 128], m5, 1
+    vextractf128 [dstq + 144], m6, 1
+    vextractf128 [dstq + 160], m7, 1
+    vextractf128 [dstq + 176], m8, 1
+
+    add      srcq, 32
+    add      dstq, 192
+    sub      lend, 8
+    jg .loop
+    RET
+%endmacro
+
+%macro UNPACK_6CH_AVX2 5
+cglobal unpack_6ch_%2_to_%1_a, 2, 8, %3, dst, src, dst1, dst2, dst3, dst4, dst5, len
+    mov     lend, r2d
+    mov    dst1q, [dstq + 1*gprsize]
+    mov    dst2q, [dstq + 2*gprsize]
+    mov    dst3q, [dstq + 3*gprsize]
+    mov    dst4q, [dstq + 4*gprsize]
+    mov    dst5q, [dstq + 5*gprsize]
+    mov     dstq, [dstq]
+    mov     srcq, [srcq]
+    sub    dst1q, dstq
+    sub    dst2q, dstq
+    sub    dst3q, dstq
+    sub    dst4q, dstq
+    sub    dst5q, dstq
+    %5 x,x,x,x,m9,x
+.loop:
+    vmovups     xm0, [srcq +   0]
+    vinsertf128  m0, m0, [srcq +  96], 1
+    vmovups     xm1, [srcq +  16]
+    vinsertf128  m1, m1, [srcq + 112], 1
+    vmovups     xm2, [srcq +  32]
+    vinsertf128  m2, m2, [srcq + 128], 1
+    vmovups     xm3, [srcq +  48]
+    vinsertf128  m3, m3, [srcq + 144], 1
+    vmovups     xm4, [srcq +  64]
+    vinsertf128  m4, m4, [srcq + 160], 1
+    vmovups     xm5, [srcq +  80]
+    vinsertf128  m5, m5, [srcq + 176], 1
+
+    vunpcklps   m6, m0, m3
+    vunpckhps   m0, m0, m3
+    vunpcklps   m7, m1, m4
+    vunpckhps   m1, m1, m4
+    vunpcklps   m8, m2, m5
+    vunpckhps   m2, m2, m5
+
+    vunpcklps   m3, m6, m1
+    vunpckhps   m4, m6, m1
+    vunpcklps   m5, m0, m8
+    vunpckhps   m0, m0, m8
+    vunpcklps   m1, m7, m2
+    vunpckhps   m2, m7, m2
+
+    %4 m3, m4, x, x, m9, m6
+    %4 m5, m0, x, x, m9, m6
+    %4 m1, m2, x, x, m9, m6
+
+    vmovups [dstq        ], m3
+    vmovups [dstq + dst1q], m4
+    vmovups [dstq + dst2q], m5
+    vmovups [dstq + dst3q], m0
+    vmovups [dstq + dst4q], m1
+    vmovups [dstq + dst5q], m2
+
+    add      srcq, 192
+    add      dstq, 32
+    sub      lend, 8
+    jg .loop
+    RET
+%endmacro
+
+PACK_6CH_AVX2   float, float,  9, NOP_N,           NOP_N
+PACK_6CH_AVX2   float, int32, 10, INT32_TO_FLOAT_N, INT32_TO_FLOAT_INIT
+PACK_6CH_AVX2   int32, float, 10, FLOAT_TO_INT32_N, FLOAT_TO_INT32_INIT
+
+UNPACK_6CH_AVX2 float, float,  9, NOP_N,           NOP_N
+UNPACK_6CH_AVX2 float, int32, 10, INT32_TO_FLOAT_N, INT32_TO_FLOAT_INIT
+UNPACK_6CH_AVX2 int32, float, 10, FLOAT_TO_INT32_N, FLOAT_TO_INT32_INIT
+
+;------------------------------------------------------------------------------
+; 8-channel (7.1) PACK_8CH AVX2 (8 frames/iter = 8x8 transpose)
+;------------------------------------------------------------------------------
+
+%macro PACK_8CH_AVX2 5
+cglobal pack_8ch_%2_to_%1_a, 2, 10, %3, dst, src, len, src1, src2, src3, src4, src5, src6, src7
+    mov     dstq, [dstq]
+    mov    src7q, [srcq + 7*gprsize]
+    mov    src6q, [srcq + 6*gprsize]
+    mov    src5q, [srcq + 5*gprsize]
+    mov    src4q, [srcq + 4*gprsize]
+    mov    src3q, [srcq + 3*gprsize]
+    mov    src2q, [srcq + 2*gprsize]
+    mov    src1q, [srcq + 1*gprsize]
+    mov     srcq, [srcq]
+    sub    src1q, srcq
+    sub    src2q, srcq
+    sub    src3q, srcq
+    sub    src4q, srcq
+    sub    src5q, srcq
+    sub    src6q, srcq
+    sub    src7q, srcq
+    %5 x,x,x,x,m12,x
+.loop:
+    vmovups    m0, [srcq        ]
+    vmovups    m1, [srcq + src1q]
+    vmovups    m2, [srcq + src2q]
+    vmovups    m3, [srcq + src3q]
+    vmovups    m4, [srcq + src4q]
+    vmovups    m5, [srcq + src5q]
+    vmovups    m6, [srcq + src6q]
+    vmovups    m7, [srcq + src7q]
+
+    %4 m0, m1, x, x, m12, m8
+    %4 m2, m3, x, x, m12, m8
+    %4 m4, m5, x, x, m12, m8
+    %4 m6, m7, x, x, m12, m8
+
+    vunpcklps  m8, m0, m1
+    vunpckhps  m9, m0, m1
+    vunpcklps m10, m2, m3
+    vunpckhps m11, m2, m3
+    vshufps    m0, m8,  m10, 0x44
+    vshufps    m1, m8,  m10, 0xee
+    vshufps    m2, m9,  m11, 0x44
+    vshufps    m3, m9,  m11, 0xee
+
+    vunpcklps  m8, m4, m5
+    vunpckhps  m9, m4, m5
+    vunpcklps m10, m6, m7
+    vunpckhps m11, m6, m7
+    vshufps    m4, m8,  m10, 0x44
+    vshufps    m5, m8,  m10, 0xee
+    vshufps    m6, m9,  m11, 0x44
+    vshufps    m7, m9,  m11, 0xee
+
+    vmovups      [dstq +   0], xm0
+    vmovups      [dstq +  16], xm4
+    vmovups      [dstq +  32], xm1
+    vmovups      [dstq +  48], xm5
+    vmovups      [dstq +  64], xm2
+    vmovups      [dstq +  80], xm6
+    vmovups      [dstq +  96], xm3
+    vmovups      [dstq + 112], xm7
+    vextractf128 [dstq + 128], m0, 1
+    vextractf128 [dstq + 144], m4, 1
+    vextractf128 [dstq + 160], m1, 1
+    vextractf128 [dstq + 176], m5, 1
+    vextractf128 [dstq + 192], m2, 1
+    vextractf128 [dstq + 208], m6, 1
+    vextractf128 [dstq + 224], m3, 1
+    vextractf128 [dstq + 240], m7, 1
+
+    add      srcq, 32
+    add      dstq, 256
+    sub      lend, 8
+    jg .loop
+    RET
+%endmacro
+
+PACK_8CH_AVX2 float, float, 12, NOP_N,           NOP_N
+PACK_8CH_AVX2 float, int32, 13, INT32_TO_FLOAT_N, INT32_TO_FLOAT_INIT
+PACK_8CH_AVX2 int32, float, 13, FLOAT_TO_INT32_N, FLOAT_TO_INT32_INIT
+
+%endif ; ARCH_X86_64
+%endif ; HAVE_AVX2_EXTERNAL

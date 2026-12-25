@@ -50,8 +50,11 @@ TX_DECL_FN(fft_sr_ns, avx2)
 
 TX_DECL_FN(fft_pfa_15xM, avx2)
 TX_DECL_FN(fft_pfa_15xM_ns, avx2)
+TX_DECL_FN(fft_pfa_15xM_nogather, avx2)
+TX_DECL_FN(fft_pfa_15xM_ns_nogather, avx2)
 
 TX_DECL_FN(mdct_inv, avx2)
+TX_DECL_FN(mdct_inv_nogather, avx2)
 
 TX_DECL_FN(fft2_asm, sse3)
 TX_DECL_FN(fft4_fwd_asm, sse2)
@@ -67,6 +70,7 @@ TX_DECL_FN(fft_sr_asm, fma3)
 TX_DECL_FN(fft_sr_asm, avx2)
 
 TX_DECL_FN(fft_pfa_15xM_asm, avx2)
+TX_DECL_FN(fft_pfa_15xM_asm_nogather, avx2)
 
 #define DECL_INIT_FN(basis, interleave)                                        \
 static av_cold int b ##basis## _i ##interleave(AVTXContext *s,                 \
@@ -303,8 +307,17 @@ const FFTXCodelet * const ff_tx_codelet_list_float_x86[] = {
     TX_DEF(fft_pfa_15xM_ns, FFT, 60, TX_LEN_UNLIMITED, 15, 2, 384, fft_pfa_init, avx2, AVX2,
            AV_TX_INPLACE | FF_TX_PRESHUFFLE, AV_CPU_FLAG_AVXSLOW | AV_CPU_FLAG_SLOW_GATHER),
 
+    TX_DEF(fft_pfa_15xM_nogather, FFT, 60, TX_LEN_UNLIMITED, 15, 2, 304, fft_pfa_init, avx2, AVX2,
+           AV_TX_INPLACE, AV_CPU_FLAG_AVXSLOW),
+    TX_DEF(fft_pfa_15xM_asm_nogather, FFT, 60, TX_LEN_UNLIMITED, 15, 2, 368, fft_pfa_init, avx2, AVX2,
+           AV_TX_INPLACE | FF_TX_PRESHUFFLE | FF_TX_ASM_CALL, AV_CPU_FLAG_AVXSLOW),
+    TX_DEF(fft_pfa_15xM_ns_nogather, FFT, 60, TX_LEN_UNLIMITED, 15, 2, 368, fft_pfa_init, avx2, AVX2,
+           AV_TX_INPLACE | FF_TX_PRESHUFFLE, AV_CPU_FLAG_AVXSLOW),
+
     TX_DEF(mdct_inv, MDCT, 16, TX_LEN_UNLIMITED, 2, TX_FACTOR_ANY, 384, m_inv_init, avx2, AVX2,
            FF_TX_INVERSE_ONLY, AV_CPU_FLAG_AVXSLOW | AV_CPU_FLAG_SLOW_GATHER),
+    TX_DEF(mdct_inv_nogather, MDCT, 16, TX_LEN_UNLIMITED, 2, TX_FACTOR_ANY, 368, m_inv_init, avx2, AVX2,
+           FF_TX_INVERSE_ONLY, AV_CPU_FLAG_AVXSLOW),
 #endif
 
     NULL,

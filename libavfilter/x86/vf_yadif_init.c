@@ -47,6 +47,27 @@ void ff_yadif_filter_line_10bit_ssse3(void *dst, void *prev, void *cur,
                                       void *next, int w, int prefs,
                                       int mrefs, int parity, int mode);
 
+#if ARCH_X86_64
+void ff_yadif_filter_line_avx2(void *dst, void *prev, void *cur,
+                               void *next, int w, int prefs,
+                               int mrefs, int parity, int mode);
+void ff_yadif_filter_line_10bit_avx2(void *dst, void *prev, void *cur,
+                                     void *next, int w, int prefs,
+                                     int mrefs, int parity, int mode);
+void ff_yadif_filter_line_16bit_avx2(void *dst, void *prev, void *cur,
+                                     void *next, int w, int prefs,
+                                     int mrefs, int parity, int mode);
+void ff_yadif_filter_line_avx512(void *dst, void *prev, void *cur,
+                                 void *next, int w, int prefs,
+                                 int mrefs, int parity, int mode);
+void ff_yadif_filter_line_10bit_avx512(void *dst, void *prev, void *cur,
+                                       void *next, int w, int prefs,
+                                       int mrefs, int parity, int mode);
+void ff_yadif_filter_line_16bit_avx512(void *dst, void *prev, void *cur,
+                                       void *next, int w, int prefs,
+                                       int mrefs, int parity, int mode);
+#endif
+
 av_cold void ff_yadif_init_x86(YADIFContext *yadif)
 {
     int cpu_flags = av_get_cpu_flags();
@@ -60,15 +81,33 @@ av_cold void ff_yadif_init_x86(YADIFContext *yadif)
             yadif->filter_line = ff_yadif_filter_line_16bit_ssse3;
         if (EXTERNAL_SSE4(cpu_flags))
             yadif->filter_line = ff_yadif_filter_line_16bit_sse4;
+#if ARCH_X86_64
+        if (EXTERNAL_AVX2_FAST(cpu_flags))
+            yadif->filter_line = ff_yadif_filter_line_16bit_avx2;
+        if (EXTERNAL_AVX512(cpu_flags))
+            yadif->filter_line = ff_yadif_filter_line_16bit_avx512;
+#endif
     } else if ( bit_depth >= 9 && bit_depth <= 14) {
         if (EXTERNAL_SSE2(cpu_flags))
             yadif->filter_line = ff_yadif_filter_line_10bit_sse2;
         if (EXTERNAL_SSSE3(cpu_flags))
             yadif->filter_line = ff_yadif_filter_line_10bit_ssse3;
+#if ARCH_X86_64
+        if (EXTERNAL_AVX2_FAST(cpu_flags))
+            yadif->filter_line = ff_yadif_filter_line_10bit_avx2;
+        if (EXTERNAL_AVX512(cpu_flags))
+            yadif->filter_line = ff_yadif_filter_line_10bit_avx512;
+#endif
     } else {
         if (EXTERNAL_SSE2(cpu_flags))
             yadif->filter_line = ff_yadif_filter_line_sse2;
         if (EXTERNAL_SSSE3(cpu_flags))
             yadif->filter_line = ff_yadif_filter_line_ssse3;
+#if ARCH_X86_64
+        if (EXTERNAL_AVX2_FAST(cpu_flags))
+            yadif->filter_line = ff_yadif_filter_line_avx2;
+        if (EXTERNAL_AVX512(cpu_flags))
+            yadif->filter_line = ff_yadif_filter_line_avx512;
+#endif
     }
 }

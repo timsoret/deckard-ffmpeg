@@ -411,3 +411,220 @@ INIT_ZMM avx512icl
 UYVY_TO_YUV422
 %endif
 %endif
+
+;------------------------------------------------------------------------------
+; interleave_bytes(const uint8_t *src1, const uint8_t *src2, uint8_t *dest,
+;                  int width, int height, int src1Stride,
+;                  int src2Stride, int dstStride)
+;------------------------------------------------------------------------------
+%if ARCH_X86_64
+%macro INTERLEAVE_BYTES 0
+cglobal interleave_bytes, 8, 11, 4, src1, src2, dst, w, h, src1_stride, \
+                                    src2_stride, dst_stride, x, wlimit, tmp
+    test                 wd, wd
+    jle .ret
+    test                 hd, hd
+    jle .ret
+
+    movsxdifnidn         wq, wd
+    movsxdifnidn src1_strideq, src1_strided
+    movsxdifnidn src2_strideq, src2_strided
+    movsxdifnidn dst_strideq, dst_strided
+
+%if mmsize == 32
+    cmp                  wq, 64
+    jge .row_ge64
+    cmp                  wq, 32
+    jge .row_ge32
+%endif
+    cmp                  wq, 16
+    jge .row_ge16
+    cmp                  wq, 8
+    jge .row_ge8
+    cmp                  wq, 4
+    jge .row_ge4
+
+.row_lt4:
+    xor                  xq, xq
+.loop_scalar:
+    mov                tmpb, [src1q + xq]
+    mov       [dstq + 2*xq], tmpb
+    mov                tmpb, [src2q + xq]
+    mov   [dstq + 2*xq + 1], tmpb
+    inc                  xq
+    cmp                  xq, wq
+    jl .loop_scalar
+    add               src1q, src1_strideq
+    add               src2q, src2_strideq
+    add                dstq, dst_strideq
+    dec                  hd
+    jg .row_lt4
+    RET
+
+.row_ge4:
+    lea             wlimitq, [wq - 4]
+.loop_ge4:
+    movd                xm0, [src1q]
+    movd                xm1, [src2q]
+    punpcklbw           xm0, xm1
+    movq             [dstq], xm0
+    test            wlimitq, wlimitq
+    jz .next_ge4
+    movd                xm0, [src1q + wlimitq]
+    movd                xm1, [src2q + wlimitq]
+    punpcklbw           xm0, xm1
+    movq [dstq + 2*wlimitq], xm0
+.next_ge4:
+    add               src1q, src1_strideq
+    add               src2q, src2_strideq
+    add                dstq, dst_strideq
+    dec                  hd
+    jg .loop_ge4
+    RET
+
+.row_ge8:
+    lea             wlimitq, [wq - 8]
+.loop_ge8:
+    movq                xm0, [src1q]
+    movq                xm1, [src2q]
+    punpcklbw           xm0, xm1
+    movu             [dstq], xm0
+    test            wlimitq, wlimitq
+    jz .next_ge8
+    movq                xm0, [src1q + wlimitq]
+    movq                xm1, [src2q + wlimitq]
+    punpcklbw           xm0, xm1
+    movu [dstq + 2*wlimitq], xm0
+.next_ge8:
+    add               src1q, src1_strideq
+    add               src2q, src2_strideq
+    add                dstq, dst_strideq
+    dec                  hd
+    jg .loop_ge8
+    RET
+
+.row_ge16:
+    lea             wlimitq, [wq - 16]
+.loop_ge16_row:
+    xor                  xq, xq
+.loop_ge16:
+    movu                xm0, [src1q + xq]
+    movu                xm1, [src2q + xq]
+    punpcklbw           xm2, xm0, xm1
+    punpckhbw           xm3, xm0, xm1
+    movu      [dstq + 2*xq], xm2
+    movu [dstq + 2*xq + 16], xm3
+    add                  xq, 16
+    cmp                  xq, wlimitq
+    jle .loop_ge16
+    cmp                  xq, wq
+    jge .next_ge16
+    movu                xm0, [src1q + wlimitq]
+    movu                xm1, [src2q + wlimitq]
+    punpcklbw           xm2, xm0, xm1
+    punpckhbw           xm3, xm0, xm1
+    movu [dstq + 2*wlimitq],      xm2
+    movu [dstq + 2*wlimitq + 16], xm3
+.next_ge16:
+    add               src1q, src1_strideq
+    add               src2q, src2_strideq
+    add                dstq, dst_strideq
+    dec                  hd
+    jg .loop_ge16_row
+    RET
+
+%if mmsize == 32
+.row_ge32:
+    lea             wlimitq, [wq - 32]
+.loop_ge32:
+    movu                 m0, [src1q]
+    movu                 m1, [src2q]
+    punpcklbw            m2, m0, m1
+    punpckhbw            m3, m0, m1
+    vperm2i128           m0, m2, m3, 0x20
+    vperm2i128           m1, m2, m3, 0x31
+    movu             [dstq], m0
+    movu        [dstq + 32], m1
+    test            wlimitq, wlimitq
+    jz .next_ge32
+    movu                 m0, [src1q + wlimitq]
+    movu                 m1, [src2q + wlimitq]
+    punpcklbw            m2, m0, m1
+    punpckhbw            m3, m0, m1
+    vperm2i128           m0, m2, m3, 0x20
+    vperm2i128           m1, m2, m3, 0x31
+    movu [dstq + 2*wlimitq],      m0
+    movu [dstq + 2*wlimitq + 32], m1
+.next_ge32:
+    add               src1q, src1_strideq
+    add               src2q, src2_strideq
+    add                dstq, dst_strideq
+    dec                  hd
+    jg .loop_ge32
+    RET
+
+.row_ge64:
+    lea             wlimitq, [wq - 64]
+.loop_ge64_row:
+    xor                  xq, xq
+.loop_ge64:
+    movu                 m0, [src1q + xq]
+    movu                 m1, [src2q + xq]
+    punpcklbw            m2, m0, m1
+    punpckhbw            m3, m0, m1
+    vperm2i128           m0, m2, m3, 0x20
+    vperm2i128           m1, m2, m3, 0x31
+    movu       [dstq + 2*xq],      m0
+    movu       [dstq + 2*xq + 32], m1
+    movu                 m0, [src1q + xq + 32]
+    movu                 m1, [src2q + xq + 32]
+    punpcklbw            m2, m0, m1
+    punpckhbw            m3, m0, m1
+    movu       [dstq + 2*xq + 64], xm2
+    movu       [dstq + 2*xq + 80], xm3
+    vextracti128 [dstq + 2*xq + 96],  m2, 1
+    vextracti128 [dstq + 2*xq + 112], m3, 1
+    add                  xq, 64
+    cmp                  xq, wlimitq
+    jle .loop_ge64
+    lea                tmpq, [wq - 32]
+    cmp                  xq, tmpq
+    jg .tail_ge64_check
+    movu                 m0, [src1q + xq]
+    movu                 m1, [src2q + xq]
+    punpcklbw            m2, m0, m1
+    punpckhbw            m3, m0, m1
+    vperm2i128           m0, m2, m3, 0x20
+    vperm2i128           m1, m2, m3, 0x31
+    movu       [dstq + 2*xq],      m0
+    movu       [dstq + 2*xq + 32], m1
+    add                  xq, 32
+.tail_ge64_check:
+    cmp                  xq, wq
+    jge .next_ge64
+    movu                 m0, [src1q + tmpq]
+    movu                 m1, [src2q + tmpq]
+    punpcklbw            m2, m0, m1
+    punpckhbw            m3, m0, m1
+    vperm2i128           m0, m2, m3, 0x20
+    vperm2i128           m1, m2, m3, 0x31
+    movu       [dstq + 2*tmpq],      m0
+    movu       [dstq + 2*tmpq + 32], m1
+.next_ge64:
+    add               src1q, src1_strideq
+    add               src2q, src2_strideq
+    add                dstq, dst_strideq
+    dec                  hd
+    jg .loop_ge64_row
+%endif
+.ret:
+    RET
+%endmacro
+
+INIT_XMM sse2
+INTERLEAVE_BYTES
+%if HAVE_AVX2_EXTERNAL
+INIT_YMM avx2
+INTERLEAVE_BYTES
+%endif
+%endif

@@ -2102,6 +2102,13 @@ void ff_uyvytoyuv422_avx2(uint8_t *ydst, uint8_t *udst, uint8_t *vdst,
 void ff_uyvytoyuv422_avx512icl(uint8_t *ydst, uint8_t *udst, uint8_t *vdst,
                                const uint8_t *src, int width, int height,
                                int lumStride, int chromStride, int srcStride);
+
+void ff_interleave_bytes_sse2(const uint8_t *src1, const uint8_t *src2,
+                              uint8_t *dest, int width, int height,
+                              int src1Stride, int src2Stride, int dstStride);
+void ff_interleave_bytes_avx2(const uint8_t *src1, const uint8_t *src2,
+                              uint8_t *dest, int width, int height,
+                              int src1Stride, int src2Stride, int dstStride);
 #endif
 
 #define DEINTERLEAVE_BYTES(cpuext)                                            \
@@ -2151,6 +2158,7 @@ av_cold void rgb2rgb_init_x86(void)
     if (EXTERNAL_SSE2(cpu_flags)) {
 #if ARCH_X86_64
         uyvytoyuv422 = ff_uyvytoyuv422_sse2;
+        interleaveBytes = ff_interleave_bytes_sse2;
 #endif
         deinterleaveBytes = deinterleave_bytes_sse2;
     }
@@ -2196,6 +2204,7 @@ av_cold void rgb2rgb_init_x86(void)
     }
     if (EXTERNAL_AVX2_FAST(cpu_flags)) {
         uyvytoyuv422 = ff_uyvytoyuv422_avx2;
+        interleaveBytes = ff_interleave_bytes_avx2;
     }
     if (EXTERNAL_AVX512ICL(cpu_flags)) {
         uyvytoyuv422 = ff_uyvytoyuv422_avx512icl;

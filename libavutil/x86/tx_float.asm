@@ -90,8 +90,11 @@ s16_mult_odd2: dd COS16_3, -COS16_3,  COS16_1, -COS16_1, -COS16_3, -COS16_3, -CO
 s16_perm:      dd 0, 1, 2, 3, 1, 0, 3, 2
 
 s15_perm:      dd 0, 6, 5, 3, 2, 4, 7, 1
+s15_rev8:      dd 7, 6, 5, 4, 3, 2, 1, 0
 
 mask_mmppmmmm: dd NEG, NEG, POS, POS, NEG, NEG, NEG, NEG
+mask_ppppmmmm: dd POS, POS, POS, POS, NEG, NEG, NEG, NEG
+mask_mmmmppmm: dd NEG, NEG, NEG, NEG, POS, POS, NEG, NEG
 mask_mmmmpppm: dd NEG, NEG, NEG, NEG, POS, POS, POS, NEG
 mask_ppmpmmpm: dd POS, POS, NEG, POS, NEG, NEG, POS, NEG
 mask_mppmmpmp: dd NEG, POS, POS, NEG, NEG, POS, NEG, POS
@@ -128,6 +131,30 @@ SECTION .text
     movhps xmm%6, [%2 + %5q*8]
     vinsertf128 %1, %1, xmm%6, 1
 %endif
+%endif
+%endmacro
+
+; Load 4 complex values (64 bits each) via a lookup table without vgatherdpd
+; %1 - output register (YMM or XMM)
+; %2 - GPR of base input memory address
+; %3 - GPR of LUT (int32_t indices) address
+; %4 - LUT offset
+; %5 - temporary GPR 1
+; %6 - temporary GPR 2
+; %7 - temporary vector register (only used for YMM)
+%macro LOAD64_LUT_NG 6-7
+    mov         %5d, [%3 + %4 + 0]
+    mov         %6d, [%3 + %4 + 4]
+    movsd     xmm%1, [%2 + %5q*8]
+%if sizeof%1 > 16
+    mov         %5d, [%3 + %4 + 8]
+    movhps    xmm%1, [%2 + %6q*8]
+    mov         %6d, [%3 + %4 + 12]
+    movsd     xmm%7, [%2 + %5q*8]
+    movhps    xmm%7, [%2 + %6q*8]
+    vinsertf128  %1, %1, xmm%7, 1
+%else
+    movhps    xmm%1, [%2 + %6q*8]
 %endif
 %endmacro
 
@@ -415,6 +442,115 @@ SECTION .text
     vpermpd m5, m5, q0123
     vpermpd m6, m6, q0123
     vpermpd m7, m7, q0123
+
+    addps m5, m2
+    addps m6, m3
+    addps m7, m4
+
+    vpermps m5, m8, m5
+    vpermps m6, m8, m6
+    vpermps m7, m8, m7
+
+    vbroadcastsd m0, xm0             ; dc[0]
+    vpermpd m2, m1, q1111            ; dc[2]
+    vbroadcastsd m1, xm1             ; dc[1]
+
+    addps m0, m5
+    addps m1, m6
+    addps m2, m7
+%endmacro
+
+; Single 15-point complex FFT with hoisted constants and fused reverse permute
+; Uses precomputed constants on [rsp+0..127]:
+;   [rsp+  0] = tab3_hi  (tab[23232323])
+;   [rsp+ 32] = tab3_lo  (tab[01010101])
+;   [rsp+ 64] = tab5_a ^ mask_mmmmppmm
+;   [rsp+ 96] = tab5_b
+; Registers preserved across iterations:
+;   m8  = [s15_perm]
+;   xm9 = tab3 (first 4 floats)
+;   m10 = [s15_rev8]
+;   m11 = [mask_mmppmmmm]
+%macro FFT15_HOISTED 0
+    shufps xm1, xm0, xm0, q3223      ; in[1].imrereim
+    shufps xm0, xm0, xm0, q1001      ; in[0].imrereim
+
+    xorps xm1, xm11
+    addps xm1, xm0                   ; pc[0,1].imre
+
+    shufps xm0, xm1, xm1, q3232      ; pc[1].reimreim
+    addps xm0, xm5                   ; dc[0].reimreim
+
+    mulps xm1, xm9                   ; tab[0123]*pc[01]
+
+    shufpd xm6, xm1, xm1, 01b        ; pc[1,0].reim
+    xorps xm1, xm11
+    addps xm1, xm1, xm6
+    addsubps xm1, xm5, xm1           ; dc[1,2].reim
+
+    subps m7, m2, m3                 ; q[0-3].imre
+    addps m6, m2, m3                 ; q[4-7]
+    shufps m7, m7, m7, q2301         ; q[0-3].reim
+
+    addps m5, m4, m6                 ; y[0-3]
+
+    mulps m6, m6, [rsp + 0]          ; * tab3_hi
+    mulps m7, m7, [rsp + 32]         ; * tab3_lo
+
+    subps m2, m6, m7                 ; k[0-3]
+    addps m3, m6, m7                 ; k[4-7]
+
+    addsubps m6, m4, m2              ; k[0-3]
+    addsubps m7, m4, m3              ; k[4-7]
+
+    ; 15pt from here on
+    vpermpd m2, m5, q0123            ; y[3-0]
+    vpermpd m3, m6, q0123            ; k[3-0]
+    vpermpd m4, m7, q0123            ; k[7-4]
+
+    movaps m12, [mask_ppppmmmm]
+    xorps m5, m12
+    xorps m6, m12
+    xorps m7, m12
+
+    addps m2, m5                     ; t[0-3]
+    addps m3, m6                     ; t[4-7]
+    addps m4, m7                     ; t[8-11]
+
+    movlhps xm14, xm2                ; out[0]
+    unpcklpd xm15, xm3, xm4          ; out[10,5]
+    unpckhpd xm5, xm3, xm4           ; out[10,5]
+
+    addps xm14, xm2                  ; out[0]
+    addps xm15, xm5                  ; out[10,5]
+    addps xm14, xm0                  ; out[0]
+    addps xm15, xm1                  ; out[10,5]
+
+    movups m13, [rsp + 64]           ; tab5_a ^ mask_mmmmppmm
+    mulps m5, m2, m13                ; t[0-3]
+    mulps m6, m3, m13                ; t[4-7]
+    mulps m7, m4, m13                ; t[8-11]
+
+    movups m13, [rsp + 96]           ; tab5_b
+    mulps m2, m2, m13                ; r[0-3]
+    mulps m3, m3, m13                ; r[4-7]
+    mulps m4, m4, m13                ; r[8-11]
+
+    shufps m5, m5, m5, q1032         ; t[1,0,3,2].reim (sign already folded!)
+    shufps m6, m6, m6, q1032         ; t[5,4,7,6].reim
+    shufps m7, m7, m7, q1032         ; t[9,8,11,10].reim
+
+    addps m2, m5                     ; r[0,1,2,3]
+    addps m3, m6                     ; r[4,5,6,7]
+    addps m4, m7                     ; r[8,9,10,11]
+
+    vpermps m5, m10, m2              ; reverse 8 floats (replaces shufps + vpermpd!)
+    vpermps m6, m10, m3
+    vpermps m7, m10, m4
+
+    xorps m2, m12                    ; mask_ppppmmmm
+    xorps m3, m12
+    xorps m4, m12
 
     addps m5, m2
     addps m6, m3
@@ -1580,9 +1716,9 @@ FFT15_FN 0, float
 FFT15_FN 1, ns_float
 %endif
 
-%macro IMDCT_FN 1
+%macro IMDCT_FN 3
 INIT_YMM %1
-cglobal mdct_inv_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, exp, t1, t2, t3, \
+cglobal %3, 4, 14, 16, 320, ctx, out, in, stride, len, lut, exp, t1, t2, t3, \
                                         t4, t5, btmp
     movsxd lenq, dword [ctxq + AVTXContext.len]
     mov expq, [ctxq + AVTXContext.exp]
@@ -1597,12 +1733,13 @@ cglobal mdct_inv_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, exp, t1,
     je .stride4
 
     shl strideq, 1
+    mov t2q, outq                    ; don't modify the original output
+%if %2
     movd xm4, strided
     vpbroadcastd m4, xm4             ; stride splatted
     movd xm5, t1d
     vpbroadcastd m5, xm5             ; offset splatted
 
-    mov t2q, outq                    ; don't modify the original output
     pcmpeqd m15, m15                 ; set all bits to 1
 
 .stridex_pre:
@@ -1621,6 +1758,68 @@ cglobal mdct_inv_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, exp, t1,
 
     vperm2f128 m2, m1, m0, 0x02      ; output order
     vperm2f128 m3, m1, m0, 0x13      ; output order
+%else
+    movsxd t1q, t1d
+    lea t3q, [inq + t1q]             ; base pointer for re = inq + (len-1)*orig_stride
+
+.stridex_pre:
+    movsxd t4q, dword [lutq + 0*4]
+    movsxd t5q, dword [lutq + 1*4]
+    imul t4q, strideq
+    imul t5q, strideq
+    neg t4q
+    vmovss xm2, [t3q + t4q]          ; r0
+    neg t4q
+    vinsertps xm2, xm2, [inq + t4q], 0x10 ; i0
+    neg t5q
+    vinsertps xm2, xm2, [t3q + t5q], 0x20 ; r1
+    neg t5q
+    vinsertps xm2, xm2, [inq + t5q], 0x30 ; i1
+
+    movsxd t4q, dword [lutq + 2*4]
+    movsxd t5q, dword [lutq + 3*4]
+    imul t4q, strideq
+    imul t5q, strideq
+    neg t4q
+    vmovss xm0, [t3q + t4q]          ; r2
+    neg t4q
+    vinsertps xm0, xm0, [inq + t4q], 0x10 ; i2
+    neg t5q
+    vinsertps xm0, xm0, [t3q + t5q], 0x20 ; r3
+    neg t5q
+    vinsertps xm0, xm0, [inq + t5q], 0x30 ; i3
+    vinsertf128 m2, m2, xm0, 1
+
+    movsxd t4q, dword [lutq + 4*4]
+    movsxd t5q, dword [lutq + 5*4]
+    imul t4q, strideq
+    imul t5q, strideq
+    neg t4q
+    vmovss xm3, [t3q + t4q]          ; r4
+    neg t4q
+    vinsertps xm3, xm3, [inq + t4q], 0x10 ; i4
+    neg t5q
+    vinsertps xm3, xm3, [t3q + t5q], 0x20 ; r5
+    neg t5q
+    vinsertps xm3, xm3, [inq + t5q], 0x30 ; i5
+
+    movsxd t4q, dword [lutq + 6*4]
+    movsxd t5q, dword [lutq + 7*4]
+    imul t4q, strideq
+    imul t5q, strideq
+    neg t4q
+    vmovss xm1, [t3q + t4q]          ; r6
+    neg t4q
+    vinsertps xm1, xm1, [inq + t4q], 0x10 ; i6
+    neg t5q
+    vinsertps xm1, xm1, [t3q + t5q], 0x20 ; r7
+    neg t5q
+    vinsertps xm1, xm1, [inq + t5q], 0x30 ; i7
+    vinsertf128 m3, m3, xm1, 1
+
+    movaps m8, [expq + 0*mmsize]     ; tab 1
+    movaps m9, [expq + 1*mmsize]     ; tab 2
+%endif
 
     movshdup m10, m8                 ; tab 1 imim
     movshdup m11, m9                 ; tab 2 imim
@@ -1764,17 +1963,18 @@ cglobal mdct_inv_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, exp, t1,
 %endmacro
 
 %if ARCH_X86_64
-IMDCT_FN avx2
+IMDCT_FN avx2, 1, mdct_inv_float
+IMDCT_FN avx2, 0, mdct_inv_nogather_float
 %endif
 
-%macro PFA_15_FN 2
+%macro PFA_15_FN 5
 INIT_YMM %1
 %if %2
-cglobal fft_pfa_15xM_asm_float, 0, 0, 0, ctx, out, in, stride, len, lut, buf, map, tgt, tmp, \
-                                         tgt5, stride3, stride5, btmp
+cglobal %4, 0, 0, 0, ctx, out, in, stride, len, lut, buf, map, tgt, tmp, \
+                                           tgt5, stride3, stride5, btmp
 %else
-cglobal fft_pfa_15xM_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf, map, tgt, tmp, \
-                                            tgt5, stride3, stride5, btmp
+cglobal %4, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf, map, tgt, tmp, \
+                                              tgt5, stride3, stride5, btmp
 %endif
 
 %if %2
@@ -1810,6 +2010,20 @@ cglobal fft_pfa_15xM_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf,
     vpermpd m9, m9, q1110            ; tab[23232323]
     movaps m8, [s15_perm]
 
+%if !%3
+    sub rsp, 128
+    vperm2f128 m14, m9, m9, 0x11
+    vbroadcastsd m15, xm9
+    shufps m12, m10, m10, q3232
+    xorps m12, [mask_mmmmppmm]
+    shufps m13, m10, m10, q1010
+    movups [rsp +  0], m14
+    movups [rsp + 32], m15
+    movups [rsp + 64], m12
+    movups [rsp + 96], m13
+    movaps m10, [s15_rev8]
+%endif
+
 .dim1:
     mov tmpd, [mapq]
     lea tgtq, [outq + tmpq*8]
@@ -1820,16 +2034,27 @@ cglobal fft_pfa_15xM_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf,
     movups  m2, [inq + mmsize*0 + 24]                             ; in[3-6].reim
     movups  m3, [inq + mmsize*1 + 24]                             ; in[7-11].reim
     movups  m4, [inq + mmsize*2 + 24]                             ; in[12-15].reim
-%else
+%elif %3
     LOAD64_LUT xm0, inq, lutq, 0, tmpq, m14, xm15                 ; in[0,1].reim
     LOAD64_LUT  m2, inq, lutq, (mmsize/2)*0 + 12, tmpq, m6, m7
     LOAD64_LUT  m3, inq, lutq, (mmsize/2)*1 + 12, tmpq, m14, m15
     LOAD64_LUT  m4, inq, lutq, (mmsize/2)*2 + 12, tmpq, m6, m7
     mov tmpd, [lutq + 8]
     movddup xm5, [inq + tmpq*8]     ; in[2].reimreim
+%else
+    LOAD64_LUT_NG xm0, inq, lutq, 0, tmpq, bufq                   ; in[0,1].reim
+    mov tmpd, [lutq + 8]
+    movddup xm5, [inq + tmpq*8]                                   ; in[2].reimreim
+    LOAD64_LUT_NG  m2, inq, lutq, (mmsize/2)*0 + 12, tmpq, bufq, m6
+    LOAD64_LUT_NG  m3, inq, lutq, (mmsize/2)*1 + 12, tmpq, bufq, m14
+    LOAD64_LUT_NG  m4, inq, lutq, (mmsize/2)*2 + 12, tmpq, bufq, m6
 %endif
 
+%if %3
     FFT15
+%else
+    FFT15_HOISTED
+%endif
 
     lea tgt5q, [tgtq + stride5q]
     lea tmpq,  [tgtq + stride5q*2]
@@ -1864,6 +2089,10 @@ cglobal fft_pfa_15xM_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf,
     sub lenq, 15
     jg .dim1
 
+%if !%3
+    add rsp, 128
+%endif
+
     ; Second transform setup
     mov stride5q, ctxq                              ; backup original context
     movsxd stride3q, dword [ctxq + AVTXContext.len] ; full length
@@ -1894,6 +2123,7 @@ cglobal fft_pfa_15xM_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf,
     POP strideq
     lea tmpq, [strideq + 2*strideq]
 
+%if %3
 .post:
     LOAD64_LUT m0, inq, stride3q, 0, tmpq, m8, m9
     vextractf128 xm1, m0, 1
@@ -1906,6 +2136,48 @@ cglobal fft_pfa_15xM_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf,
     add stride3q, mmsize/2
     sub stride5q, mmsize/8
     jg .post
+%else
+    cmp strideq, 8
+    jne .post_strided
+
+.post_stride8:
+    mov     bufd, [stride3q +  0]
+    mov     mapd, [stride3q +  4]
+    mov     tgtd, [stride3q +  8]
+    mov     outd, [stride3q + 12]
+    movsd    xm0, [inq + bufq*8]
+    movhps   xm0, [inq + mapq*8]
+    movsd    xm1, [inq + tgtq*8]
+    movhps   xm1, [inq + outq*8]
+    movups [tgt5q +  0], xm0
+    movups [tgt5q + 16], xm1
+
+    add tgt5q, 32
+    add stride3q, 16
+    sub stride5q, 4
+    jg .post_stride8
+    jmp .post_done
+
+.post_strided:
+    mov     bufd, [stride3q +  0]
+    mov     mapd, [stride3q +  4]
+    mov     tgtd, [stride3q +  8]
+    mov     outd, [stride3q + 12]
+    movq     xm0, [inq + bufq*8]
+    movq     xm1, [inq + mapq*8]
+    movq     xm2, [inq + tgtq*8]
+    movq     xm3, [inq + outq*8]
+    movq [tgt5q],             xm0
+    movq [tgt5q + strideq],   xm1
+    movq [tgt5q + strideq*2], xm2
+    movq [tgt5q + tmpq],      xm3
+
+    lea tgt5q, [tgt5q + 4*strideq]
+    add stride3q, 16
+    sub stride5q, 4
+    jg .post_strided
+.post_done:
+%endif
 
 %if %2
     mov outq, btmpq
@@ -1920,17 +2192,19 @@ cglobal fft_pfa_15xM_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf,
 %endif
 
 %if %2
-cglobal fft_pfa_15xM_ns_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf, map, tgt, tmp, \
-                                               tgt5, stride3, stride5, btmp
+cglobal %5, 4, 14, 16, 320, ctx, out, in, stride, len, lut, buf, map, tgt, tmp, \
+                                                 tgt5, stride3, stride5, btmp
     movsxd lenq, dword [ctxq + AVTXContext.len]
     mov lutq, [ctxq + AVTXContext.map]
 
-    call mangle(ff_tx_fft_pfa_15xM_asm_float)
+    call mangle(ff_tx_%4_ %+ %1)
     RET
 %endif
 %endmacro
 
 %if ARCH_X86_64
-PFA_15_FN avx2, 0
-PFA_15_FN avx2, 1
+PFA_15_FN avx2, 0, 1, fft_pfa_15xM_float,          fft_pfa_15xM_ns_float
+PFA_15_FN avx2, 1, 1, fft_pfa_15xM_asm_float,      fft_pfa_15xM_ns_float
+PFA_15_FN avx2, 0, 0, fft_pfa_15xM_nogather_float, fft_pfa_15xM_ns_nogather_float
+PFA_15_FN avx2, 1, 0, fft_pfa_15xM_asm_nogather_float, fft_pfa_15xM_ns_nogather_float
 %endif
