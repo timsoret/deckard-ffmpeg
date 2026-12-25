@@ -256,6 +256,94 @@ static void test_hf_apply_noise(const SBRDSPContext *sbrdsp)
     }
 }
 
+static void qmf_window_us_ref(INTFLOAT *out, const INTFLOAT *v, const INTFLOAT *win)
+{
+    static const int v_off[10] = { 0, 192, 256, 448, 512, 704, 768, 960, 1024, 1216 };
+    for (int i = 0; i < 64; i++) {
+        INTFLOAT acc = v[i] * win[i];
+        for (int t = 1; t < 10; t++)
+            acc += v[v_off[t] + i] * win[t * 64 + i];
+        out[i] = acc;
+    }
+}
+
+static void qmf_window_ds_ref(INTFLOAT *out, const INTFLOAT *v, const INTFLOAT *win)
+{
+    static const int v_off[10] = { 0, 96, 128, 224, 256, 352, 384, 480, 512, 608 };
+    for (int i = 0; i < 32; i++) {
+        INTFLOAT acc = v[i] * win[i];
+        for (int t = 1; t < 10; t++)
+            acc += v[v_off[t] + i] * win[t * 32 + i];
+        out[i] = acc;
+    }
+}
+
+static void qmf_ana_window_ref(INTFLOAT *z, const INTFLOAT *win, const INTFLOAT *x)
+{
+    for (int k = 0; k < 64; k++) {
+        INTFLOAT acc = win[k] * x[319 - k];
+        acc += win[k +  64] * x[255 - k];
+        acc += win[k + 128] * x[191 - k];
+        acc += win[k + 192] * x[127 - k];
+        acc += win[k + 256] * x[ 63 - k];
+        z[k] = acc;
+    }
+}
+
+static void test_qmf_window_us(void)
+{
+    LOCAL_ALIGNED_32(INTFLOAT, v, [1280]);
+    LOCAL_ALIGNED_32(INTFLOAT, win, [640]);
+    LOCAL_ALIGNED_32(INTFLOAT, out0, [64]);
+    LOCAL_ALIGNED_32(INTFLOAT, out1, [64]);
+
+    declare_func(void, INTFLOAT *out, const INTFLOAT *v, const INTFLOAT *win);
+
+    randomize(v, 1280);
+    randomize(win, 640);
+    call_ref(out0, v, win);
+    call_new(out1, v, win);
+    if (!float_near_abs_eps_array(out0, out1, EPS, 64))
+        fail();
+    bench_new(out1, v, win);
+}
+
+static void test_qmf_window_ds(void)
+{
+    LOCAL_ALIGNED_32(INTFLOAT, v, [640]);
+    LOCAL_ALIGNED_32(INTFLOAT, win, [320]);
+    LOCAL_ALIGNED_32(INTFLOAT, out0, [32]);
+    LOCAL_ALIGNED_32(INTFLOAT, out1, [32]);
+
+    declare_func(void, INTFLOAT *out, const INTFLOAT *v, const INTFLOAT *win);
+
+    randomize(v, 640);
+    randomize(win, 320);
+    call_ref(out0, v, win);
+    call_new(out1, v, win);
+    if (!float_near_abs_eps_array(out0, out1, EPS, 32))
+        fail();
+    bench_new(out1, v, win);
+}
+
+static void test_qmf_ana_window(void)
+{
+    LOCAL_ALIGNED_32(INTFLOAT, win, [320]);
+    LOCAL_ALIGNED_32(INTFLOAT, x, [320]);
+    LOCAL_ALIGNED_32(INTFLOAT, z0, [64]);
+    LOCAL_ALIGNED_32(INTFLOAT, z1, [64]);
+
+    declare_func(void, INTFLOAT *z, const INTFLOAT *win, const INTFLOAT *x);
+
+    randomize(win, 320);
+    randomize(x, 320);
+    call_ref(z0, win, x);
+    call_new(z1, win, x);
+    if (!float_near_abs_eps_array(z0, z1, EPS, 64))
+        fail();
+    bench_new(z1, win, x);
+}
+
 void checkasm_check_sbrdsp(void)
 {
     SBRDSPContext sbrdsp;
@@ -304,4 +392,22 @@ void checkasm_check_sbrdsp(void)
 
     test_hf_apply_noise(&sbrdsp);
     report("hf_apply_noise");
+
+    if (!sbrdsp.qmf_window_us)
+        sbrdsp.qmf_window_us = qmf_window_us_ref;
+    if (check_func(sbrdsp.qmf_window_us, "qmf_window_us"))
+        test_qmf_window_us();
+    report("qmf_window_us");
+
+    if (!sbrdsp.qmf_window_ds)
+        sbrdsp.qmf_window_ds = qmf_window_ds_ref;
+    if (check_func(sbrdsp.qmf_window_ds, "qmf_window_ds"))
+        test_qmf_window_ds();
+    report("qmf_window_ds");
+
+    if (!sbrdsp.qmf_ana_window)
+        sbrdsp.qmf_ana_window = qmf_ana_window_ref;
+    if (check_func(sbrdsp.qmf_ana_window, "qmf_ana_window"))
+        test_qmf_ana_window();
+    report("qmf_ana_window");
 }

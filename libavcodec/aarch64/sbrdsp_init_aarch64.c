@@ -46,6 +46,9 @@ void ff_sbr_hf_apply_noise_2_neon(float Y[64][2], const float *s_m,
 void ff_sbr_hf_apply_noise_3_neon(float Y[64][2], const float *s_m,
                                   const float *q_filt, int noise,
                                   int kx, int m_max);
+void ff_sbr_qmf_window_us_neon(float *out, const float *v, const float *win);
+void ff_sbr_qmf_window_ds_neon(float *out, const float *v, const float *win);
+void ff_sbr_qmf_ana_window_neon(float *z, const float *win, const float *x);
 
 av_cold void ff_sbrdsp_init_aarch64(SBRDSPContext *s)
 {
@@ -66,5 +69,8 @@ av_cold void ff_sbrdsp_init_aarch64(SBRDSPContext *s)
         s->hf_apply_noise[1] = ff_sbr_hf_apply_noise_1_neon;
         s->hf_apply_noise[2] = ff_sbr_hf_apply_noise_2_neon;
         s->hf_apply_noise[3] = ff_sbr_hf_apply_noise_3_neon;
+        s->qmf_window_us = ff_sbr_qmf_window_us_neon;
+        s->qmf_window_ds = ff_sbr_qmf_window_ds_neon;
+        s->qmf_ana_window = ff_sbr_qmf_ana_window_neon;
     }
 }
