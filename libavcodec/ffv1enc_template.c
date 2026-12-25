@@ -39,8 +39,9 @@ RENAME(encode_line)(FFV1Context *f, FFV1SliceContext *sc,
         return 0;
 
     if (sc->slice_coding_mode == 1) {
+        RangeCoder rc = *c;
         av_assert0(ac != AC_GOLOMB_RICE);
-        if (c->bytestream_end - c->bytestream < (w * bits + 7LL)>>3) {
+        if (rc.bytestream_end - rc.bytestream < (w * bits + 7LL)>>3) {
             av_log(logctx, AV_LOG_ERROR, "encoded Range Coder frame too large\n");
             return AVERROR_INVALIDDATA;
         }
@@ -50,9 +51,10 @@ RENAME(encode_line)(FFV1Context *f, FFV1SliceContext *sc,
             int v = sample[0][x];
             for (i = bits-1; i>=0; i--) {
                 uint8_t state = 128;
-                put_rac(c, &state, (v>>i) & 1);
+                put_rac(&rc, &state, (v>>i) & 1);
             }
         }
+        *c = rc;
         return 0;
     }
 
@@ -68,72 +70,121 @@ RENAME(encode_line)(FFV1Context *f, FFV1SliceContext *sc,
         }
     }
 
-    for (x = 0; x < w; x++) {
-        int diff, context;
+    {
+        int16_t *const ctx_buf  = sc->ctx_buf;
+        TYPE    *const diff_buf = RENAME(sc->diff_buf);
+        const int qt_idx        = p->quant_table_index;
+        const int qt_mode       = f->quant_table_mode[qt_idx];
 
-        context = RENAME(get_context)(f->quant_tables[p->quant_table_index],
-                                      sample[0] + x, sample[1] + x, sample[2] + x);
-        diff    = sample[0][x] - RENAME(predict)(sample[0] + x, sample[1] + x);
+        if (qt_mode >= 0) {
+#if FFV1_IS_32BIT
+            f->encdsp.row_pred_ctx_32[qt_mode](ctx_buf, diff_buf,
+                                               sample[0], sample[1], sample[2],
+                                               w, bits);
+#else
+            if (bits <= 14)
+                f->encdsp.row_pred_ctx_16[qt_mode](ctx_buf, diff_buf,
+                                                   sample[0], sample[1], sample[2],
+                                                   w, bits);
+            else
+                f->encdsp.row_pred_ctx_16_wide[qt_mode](ctx_buf, diff_buf,
+                                                        sample[0], sample[1], sample[2],
+                                                        w, bits);
+#endif
+        } else {
+            for (x = 0; x < w; x++) {
+                int diff, context;
 
-        if (context < 0) {
-            context = -context;
-            diff    = -diff;
+                context = RENAME(get_context)(f->quant_tables[qt_idx],
+                                              sample[0] + x, sample[1] + x, sample[2] + x);
+                diff    = sample[0][x] - RENAME(predict)(sample[0] + x, sample[1] + x);
+
+                if (context < 0) {
+                    context = -context;
+                    diff    = -diff;
+                }
+
+                ctx_buf[x]  = (int16_t)context;
+                diff_buf[x] = (TYPE)fold(diff, bits);
+            }
         }
-
-        diff = fold(diff, bits);
 
         if (ac != AC_GOLOMB_RICE) {
-            if (pass1) {
-                put_symbol_inline(c, p->state[context], diff, 1, sc->rc_stat,
-                                  sc->rc_stat2[p->quant_table_index][context]);
+            if (!pass1) {
+#if FFV1_IS_32BIT
+                f->encdsp.encode_line_ac_32(c, p->state, ctx_buf, diff_buf, w);
+#else
+                f->encdsp.encode_line_ac_16(c, p->state, ctx_buf, diff_buf, w);
+#endif
             } else {
-                put_symbol_inline(c, p->state[context], diff, 1, NULL, NULL);
+                RangeCoder rc = *c;
+                for (x = 0; x < w; x++) {
+                    int context = ctx_buf[x];
+                    put_symbol_inline(&rc, p->state[context], diff_buf[x], 1, sc->rc_stat,
+                                      sc->rc_stat2[qt_idx][context]);
+                }
+                *c = rc;
             }
+            return 0;
         } else {
-            if (context == 0)
-                run_mode = 1;
+            PutBitContext pb = sc->pb;
+            VlcState *const vlc_state = p->vlc_state;
 
-            if (run_mode) {
-                if (diff) {
-                    while (run_count >= 1 << ff_log2_run[run_index]) {
-                        run_count -= 1 << ff_log2_run[run_index];
-                        run_index++;
-                        put_bits(&sc->pb, 1, 1);
+            for (x = 0; x < w; x++) {
+                int context = ctx_buf[x];
+                int diff    = diff_buf[x];
+
+                if (context == 0)
+                    run_mode = 1;
+
+                if (run_mode) {
+                    if (diff) {
+                        while (run_count >= 1 << ff_log2_run[run_index]) {
+                            run_count -= 1 << ff_log2_run[run_index];
+                            run_index++;
+                            put_bits(&pb, 1, 1);
+                        }
+
+                        put_bits(&pb, 1 + ff_log2_run[run_index], run_count);
+                        if (run_index)
+                            run_index--;
+                        run_count = 0;
+                        run_mode  = 0;
+                        if (diff > 0)
+                            diff--;
+                        ff_dlog(logctx, "count:%d index:%d, mode:%d, x:%d pos:%d\n",
+                                run_count, run_index, run_mode, x,
+                                (int)put_bits_count(&pb));
+                        put_vlc_symbol(&pb, &vlc_state[context], diff, bits);
+                    } else {
+                        run_count++;
+                        while (x + 1 < w && diff_buf[x + 1] == 0) {
+                            run_count++;
+                            x++;
+                        }
                     }
-
-                    put_bits(&sc->pb, 1 + ff_log2_run[run_index], run_count);
-                    if (run_index)
-                        run_index--;
-                    run_count = 0;
-                    run_mode  = 0;
-                    if (diff > 0)
-                        diff--;
                 } else {
-                    run_count++;
+                    ff_dlog(logctx, "count:%d index:%d, mode:%d, x:%d pos:%d\n",
+                            run_count, run_index, run_mode, x,
+                            (int)put_bits_count(&pb));
+                    put_vlc_symbol(&pb, &vlc_state[context], diff, bits);
                 }
             }
+            if (run_mode) {
+                while (run_count >= 1 << ff_log2_run[run_index]) {
+                    run_count -= 1 << ff_log2_run[run_index];
+                    run_index++;
+                    put_bits(&pb, 1, 1);
+                }
 
-            ff_dlog(logctx, "count:%d index:%d, mode:%d, x:%d pos:%d\n",
-                    run_count, run_index, run_mode, x,
-                    (int)put_bits_count(&sc->pb));
-
-            if (run_mode == 0)
-                put_vlc_symbol(&sc->pb, &p->vlc_state[context], diff, bits);
+                if (run_count)
+                    put_bits(&pb, 1, 1);
+            }
+            sc->pb        = pb;
+            sc->run_index = run_index;
+            return 0;
         }
     }
-    if (run_mode) {
-        while (run_count >= 1 << ff_log2_run[run_index]) {
-            run_count -= 1 << ff_log2_run[run_index];
-            run_index++;
-            put_bits(&sc->pb, 1, 1);
-        }
-
-        if (run_count)
-            put_bits(&sc->pb, 1, 1);
-    }
-    sc->run_index = run_index;
-
-    return 0;
 }
 
 static void RENAME(load_rgb_frame)(FFV1Context *f, FFV1SliceContext *sc,
@@ -200,53 +251,107 @@ static int RENAME(encode_rgb_frame)(FFV1Context *f, FFV1SliceContext *sc,
             for (p = 0; p < MAX_PLANES; p++)
                 sample[p][i]= RENAME(sc->sample_buffer) + p*ring_size*(w+6) + ((h+i-y)%ring_size)*(w+6) + 3;
 
-        for (x = 0; x < w; x++) {
-            int b, g, r, av_uninit(a);
+        if (!sc->remap && sc->slice_coding_mode != 1) {
+#if !FFV1_IS_32BIT
             if (lbd) {
-                unsigned v = *((const uint32_t*)(src[0] + x*4 + stride[0]*y));
-                b =  v        & 0xFF;
-                g = (v >>  8) & 0xFF;
-                r = (v >> 16) & 0xFF;
-                a =  v >> 24;
-            } else if (packed) {
-                const uint16_t *p = ((const uint16_t*)(src[0] + x*packed_size + stride[0]*y));
-                r = p[0];
-                g = p[1];
-                b = p[2];
-                if (transparency)
-                  a = p[3];
-            } else if (sizeof(TYPE) == 4 || transparency) {
-                g = *((const uint16_t *)(src[0] + x*2 + stride[0]*y));
-                b = *((const uint16_t *)(src[1] + x*2 + stride[1]*y));
-                r = *((const uint16_t *)(src[2] + x*2 + stride[2]*y));
-                if (transparency)
-                    a = *((const uint16_t *)(src[3] + x*2 + stride[3]*y));
-            } else {
-                b = *((const uint16_t *)(src[0] + x*2 + stride[0]*y));
-                g = *((const uint16_t *)(src[1] + x*2 + stride[1]*y));
-                r = *((const uint16_t *)(src[2] + x*2 + stride[2]*y));
+                f->encdsp.rgb_rct_bgr0_16(sample[0][0], sample[1][0], sample[2][0],
+                                          transparency ? sample[3][0] : NULL,
+                                          src[0] + stride[0] * y, w,
+                                          sc->slice_rct_by_coef, sc->slice_rct_ry_coef, offset);
+            } else if (!packed) {
+                if (transparency) {
+                    f->encdsp.rgb_rct_planar_16(sample[0][0], sample[1][0], sample[2][0],
+                                                (const uint16_t *)(src[0] + stride[0] * y),
+                                                (const uint16_t *)(src[1] + stride[1] * y),
+                                                (const uint16_t *)(src[2] + stride[2] * y), w,
+                                                sc->slice_rct_by_coef, sc->slice_rct_ry_coef, offset);
+                    memcpy(sample[3][0], src[3] + stride[3] * y, w * sizeof(int16_t));
+                } else {
+                    f->encdsp.rgb_rct_planar_16(sample[0][0], sample[1][0], sample[2][0],
+                                                (const uint16_t *)(src[1] + stride[1] * y),
+                                                (const uint16_t *)(src[0] + stride[0] * y),
+                                                (const uint16_t *)(src[2] + stride[2] * y), w,
+                                                sc->slice_rct_by_coef, sc->slice_rct_ry_coef, offset);
+                }
+            } else
+#else
+            if (!lbd && packed) {
+                if (!transparency) {
+                    f->encdsp.rgb_rct_rgb48_32(sample[0][0], sample[1][0], sample[2][0],
+                                               (const uint16_t *)(src[0] + stride[0] * y), w,
+                                               sc->slice_rct_by_coef, sc->slice_rct_ry_coef, offset);
+                } else {
+                    f->encdsp.rgb_rct_rgba64_32(sample[0][0], sample[1][0], sample[2][0],
+                                                sample[3][0],
+                                                (const uint16_t *)(src[0] + stride[0] * y), w,
+                                                sc->slice_rct_by_coef, sc->slice_rct_ry_coef, offset);
+                }
+            } else if (!lbd && !packed) {
+                f->encdsp.rgb_rct_planar_32(sample[0][0], sample[1][0], sample[2][0],
+                                            (const uint16_t *)(src[0] + stride[0] * y),
+                                            (const uint16_t *)(src[1] + stride[1] * y),
+                                            (const uint16_t *)(src[2] + stride[2] * y), w,
+                                            sc->slice_rct_by_coef, sc->slice_rct_ry_coef, offset);
+                if (transparency) {
+                    const uint16_t *sa = (const uint16_t *)(src[3] + stride[3] * y);
+                    for (x = 0; x < w; x++)
+                        sample[3][0][x] = sa[x];
+                }
+            } else
+#endif
+            {
+                goto scalar_rgb_row;
             }
+        } else {
+scalar_rgb_row:
+            for (x = 0; x < w; x++) {
+                int b, g, r, av_uninit(a);
+                if (lbd) {
+                    unsigned v = *((const uint32_t*)(src[0] + x*4 + stride[0]*y));
+                    b =  v        & 0xFF;
+                    g = (v >>  8) & 0xFF;
+                    r = (v >> 16) & 0xFF;
+                    a =  v >> 24;
+                } else if (packed) {
+                    const uint16_t *p = ((const uint16_t*)(src[0] + x*packed_size + stride[0]*y));
+                    r = p[0];
+                    g = p[1];
+                    b = p[2];
+                    if (transparency)
+                        a = p[3];
+                } else if (sizeof(TYPE) == 4 || transparency) {
+                    g = *((const uint16_t *)(src[0] + x*2 + stride[0]*y));
+                    b = *((const uint16_t *)(src[1] + x*2 + stride[1]*y));
+                    r = *((const uint16_t *)(src[2] + x*2 + stride[2]*y));
+                    if (transparency)
+                        a = *((const uint16_t *)(src[3] + x*2 + stride[3]*y));
+                } else {
+                    b = *((const uint16_t *)(src[0] + x*2 + stride[0]*y));
+                    g = *((const uint16_t *)(src[1] + x*2 + stride[1]*y));
+                    r = *((const uint16_t *)(src[2] + x*2 + stride[2]*y));
+                }
 
-            if (sc->remap) {
-                g = sc->fltmap[0][g];
-                b = sc->fltmap[1][b];
-                r = sc->fltmap[2][r];
-                if (transparency)
-                    a = sc->fltmap[3][a];
+                if (sc->remap) {
+                    g = sc->fltmap[0][g];
+                    b = sc->fltmap[1][b];
+                    r = sc->fltmap[2][r];
+                    if (transparency)
+                        a = sc->fltmap[3][a];
+                }
+
+                if (sc->slice_coding_mode != 1) {
+                    b -= g;
+                    r -= g;
+                    g += (b * sc->slice_rct_by_coef + r * sc->slice_rct_ry_coef) >> 2;
+                    b += offset;
+                    r += offset;
+                }
+
+                sample[0][0][x] = g;
+                sample[1][0][x] = b;
+                sample[2][0][x] = r;
+                sample[3][0][x] = a;
             }
-
-            if (sc->slice_coding_mode != 1) {
-                b -= g;
-                r -= g;
-                g += (b * sc->slice_rct_by_coef + r * sc->slice_rct_ry_coef) >> 2;
-                b += offset;
-                r += offset;
-            }
-
-            sample[0][0][x] = g;
-            sample[1][0][x] = b;
-            sample[2][0][x] = r;
-            sample[3][0][x] = a;
         }
         for (p = 0; p < 3 + transparency; p++) {
             int ret;

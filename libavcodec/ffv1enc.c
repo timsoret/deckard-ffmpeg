@@ -31,7 +31,6 @@
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
-#include "libavutil/qsort.h"
 
 #include "avcodec.h"
 #include "encode.h"
@@ -253,14 +252,14 @@ static av_noinline void put_symbol(RangeCoder *c, uint8_t *state,
 static inline void put_vlc_symbol(PutBitContext *pb, VlcState *const state,
                                   int v, int bits)
 {
-    int i, k, code;
+    int k, code;
     v = fold(v - state->bias, bits);
 
-    i = state->count;
-    k = 0;
-    while (i < state->error_sum) { // FIXME: optimize
-        k++;
-        i += i;
+    if (state->count < state->error_sum) {
+        k = av_log2(state->error_sum) - av_log2(state->count);
+        k += (((uint32_t)state->count << k) < state->error_sum);
+    } else {
+        k = 0;
     }
 
     av_assert2(k <= 16);
@@ -276,13 +275,17 @@ static inline void put_vlc_symbol(PutBitContext *pb, VlcState *const state,
 
 #define TYPE int16_t
 #define RENAME(name) name
+#define FFV1_IS_32BIT 0
 #include "ffv1enc_template.c"
 #undef TYPE
 #undef RENAME
+#undef FFV1_IS_32BIT
 
 #define TYPE int32_t
 #define RENAME(name) name ## 32
+#define FFV1_IS_32BIT 1
 #include "ffv1enc_template.c"
+#undef FFV1_IS_32BIT
 
 static int encode_plane(FFV1Context *f, FFV1SliceContext *sc,
                         const uint8_t *src, int w, int h,
@@ -306,8 +309,12 @@ static int encode_plane(FFV1Context *f, FFV1SliceContext *sc,
         sample[1][ w]= sample[1][w-1];
 
         if (f->bits_per_raw_sample <= 8) {
-            for (x = 0; x < w; x++)
-                sample[0][x] = src[x * pixel_stride + stride * y];
+            if (pixel_stride == 1) {
+                f->encdsp.load_line_8(sample[0], src + stride * y, w);
+            } else {
+                for (x = 0; x < w; x++)
+                    sample[0][x] = src[x * pixel_stride + stride * y];
+            }
             if (sc->remap)
                 for (x = 0; x < w; x++)
                     sample[0][x] = sc->fltmap[remap_index][ sample[0][x] ];
@@ -316,12 +323,23 @@ static int encode_plane(FFV1Context *f, FFV1SliceContext *sc,
                 return ret;
         } else {
             if (f->packed_at_lsb) {
-                for (x = 0; x < w; x++) {
-                    sample[0][x] = ((uint16_t*)(src + stride*y))[x * pixel_stride];
+                if (pixel_stride == 1) {
+                    memcpy(sample[0], src + stride * y, w * sizeof(int16_t));
+                } else {
+                    for (x = 0; x < w; x++)
+                        sample[0][x] = ((const uint16_t *)(src + stride * y))[x * pixel_stride];
                 }
             } else {
-                for (x = 0; x < w; x++) {
-                    sample[0][x] = ((uint16_t*)(src + stride*y))[x * pixel_stride] >> (16 - f->bits_per_raw_sample);
+                const int shift = 16 - f->bits_per_raw_sample;
+                if (pixel_stride == 1) {
+                    if (shift == 0)
+                        memcpy(sample[0], src + stride * y, w * sizeof(int16_t));
+                    else
+                        f->encdsp.load_line_16_shift(sample[0], (const uint16_t *)(src + stride * y),
+                                                     w, shift);
+                } else {
+                    for (x = 0; x < w; x++)
+                        sample[0][x] = ((const uint16_t *)(src + stride * y))[x * pixel_stride] >> shift;
                 }
             }
             if (sc->remap)
@@ -719,6 +737,12 @@ av_cold int ff_ffv1_encode_init(AVCodecContext *avctx)
         s->context_count[2] = (5 * 5 + 1) / 2;
     }
 
+    for (i = 0; i < MAX_QUANT_TABLES; i++) {
+        s->quant_table_mode[i] = (i < s->quant_table_count)
+            ? ff_ffv1_detect_quant_mode(s->quant_tables[i])
+            : FFV1_QT_CUSTOM;
+    }
+
     if ((ret = ff_ffv1_allocate_initial_states(s)) < 0)
         return ret;
 
@@ -1035,6 +1059,8 @@ static av_cold int encode_init_internal(AVCodecContext *avctx)
     if ((ret = ff_ffv1_common_init(avctx, s)) < 0)
         return ret;
 
+    ff_ffv1encdsp_init(&s->encdsp);
+
     if (s->ac == 1) // Compatibility with common command line usage
         s->ac = AC_RANGE_CUSTOM_TAB;
     else if (s->ac == AC_RANGE_DEFAULT_TAB_FORCE)
@@ -1076,6 +1102,22 @@ static av_cold int encode_init_internal(AVCodecContext *avctx)
 
     for (int j = 0; j < s->slice_count; j++) {
         FFV1SliceContext *sc = &s->slices[j];
+        const size_t row_buf_elems = FFALIGN((size_t)sc->slice_width + 32, 64);
+
+        sc->ctx_buf  = av_malloc_array(row_buf_elems, sizeof(*sc->ctx_buf));
+        sc->diff_buf = av_malloc_array(row_buf_elems, sizeof(*sc->diff_buf));
+        if (!sc->ctx_buf || !sc->diff_buf)
+            return AVERROR(ENOMEM);
+        if (s->use32bit) {
+            sc->diff_buf32 = av_malloc_array(row_buf_elems, sizeof(*sc->diff_buf32));
+            if (!sc->diff_buf32)
+                return AVERROR(ENOMEM);
+        }
+        if ((s->version > 3 && s->colorspace == 1) || s->bayer) {
+            sc->rct_buf = av_malloc_array(3 * row_buf_elems, sizeof(*sc->rct_buf));
+            if (!sc->rct_buf)
+                return AVERROR(ENOMEM);
+        }
 
         for (int i = 0; i < s->plane_count; i++) {
             PlaneContext *const p = &s->slices[j].plane[i];
@@ -1088,6 +1130,10 @@ static av_cold int encode_init_internal(AVCodecContext *avctx)
             if (s->bits_per_raw_sample == 32) {
                 sc->remap_buf = av_mallocz(sizeof(*sc->remap_buf));
                 if (!sc->remap_buf)
+                    return AVERROR(ENOMEM);
+                sc->unit_tmp = av_malloc_array(sc->slice_width,
+                                               sc->slice_height * sizeof(*sc->unit_tmp));
+                if (!sc->unit_tmp)
                     return AVERROR(ENOMEM);
             }
             for (int p = 0; p < 1 + 2*s->chroma_planes + s->transparency ; p++) {
@@ -1190,18 +1236,23 @@ static void choose_rct_params(const FFV1Context *f, FFV1SliceContext *sc,
         {1, 0}, //  R + 3G
     };
 
-    int stat[NB_Y_COEFF] = {0};
+    int32_t stat[NB_Y_COEFF] = {0};
     int x, y, i, p, best;
     int16_t *sample[3];
     int lbd = f->bits_per_raw_sample <= 8;
     int packed = !src[1];
     int transparency = f->transparency;
     int packed_size = (3 + transparency)*2;
+    const size_t stride_buf = FFALIGN((size_t)sc->slice_width + 32, 64);
+    int32_t *bg_buf = sc->rct_buf;
+    int32_t *bb_buf = bg_buf + stride_buf;
+    int32_t *br_buf = bb_buf + stride_buf;
+
+    for (p = 0; p < 3; p++)
+        sample[p] = sc->sample_buffer + p * w;
 
     for (y = 0; y < h; y++) {
-        int lastr=0, lastg=0, lastb=0;
-        for (p = 0; p < 3; p++)
-            sample[p] = sc->sample_buffer + p*w;
+        int lastr = 0, lastg = 0, lastb = 0;
 
         for (x = 0; x < w; x++) {
             int b, g, r;
@@ -1234,13 +1285,9 @@ static void choose_rct_params(const FFV1Context *f, FFV1SliceContext *sc,
                 int bb = ab - sample[1][x];
                 int br = ar - sample[2][x];
 
-                br -= bg;
-                bb -= bg;
-
-                for (i = 0; i<NB_Y_COEFF; i++) {
-                    stat[i] += FFABS(bg + ((br*rct_y_coeff[i][0] + bb*rct_y_coeff[i][1])>>2));
-                }
-
+                bg_buf[x - 1] = bg;
+                bb_buf[x - 1] = bb - bg;
+                br_buf[x - 1] = br - bg;
             }
             sample[0][x] = ag;
             sample[1][x] = ab;
@@ -1250,6 +1297,8 @@ static void choose_rct_params(const FFV1Context *f, FFV1SliceContext *sc,
             lastg = g;
             lastb = b;
         }
+        if (y && w > 1)
+            f->encdsp.rct_search_line(stat, bg_buf, bb_buf, br_buf, w - 1);
     }
 
     best = 0;
@@ -1270,9 +1319,13 @@ static void choose_rct_params_bayer(const FFV1Context *f, FFV1SliceContext *sc,
         { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 2 }, { 2, 0 }, { 4, 0 }, { 0, 4 }, { 0, 3 },
         { 3, 0 }, { 3, 1 }, { 1, 3 }, { 1, 2 }, { 2, 1 }, { 0, 1 }, { 1, 0 },
     };
-    int stat[NB_Y_COEFF] = {0};
+    int32_t stat[NB_Y_COEFF] = {0};
     int16_t *sample[3];
     int i, best;
+    const size_t stride_buf = FFALIGN((size_t)sc->slice_width + 32, 64);
+    int32_t *bg_buf = sc->rct_buf;
+    int32_t *bb_buf = bg_buf + stride_buf;
+    int32_t *br_buf = bb_buf + stride_buf;
 
     /* Walk in 2x2 blocks, build per-block gm/b/r, evaluate prediction-error */
     w >>= 1;
@@ -1300,11 +1353,9 @@ static void choose_rct_params_bayer(const FFV1Context *f, FFV1SliceContext *sc,
                 int bb  = ab  - sample[1][x];
                 int br  = ar  - sample[2][x];
 
-                br -= bgm;
-                bb -= bgm;
-
-                for (i = 0; i < NB_Y_COEFF; i++)
-                    stat[i] += FFABS(bgm + ((br*rct_y_coeff[i][0] + bb*rct_y_coeff[i][1]) >> 2));
+                bg_buf[x - 1] = bgm;
+                bb_buf[x - 1] = bb - bgm;
+                br_buf[x - 1] = br - bgm;
             }
             sample[0][x] = agm;
             sample[1][x] = ab;
@@ -1314,6 +1365,8 @@ static void choose_rct_params_bayer(const FFV1Context *f, FFV1SliceContext *sc,
             last_b  = b;
             last_r  = r;
         }
+        if (y && w > 1)
+            f->encdsp.rct_search_line(stat, bg_buf, bb_buf, br_buf, w - 1);
     }
 
     best = 0;
@@ -1360,6 +1413,53 @@ static void encode_histogram_remap(FFV1Context *f, FFV1SliceContext *sc)
     }
 }
 
+static void radix_sort_units(struct Unit *arr, struct Unit *tmp, int n)
+{
+    uint32_t hist[4][256] = {{ 0 }};
+    struct Unit *src = arr, *dst = tmp;
+    int passes = 0;
+
+    if (n <= 1)
+        return;
+
+    for (int i = 0; i < n; i++) {
+        uint32_t v = arr[i].val;
+        hist[0][ v        & 0xFF]++;
+        hist[1][(v >>  8) & 0xFF]++;
+        hist[2][(v >> 16) & 0xFF]++;
+        hist[3][ v >> 24        ]++;
+    }
+
+    for (int pass = 0; pass < 4; pass++) {
+        uint32_t *h = hist[pass];
+        uint32_t shift = pass * 8;
+        uint32_t sum = 0;
+        int skip = 0;
+
+        for (int b = 0; b < 256; b++) {
+            uint32_t c = h[b];
+            if (c == (uint32_t)n) {
+                skip = 1;
+                break;
+            }
+            h[b] = sum;
+            sum += c;
+        }
+        if (skip)
+            continue;
+
+        for (int i = 0; i < n; i++) {
+            uint32_t b = (src[i].val >> shift) & 0xFF;
+            dst[h[b]++] = src[i];
+        }
+        FFSWAP(struct Unit *, src, dst);
+        passes++;
+    }
+
+    if (passes & 1)
+        memcpy(arr, tmp, (size_t)n * sizeof(*arr));
+}
+
 static void load_rgb_float32_frame(FFV1Context *f, FFV1SliceContext *sc,
                                    const uint8_t *src[4],
                                    int w, int h, const int stride[4])
@@ -1403,13 +1503,11 @@ static void load_rgb_float32_frame(FFV1Context *f, FFV1SliceContext *sc,
         }
     }
 
-    //TODO switch to radix sort
-#define CMP(A,B) ((A)->val - (int64_t)(B)->val)
-    AV_QSORT(sc->unit[0], i, struct Unit, CMP);
-    AV_QSORT(sc->unit[1], i, struct Unit, CMP);
-    AV_QSORT(sc->unit[2], i, struct Unit, CMP);
+    radix_sort_units(sc->unit[0], sc->unit_tmp, i);
+    radix_sort_units(sc->unit[1], sc->unit_tmp, i);
+    radix_sort_units(sc->unit[2], sc->unit_tmp, i);
     if (transparency)
-        AV_QSORT(sc->unit[3], i, struct Unit, CMP);
+        radix_sort_units(sc->unit[3], sc->unit_tmp, i);
 }
 
 static int encode_float32_remap_segment(FFV1SliceContext *sc,
@@ -2068,6 +2166,11 @@ static av_cold int encode_close(AVCodecContext *avctx)
     for (int j = 0; j < s->max_slice_count; j++) {
         FFV1SliceContext *sc = &s->slices[j];
 
+        av_freep(&sc->ctx_buf);
+        av_freep(&sc->diff_buf);
+        av_freep(&sc->diff_buf32);
+        av_freep(&sc->rct_buf);
+        av_freep(&sc->unit_tmp);
         for(int p = 0; p<4; p++) {
             av_freep(&sc->unit[p]);
             av_freep(&sc->bitmap[p]);

@@ -109,6 +109,9 @@ static const CheckasmTest tests[] = {
     #if CONFIG_FDCTDSP
         { "fdctdsp", checkasm_check_fdctdsp },
     #endif
+    #if CONFIG_FFV1_ENCODER
+        { "ffv1encdsp", checkasm_check_ffv1encdsp },
+    #endif
     #if CONFIG_FLAC_DECODER
         { "flacdsp", checkasm_check_flacdsp },
     #endif

@@ -29,6 +29,7 @@
 
 #include <stdint.h>
 
+#include "libavutil/attributes.h"
 #include "libavutil/avassert.h"
 #include "libavutil/intmath.h"
 
@@ -59,6 +60,23 @@ int ff_rac_terminate(RangeCoder *c, int version);
 
 void ff_build_rac_states(RangeCoder *c, int factor, int max_p);
 
+static av_unused av_noinline void renorm_encoder_slow(RangeCoder *c)
+{
+    if (c->low - 0xFF01 >= 0x10000 - 0xFF01U) {
+        int mask = c->low - 0xFF01 >> 31;
+        *c->bytestream = c->outstanding_byte + 1 + mask;
+        c->bytestream += c->outstanding_byte >= 0;
+        for (; c->outstanding_count; c->outstanding_count--)
+            *c->bytestream++ = mask;
+        c->outstanding_byte = c->low >> 8;
+    } else {
+        c->outstanding_count++;
+    }
+
+    c->low     = (c->low & 0xFF) << 8;
+    c->range <<= 8;
+}
+
 static inline void renorm_encoder(RangeCoder *c)
 {
     if (c->low - 0xFF01 >= 0x10000 - 0xFF01U) {
@@ -86,22 +104,42 @@ static inline int get_rac_count(RangeCoder *c)
 
 static inline void put_rac(RangeCoder *c, uint8_t *const state, int bit)
 {
-    int range1 = (c->range * (*state)) >> 8;
+    int s      = *state;
+    int range  = c->range;
+    int range1 = (range * s) >> 8;
 
-    av_assert2(*state);
-    av_assert2(range1 < c->range);
+    av_assert2(s);
+    av_assert2(range1 < range);
     av_assert2(range1 > 0);
-    if (!bit) {
-        c->range -= range1;
-        *state    = c->zero_state[*state];
-    } else {
-        c->low  += c->range - range1;
-        c->range = range1;
-        *state   = c->one_state[*state];
+#ifdef __GNUC__
+    if (__builtin_constant_p(bit)) {
+        if (!bit) {
+            range -= range1;
+            *state = c->zero_state[s];
+        } else {
+            c->low += range - range1;
+            range   = range1;
+            *state  = c->one_state[s];
+        }
+    } else
+#endif
+    {
+        int b      = !!bit;
+        int range0 = range - range1;
+        int mask   = -b;
+        const uint8_t *trans = b ? c->one_state : c->zero_state;
+        c->low    += range0 & mask;
+        range      = b ? range1 : range0;
+        *state     = trans[s];
     }
+    c->range = range;
 
-    if (c->range < 0x100)
-        renorm_encoder(c);
+#ifdef __GNUC__
+    if (__builtin_expect(range < 0x100, 0))
+#else
+    if (range < 0x100)
+#endif
+        renorm_encoder_slow(c);
 }
 
 static inline void refill(RangeCoder *c)

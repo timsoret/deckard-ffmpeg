@@ -58,6 +58,8 @@ X86ASM-OBJS-$(CONFIG_DCA_DECODER)      += x86/dcadsp_init.o x86/synth_filter_ini
 X86ASM-OBJS-$(CONFIG_DNXHD_ENCODER)    += x86/dnxhdenc_init.o
 X86ASM-OBJS-$(CONFIG_EXR_DECODER)      += x86/exrdsp_init.o
 X86ASM-OBJS-$(CONFIG_EXR_ENCODER)      += x86/exrdsp_init.o
+X86ASM-OBJS-$(CONFIG_FFV1_ENCODER)     += x86/ffv1encdsp_init.o
+X86ASM-OBJS-$(CONFIG_FFV1_VULKAN_ENCODER) += x86/ffv1encdsp_init.o
 X86ASM-OBJS-$(CONFIG_FLAC_DECODER)     += x86/flacdsp_init.o
 X86ASM-OBJS-$(CONFIG_FLAC_ENCODER)     += x86/flacencdsp_init.o
 X86ASM-OBJS-$(CONFIG_OPUS_DECODER)     += x86/opusdsp_init.o
@@ -175,6 +177,8 @@ X86ASM-OBJS-$(CONFIG_DNXHD_DECODER)    += x86/dnxhddec_x86.o
 X86ASM-OBJS-$(CONFIG_DNXHD_ENCODER)    += x86/dnxhdenc.o
 X86ASM-OBJS-$(CONFIG_EXR_DECODER)      += x86/exrdsp.o
 X86ASM-OBJS-$(CONFIG_EXR_ENCODER)      += x86/exrdsp.o
+X86ASM-OBJS-$(CONFIG_FFV1_ENCODER)     += x86/ffv1encdsp.o
+X86ASM-OBJS-$(CONFIG_FFV1_VULKAN_ENCODER) += x86/ffv1encdsp.o
 X86ASM-OBJS-$(CONFIG_FLAC_DECODER)     += x86/flacdsp.o
 ifdef CONFIG_GPL
 X86ASM-OBJS-$(CONFIG_FLAC_ENCODER)     += x86/flac_dsp_gpl.o

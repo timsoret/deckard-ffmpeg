@@ -35,6 +35,7 @@
 #include "progressframe.h"
 #include "put_bits.h"
 #include "rangecoder.h"
+#include "ffv1encdsp.h"
 
 #ifdef __INTEL_COMPILER
 #undef av_flatten
@@ -121,6 +122,13 @@ typedef struct FFV1SliceContext {
     } *unit[4];
 
     struct FFV1RemapBuffers *remap_buf; ///< encoder-only, allocated for 32-bit float remap
+
+    /* Encoder-only slice-local L1 scratch buffers (freed in encode_close) */
+    int16_t *ctx_buf;
+    int16_t *diff_buf;
+    int32_t *diff_buf32;
+    int32_t *rct_buf;
+    struct Unit *unit_tmp;
 } FFV1SliceContext;
 
 typedef struct FFV1Context {
@@ -150,7 +158,9 @@ typedef struct FFV1Context {
     int plane_count;
     int ac;                              ///< 1=range coder <-> 0=golomb rice
     int16_t quant_tables[MAX_QUANT_TABLES][MAX_CONTEXT_INPUTS][MAX_QUANT_TABLE_SIZE];
+    int quant_table_mode[MAX_QUANT_TABLES];
     int context_count[MAX_QUANT_TABLES];
+    FFV1EncDSPContext encdsp;
     uint8_t state_transition[256];
     uint8_t (*initial_states[MAX_QUANT_TABLES])[32];
     int colorspace;
@@ -230,15 +240,14 @@ static av_always_inline int fold(int diff, int bits)
 
 static inline void update_vlc_state(VlcState *const state, const int v)
 {
-    int drift = state->drift;
-    int count = state->count;
-    state->error_sum += FFABS(v);
-    drift            += v;
+    int drift          = state->drift + v;
+    int count          = state->count;
+    uint32_t error_sum = state->error_sum + FFABS(v);
 
     if (count == 128) { // FIXME: variable
-        count            >>= 1;
-        drift            >>= 1;
-        state->error_sum >>= 1;
+        count     >>= 1;
+        drift     >>= 1;
+        error_sum >>= 1;
     }
     count++;
 
@@ -252,8 +261,9 @@ static inline void update_vlc_state(VlcState *const state, const int v)
         drift = FFMIN(drift - count, 0);
     }
 
-    state->drift = drift;
-    state->count = count;
+    state->error_sum = error_sum;
+    state->drift     = drift;
+    state->count     = count;
 }
 
 

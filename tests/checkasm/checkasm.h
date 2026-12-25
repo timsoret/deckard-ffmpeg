@@ -54,6 +54,7 @@ void checkasm_check_diracdsp(void);
 void checkasm_check_dnxhdenc(void);
 void checkasm_check_exrdsp(void);
 void checkasm_check_fdctdsp(void);
+void checkasm_check_ffv1encdsp(void);
 void checkasm_check_fixed_dsp(void);
 void checkasm_check_flacdsp(void);
 void checkasm_check_float_dsp(void);
