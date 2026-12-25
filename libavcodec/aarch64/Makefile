@@ -10,6 +10,7 @@ OBJS-$(CONFIG_H264QPEL)                 += aarch64/h264qpel_init_aarch64.o
 OBJS-$(CONFIG_HPELDSP)                  += aarch64/hpeldsp_init_aarch64.o
 OBJS-$(CONFIG_IDCTDSP)                  += aarch64/idctdsp_init_aarch64.o
 OBJS-$(CONFIG_LLVIDENCDSP)              += aarch64/llvidencdsp_init_aarch64.o
+OBJS-$(CONFIG_LPC)                      += aarch64/lpc_init_aarch64.o
 OBJS-$(CONFIG_ME_CMP)                   += aarch64/me_cmp_init_aarch64.o
 OBJS-$(CONFIG_MPEGAUDIODSP)             += aarch64/mpegaudiodsp_init.o
 OBJS-$(CONFIG_MPEGVIDEOENC)             += aarch64/mpegvideoenc_aarch64.o
@@ -29,6 +30,7 @@ OBJS-$(CONFIG_AAC_DECODER)              += aarch64/aacpsdsp_init_aarch64.o \
                                            aarch64/sbrdsp_init_aarch64.o
 OBJS-$(CONFIG_AAC_ENCODER)              += aarch64/aacencdsp_init.o
 OBJS-$(CONFIG_ALAC_DECODER)             += aarch64/alacdsp_init_aarch64.o
+OBJS-$(CONFIG_ALAC_ENCODER)             += aarch64/alacencdsp_init_aarch64.o
 OBJS-$(CONFIG_APV_DECODER)              += aarch64/apv_dsp_init_aarch64.o
 OBJS-$(CONFIG_BITPACKED_DECODER)        += aarch64/bitpacked_init_aarch64.o
 OBJS-$(CONFIG_GIF_DECODER)              += aarch64/gifdsp_init_aarch64.o
@@ -40,6 +42,7 @@ OBJS-$(CONFIG_EXR_ENCODER)              += aarch64/exrdsp_init_aarch64.o
 OBJS-$(CONFIG_FFV1_ENCODER)             += aarch64/ffv1encdsp_init_aarch64.o
 OBJS-$(CONFIG_FFV1_VULKAN_ENCODER)      += aarch64/ffv1encdsp_init_aarch64.o
 OBJS-$(CONFIG_FLAC_DECODER)             += aarch64/flacdsp_init_aarch64.o
+OBJS-$(CONFIG_FLAC_ENCODER)             += aarch64/flacencdsp_init_aarch64.o
 OBJS-$(CONFIG_JPEG2000_DECODER)         += aarch64/jpeg2000dsp_init_aarch64.o
 OBJS-$(CONFIG_MLP_DECODER)              += aarch64/mlpdsp_init_aarch64.o
 OBJS-$(CONFIG_OPUS_DECODER)             += aarch64/opusdsp_init.o
@@ -70,6 +73,7 @@ ARMV8-OBJS-$(CONFIG_VIDEODSP)           += aarch64/videodsp.o
 NEON-OBJS-$(CONFIG_AAC_DECODER)         += aarch64/sbrdsp_neon.o
 NEON-OBJS-$(CONFIG_AAC_ENCODER)         += aarch64/aacencdsp_neon.o
 NEON-OBJS-$(CONFIG_ALAC_DECODER)        += aarch64/alacdsp_neon.o
+NEON-OBJS-$(CONFIG_ALAC_ENCODER)        += aarch64/alacencdsp_neon.o
 NEON-OBJS-$(CONFIG_AC3DSP)              += aarch64/ac3dsp_neon.o               \
                                            aarch64/ac3dsp_deckard_neon.o
 NEON-OBJS-$(CONFIG_BSWAPDSP)            += aarch64/bswapdsp_neon.o
@@ -86,6 +90,7 @@ NEON-OBJS-$(CONFIG_IDCTDSP)             += aarch64/idctdsp_neon.o              \
                                            aarch64/simple_idct_neon.o          \
                                            aarch64/simple_idct10_neon.o
 NEON-OBJS-$(CONFIG_LLVIDENCDSP)         += aarch64/llvidencdsp_neon.o
+NEON-OBJS-$(CONFIG_LPC)                 += aarch64/lpc_neon.o
 NEON-OBJS-$(CONFIG_ME_CMP)              += aarch64/me_cmp_neon.o
 NEON-OBJS-$(CONFIG_MPEGAUDIODSP)        += aarch64/mpegaudiodsp_neon.o
 NEON-OBJS-$(CONFIG_MPEGVIDEOENC)        += aarch64/mpegvideoenc_neon.o
@@ -112,6 +117,7 @@ NEON-OBJS-$(CONFIG_EXR_ENCODER)         += aarch64/exrdsp_neon.o
 NEON-OBJS-$(CONFIG_FFV1_ENCODER)        += aarch64/ffv1encdsp_neon.o
 NEON-OBJS-$(CONFIG_FFV1_VULKAN_ENCODER) += aarch64/ffv1encdsp_neon.o
 NEON-OBJS-$(CONFIG_FLAC_DECODER)        += aarch64/flacdsp_neon.o
+NEON-OBJS-$(CONFIG_FLAC_ENCODER)        += aarch64/flacencdsp_neon.o
 NEON-OBJS-$(CONFIG_JPEG2000_DECODER)    += aarch64/jpeg2000dsp_neon.o
 NEON-OBJS-$(CONFIG_MLP_DECODER)         += aarch64/mlpdsp_neon.o
 NEON-OBJS-$(CONFIG_OPUS_DECODER)        += aarch64/opusdsp_neon.o

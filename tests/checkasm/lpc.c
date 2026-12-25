@@ -97,7 +97,7 @@ void checkasm_check_lpc(void)
 {
     LPCContext ctx;
     int len = 2000 + rnd() % 3000;
-    static const int lags[] = { 8, 12, };
+    static const int lags[] = { 6, 8, 12, 32, };
 
     ff_lpc_init(&ctx, 32, 16, FF_LPC_TYPE_DEFAULT);
 
@@ -116,10 +116,8 @@ void checkasm_check_lpc(void)
         ff_lpc_init(&ctx, len, lags[i], FF_LPC_TYPE_DEFAULT);
         if (check_func(ctx.lpc_compute_autocorr, "autocorr_%d_even", lags[i]))
             test_compute_autocorr(len & ~1, lags[i]);
-#if !ARCH_X86
         if (check_func(ctx.lpc_compute_autocorr, "autocorr_%d_odd", lags[i]))
             test_compute_autocorr(len | 1, lags[i]);
-#endif
         ff_lpc_end(&ctx);
     }
     report("compute_autocorr");

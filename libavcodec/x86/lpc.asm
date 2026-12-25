@@ -259,3 +259,210 @@ APPLY_WELCH_FN
 
 INIT_YMM avx2
 APPLY_WELCH_FN
+
+%if ARCH_X86_64
+
+; =============================================================================
+; External NASM autocorrelation: SSE2 (4 lags/pass, exact odd-len scalar tail)
+;
+; void ff_lpc_compute_autocorr_sse2(const double *data, ptrdiff_t len,
+;                                   int lag, double *autoc)
+; =============================================================================
+%macro AUTOCORR_SSE2_PASS 1
+%assign k 0
+%rep %1
+    movsd   m %+ k, [one_tab]
+%assign k k+1
+%endrep
+    xor     iq, iq
+    test    nvecq, nvecq
+    jz      %%tail
+%%vloop:
+    movupd  m4, [dataq + iq]
+%assign k 0
+%rep %1
+    movupd  m5, [srcjq + iq - k*8]
+    mulpd   m5, m4
+    addpd   m %+ k, m5
+%assign k k+1
+%endrep
+    add     iq, 16
+    cmp     iq, nvecq
+    jl      %%vloop
+
+%assign k 0
+%rep %1
+    movhlps m5, m %+ k
+    addsd   m %+ k, m5
+%assign k k+1
+%endrep
+%%tail:
+    cmp     iq, endbq
+    jge     %%store
+%%tloop:
+    movsd   m4, [dataq + iq]
+%assign k 0
+%rep %1
+    movsd   m5, [srcjq + iq - k*8]
+    mulsd   m5, m4
+    addsd   m %+ k, m5
+%assign k k+1
+%endrep
+    add     iq, 8
+    cmp     iq, endbq
+    jl      %%tloop
+%%store:
+%assign k 0
+%rep %1
+    movsd   [autocq + k*8], m %+ k
+%assign k k+1
+%endrep
+    add     autocq, %1 * 8
+    sub     srcjq,  %1 * 8
+%endmacro
+
+INIT_XMM sse2
+cglobal lpc_compute_autocorr, 4, 9, 6, data, len, lag, autoc, rem, srcj, i, nvec, endb
+    lea     remd, [lagd + 1]
+    movsxd  remq, remd
+    mov     srcjq, dataq
+    mov     endbq, lenq
+    mov     nvecq, lenq
+    and     nvecq, ~1
+    shl     endbq, 3
+    shl     nvecq, 3
+
+.loop4:
+    cmp     remq, 4
+    jl      .chk2
+    AUTOCORR_SSE2_PASS 4
+    sub     remq, 4
+    jmp     .loop4
+.chk2:
+    cmp     remq, 2
+    jl      .chk1
+    AUTOCORR_SSE2_PASS 2
+    sub     remq, 2
+.chk1:
+    cmp     remq, 1
+    jl      .done
+    AUTOCORR_SSE2_PASS 1
+.done:
+    RET
+
+; =============================================================================
+; External NASM single-pass multi-lag autocorrelation: FMA3 (4d) & AVX-512 (8d)
+; Single pass covers lag=6 (7 outs), lag=8 (9 outs), lag=12 (13 outs)!
+; Exact scalar tail for len & (VLEN-1): never reads data[len]!
+; =============================================================================
+%macro AUTOCORR_FMA_PASS 1
+%assign k 0
+%rep %1
+    vmovsd  xm %+ k, [one_tab]      ; lane 0 = 1.0, upper lanes zeroed
+%assign k k+1
+%endrep
+    xor     iq, iq
+    test    nvecq, nvecq
+    jz      %%tail
+%%vloop:
+    vmovupd m13, [dataq + iq]
+%assign k 0
+%rep %1
+    vfmadd231pd m %+ k, m13, [srcjq + iq - k*8]
+%assign k k+1
+%endrep
+    add     iq, mmsize
+    cmp     iq, nvecq
+    jl      %%vloop
+
+%assign k 0
+%rep %1
+%if mmsize == 64
+    vextractf64x4 ym14, m %+ k, 1
+    vaddpd        ym %+ k, ym %+ k, ym14
+%endif
+    vextractf128  xm14, ym %+ k, 1
+    vaddpd        xm %+ k, xm %+ k, xm14
+    vunpckhpd     xm14, xm %+ k, xm %+ k
+    vaddsd        xm %+ k, xm %+ k, xm14
+%assign k k+1
+%endrep
+
+%%tail:
+    cmp     iq, endbq
+    jge     %%store
+%%tloop:
+    vmovsd  xm13, [dataq + iq]
+%assign k 0
+%rep %1
+    vfmadd231sd xm %+ k, xm13, [srcjq + iq - k*8]
+%assign k k+1
+%endrep
+    add     iq, 8
+    cmp     iq, endbq
+    jl      %%tloop
+
+%%store:
+%assign k 0
+%rep %1
+    vmovsd  [autocq + k*8], xm %+ k
+%assign k k+1
+%endrep
+    add     autocq, %1 * 8
+    sub     srcjq,  %1 * 8
+%endmacro
+
+%macro AUTOCORR_FMA_FN 0
+cglobal lpc_compute_autocorr, 4, 9, 15, data, len, lag, autoc, rem, srcj, i, nvec, endb
+    lea     remd, [lagd + 1]
+    movsxd  remq, remd
+    mov     srcjq, dataq
+    mov     endbq, lenq
+    mov     nvecq, lenq
+    and     nvecq, ~(mmsize/8 - 1)
+    shl     endbq, 3
+    shl     nvecq, 3
+
+.loop13:
+    cmp     remq, 13
+    jl      .chk9
+    AUTOCORR_FMA_PASS 13
+    sub     remq, 13
+    jmp     .loop13
+.chk9:
+    cmp     remq, 9
+    jl      .chk7
+    AUTOCORR_FMA_PASS 9
+    sub     remq, 9
+.chk7:
+    cmp     remq, 7
+    jl      .chk4
+    AUTOCORR_FMA_PASS 7
+    sub     remq, 7
+.chk4:
+    cmp     remq, 4
+    jl      .chk2
+    AUTOCORR_FMA_PASS 4
+    sub     remq, 4
+.chk2:
+    cmp     remq, 2
+    jl      .chk1
+    AUTOCORR_FMA_PASS 2
+    sub     remq, 2
+.chk1:
+    cmp     remq, 1
+    jl      .done
+    AUTOCORR_FMA_PASS 1
+.done:
+    RET
+%endmacro
+
+INIT_YMM fma3
+AUTOCORR_FMA_FN
+
+%if HAVE_AVX512_EXTERNAL
+INIT_ZMM avx512
+AUTOCORR_FMA_FN
+%endif
+
+%endif ; ARCH_X86_64

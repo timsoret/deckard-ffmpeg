@@ -72,6 +72,9 @@ static const CheckasmTest tests[] = {
     #if CONFIG_ALAC_DECODER
         { "alacdsp", checkasm_check_alacdsp },
     #endif
+    #if CONFIG_ALAC_ENCODER
+        { "alacencdsp", checkasm_check_alacencdsp },
+    #endif
     #if CONFIG_APV_DECODER
         { "apv_dsp", checkasm_check_apv_dsp },
     #endif
@@ -114,6 +117,9 @@ static const CheckasmTest tests[] = {
     #endif
     #if CONFIG_FLAC_DECODER
         { "flacdsp", checkasm_check_flacdsp },
+    #endif
+    #if CONFIG_FLAC_ENCODER
+        { "flacencdsp", checkasm_check_flacencdsp },
     #endif
     #if CONFIG_G722DSP
         { "g722dsp", checkasm_check_g722dsp },

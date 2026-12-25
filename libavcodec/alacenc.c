@@ -29,6 +29,7 @@
 #include "lpc.h"
 #include "mathops.h"
 #include "alac_data.h"
+#include "alacencdsp.h"
 
 #define DEFAULT_FRAME_SIZE        4096
 #define ALAC_EXTRADATA_SIZE       36
@@ -80,7 +81,31 @@ typedef struct AlacEncodeContext {
     RiceContext rc;
     AlacLPCContext lpc[2];
     LPCContext lpc_ctx;
+    ALACEncDSPContext alac_dsp;
 } AlacEncodeContext;
+
+/* Zero-division Mersenne/Barrett reciprocal tables for ALAC Rice coding:
+ * k_modifier = 14 => divisor = (1<<k) - 1, escape iff q > 8 (x >= 9*divisor).
+ * For x < 9*divisor (< 2^18), ((uint64_t)x * alac_div_mul40[k]) >> 40 is 100%
+ * bit-exact for all k = 1..14. */
+#define ALAC_DIV_MUL40(k) (((1ULL << 40) + ((1ULL << (k)) - 2)) / ((1ULL << (k)) - 1))
+
+static const uint64_t alac_div_mul40[15] = {
+    0,
+    ALAC_DIV_MUL40( 1), ALAC_DIV_MUL40( 2), ALAC_DIV_MUL40( 3), ALAC_DIV_MUL40( 4),
+    ALAC_DIV_MUL40( 5), ALAC_DIV_MUL40( 6), ALAC_DIV_MUL40( 7), ALAC_DIV_MUL40( 8),
+    ALAC_DIV_MUL40( 9), ALAC_DIV_MUL40(10), ALAC_DIV_MUL40(11), ALAC_DIV_MUL40(12),
+    ALAC_DIV_MUL40(13), ALAC_DIV_MUL40(14),
+};
+
+static const uint32_t alac_escape_thresh[15] = {
+    0,
+    9U * ((1U <<  1) - 1), 9U * ((1U <<  2) - 1), 9U * ((1U <<  3) - 1),
+    9U * ((1U <<  4) - 1), 9U * ((1U <<  5) - 1), 9U * ((1U <<  6) - 1),
+    9U * ((1U <<  7) - 1), 9U * ((1U <<  8) - 1), 9U * ((1U <<  9) - 1),
+    9U * ((1U << 10) - 1), 9U * ((1U << 11) - 1), 9U * ((1U << 12) - 1),
+    9U * ((1U << 13) - 1), 9U * ((1U << 14) - 1),
+};
 
 
 static void init_sample_buffers(AlacEncodeContext *s, int channels,
@@ -183,23 +208,15 @@ static void calc_predictor_params(AlacEncodeContext *s, int ch)
     }
 }
 
-static int estimate_stereo_mode(int32_t *left_ch, int32_t *right_ch, int n)
+static int estimate_stereo_mode(const ALACEncDSPContext *dsp,
+                                const int32_t *left_ch, const int32_t *right_ch, int n)
 {
     int i, best;
-    int32_t lt, rt;
     uint64_t sum[4];
     uint64_t score[4];
 
     /* calculate sum of 2nd order residual for each channel */
-    sum[0] = sum[1] = sum[2] = sum[3] = 0;
-    for (i = 2; i < n; i++) {
-        lt =  left_ch[i] - 2 *  left_ch[i - 1] +  left_ch[i - 2];
-        rt = right_ch[i] - 2 * right_ch[i - 1] + right_ch[i - 2];
-        sum[2] += FFABS((lt + rt) >> 1);
-        sum[3] += FFABS(lt - rt);
-        sum[0] += FFABS(lt);
-        sum[1] += FFABS(rt);
-    }
+    dsp->estimate_stereo_sums(left_ch, right_ch, n, sum);
 
     /* calculate score for each mode */
     score[0] = sum[0] + sum[1];
@@ -219,10 +236,9 @@ static int estimate_stereo_mode(int32_t *left_ch, int32_t *right_ch, int n)
 static void alac_stereo_decorrelation(AlacEncodeContext *s)
 {
     int32_t *left = s->sample_buf[0], *right = s->sample_buf[1];
-    int i, mode, n = s->frame_size;
-    int32_t tmp;
+    int mode, n = s->frame_size;
 
-    mode = estimate_stereo_mode(left, right, n);
+    mode = estimate_stereo_mode(&s->alac_dsp, left, right, n);
 
     switch (mode) {
     case ALAC_CHMODE_LEFT_RIGHT:
@@ -230,26 +246,17 @@ static void alac_stereo_decorrelation(AlacEncodeContext *s)
         s->interlacing_shift      = 0;
         break;
     case ALAC_CHMODE_LEFT_SIDE:
-        for (i = 0; i < n; i++)
-            right[i] = left[i] - right[i];
+        s->alac_dsp.stereo_decorrelate(left, right, n, ALAC_CHMODE_LEFT_SIDE);
         s->interlacing_leftweight = 1;
         s->interlacing_shift      = 0;
         break;
     case ALAC_CHMODE_RIGHT_SIDE:
-        for (i = 0; i < n; i++) {
-            tmp = right[i];
-            right[i] = left[i] - right[i];
-            left[i]  = tmp + (right[i] >> 31);
-        }
+        s->alac_dsp.stereo_decorrelate(left, right, n, ALAC_CHMODE_RIGHT_SIDE);
         s->interlacing_leftweight = 1;
         s->interlacing_shift      = 31;
         break;
     default:
-        for (i = 0; i < n; i++) {
-            tmp = left[i];
-            left[i]  = (tmp + right[i]) >> 1;
-            right[i] =  tmp - right[i];
-        }
+        s->alac_dsp.stereo_decorrelate(left, right, n, ALAC_CHMODE_MID_SIDE);
         s->interlacing_leftweight = 1;
         s->interlacing_shift      = 1;
         break;
@@ -270,6 +277,14 @@ static void alac_linear_predictor(AlacEncodeContext *s, int ch)
                           s->sample_buf[ch][i - 1];
         }
 
+        return;
+    }
+
+    if (lpc.lpc_order >= 4 && lpc.lpc_order <= 8 &&
+        lpc.lpc_quant >= 1 && lpc.lpc_quant <= 15) {
+        s->alac_dsp.lpc_prediction[lpc.lpc_order - 4](s->sample_buf[ch], residual,
+                                                      s->frame_size, s->write_sample_size,
+                                                      lpc.lpc_coeff, lpc.lpc_quant);
         return;
     }
 
@@ -323,35 +338,146 @@ static void alac_linear_predictor(AlacEncodeContext *s, int ch)
 static void alac_entropy_coder(AlacEncodeContext *s, int ch)
 {
     unsigned int history = s->rc.initial_history;
-    int sign_modifier = 0, i, k;
-    int32_t *samples = s->predictor_buf[ch];
+    const int k_modifier = s->rc.k_modifier;
+    const int history_mult = s->rc.history_mult;
+    const int wss = s->write_sample_size;
+    const int frame_size = s->frame_size;
+    int sign_modifier = 0, i = 0;
+    const int32_t *samples = s->predictor_buf[ch];
+    PutBitContext *pb = &s->pbctx;
 
-    for (i = 0; i < s->frame_size;) {
-        int x;
+    if (k_modifier <= 14 && pb->buf_ptr + 16 <= pb->buf_end) {
+        int used = BUF_BITS - pb->bit_left;
+        uint64_t val0 = used ? ((uint64_t)pb->bit_buf & (~0ULL >> (64 - used))) : 0ULL;
+        uint64_t bb = used ? (val0 << (64 - used)) : 0ULL;
+        uint8_t *buf_ptr = pb->buf_ptr;
+        uint8_t *buf_end = pb->buf_end;
+        int bit_pos;
+
+        if (used >= 8) {
+            AV_WB64(buf_ptr, bb);
+            buf_ptr += used >> 3;
+            bb <<= (used & ~7);
+            used &= 7;
+        }
+        bit_pos = used;
+
+#define ALAC_BB_PUT(nbits_v, code_v) do {                                   \
+    int _n = (nbits_v);                                                     \
+    bb |= (uint64_t)(code_v) << (64 - bit_pos - _n);                        \
+    bit_pos += _n;                                                          \
+    AV_WB64(buf_ptr, bb);                                                   \
+    {                                                                       \
+        int _bytes = bit_pos >> 3;                                          \
+        buf_ptr += _bytes;                                                  \
+        bb <<= (_bytes << 3);                                               \
+        bit_pos &= 7;                                                       \
+    }                                                                       \
+} while (0)
+
+#define ALAC_ENCODE_SCALAR_FAST(val_x, val_k, val_wss) do {                 \
+    uint32_t _x = (uint32_t)(val_x);                                        \
+    int _k = (val_k);                                                       \
+    if (_k > k_modifier)                                                    \
+        _k = k_modifier;                                                    \
+    if (_x >= alac_escape_thresh[_k]) {                                     \
+        ALAC_BB_PUT(9 + (val_wss),                                          \
+                    ((uint64_t)ALAC_ESCAPE_CODE << (val_wss)) | _x);        \
+    } else if (_k == 1) {                                                   \
+        ALAC_BB_PUT((int)_x + 1, (uint64_t)(((1U << _x) - 1U) << 1));       \
+    } else {                                                                \
+        uint32_t _div = (1U << _k) - 1U;                                    \
+        uint32_t _q   = (uint32_t)(((uint64_t)_x * alac_div_mul40[_k]) >> 40); \
+        uint32_t _r   = _x - _q * _div;                                     \
+        uint64_t _u   = (1ULL << _q) - 1ULL;                                \
+        if (_r > 0)                                                         \
+            ALAC_BB_PUT((int)_q + 1 + _k, (_u << (_k + 1)) | (uint64_t)(_r + 1)); \
+        else                                                                \
+            ALAC_BB_PUT((int)_q + _k, _u << _k);                            \
+    }                                                                       \
+} while (0)
+
+        while (i < frame_size && buf_ptr + 16 <= buf_end) {
+            int k = av_log2((history >> 9) + 3);
+            int32_t smp = *samples++;
+            int x = -2 * smp - 1;
+            x ^= x >> 31;
+            i++;
+
+            ALAC_ENCODE_SCALAR_FAST(x - sign_modifier, k, wss);
+
+            history += x * history_mult - ((history * history_mult) >> 9);
+            sign_modifier = 0;
+            if (x > 0xFFFF)
+                history = 0xFFFF;
+
+            if (history < 128 && i < frame_size) {
+                unsigned int block_size = 0;
+                k = 7 - av_log2(history) + ((history + 16) >> 6);
+
+                while (i + 4 <= frame_size &&
+                       (samples[0] | samples[1] | samples[2] | samples[3]) == 0) {
+                    samples    += 4;
+                    i          += 4;
+                    block_size += 4;
+                }
+                while (i < frame_size && *samples == 0) {
+                    samples++;
+                    i++;
+                    block_size++;
+                }
+
+                if (buf_ptr + 16 <= buf_end) {
+                    ALAC_ENCODE_SCALAR_FAST(block_size, k, 16);
+                } else {
+                    pb->buf_ptr  = buf_ptr;
+                    pb->bit_left = BUF_BITS - bit_pos;
+                    pb->bit_buf  = bit_pos ? (BitBuf)(bb >> (64 - bit_pos)) : 0;
+                    encode_scalar(s, block_size, k, 16);
+                    sign_modifier = (block_size <= 0xFFFF);
+                    history = 0;
+                    goto tail_scalar;
+                }
+                sign_modifier = (block_size <= 0xFFFF);
+                history = 0;
+            }
+        }
+
+        pb->buf_ptr  = buf_ptr;
+        pb->bit_left = BUF_BITS - bit_pos;
+        pb->bit_buf  = bit_pos ? (BitBuf)(bb >> (64 - bit_pos)) : 0;
+
+#undef ALAC_BB_PUT
+#undef ALAC_ENCODE_SCALAR_FAST
+    }
+
+tail_scalar:
+    for (; i < frame_size;) {
+        int x, k;
 
         k = av_log2((history >> 9) + 3);
 
-        x  = -2 * (*samples) -1;
+        x  = -2 * (*samples) - 1;
         x ^= x >> 31;
 
         samples++;
         i++;
 
-        encode_scalar(s, x - sign_modifier, k, s->write_sample_size);
+        encode_scalar(s, x - sign_modifier, k, wss);
 
-        history += x * s->rc.history_mult -
-                   ((history * s->rc.history_mult) >> 9);
+        history += x * history_mult -
+                   ((history * history_mult) >> 9);
 
         sign_modifier = 0;
         if (x > 0xFFFF)
             history = 0xFFFF;
 
-        if (history < 128 && i < s->frame_size) {
+        if (history < 128 && i < frame_size) {
             unsigned int block_size = 0;
 
             k = 7 - av_log2(history) + ((history + 16) >> 6);
 
-            while (*samples == 0 && i < s->frame_size) {
+            while (i < frame_size && *samples == 0) {
                 samples++;
                 i++;
                 block_size++;
@@ -360,7 +486,6 @@ static void alac_entropy_coder(AlacEncodeContext *s, int ch)
             sign_modifier = (block_size <= 0xFFFF);
             history = 0;
         }
-
     }
 }
 
@@ -398,18 +523,30 @@ static void write_element(AlacEncodeContext *s,
         s->write_sample_size = s->avctx->bits_per_raw_sample - s->extra_bits +
                                channels - 1;
 
-        init_sample_buffers(s, channels, samples);
         write_element_header(s, element, instance);
 
-        // extract extra bits if needed
-        if (s->extra_bits) {
-            uint32_t mask = (1 << s->extra_bits) - 1;
+        // Fused 24-bit S32P sample load + extra_bits split in 1 SIMD pass
+        if (s->extra_bits == 8 && s->avctx->sample_fmt == AV_SAMPLE_FMT_S32P &&
+            s->avctx->bits_per_raw_sample == 24) {
             for (j = 0; j < channels; j++) {
-                int32_t *extra = s->predictor_buf[j];
-                int32_t *smp   = s->sample_buf[j];
-                for (i = 0; i < s->frame_size; i++) {
-                    extra[i] = smp[i] & mask;
-                    smp[i] >>= s->extra_bits;
+                s->alac_dsp.extract_s32_extra_bits(s->sample_buf[j],
+                                                   s->predictor_buf[j],
+                                                   (const int32_t *)samples[j],
+                                                   s->frame_size);
+            }
+        } else {
+            init_sample_buffers(s, channels, samples);
+
+            // extract extra bits if needed
+            if (s->extra_bits) {
+                uint32_t mask = (1 << s->extra_bits) - 1;
+                for (j = 0; j < channels; j++) {
+                    int32_t *extra = s->predictor_buf[j];
+                    int32_t *smp   = s->sample_buf[j];
+                    for (i = 0; i < s->frame_size; i++) {
+                        extra[i] = smp[i] & mask;
+                        smp[i] >>= s->extra_bits;
+                    }
                 }
             }
         }
@@ -434,8 +571,37 @@ static void write_element(AlacEncodeContext *s,
                 put_sbits(pb, 16, s->lpc[i].lpc_coeff[j]);
         }
 
-        // write extra bits if needed
-        if (s->extra_bits) {
+        // write extra bits if needed (batched 4/8 bytes per write for 24-bit!)
+        if (s->extra_bits == 8) {
+            if (channels == 2) {
+                const int32_t *e0 = s->predictor_buf[0];
+                const int32_t *e1 = s->predictor_buf[1];
+                int n = s->frame_size;
+                for (i = 0; i + 2 <= n; i += 2) {
+                    uint32_t word = ((uint32_t)e0[i]     << 24) |
+                                    ((uint32_t)e1[i]     << 16) |
+                                    ((uint32_t)e0[i + 1] <<  8) |
+                                     (uint32_t)e1[i + 1];
+                    put_bits32(pb, word);
+                }
+                for (; i < n; i++) {
+                    put_bits(pb, 8, e0[i]);
+                    put_bits(pb, 8, e1[i]);
+                }
+            } else {
+                const int32_t *e0 = s->predictor_buf[0];
+                int n = s->frame_size;
+                for (i = 0; i + 4 <= n; i += 4) {
+                    uint32_t word = ((uint32_t)e0[i]     << 24) |
+                                    ((uint32_t)e0[i + 1] << 16) |
+                                    ((uint32_t)e0[i + 2] <<  8) |
+                                     (uint32_t)e0[i + 3];
+                    put_bits32(pb, word);
+                }
+                for (; i < n; i++)
+                    put_bits(pb, 8, e0[i]);
+            }
+        } else if (s->extra_bits) {
             for (i = 0; i < s->frame_size; i++) {
                 for (j = 0; j < channels; j++) {
                     put_bits(pb, s->extra_bits, s->predictor_buf[j][i]);
@@ -574,6 +740,8 @@ static av_cold int alac_encode_init(AVCodecContext *avctx)
                            FF_LPC_TYPE_LEVINSON)) < 0) {
         return ret;
     }
+
+    ff_alacencdsp_init(&s->alac_dsp);
 
     return 0;
 }

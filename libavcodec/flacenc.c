@@ -27,6 +27,10 @@
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
 #include "avcodec.h"
 #include "bswapdsp.h"
 #include "codec_internal.h"
@@ -529,36 +533,71 @@ static void init_frame(FlacEncodeContext *s, int nb_samples)
 static void copy_samples(FlacEncodeContext *s, const void *samples)
 {
     int i, j, ch;
-    FlacFrame *frame;
+    FlacFrame *frame = &s->frame;
+    int n = frame->blocksize;
 
-#define COPY_SAMPLES(bits, shift0) do {                             \
-    const int ## bits ## _t *samples0 = samples;                    \
-    const int shift = shift0;                                       \
-    frame = &s->frame;                                              \
-    for (i = 0, j = 0; i < frame->blocksize; i++)                   \
-        for (ch = 0; ch < s->channels; ch++, j++)                   \
-            frame->subframes[ch].samples[i] = samples0[j] >> shift; \
-} while (0)
-
-    if (s->avctx->sample_fmt == AV_SAMPLE_FMT_S16)
-        COPY_SAMPLES(16, 0);
-    else
-        COPY_SAMPLES(32, 32 - s->avctx->bits_per_raw_sample);
-}
-
-
-static uint64_t rice_count_exact(const int32_t *res, int n, int k)
-{
-    int i;
-    uint64_t count = 0;
-
-    for (i = 0; i < n; i++) {
-        unsigned v = ((unsigned)(res[i]) << 1) ^ (res[i] >> 31);
-        count += (v >> k) + 1 + k;
+    if (s->avctx->sample_fmt == AV_SAMPLE_FMT_S16) {
+        const int16_t *samples0 = samples;
+        if (s->channels == 2) {
+            int32_t * restrict d0 = frame->subframes[0].samples;
+            int32_t * restrict d1 = frame->subframes[1].samples;
+            for (i = 0; i < n; i++) {
+                d0[i] = samples0[2 * i];
+                d1[i] = samples0[2 * i + 1];
+            }
+            return;
+        } else if (s->channels == 1) {
+            int32_t * restrict d0 = frame->subframes[0].samples;
+            for (i = 0; i < n; i++)
+                d0[i] = samples0[i];
+            return;
+        }
+        for (i = 0, j = 0; i < n; i++)
+            for (ch = 0; ch < s->channels; ch++, j++)
+                frame->subframes[ch].samples[i] = samples0[j];
+    } else {
+        const int32_t *samples0 = samples;
+        const int shift = 32 - s->avctx->bits_per_raw_sample;
+        if (s->channels == 2) {
+            int32_t * restrict d0 = frame->subframes[0].samples;
+            int32_t * restrict d1 = frame->subframes[1].samples;
+            for (i = 0; i < n; i++) {
+                d0[i] = samples0[2 * i]     >> shift;
+                d1[i] = samples0[2 * i + 1] >> shift;
+            }
+            return;
+        } else if (s->channels == 1) {
+            int32_t * restrict d0 = frame->subframes[0].samples;
+            for (i = 0; i < n; i++)
+                d0[i] = samples0[i] >> shift;
+            return;
+        }
+        for (i = 0, j = 0; i < n; i++)
+            for (ch = 0; ch < s->channels; ch++, j++)
+                frame->subframes[ch].samples[i] = samples0[j] >> shift;
     }
-    return count;
 }
 
+
+static av_always_inline uint64_t flac_mulhi64(uint64_t a, uint64_t b)
+{
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
+    uint64_t hi;
+    _umul128(a, b, &hi);
+    return hi;
+#elif defined(__SIZEOF_INT128__)
+    return (uint64_t)(((__uint128_t)a * b) >> 64);
+#else
+    uint64_t a_lo = (uint32_t)a, a_hi = a >> 32;
+    uint64_t b_lo = (uint32_t)b, b_hi = b >> 32;
+    uint64_t p0 = a_lo * b_lo;
+    uint64_t p1 = a_lo * b_hi;
+    uint64_t p2 = a_hi * b_lo;
+    uint64_t p3 = a_hi * b_hi;
+    uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+    return p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+#endif
+}
 
 static uint64_t subframe_count_exact(FlacEncodeContext *s, FlacSubframe *sub,
                                      int pred_order)
@@ -600,7 +639,7 @@ static uint64_t subframe_count_exact(FlacEncodeContext *s, FlacSubframe *sub,
         for (p = 0; p < 1 << porder; p++) {
             int k = sub->rc.params[p];
             count += sub->rc.coding_mode;
-            count += rice_count_exact(&sub->residual[i], part_end - i, k);
+            count += s->flac_dsp.rice_count_exact(&sub->residual[i], part_end - i, k);
             i = part_end;
             part_end = FFMIN(s->frame.blocksize, part_end + psize);
         }
@@ -655,17 +694,72 @@ static uint64_t calc_optimal_rice_params(RiceContext *rc, int porder,
     part     = (1 << porder);
     all_bits = 4 * part;
 
-    cnt = (n >> porder) - pred_order;
-    for (i = 0; i < part; i++) {
-        if (exact) {
+    if (exact) {
+        for (i = 0; i < part; i++) {
             k = find_optimal_param_exact(sums, i, max_param);
             all_bits += sums[k][i];
-        } else {
-            k = find_optimal_param(sums[0][i], cnt, max_param);
-            all_bits += rice_encode_count(sums[0][i], cnt, k);
+            rc->params[i] = k;
         }
-        rc->params[i] = k;
-        cnt = n >> porder;
+        rc->porder = porder;
+        return all_bits;
+    }
+
+    /* Partition 0 has cnt0 = (n >> porder) - pred_order */
+    cnt = (n >> porder) - pred_order;
+    k   = find_optimal_param(sums[0][0], cnt, max_param);
+    all_bits     += rice_encode_count(sums[0][0], cnt, k);
+    rc->params[0] = k;
+
+    /* Partitions 1..part-1 all share constant cnt = n >> porder:
+     * replace 64-bit division with exact shift or Barrett/mulhi64 reciprocal. */
+    if (part > 1) {
+        const uint64_t *s0 = sums[0];
+        uint64_t half;
+        cnt  = n >> porder;
+        half = (uint64_t)(cnt >> 1);
+
+        if ((cnt & (cnt - 1)) == 0) {
+            int shift = ff_ctz(cnt);
+            for (i = 1; i < part; i++) {
+                uint64_t sum = s0[i];
+                if (sum <= half) {
+                    k = 0;
+                } else {
+                    uint64_t q = (sum - half) >> shift;
+                    k = av_log2(av_clipl_int32(q));
+                    if (k > max_param)
+                        k = max_param;
+                }
+                all_bits     += rice_encode_count(sum, cnt, k);
+                rc->params[i] = k;
+            }
+        } else {
+            int tz = ff_ctz(cnt);
+            uint32_t d = (uint32_t)cnt >> tz;
+            int s = av_log2(d);
+            uint64_t num_hi = (1ULL << s) << 32;
+            uint64_t q_hi   = num_hi / d;
+            uint64_t r_hi   = num_hi % d;
+            uint64_t recip  = (q_hi << 32) + ((r_hi << 32) + (d - 1)) / d;
+            uint64_t max_thresh = (uint64_t)d << max_param;
+
+            for (i = 1; i < part; i++) {
+                uint64_t sum = s0[i];
+                if (sum <= half) {
+                    k = 0;
+                } else {
+                    uint64_t x = (sum - half) >> tz;
+                    if (x >= max_thresh) {
+                        k = max_param;
+                    } else {
+                        uint64_t q = flac_mulhi64(x, recip) >> s;
+                        k = av_log2((uint32_t)q);
+                    }
+                }
+                all_bits     += rice_encode_count(sum, cnt, k);
+                rc->params[i] = k;
+            }
+        }
     }
 
     rc->porder = porder;
@@ -714,7 +808,7 @@ static void calc_sum_next(int level, uint64_t sums[32][MAX_PARTITIONS], int kmax
     }
 }
 
-static uint64_t calc_rice_params(RiceContext *rc,
+static uint64_t calc_rice_params(const FLACEncDSPContext *dsp, RiceContext *rc,
                                  uint32_t udata[FLAC_MAX_BLOCKSIZE],
                                  uint64_t sums[32][MAX_PARTITIONS],
                                  int pmin, int pmax,
@@ -732,10 +826,13 @@ static uint64_t calc_rice_params(RiceContext *rc,
 
     tmp_rc.coding_mode = rc->coding_mode;
 
-    for (i = pred_order; i < n; i++)
-        udata[i] = ((unsigned)(data[i]) << 1) ^ (data[i] >> 31);
-
-    calc_sum_top(pmax, exact ? kmax : 0, udata, n, pred_order, sums);
+    if (exact) {
+        for (i = pred_order; i < n; i++)
+            udata[i] = ((unsigned)(data[i]) << 1) ^ (data[i] >> 31);
+        calc_sum_top(pmax, kmax, udata, n, pred_order, sums);
+    } else {
+        dsp->rice_sum_top(sums[0], data, n, pred_order, pmax);
+    }
 
     opt_porder = pmin;
     bits[pmin] = UINT32_MAX;
@@ -774,60 +871,9 @@ static uint64_t find_subframe_rice_params(FlacEncodeContext *s,
     uint64_t bits = 8 + pred_order * sub->obits + 2 + sub->rc.coding_mode;
     if (sub->type == FLAC_SUBFRAME_LPC)
         bits += 4 + 5 + pred_order * s->options.lpc_coeff_precision;
-    bits += calc_rice_params(&sub->rc, sub->rc_udata, sub->rc_sums, pmin, pmax, sub->residual,
+    bits += calc_rice_params(&s->flac_dsp, &sub->rc, sub->rc_udata, sub->rc_sums, pmin, pmax, sub->residual,
                              s->frame.blocksize, pred_order, s->options.exact_rice_parameters);
     return bits;
-}
-
-
-static void encode_residual_fixed(int32_t *res, const int32_t *smp, int n,
-                                  int order)
-{
-    int i;
-
-    for (i = 0; i < order; i++)
-        res[i] = smp[i];
-
-    if (order == 0) {
-        for (i = order; i < n; i++)
-            res[i] = smp[i];
-    } else if (order == 1) {
-        for (i = order; i < n; i++)
-            res[i] = smp[i] - smp[i-1];
-    } else if (order == 2) {
-        int a = smp[order-1] - smp[order-2];
-        for (i = order; i < n; i += 2) {
-            int b    = smp[i  ] - smp[i-1];
-            res[i]   = b - a;
-            a        = smp[i+1] - smp[i  ];
-            res[i+1] = a - b;
-        }
-    } else if (order == 3) {
-        int a = smp[order-1] -   smp[order-2];
-        int c = smp[order-1] - 2*smp[order-2] + smp[order-3];
-        for (i = order; i < n; i += 2) {
-            int b    = smp[i  ] - smp[i-1];
-            int d    = b - a;
-            res[i]   = d - c;
-            a        = smp[i+1] - smp[i  ];
-            c        = a - b;
-            res[i+1] = c - d;
-        }
-    } else {
-        int a = smp[order-1] -   smp[order-2];
-        int c = smp[order-1] - 2*smp[order-2] +   smp[order-3];
-        int e = smp[order-1] - 3*smp[order-2] + 3*smp[order-3] - smp[order-4];
-        for (i = order; i < n; i += 2) {
-            int b    = smp[i  ] - smp[i-1];
-            int d    = b - a;
-            int f    = d - c;
-            res[i  ] = f - e;
-            a        = smp[i+1] - smp[i  ];
-            c        = a - b;
-            e        = c - d;
-            res[i+1] = e - f;
-        }
-    }
 }
 
 
@@ -923,23 +969,25 @@ static int lpc_encode_with_residual_limit_33bps(int32_t *res, const int64_t *smp
 static int lpc_encode_choose_datapath(FlacEncodeContext *s, int32_t bps,
                                       int32_t *res, const int32_t *smp,
                                       const int64_t *smp_33bps, int len,
-                                      int order, int32_t *coefs, int shift)
+                                      int order, int32_t *coefs, int shift,
+                                      uint32_t max_abs_smp)
 {
-    uint64_t max_residual_value = 0;
+    uint64_t coef_abs_sum = 0;
+    uint64_t max_residual_value;
     int64_t max_sample_value = ((int64_t)(1) << (bps-1));
-    /* This calculates the max size of any residual with the current
-     * predictor, so we know whether we need to check the residual */
+    /* Compute exact L1 norm of coefficients to check both residual range and
+     * whether 32-bit FIR accumulation in lpc16_encode is mathematically exact. */
     for (int i = 0; i < order; i++)
-        max_residual_value += FFABS(max_sample_value * coefs[i]);
-    max_residual_value >>= shift;
-    max_residual_value += max_sample_value;
+        coef_abs_sum += (uint64_t)FFABS(coefs[i]);
+    max_residual_value = ((coef_abs_sum * (uint64_t)max_sample_value) >> shift) + max_sample_value;
     if (bps > 32) {
         if (lpc_encode_with_residual_limit_33bps(res, smp_33bps, len, order, coefs, shift))
             return 1;
     } else if (max_residual_value > INT32_MAX) {
         if (lpc_encode_with_residual_limit(res, smp, len, order, coefs, shift))
             return 1;
-    } else if (bps + s->options.lpc_coeff_precision + av_log2(order) <= 32) {
+    } else if (coef_abs_sum * (uint64_t)max_abs_smp <= INT32_MAX ||
+               bps + s->options.lpc_coeff_precision + av_log2(order) <= 32) {
         s->flac_dsp.lpc16_encode(res, smp, len, order, coefs, shift);
     } else {
         s->flac_dsp.lpc32_encode(res, smp, len, order, coefs, shift);
@@ -1019,7 +1067,7 @@ static int encode_residual_ch(FlacEncodeContext *s, int ch)
                 if (encode_residual_fixed_with_residual_limit(res, smp, n, i))
                     continue;
             } else
-                encode_residual_fixed(res, smp, n, i);
+                s->flac_dsp.encode_residual_fixed(res, smp, n, i);
             bits[i] = find_subframe_rice_params(s, sub, i);
             if (bits[i] < bits[opt_order])
                 opt_order = i;
@@ -1037,7 +1085,7 @@ static int encode_residual_ch(FlacEncodeContext *s, int ch)
             else if (sub->obits + i >= 32)
                 encode_residual_fixed_with_residual_limit(res, smp, n, sub->order);
             else
-                encode_residual_fixed(res, smp, n, sub->order);
+                s->flac_dsp.encode_residual_fixed(res, smp, n, sub->order);
             find_subframe_rice_params(s, sub, sub->order);
         }
         return subframe_count_exact(s, sub, sub->order);
@@ -1058,6 +1106,23 @@ static int encode_residual_ch(FlacEncodeContext *s, int ch)
                                   s->options.lpc_passes, omethod,
                                   MIN_LPC_SHIFT, MAX_LPC_SHIFT, 0);
 
+    {
+    int last_computed_order = -1;
+    uint32_t max_abs_smp = 0;
+    if (sub->obits <= 32) {
+        int32_t lo = 0, hi = 0;
+        for (i = 0; i < n; i++) {
+            int32_t v = smp[i];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        {
+            uint32_t alo = -(uint32_t)lo;
+            uint32_t ahi =  (uint32_t)hi;
+            max_abs_smp = alo > ahi ? alo : ahi;
+        }
+    }
+
     if (omethod == ORDER_METHOD_2LEVEL ||
         omethod == ORDER_METHOD_4LEVEL ||
         omethod == ORDER_METHOD_8LEVEL) {
@@ -1073,9 +1138,12 @@ static int encode_residual_ch(FlacEncodeContext *s, int ch)
             order = av_clip(order, min_order - 1, max_order - 1);
             if (order == last_order)
                 continue;
-            if(lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, order+1, coefs[order], shift[order]))
+            if (lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, order+1, coefs[order], shift[order], max_abs_smp)) {
+                last_computed_order = -1;
                 continue;
+            }
             bits[i] = find_subframe_rice_params(s, sub, order+1);
+            last_computed_order = order + 1;
             if (bits[i] < bits[opt_index]) {
                 opt_index = i;
                 opt_order = order;
@@ -1088,9 +1156,12 @@ static int encode_residual_ch(FlacEncodeContext *s, int ch)
         opt_order = 0;
         bits[0]   = UINT32_MAX;
         for (i = min_order-1; i < max_order; i++) {
-            if(lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, i+1, coefs[i], shift[i]))
+            if (lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, i+1, coefs[i], shift[i], max_abs_smp)) {
+                last_computed_order = -1;
                 continue;
+            }
             bits[i] = find_subframe_rice_params(s, sub, i+1);
+            last_computed_order = i + 1;
             if (bits[i] < bits[opt_order])
                 opt_order = i;
         }
@@ -1107,9 +1178,12 @@ static int encode_residual_ch(FlacEncodeContext *s, int ch)
             for (i = last-step; i <= last+step; i += step) {
                 if (i < min_order-1 || i >= max_order || bits[i] < UINT32_MAX)
                     continue;
-                if(lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, i+1, coefs[i], shift[i]))
+                if (lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, i+1, coefs[i], shift[i], max_abs_smp)) {
+                    last_computed_order = -1;
                     continue;
+                }
                 bits[i] = find_subframe_rice_params(s, sub, i+1);
+                last_computed_order = i + 1;
                 if (bits[i] < bits[opt_order])
                     opt_order = i;
             }
@@ -1123,6 +1197,7 @@ static int encode_residual_ch(FlacEncodeContext *s, int ch)
         int64_t best_score = INT64_MAX;
         int32_t qmax;
 
+        last_computed_order = -1;
         qmax = (1 << (s->options.lpc_coeff_precision - 1)) - 1;
 
         for (i=0; i<opt_order; i++)
@@ -1145,7 +1220,7 @@ static int encode_residual_ch(FlacEncodeContext *s, int ch)
                 if (diffsum >8)
                     continue;
 
-                if(lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, opt_order, lpc_try, shift[opt_order-1]))
+                if(lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, opt_order, lpc_try, shift[opt_order-1], max_abs_smp))
                     continue;
                 score = find_subframe_rice_params(s, sub, opt_order);
                 if (score < best_score) {
@@ -1163,13 +1238,16 @@ static int encode_residual_ch(FlacEncodeContext *s, int ch)
     for (i = 0; i < sub->order; i++)
         sub->coefs[i] = coefs[sub->order-1][i];
 
-    if(lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, sub->order, sub->coefs, sub->shift)) {
-        /* No predictor found with residuals within <INT32_MIN,INT32_MAX],
-         * so encode a verbatim subframe instead */
-        DEFAULT_TO_VERBATIM();
-    }
+    if (last_computed_order != sub->order) {
+        if (lpc_encode_choose_datapath(s, sub->obits, res, smp, smp_33bps, n, sub->order, sub->coefs, sub->shift, max_abs_smp)) {
+            /* No predictor found with residuals within <INT32_MIN,INT32_MAX],
+             * so encode a verbatim subframe instead */
+            DEFAULT_TO_VERBATIM();
+        }
 
-    find_subframe_rice_params(s, sub, sub->order);
+        find_subframe_rice_params(s, sub, sub->order);
+    }
+    }
 
     return subframe_count_exact(s, sub, sub->order);
 }
@@ -1285,7 +1363,8 @@ static void remove_wasted_bits(FlacEncodeContext *s)
 }
 
 
-static int estimate_stereo_mode(const int32_t *left_ch, const int32_t *right_ch, int n,
+static int estimate_stereo_mode(const FLACEncDSPContext *dsp,
+                                const int32_t *left_ch, const int32_t *right_ch, int n,
                                 int max_rice_param, int bps)
 {
     int best;
@@ -1294,19 +1373,11 @@ static int estimate_stereo_mode(const int32_t *left_ch, const int32_t *right_ch,
     int k;
 
     /* calculate sum of 2nd order residual for each channel */
-    sum[0] = sum[1] = sum[2] = sum[3] = 0;
-    if(bps < 30) {
-        int32_t lt, rt;
-        for (int i = 2; i < n; i++) {
-            lt = left_ch[i]  - 2*left_ch[i-1]  + left_ch[i-2];
-            rt = right_ch[i] - 2*right_ch[i-1] + right_ch[i-2];
-            sum[2] += FFABS((lt + rt) >> 1);
-            sum[3] += FFABS(lt - rt);
-            sum[0] += FFABS(lt);
-            sum[1] += FFABS(rt);
-        }
+    if (bps < 30) {
+        dsp->estimate_stereo_sums(left_ch, right_ch, n, sum);
     } else {
         int64_t lt, rt;
+        sum[0] = sum[1] = sum[2] = sum[3] = 0;
         for (int i = 2; i < n; i++) {
             lt = (int64_t)left_ch[i]  - 2*(int64_t)left_ch[i-1]  + left_ch[i-2];
             rt = (int64_t)right_ch[i] - 2*(int64_t)right_ch[i-1] + right_ch[i-2];
@@ -1361,7 +1432,7 @@ static void channel_decorrelation(FlacEncodeContext *s)
 
     if (s->options.ch_mode < 0) {
         int max_rice_param = (1 << frame->subframes[0].rc.coding_mode) - 2;
-        frame->ch_mode = estimate_stereo_mode(left, right, n, max_rice_param, s->avctx->bits_per_raw_sample);
+        frame->ch_mode = estimate_stereo_mode(&s->flac_dsp, left, right, n, max_rice_param, s->avctx->bits_per_raw_sample);
     } else
         frame->ch_mode = s->options.ch_mode;
 
@@ -1387,23 +1458,11 @@ static void channel_decorrelation(FlacEncodeContext *s)
             frame->subframes[0].obits++;
         }
     } else {
-        if (frame->ch_mode == FLAC_CHMODE_MID_SIDE) {
-            int32_t tmp;
-            for (int i = 0; i < n; i++) {
-                tmp      = left[i];
-                left[i]  = (tmp + right[i]) >> 1;
-                right[i] =  tmp - right[i];
-            }
-            frame->subframes[1].obits++;
-        } else if (frame->ch_mode == FLAC_CHMODE_LEFT_SIDE) {
-            for (int i = 0; i < n; i++)
-                right[i] = left[i] - right[i];
-            frame->subframes[1].obits++;
-        } else {
-            for (int i = 0; i < n; i++)
-                left[i] -= right[i];
+        s->flac_dsp.decorrelate_stereo(left, right, n, frame->ch_mode);
+        if (frame->ch_mode == FLAC_CHMODE_RIGHT_SIDE)
             frame->subframes[0].obits++;
-        }
+        else
+            frame->subframes[1].obits++;
     }
 }
 
@@ -1541,14 +1600,104 @@ static void write_subframes(FlacEncodeContext *s)
             psize   = s->frame.blocksize >> porder;
             put_bits(&s->pb, 4, porder);
 
-            /* residual */
+            /* residual: branchless 64-bit MSB-aligned bit-writer (ASan-safe buf_ptr + 16 <= buf_end) */
             part_end  = &sub->residual[psize];
-            for (p = 0; p < 1 << porder; p++) {
-                int k = sub->rc.params[p];
-                put_bits(&s->pb, sub->rc.coding_mode, k);
-                while (res < part_end)
-                    set_sr_golomb_flac(&s->pb, *res++, k);
-                part_end = FFMIN(frame_end, part_end + psize);
+            {
+                PutBitContext *pb = &s->pb;
+                int coding_mode = sub->rc.coding_mode;
+                uint8_t *buf_ptr = pb->buf_ptr;
+                uint8_t *buf_end = pb->buf_end;
+                int fast = (buf_ptr + 16 <= buf_end);
+                uint64_t bb = 0;
+                int bit_pos = 0;
+
+#define FLAC_BB_LOAD() do {                                                 \
+    int _u = BUF_BITS - pb->bit_left;                                       \
+    uint64_t _v = _u ? ((uint64_t)pb->bit_buf & (~0ULL >> (64 - _u))) : 0ULL; \
+    bb = _u ? (_v << (64 - _u)) : 0ULL;                                     \
+    buf_ptr = pb->buf_ptr;                                                  \
+    if (_u >= 8) {                                                          \
+        AV_WB64(buf_ptr, bb);                                               \
+        int _bytes = _u >> 3;                                               \
+        buf_ptr += _bytes;                                                  \
+        bb <<= (_bytes << 3);                                               \
+        _u &= 7;                                                            \
+    }                                                                       \
+    bit_pos = _u;                                                           \
+} while (0)
+
+#define FLAC_BB_PUT(nbits_v, code_v) do {                                   \
+    int _n = (nbits_v);                                                     \
+    bb |= (uint64_t)(code_v) << (64 - bit_pos - _n);                        \
+    bit_pos += _n;                                                          \
+    AV_WB64(buf_ptr, bb);                                                   \
+    {                                                                       \
+        int _bytes = bit_pos >> 3;                                          \
+        buf_ptr += _bytes;                                                  \
+        bb <<= (_bytes << 3);                                               \
+        bit_pos &= 7;                                                       \
+    }                                                                       \
+} while (0)
+
+#define FLAC_BB_STORE() do {                                                \
+    pb->buf_ptr  = buf_ptr;                                                 \
+    pb->bit_left = BUF_BITS - bit_pos;                                      \
+    pb->bit_buf  = bit_pos ? (BitBuf)(bb >> (64 - bit_pos)) : 0;            \
+} while (0)
+
+                if (fast)
+                    FLAC_BB_LOAD();
+
+                for (p = 0; p < 1 << porder; p++) {
+                    int k = sub->rc.params[p];
+                    if (fast && buf_ptr + 16 <= buf_end) {
+                        uint32_t mask = k ? ((1U << k) - 1U) : 0U;
+                        uint64_t one_shl_k = 1ULL << k;
+                        uint32_t max_q = 55U - (uint32_t)k;
+                        FLAC_BB_PUT(coding_mode, (uint64_t)k);
+                        while (res < part_end && buf_ptr + 16 <= buf_end) {
+                            int32_t r = *res++;
+                            uint32_t v = ((uint32_t)r << 1) ^ (uint32_t)(r >> 31);
+                            uint32_t q = v >> k;
+                            if (q <= max_q) {
+                                FLAC_BB_PUT((int)(q + 1U + (uint32_t)k),
+                                            one_shl_k | (v & mask));
+                            } else {
+                                FLAC_BB_STORE();
+                                set_sr_golomb_flac(pb, r, k);
+                                if (pb->buf_ptr + 16 <= buf_end) {
+                                    FLAC_BB_LOAD();
+                                } else {
+                                    fast = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        if (res < part_end) {
+                            if (fast) {
+                                FLAC_BB_STORE();
+                                fast = 0;
+                            }
+                            while (res < part_end)
+                                set_sr_golomb_flac(pb, *res++, k);
+                        }
+                    } else {
+                        if (fast) {
+                            FLAC_BB_STORE();
+                            fast = 0;
+                        }
+                        put_bits(pb, coding_mode, k);
+                        while (res < part_end)
+                            set_sr_golomb_flac(pb, *res++, k);
+                    }
+                    part_end = FFMIN(frame_end, part_end + psize);
+                }
+                if (fast)
+                    FLAC_BB_STORE();
+
+#undef FLAC_BB_LOAD
+#undef FLAC_BB_PUT
+#undef FLAC_BB_STORE
             }
         }
     }
@@ -1596,14 +1745,8 @@ static int update_md5_sum(FlacEncodeContext *s, const void *samples)
         buf = s->md5_buffer;
 #endif
     } else if (s->avctx->bits_per_raw_sample <= 24) {
-        int i;
-        const int32_t *samples0 = samples;
-        uint8_t *tmp            = s->md5_buffer;
-
-        for (i = 0; i < s->frame.blocksize * s->channels; i++) {
-            int32_t v = samples0[i] >> 8;
-            AV_WL24(tmp + 3*i, v);
-        }
+        s->flac_dsp.pack_s32_to_s24le(s->md5_buffer, samples,
+                                      s->frame.blocksize * s->channels);
         buf = s->md5_buffer;
     } else {
         /* s->avctx->bits_per_raw_sample <= 32 */
