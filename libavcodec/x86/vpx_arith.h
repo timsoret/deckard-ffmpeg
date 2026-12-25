@@ -33,7 +33,7 @@
 static av_always_inline int vpx_rac_get_prob(VPXRangeCoder *c, uint8_t prob)
 {
     unsigned int code_word = vpx_rac_renorm(c);
-    unsigned int low = 1 + (((c->high - 1) * prob) >> 8);
+    unsigned int low = ((256 - prob) + c->high * prob) >> 8;
     unsigned int low_shift = low << 16;
     int bit = 0;
     c->code_word = code_word;

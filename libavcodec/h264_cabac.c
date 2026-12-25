@@ -1666,6 +1666,29 @@ decode_cabac_residual_internal(const H264Context *h, H264SliceContext *sl,
         + coeff_abs_level_m1_offset[cat];
 
     if( !is_dc && max_coeff == 64 ) {
+#ifdef get_cabac_inline_reg
+#define DECODE_SIGNIFICANCE( coefs, sig_off, last_off ) \
+        { \
+            int cabac_low   = (CC)->low; \
+            int cabac_range = (CC)->range; \
+            for(last= 0; last < coefs; last++) { \
+                uint8_t *sig_ctx = significant_coeff_ctx_base + sig_off; \
+                if( get_cabac_inline_reg( CC, sig_ctx, &cabac_low, &cabac_range )) { \
+                    uint8_t *last_ctx = last_coeff_ctx_base + last_off; \
+                    index[coeff_count++] = last; \
+                    if( get_cabac_inline_reg( CC, last_ctx, &cabac_low, &cabac_range ) ) { \
+                        last= max_coeff; \
+                        break; \
+                    } \
+                } \
+            } \
+            (CC)->low   = cabac_low; \
+            (CC)->range = cabac_range; \
+        } \
+        if( last == max_coeff -1 ) { \
+            index[coeff_count++] = last; \
+        }
+#else
 #define DECODE_SIGNIFICANCE( coefs, sig_off, last_off ) \
         for(last= 0; last < coefs; last++) { \
             uint8_t *sig_ctx = significant_coeff_ctx_base + sig_off; \
@@ -1681,6 +1704,7 @@ decode_cabac_residual_internal(const H264Context *h, H264SliceContext *sl,
         if( last == max_coeff -1 ) {\
             index[coeff_count++] = last;\
         }
+#endif
         const uint8_t *sig_off = significant_coeff_flag_offset_8x8[MB_FIELD(sl)];
 #ifdef decode_significance
         coeff_count = decode_significance_8x8(CC, significant_coeff_ctx_base, index,
@@ -1719,6 +1743,56 @@ decode_cabac_residual_internal(const H264Context *h, H264SliceContext *sl,
         }
     }
 
+#if defined(get_cabac_inline_reg) && defined(get_cabac_bypass_reg) && defined(get_cabac_bypass_sign_reg)
+#define STORE_BLOCK(type) \
+    { \
+        int cabac_low   = (CC)->low; \
+        int cabac_range = (CC)->range; \
+        do { \
+            uint8_t *ctx = coeff_abs_level1_ctx[node_ctx] + abs_level_m1_ctx_base; \
+ \
+            int j= scantable[index[--coeff_count]]; \
+ \
+            if( get_cabac_inline_reg( CC, ctx, &cabac_low, &cabac_range ) == 0 ) { \
+                node_ctx = coeff_abs_level_transition[0][node_ctx]; \
+                if( is_dc ) { \
+                    ((type*)block)[j] = get_cabac_bypass_sign_reg( CC, &cabac_low, cabac_range, -1); \
+                }else{ \
+                    ((type*)block)[j] = (get_cabac_bypass_sign_reg( CC, &cabac_low, cabac_range, -qmul[j]) + 32) >> 6; \
+                } \
+            } else { \
+                unsigned coeff_abs = 2; \
+                ctx = coeff_abs_levelgt1_ctx[is_dc && chroma422][node_ctx] + abs_level_m1_ctx_base; \
+                node_ctx = coeff_abs_level_transition[1][node_ctx]; \
+\
+                while( coeff_abs < 15 && get_cabac_inline_reg( CC, ctx, &cabac_low, &cabac_range ) ) { \
+                    coeff_abs++; \
+                } \
+\
+                if( coeff_abs >= 15 ) { \
+                    int k = 0; \
+                    while (get_cabac_bypass_reg(CC, &cabac_low, cabac_range) && k < 16+7) { \
+                        k++; \
+                    } \
+\
+                    coeff_abs=1; \
+                    while( k-- ) { \
+                        coeff_abs += coeff_abs + get_cabac_bypass_reg( CC, &cabac_low, cabac_range ); \
+                    } \
+                    coeff_abs+= 14U; \
+                } \
+\
+                if( is_dc ) { \
+                    ((type*)block)[j] = get_cabac_bypass_sign_reg( CC, &cabac_low, cabac_range, -coeff_abs ); \
+                }else{ \
+                    ((type*)block)[j] = ((int)(get_cabac_bypass_sign_reg( CC, &cabac_low, cabac_range, -coeff_abs ) * qmul[j] + 32)) >> 6; \
+                } \
+            } \
+        } while ( coeff_count ); \
+        (CC)->low   = cabac_low; \
+        (CC)->range = cabac_range; \
+    }
+#else
 #define STORE_BLOCK(type) \
     do { \
         uint8_t *ctx = coeff_abs_level1_ctx[node_ctx] + abs_level_m1_ctx_base; \
@@ -1761,6 +1835,7 @@ decode_cabac_residual_internal(const H264Context *h, H264SliceContext *sl,
             } \
         } \
     } while ( coeff_count );
+#endif
 
     if (h->pixel_shift) {
         STORE_BLOCK(int32_t)

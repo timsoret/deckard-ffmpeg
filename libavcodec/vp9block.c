@@ -812,6 +812,11 @@ decode_coeffs_b_generic(VPXRangeCoder *c, int16_t *coef, int n_coeffs,
 {
     int i = 0, band = 0, band_left = band_counts[band];
     const uint8_t *tp = p[0][nnz];
+#if !defined(_MSC_VER) || defined(__clang__)
+    VPXRangeCoder rc_local = *c;
+    VPXRangeCoder *const c_orig = c;
+    c = &rc_local;
+#endif
 
     do {
         int val, rc;
@@ -919,6 +924,9 @@ skip_eob:
         tp = p[band][nnz];
     } while (++i < n_coeffs);
 
+#if !defined(_MSC_VER) || defined(__clang__)
+    *c_orig = rc_local;
+#endif
     return i;
 }
 

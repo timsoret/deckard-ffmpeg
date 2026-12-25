@@ -30,6 +30,7 @@
 
 #include "config.h"
 #include "libavutil/attributes.h"
+#include "libavutil/intmath.h"
 #include "bytestream.h"
 
 typedef struct VPXRangeCoder {
@@ -57,7 +58,11 @@ static av_always_inline int vpx_rac_is_end(VPXRangeCoder *c)
 
 static av_always_inline unsigned int vpx_rac_renorm(VPXRangeCoder *c)
 {
+#if (ARCH_AARCH64 || defined(__LZCNT__)) && (defined(__GNUC__) || AV_HAS_BUILTIN(__builtin_clz))
+    int shift = __builtin_clz((unsigned int)c->high) - 24;
+#else
     int shift = ff_vpx_norm_shift[c->high];
+#endif
     int bits = c->bits;
     unsigned int code_word = c->code_word;
 
@@ -72,7 +77,9 @@ static av_always_inline unsigned int vpx_rac_renorm(VPXRangeCoder *c)
     return code_word;
 }
 
-#if   ARCH_ARM
+#if   ARCH_AARCH64
+#include "aarch64/vpx_arith.h"
+#elif ARCH_ARM
 #include "arm/vpx_arith.h"
 #elif ARCH_X86
 #include "x86/vpx_arith.h"
@@ -98,9 +105,9 @@ static av_always_inline int vpx_rac_get_prob(VPXRangeCoder *c, uint8_t prob)
 // branchy variant, to be used where there's a branch based on the bit decoded
 static av_always_inline int vpx_rac_get_prob_branchy(VPXRangeCoder *c, int prob)
 {
-    unsigned long code_word = vpx_rac_renorm(c);
-    unsigned low = 1 + (((c->high - 1) * prob) >> 8);
-    unsigned low_shift = low << 16;
+    unsigned int code_word = vpx_rac_renorm(c);
+    unsigned int low = 1 + (((c->high - 1) * prob) >> 8);
+    unsigned int low_shift = low << 16;
 
     if (code_word >= low_shift) {
         c->high     -= low;
