@@ -854,7 +854,7 @@ static int dxv_decode(AVCodecContext *avctx, AVFrame *frame,
 {
     DXVContext *ctx = avctx->priv_data;
     GetByteContext *gbc = &ctx->gbc;
-    TextureDSPThreadContext texdsp_ctx, ctexdsp_ctx;
+    TextureDSPThreadContext texdsp_ctx = { 0 }, ctexdsp_ctx = { 0 };
     int (*decompress_tex)(AVCodecContext *avctx);
     const char *msgcomp, *msgtext;
     uint32_t tag;
@@ -872,6 +872,7 @@ static int dxv_decode(AVCodecContext *avctx, AVFrame *frame,
     case DXV_FMT_DXT1:
         decompress_tex = dxv_decompress_dxt1;
         texdsp_ctx.tex_funct = ctx->texdsp.dxt1_block;
+        texdsp_ctx.tex_row_funct = ctx->texdsp.dxt1_row;
         texdsp_ctx.tex_ratio = 8;
         texdsp_ctx.raw_ratio = 16;
         msgcomp = "DXTR1";
@@ -889,6 +890,7 @@ static int dxv_decode(AVCodecContext *avctx, AVFrame *frame,
     case DXV_FMT_YCG6:
         decompress_tex = dxv_decompress_ycg6;
         texdsp_ctx.tex_funct  = ctx->texdsp.rgtc1u_gray_block;
+        texdsp_ctx.tex_row_funct = ctx->texdsp.rgtc1u_gray_row;
         texdsp_ctx.tex_ratio  = 8;
         texdsp_ctx.raw_ratio  = 4;
         ctexdsp_ctx.tex_funct = ctx->texdsp.rgtc1u_gray_block;
@@ -938,6 +940,7 @@ static int dxv_decode(AVCodecContext *avctx, AVFrame *frame,
             msgtext = "DXT1";
 
             texdsp_ctx.tex_funct = ctx->texdsp.dxt1_block;
+            texdsp_ctx.tex_row_funct = ctx->texdsp.dxt1_row;
             texdsp_ctx.tex_ratio = 8;
             texdsp_ctx.raw_ratio = 16;
         } else {

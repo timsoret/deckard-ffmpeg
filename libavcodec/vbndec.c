@@ -125,10 +125,12 @@ static int vbn_decode_frame(AVCodecContext *avctx,
         avctx->pix_fmt = AV_PIX_FMT_RGBA;
         if (format == VBN_FORMAT_DXT1) {
             ctx->dec.tex_funct = ctx->texdsp.dxt1_block;
+            ctx->dec.tex_row_funct = ctx->texdsp.dxt1_row;
             ctx->dec.tex_ratio = 8;
             linesize = avctx->coded_width / 2;
         } else {
             ctx->dec.tex_funct = ctx->texdsp.dxt5_block;
+            ctx->dec.tex_row_funct = ctx->texdsp.dxt5_row;
             ctx->dec.tex_ratio = 16;
             linesize = avctx->coded_width;
         }

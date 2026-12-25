@@ -71,11 +71,13 @@ static int vbn_encode(AVCodecContext *avctx, AVPacket *pkt,
     case VBN_FORMAT_DXT1:
         linesize = frame->width / 2;
         ctx->enc.tex_funct = ctx->dxtc.dxt1_block;
+        ctx->enc.tex_row_funct = ctx->dxtc.dxt1_row;
         ctx->enc.tex_ratio = 8;
         break;
     case VBN_FORMAT_DXT5:
         linesize = frame->width;
         ctx->enc.tex_funct = ctx->dxtc.dxt5_block;
+        ctx->enc.tex_row_funct = ctx->dxtc.dxt5_row;
         ctx->enc.tex_ratio = 16;
         break;
     case VBN_FORMAT_RAW:

@@ -30,7 +30,7 @@
  */
 
 #include <stdint.h>
-#include "snappy-c.h"
+#include <string.h>
 
 #include "libavutil/frame.h"
 #include "libavutil/imgutils.h"
@@ -42,6 +42,7 @@
 #include "codec_internal.h"
 #include "encode.h"
 #include "hap.h"
+#include "snappy.h"
 #include "texturedsp.h"
 
 #define HAP_MAX_CHUNKS 64
@@ -88,49 +89,72 @@ static void hap_write_section_header(PutByteContext *pbc,
     }
 }
 
+static int compress_chunks_thread(AVCodecContext *avctx, void *arg,
+                                  int chunk_nb, int thread_nb)
+{
+    HapContext *ctx = avctx->priv_data;
+    uint8_t *dst_base = arg;
+    HapChunk *chunk = &ctx->chunks[chunk_nb];
+    size_t chunk_uncomp = ctx->tex_size / ctx->chunk_count;
+    const uint8_t *chunk_src = ctx->tex_buf + (size_t)chunk_nb * chunk_uncomp;
+    uint8_t *chunk_dst = dst_base + (size_t)chunk_nb * ctx->max_snappy;
+    size_t comp_size = ctx->max_snappy;
+    int ret;
+
+    chunk->uncompressed_size   = chunk_uncomp;
+    chunk->uncompressed_offset = (int)((size_t)chunk_nb * chunk_uncomp);
+
+    ret = ff_snappy_compress(chunk_src, chunk_uncomp, chunk_dst, &comp_size);
+    if (ret < 0) {
+        av_log(avctx, AV_LOG_ERROR, "Snappy compress error.\n");
+        return AVERROR_BUG;
+    }
+
+    /* If there is no gain from snappy, just use the raw texture. */
+    if (comp_size >= chunk_uncomp) {
+        av_log(avctx, AV_LOG_VERBOSE,
+               "Snappy buffer bigger than uncompressed (%zu >= %zu bytes).\n",
+               comp_size, chunk_uncomp);
+        memcpy(chunk_dst, chunk_src, chunk_uncomp);
+        chunk->compressor      = HAP_COMP_NONE;
+        chunk->compressed_size = chunk_uncomp;
+    } else {
+        chunk->compressor      = HAP_COMP_SNAPPY;
+        chunk->compressed_size = comp_size;
+    }
+
+    return 0;
+}
+
 static int hap_compress_frame(AVCodecContext *avctx, uint8_t *dst)
 {
     HapContext *ctx = avctx->priv_data;
     int i, final_size = 0;
 
+    if (ctx->chunk_count == 1) {
+        int ret = compress_chunks_thread(avctx, dst, 0, 0);
+        if (ret < 0)
+            return ret;
+        ctx->chunks[0].compressed_offset = 0;
+        return (int)ctx->chunks[0].compressed_size;
+    }
+
+    avctx->execute2(avctx, compress_chunks_thread, dst,
+                    ctx->chunk_results, ctx->chunk_count);
+
+    for (i = 0; i < ctx->chunk_count; i++) {
+        if (ctx->chunk_results[i] < 0)
+            return ctx->chunk_results[i];
+    }
+
     for (i = 0; i < ctx->chunk_count; i++) {
         HapChunk *chunk = &ctx->chunks[i];
-        uint8_t *chunk_src, *chunk_dst;
-        int ret;
+        size_t slot_off = (size_t)i * ctx->max_snappy;
 
-        if (i == 0) {
-            chunk->compressed_offset = 0;
-        } else {
-            chunk->compressed_offset = ctx->chunks[i-1].compressed_offset
-                                       + ctx->chunks[i-1].compressed_size;
-        }
-        chunk->uncompressed_size = ctx->tex_size / ctx->chunk_count;
-        chunk->uncompressed_offset = i * chunk->uncompressed_size;
-        chunk->compressed_size = ctx->max_snappy;
-        chunk_src = ctx->tex_buf + chunk->uncompressed_offset;
-        chunk_dst = dst + chunk->compressed_offset;
-
-        /* Compress with snappy too, write directly on packet buffer. */
-        ret = snappy_compress(chunk_src, chunk->uncompressed_size,
-                              chunk_dst, &chunk->compressed_size);
-        if (ret != SNAPPY_OK) {
-            av_log(avctx, AV_LOG_ERROR, "Snappy compress error.\n");
-            return AVERROR_BUG;
-        }
-
-        /* If there is no gain from snappy, just use the raw texture. */
-        if (chunk->compressed_size >= chunk->uncompressed_size) {
-            av_log(avctx, AV_LOG_VERBOSE,
-                   "Snappy buffer bigger than uncompressed (%zu >= %zu bytes).\n",
-                   chunk->compressed_size, chunk->uncompressed_size);
-            memcpy(chunk_dst, chunk_src, chunk->uncompressed_size);
-            chunk->compressor = HAP_COMP_NONE;
-            chunk->compressed_size = chunk->uncompressed_size;
-        } else {
-            chunk->compressor = HAP_COMP_SNAPPY;
-        }
-
-        final_size += chunk->compressed_size;
+        chunk->compressed_offset = (uint32_t)final_size;
+        if ((size_t)final_size != slot_off)
+            memmove(dst + final_size, dst + slot_off, chunk->compressed_size);
+        final_size += (int)chunk->compressed_size;
     }
 
     return final_size;
@@ -258,18 +282,21 @@ static av_cold int hap_init(AVCodecContext *avctx)
         avctx->codec_tag = MKTAG('H', 'a', 'p', '1');
         avctx->bits_per_coded_sample = 24;
         ctx->enc.tex_funct = dxtc.dxt1_block;
+        ctx->enc.tex_row_funct = dxtc.dxt1_row;
         break;
     case HAP_FMT_RGBADXT5:
         ctx->enc.tex_ratio = 16;
         avctx->codec_tag = MKTAG('H', 'a', 'p', '5');
         avctx->bits_per_coded_sample = 32;
         ctx->enc.tex_funct = dxtc.dxt5_block;
+        ctx->enc.tex_row_funct = dxtc.dxt5_row;
         break;
     case HAP_FMT_YCOCGDXT5:
         ctx->enc.tex_ratio = 16;
         avctx->codec_tag = MKTAG('H', 'a', 'p', 'Y');
         avctx->bits_per_coded_sample = 24;
         ctx->enc.tex_funct = dxtc.dxt5ys_block;
+        ctx->enc.tex_row_funct = dxtc.dxt5ys_row;
         break;
     default:
         av_log(avctx, AV_LOG_ERROR, "Invalid format %02X\n", ctx->opt_tex_fmt);
@@ -298,10 +325,12 @@ static av_cold int hap_init(AVCodecContext *avctx)
             corrected_chunk_count--;
         }
 
-        ctx->max_snappy = snappy_max_compressed_length(ctx->tex_size / corrected_chunk_count);
-        ctx->tex_buf = av_malloc(ctx->tex_size);
-        if (!ctx->tex_buf) {
-            return AVERROR(ENOMEM);
+        ctx->max_snappy = ff_snappy_max_compressed_length(ctx->tex_size / corrected_chunk_count);
+        if (!(avctx->active_thread_type & FF_THREAD_FRAME)) {
+            ctx->tex_buf = av_malloc(ctx->tex_size);
+            if (!ctx->tex_buf) {
+                return AVERROR(ENOMEM);
+            }
         }
         break;
     default:
@@ -354,7 +383,8 @@ const FFCodec ff_hap_encoder = {
     CODEC_LONG_NAME("Vidvox Hap"),
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_HAP,
-    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_SLICE_THREADS |
+    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS |
+                      AV_CODEC_CAP_SLICE_THREADS |
                       AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE,
     .priv_data_size = sizeof(HapContext),
     .p.priv_class   = &hapenc_class,

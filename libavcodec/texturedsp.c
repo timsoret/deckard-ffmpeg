@@ -637,6 +637,36 @@ static int dxn3dc_block(uint8_t *dst, ptrdiff_t stride, const uint8_t *block)
     return 16;
 }
 
+static void dxt1_row(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks)
+{
+    for (int x = 0; x < w_blocks; x++)
+        dxt1_block(dst + x * 16, stride, block + x * 8);
+}
+
+static void dxt5_row(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks)
+{
+    for (int x = 0; x < w_blocks; x++)
+        dxt5_block(dst + x * 16, stride, block + x * 16);
+}
+
+static void dxt5ys_row(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks)
+{
+    for (int x = 0; x < w_blocks; x++)
+        dxt5ys_block(dst + x * 16, stride, block + x * 16);
+}
+
+static void rgtc1u_gray_row(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks)
+{
+    for (int x = 0; x < w_blocks; x++)
+        rgtc1u_gray_block(dst + x * 4, stride, block + x * 8);
+}
+
+static void rgtc1u_alpha_row(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks)
+{
+    for (int x = 0; x < w_blocks; x++)
+        rgtc1u_alpha_block(dst + x * 16, stride, block + x * 8);
+}
+
 av_cold void ff_texturedsp_init(TextureDSPContext *c)
 {
     c->dxt1_block         = dxt1_block;
@@ -654,8 +684,21 @@ av_cold void ff_texturedsp_init(TextureDSPContext *c)
     c->rgtc2s_block       = rgtc2s_block;
     c->rgtc2u_block       = rgtc2u_block;
     c->dxn3dc_block       = dxn3dc_block;
+
+    c->dxt1_row           = dxt1_row;
+    c->dxt5_row           = dxt5_row;
+    c->dxt5ys_row         = dxt5ys_row;
+    c->rgtc1u_gray_row    = rgtc1u_gray_row;
+    c->rgtc1u_alpha_row   = rgtc1u_alpha_row;
+
+#if ARCH_X86
+    ff_texturedsp_init_x86(c);
+#elif ARCH_AARCH64
+    ff_texturedsp_init_aarch64(c);
+#endif
 }
 
 #define TEXTUREDSP_FUNC_NAME ff_texturedsp_exec_decompress_threads
 #define TEXTUREDSP_TEX_FUNC(a, b, c) tex_funct(a, b, c)
+#define TEXTUREDSP_ROW_FUNC(a, b, c, w) tex_row_funct(a, b, c, w)
 #include "texturedsp_template.c"

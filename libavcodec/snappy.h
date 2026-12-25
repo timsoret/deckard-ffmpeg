@@ -33,6 +33,7 @@
 #ifndef AVCODEC_SNAPPY_H
 #define AVCODEC_SNAPPY_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "bytestream.h"
@@ -56,5 +57,25 @@
  * @return      0 if success, AVERROR otherwise.
  */
 int ff_snappy_uncompress(GetByteContext *gb, uint8_t *buf, int64_t *size);
+
+/**
+ * Compute the maximum compressed size for a Snappy-compressed buffer.
+ *
+ * @param source_length  uncompressed input length in bytes.
+ * @return               maximum compressed output length in bytes.
+ */
+size_t ff_snappy_max_compressed_length(size_t source_length);
+
+/**
+ * Compress an input buffer using the Snappy block format.
+ *
+ * @param src      uncompressed input buffer.
+ * @param src_len  uncompressed input length in bytes.
+ * @param dst      destination buffer (at least ff_snappy_max_compressed_length(src_len) bytes).
+ * @param dst_len  on input, capacity of dst; on output, compressed byte count.
+ * @return         0 on success, AVERROR otherwise.
+ */
+int ff_snappy_compress(const uint8_t *src, size_t src_len,
+                       uint8_t *dst, size_t *dst_len);
 
 #endif /* AVCODEC_SNAPPY_H */

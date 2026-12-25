@@ -49,9 +49,14 @@ static int exec_func(AVCodecContext *avctx, void *arg,
     for (y = start_slice; y < end_slice; y++) {
         uint8_t *p = ctx->frame_data.out + y * ctx->stride * TEXTURE_BLOCK_H;
         int off = y * w_block;
-        for (x = 0; x < w_block; x++) {
-            ctx->TEXTUREDSP_TEX_FUNC(p + x * ctx->raw_ratio, ctx->stride,
-                                     d + (off + x) * ctx->tex_ratio);
+        if (ctx->tex_row_funct) {
+            ctx->TEXTUREDSP_ROW_FUNC(p, ctx->stride,
+                                     d + off * ctx->tex_ratio, w_block);
+        } else {
+            for (x = 0; x < w_block; x++) {
+                ctx->TEXTUREDSP_TEX_FUNC(p + x * ctx->raw_ratio, ctx->stride,
+                                         d + (off + x) * ctx->tex_ratio);
+            }
         }
     }
 

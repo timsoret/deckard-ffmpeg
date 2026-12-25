@@ -72,6 +72,7 @@ typedef struct HapContext {
     int *chunk_results;      /* Results from threaded operations */
 
     uint8_t *tex_buf;        /* Buffer for compressed texture */
+    unsigned int tex_buf_size;
     size_t tex_size;         /* Size of the compressed texture */
 
     size_t max_snappy;       /* Maximum compressed size for snappy buffer */

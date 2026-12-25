@@ -229,6 +229,9 @@ static const CheckasmTest tests[] = {
     #if CONFIG_TAK_DECODER
         { "takdsp", checkasm_check_takdsp },
     #endif
+    #if CONFIG_TEXTUREDSP || CONFIG_TEXTUREDSPENC
+        { "texturedsp", checkasm_check_texturedsp },
+    #endif
     #if CONFIG_TTA_DECODER
         { "ttadsp", checkasm_check_ttadsp },
     #endif

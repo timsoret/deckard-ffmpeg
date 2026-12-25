@@ -166,6 +166,7 @@ static int parse_pixel_format(AVCodecContext *avctx)
 
     if (ctx->compressed) {
         ctx->dec.raw_ratio = 16;
+        ctx->dec.tex_row_funct = NULL;
         switch (fourcc) {
         case MKTAG('D', 'X', 'T', '1'):
             ctx->dec.tex_ratio = 8;
@@ -185,16 +186,20 @@ static int parse_pixel_format(AVCodecContext *avctx)
             break;
         case MKTAG('D', 'X', 'T', '5'):
             ctx->dec.tex_ratio = 16;
-            if (ycocg_scaled)
+            if (ycocg_scaled) {
                 ctx->dec.tex_funct = ctx->texdsp.dxt5ys_block;
-            else if (ycocg_classic)
+                ctx->dec.tex_row_funct = ctx->texdsp.dxt5ys_row;
+            } else if (ycocg_classic) {
                 ctx->dec.tex_funct = ctx->texdsp.dxt5y_block;
-            else
+            } else {
                 ctx->dec.tex_funct = ctx->texdsp.dxt5_block;
+                ctx->dec.tex_row_funct = ctx->texdsp.dxt5_row;
+            }
             break;
         case MKTAG('R', 'X', 'G', 'B'):
             ctx->dec.tex_ratio = 16;
             ctx->dec.tex_funct = ctx->texdsp.dxt5_block;
+            ctx->dec.tex_row_funct = ctx->texdsp.dxt5_row;
             /* This format may be considered as a normal map,
              * but it is handled differently in a separate postproc. */
             ctx->postproc = DDS_SWIZZLE_RXGB;
@@ -317,6 +322,7 @@ static int parse_pixel_format(AVCodecContext *avctx)
             case DXGI_FORMAT_BC3_UNORM:
                 ctx->dec.tex_ratio = 16;
                 ctx->dec.tex_funct = ctx->texdsp.dxt5_block;
+                ctx->dec.tex_row_funct = ctx->texdsp.dxt5_row;
                 break;
             case DXGI_FORMAT_BC4_TYPELESS:
             case DXGI_FORMAT_BC4_UNORM:

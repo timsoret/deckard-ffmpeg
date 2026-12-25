@@ -58,12 +58,22 @@ typedef struct TextureDSPContext {
     int (*rgtc2s_block)      (uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
     int (*rgtc2u_block)      (uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
     int (*dxn3dc_block)      (uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
+
+    void (*dxt1_row)        (uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks);
+    void (*dxt5_row)        (uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks);
+    void (*dxt5ys_row)      (uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks);
+    void (*rgtc1u_gray_row) (uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks);
+    void (*rgtc1u_alpha_row)(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks);
 } TextureDSPContext;
 
 typedef struct TextureDSPEncContext {
     int (*dxt1_block)        (uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
     int (*dxt5_block)        (uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
     int (*dxt5ys_block)      (uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
+
+    void (*dxt1_row)         (uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks);
+    void (*dxt5_row)         (uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks);
+    void (*dxt5ys_row)       (uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks);
 } TextureDSPEncContext;
 
 typedef struct TextureDSPThreadContext {
@@ -83,10 +93,17 @@ typedef struct TextureDSPThreadContext {
 
     /* Pointer to the selected compress or decompress function. */
     int (*tex_funct)(uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
+    /* Optional row-level compress or decompress function (w_blocks contiguous blocks). */
+    void (*tex_row_funct)(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks);
 } TextureDSPThreadContext;
 
 void ff_texturedsp_init(TextureDSPContext *c);
+void ff_texturedsp_init_x86(TextureDSPContext *c);
+void ff_texturedsp_init_aarch64(TextureDSPContext *c);
+
 void ff_texturedspenc_init(TextureDSPEncContext *c);
+void ff_texturedspenc_init_x86(TextureDSPEncContext *c);
+void ff_texturedspenc_init_aarch64(TextureDSPEncContext *c);
 
 struct AVCodecContext;
 int ff_texturedsp_exec_decompress_threads(struct AVCodecContext *avctx,

@@ -262,6 +262,7 @@ static av_cold int dxv_init(AVCodecContext *avctx)
     case DXV_FMT_DXT1:
         ctx->compress_tex = dxv_compress_dxt1;
         ctx->enc.tex_funct = texdsp.dxt1_block;
+        ctx->enc.tex_row_funct = texdsp.dxt1_row;
         ctx->enc.tex_ratio = 8;
         break;
     default:

@@ -32,6 +32,14 @@
 
 #include "texturedsp.h"
 
+#ifdef __clang__
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC optimize ("fp-contract=off")
+#elif defined(_MSC_VER)
+#pragma fp_contract (off)
+#endif
+
 static const uint8_t expand5[32] = {
       0,   8,  16,  24,  33,  41,  49,  57,  66,  74,  82,  90,
      99, 107, 115, 123, 132, 140, 148, 156, 165, 173, 181, 189,
@@ -647,13 +655,42 @@ static int dxt5ys_block(uint8_t *dst, ptrdiff_t stride, const uint8_t *block)
     return 16;
 }
 
+static void dxt1_row(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks)
+{
+    for (int x = 0; x < w_blocks; x++)
+        dxt1_block(dst + x * 8, stride, block + x * 16);
+}
+
+static void dxt5_row(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks)
+{
+    for (int x = 0; x < w_blocks; x++)
+        dxt5_block(dst + x * 16, stride, block + x * 16);
+}
+
+static void dxt5ys_row(uint8_t *dst, ptrdiff_t stride, const uint8_t *block, int w_blocks)
+{
+    for (int x = 0; x < w_blocks; x++)
+        dxt5ys_block(dst + x * 16, stride, block + x * 16);
+}
+
 av_cold void ff_texturedspenc_init(TextureDSPEncContext *c)
 {
     c->dxt1_block         = dxt1_block;
     c->dxt5_block         = dxt5_block;
     c->dxt5ys_block       = dxt5ys_block;
+
+    c->dxt1_row           = dxt1_row;
+    c->dxt5_row           = dxt5_row;
+    c->dxt5ys_row         = dxt5ys_row;
+
+#if ARCH_X86
+    ff_texturedspenc_init_x86(c);
+#elif ARCH_AARCH64
+    ff_texturedspenc_init_aarch64(c);
+#endif
 }
 
 #define TEXTUREDSP_FUNC_NAME ff_texturedsp_exec_compress_threads
 #define TEXTUREDSP_TEX_FUNC(a, b, c) tex_funct(c, b, a)
+#define TEXTUREDSP_ROW_FUNC(a, b, c, w) tex_row_funct(c, b, a, w)
 #include "texturedsp_template.c"

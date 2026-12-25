@@ -235,16 +235,21 @@ static int decompress_chunks_thread(AVCodecContext *avctx, void *arg,
 
     if (chunk->compressor == HAP_COMP_SNAPPY) {
         int ret;
-        int64_t uncompressed_size = ctx->tex_size;
+        int64_t uncompressed_size = chunk->uncompressed_size;
 
-        /* Uncompress the frame */
+        /* Uncompress the chunk */
         ret = ff_snappy_uncompress(&gbc, dst, &uncompressed_size);
         if (ret < 0) {
              av_log(avctx, AV_LOG_ERROR, "Snappy uncompress error\n");
              return ret;
         }
+        if ((size_t)uncompressed_size < chunk->uncompressed_size)
+            memset(dst + uncompressed_size, 0,
+                   chunk->uncompressed_size - (size_t)uncompressed_size);
     } else if (chunk->compressor == HAP_COMP_NONE) {
-        bytestream2_get_buffer(&gbc, dst, chunk->compressed_size);
+        unsigned int got = bytestream2_get_buffer(&gbc, dst, chunk->compressed_size);
+        if (got < chunk->uncompressed_size)
+            memset(dst + got, 0, chunk->uncompressed_size - got);
     }
 
     return 0;
@@ -309,10 +314,9 @@ static int hap_decode(AVCodecContext *avctx, AVFrame *frame,
             }
         } else {
             /* Perform the second-stage decompression */
-            ret = av_reallocp(&ctx->tex_buf, ctx->tex_size);
-            if (ret < 0)
-                return ret;
-            memset(ctx->tex_buf, 0, ctx->tex_size);
+            av_fast_malloc(&ctx->tex_buf, &ctx->tex_buf_size, ctx->tex_size);
+            if (!ctx->tex_buf)
+                return AVERROR(ENOMEM);
 
             avctx->execute2(avctx, decompress_chunks_thread, NULL,
                             ctx->chunk_results, ctx->chunk_count);
@@ -367,24 +371,28 @@ static av_cold int hap_init(AVCodecContext *avctx)
         texture_name = "DXT1";
         ctx->dec[0].tex_ratio = 8;
         ctx->dec[0].tex_funct = dxtc.dxt1_block;
+        ctx->dec[0].tex_row_funct = dxtc.dxt1_row;
         avctx->pix_fmt = AV_PIX_FMT_RGB0;
         break;
     case MKTAG('H','a','p','5'):
         texture_name = "DXT5";
         ctx->dec[0].tex_ratio = 16;
         ctx->dec[0].tex_funct = dxtc.dxt5_block;
+        ctx->dec[0].tex_row_funct = dxtc.dxt5_row;
         avctx->pix_fmt = AV_PIX_FMT_RGBA;
         break;
     case MKTAG('H','a','p','Y'):
         texture_name = "DXT5-YCoCg-scaled";
         ctx->dec[0].tex_ratio = 16;
         ctx->dec[0].tex_funct = dxtc.dxt5ys_block;
+        ctx->dec[0].tex_row_funct = dxtc.dxt5ys_row;
         avctx->pix_fmt = AV_PIX_FMT_RGB0;
         break;
     case MKTAG('H','a','p','A'):
         texture_name = "RGTC1";
         ctx->dec[0].tex_ratio = 8;
         ctx->dec[0].tex_funct = dxtc.rgtc1u_gray_block;
+        ctx->dec[0].tex_row_funct = dxtc.rgtc1u_gray_row;
         ctx->dec[0].raw_ratio = 4;
         avctx->pix_fmt = AV_PIX_FMT_GRAY8;
         break;
@@ -393,7 +401,9 @@ static av_cold int hap_init(AVCodecContext *avctx)
         ctx->dec[0].tex_ratio = 16;
         ctx->dec[1].tex_ratio = 8;
         ctx->dec[0].tex_funct = dxtc.dxt5ys_block;
+        ctx->dec[0].tex_row_funct = dxtc.dxt5ys_row;
         ctx->dec[1].tex_funct = dxtc.rgtc1u_alpha_block;
+        ctx->dec[1].tex_row_funct = dxtc.rgtc1u_alpha_row;
         ctx->dec[1].raw_ratio = 16;
         ctx->dec[1].slice_count = ctx->dec[0].slice_count;
         avctx->pix_fmt = AV_PIX_FMT_RGBA;

@@ -23,6 +23,8 @@ OBJS-$(CONFIG_APNG_ENCODER)             += aarch64/pngdsp_init.o
 OBJS-$(CONFIG_LSCR_DECODER)             += aarch64/pngdsp_init.o
 OBJS-$(CONFIG_PNG_DECODER)              += aarch64/pngdsp_init.o
 OBJS-$(CONFIG_PNG_ENCODER)              += aarch64/pngdsp_init.o
+OBJS-$(CONFIG_TEXTUREDSP)               += aarch64/texturedsp_init_aarch64.o
+OBJS-$(CONFIG_TEXTUREDSPENC)            += aarch64/texturedspenc_init_aarch64.o
 OBJS-$(CONFIG_VIDEODSP)                 += aarch64/videodsp_init.o
 OBJS-$(CONFIG_VP8DSP)                   += aarch64/vp8dsp_init_aarch64.o
 
@@ -103,6 +105,8 @@ NEON-OBJS-$(CONFIG_APNG_ENCODER)        += aarch64/pngdsp_neon.o
 NEON-OBJS-$(CONFIG_LSCR_DECODER)        += aarch64/pngdsp_neon.o
 NEON-OBJS-$(CONFIG_PNG_DECODER)         += aarch64/pngdsp_neon.o
 NEON-OBJS-$(CONFIG_PNG_ENCODER)         += aarch64/pngdsp_neon.o
+NEON-OBJS-$(CONFIG_TEXTUREDSP)          += aarch64/texturedsp_neon.o
+NEON-OBJS-$(CONFIG_TEXTUREDSPENC)       += aarch64/texturedspenc_neon.o
 NEON-OBJS-$(CONFIG_VC1DSP)              += aarch64/vc1dsp_neon.o
 NEON-OBJS-$(CONFIG_VP8DSP)              += aarch64/vp8dsp_neon.o
 
