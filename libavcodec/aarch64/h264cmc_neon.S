@@ -450,3 +450,402 @@ endconst
         h264_chroma_mc4 put, vc1
         h264_chroma_mc4 avg, vc1
 #endif
+
+/* ----------------------------------------------------------------------------
+ * 10-bit (and 9-bit) H.264 Chroma MC (uint16_t pixels <= 1023)
+ * Max sum: 64 * 1023 = 65472 < 65535 -> exact in uint16_t with mul/mla + urshr #6!
+ * ---------------------------------------------------------------------------- */
+
+.macro  h264_chroma_mc8_10      type
+function ff_\type\()_h264_chroma_mc8_10_neon, export=1
+  .ifc \type,avg
+        mov             x8,  x0
+  .endif
+        mul             w7,  w4,  w5                    // D = x * y
+        lsl             w14, w5,  #3
+        lsl             w13, w4,  #3
+        cmp             w7,  #0
+        sub             w6,  w14, w7                    // C = (8 - x) * y
+        sub             w12, w13, w7                    // B = x * (8 - y)
+        sub             w4,  w7,  w13
+        sub             w4,  w4,  w14
+        add             w4,  w4,  #64                   // A = (8 - x) * (8 - y)
+        b.eq            2f
+
+        dup             v0.8h,  w4
+        dup             v1.8h,  w12
+        dup             v2.8h,  w6
+        dup             v3.8h,  w7
+        ldr             q4,  [x1]
+        ldur            q5,  [x1, #2]
+        add             x1,  x1,  x2
+1:      ldr             q6,  [x1]
+        ldur            q7,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v16.8h, v4.8h,  v0.8h
+        mla             v16.8h, v5.8h,  v1.8h
+        mla             v16.8h, v6.8h,  v2.8h
+        mla             v16.8h, v7.8h,  v3.8h
+        ldr             q4,  [x1]
+        ldur            q5,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v17.8h, v6.8h,  v0.8h
+        mla             v17.8h, v7.8h,  v1.8h
+        mla             v17.8h, v4.8h,  v2.8h
+        mla             v17.8h, v5.8h,  v3.8h
+        urshr           v16.8h, v16.8h, #6
+        urshr           v17.8h, v17.8h, #6
+  .ifc \type,avg
+        ld1             {v20.8h}, [x8], x2
+        ld1             {v21.8h}, [x8], x2
+        urhadd          v16.8h, v16.8h, v20.8h
+        urhadd          v17.8h, v17.8h, v21.8h
+  .endif
+        subs            w3,  w3,  #2
+        st1             {v16.8h}, [x0], x2
+        st1             {v17.8h}, [x0], x2
+        b.gt            1b
+        ret
+
+2:      adds            w12, w12, w6
+        b.eq            5f
+        dup             v0.8h,  w4
+        dup             v1.8h,  w12
+        cbz             w6,  4f
+
+        // Vertical-only (x == 0, y != 0)
+        ld1             {v4.8h}, [x1], x2
+3:      ld1             {v6.8h}, [x1], x2
+        mul             v16.8h, v4.8h,  v0.8h
+        mla             v16.8h, v6.8h,  v1.8h
+        ld1             {v4.8h}, [x1], x2
+        mul             v17.8h, v6.8h,  v0.8h
+        mla             v17.8h, v4.8h,  v1.8h
+        urshr           v16.8h, v16.8h, #6
+        urshr           v17.8h, v17.8h, #6
+  .ifc \type,avg
+        ld1             {v20.8h}, [x8], x2
+        ld1             {v21.8h}, [x8], x2
+        urhadd          v16.8h, v16.8h, v20.8h
+        urhadd          v17.8h, v17.8h, v21.8h
+  .endif
+        subs            w3,  w3,  #2
+        st1             {v16.8h}, [x0], x2
+        st1             {v17.8h}, [x0], x2
+        b.gt            3b
+        ret
+
+        // Horizontal-only (x != 0, y == 0)
+4:      ldr             q4,  [x1]
+        ldur            q5,  [x1, #2]
+        add             x1,  x1,  x2
+        ldr             q6,  [x1]
+        ldur            q7,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v16.8h, v4.8h,  v0.8h
+        mla             v16.8h, v5.8h,  v1.8h
+        mul             v17.8h, v6.8h,  v0.8h
+        mla             v17.8h, v7.8h,  v1.8h
+        urshr           v16.8h, v16.8h, #6
+        urshr           v17.8h, v17.8h, #6
+  .ifc \type,avg
+        ld1             {v20.8h}, [x8], x2
+        ld1             {v21.8h}, [x8], x2
+        urhadd          v16.8h, v16.8h, v20.8h
+        urhadd          v17.8h, v17.8h, v21.8h
+  .endif
+        subs            w3,  w3,  #2
+        st1             {v16.8h}, [x0], x2
+        st1             {v17.8h}, [x0], x2
+        b.gt            4b
+        ret
+
+        // Copy / avg only (x == 0, y == 0)
+5:      ld1             {v16.8h}, [x1], x2
+        ld1             {v17.8h}, [x1], x2
+  .ifc \type,avg
+        ld1             {v20.8h}, [x8], x2
+        ld1             {v21.8h}, [x8], x2
+        urhadd          v16.8h, v16.8h, v20.8h
+        urhadd          v17.8h, v17.8h, v21.8h
+  .endif
+        subs            w3,  w3,  #2
+        st1             {v16.8h}, [x0], x2
+        st1             {v17.8h}, [x0], x2
+        b.gt            5b
+        ret
+endfunc
+.endm
+
+.macro  h264_chroma_mc4_10      type
+function ff_\type\()_h264_chroma_mc4_10_neon, export=1
+        add             x8,  x0,  x2
+        mul             w7,  w4,  w5
+        lsl             w14, w5,  #3
+        lsl             w13, w4,  #3
+        cmp             w7,  #0
+        sub             w6,  w14, w7
+        sub             w12, w13, w7
+        sub             w4,  w7,  w13
+        sub             w4,  w4,  w14
+        add             w4,  w4,  #64
+        b.eq            2f
+
+        dup             v0.4h,  w4
+        dup             v1.4h,  w12
+        dup             v2.4h,  w6
+        dup             v3.4h,  w7
+        ldr             d4,  [x1]
+        ldur            d5,  [x1, #2]
+        add             x1,  x1,  x2
+1:      ldr             d6,  [x1]
+        ldur            d7,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v16.4h, v4.4h,  v0.4h
+        mla             v16.4h, v5.4h,  v1.4h
+        mla             v16.4h, v6.4h,  v2.4h
+        mla             v16.4h, v7.4h,  v3.4h
+        ldr             d4,  [x1]
+        ldur            d5,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v17.4h, v6.4h,  v0.4h
+        mla             v17.4h, v7.4h,  v1.4h
+        mla             v17.4h, v4.4h,  v2.4h
+        mla             v17.4h, v5.4h,  v3.4h
+        urshr           v16.4h, v16.4h, #6
+        urshr           v17.4h, v17.4h, #6
+  .ifc \type,avg
+        ldr             d20, [x0]
+        ldr             d21, [x8]
+        urhadd          v16.4h, v16.4h, v20.4h
+        urhadd          v17.4h, v17.4h, v21.4h
+  .endif
+        str             d16, [x0]
+        str             d17, [x8]
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.gt            1b
+        ret
+
+2:      adds            w12, w12, w6
+        b.eq            5f
+        dup             v0.4h,  w4
+        dup             v1.4h,  w12
+        cbz             w6,  4f
+
+        // Vertical-only (x == 0, y != 0)
+        ldr             d4,  [x1]
+        add             x1,  x1,  x2
+3:      ldr             d6,  [x1]
+        add             x1,  x1,  x2
+        mul             v16.4h, v4.4h,  v0.4h
+        mla             v16.4h, v6.4h,  v1.4h
+        ldr             d4,  [x1]
+        add             x1,  x1,  x2
+        mul             v17.4h, v6.4h,  v0.4h
+        mla             v17.4h, v4.4h,  v1.4h
+        urshr           v16.4h, v16.4h, #6
+        urshr           v17.4h, v17.4h, #6
+  .ifc \type,avg
+        ldr             d20, [x0]
+        ldr             d21, [x8]
+        urhadd          v16.4h, v16.4h, v20.4h
+        urhadd          v17.4h, v17.4h, v21.4h
+  .endif
+        str             d16, [x0]
+        str             d17, [x8]
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.gt            3b
+        ret
+
+        // Horizontal-only (x != 0, y == 0)
+4:      ldr             d4,  [x1]
+        ldur            d5,  [x1, #2]
+        add             x1,  x1,  x2
+        ldr             d6,  [x1]
+        ldur            d7,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v16.4h, v4.4h,  v0.4h
+        mla             v16.4h, v5.4h,  v1.4h
+        mul             v17.4h, v6.4h,  v0.4h
+        mla             v17.4h, v7.4h,  v1.4h
+        urshr           v16.4h, v16.4h, #6
+        urshr           v17.4h, v17.4h, #6
+  .ifc \type,avg
+        ldr             d20, [x0]
+        ldr             d21, [x8]
+        urhadd          v16.4h, v16.4h, v20.4h
+        urhadd          v17.4h, v17.4h, v21.4h
+  .endif
+        str             d16, [x0]
+        str             d17, [x8]
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.gt            4b
+        ret
+
+        // Copy / avg only (x == 0, y == 0)
+5:      add             x9,  x1,  x2
+6:      ldr             d16, [x1]
+        ldr             d17, [x9]
+  .ifc \type,avg
+        ldr             d20, [x0]
+        ldr             d21, [x8]
+        urhadd          v16.4h, v16.4h, v20.4h
+        urhadd          v17.4h, v17.4h, v21.4h
+  .endif
+        str             d16, [x0]
+        str             d17, [x8]
+        add             x1,  x1,  x2,  lsl #1
+        add             x9,  x9,  x2,  lsl #1
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.gt            6b
+        ret
+endfunc
+.endm
+
+.macro  h264_chroma_mc2_10      type
+function ff_\type\()_h264_chroma_mc2_10_neon, export=1
+        add             x8,  x0,  x2
+        mul             w7,  w4,  w5
+        lsl             w14, w5,  #3
+        lsl             w13, w4,  #3
+        cmp             w7,  #0
+        sub             w6,  w14, w7
+        sub             w12, w13, w7
+        sub             w4,  w7,  w13
+        sub             w4,  w4,  w14
+        add             w4,  w4,  #64
+        b.eq            2f
+
+        dup             v0.4h,  w4
+        dup             v1.4h,  w12
+        dup             v2.4h,  w6
+        dup             v3.4h,  w7
+        ldr             s4,  [x1]
+        ldur            s5,  [x1, #2]
+        add             x1,  x1,  x2
+1:      ldr             s6,  [x1]
+        ldur            s7,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v16.4h, v4.4h,  v0.4h
+        mla             v16.4h, v5.4h,  v1.4h
+        mla             v16.4h, v6.4h,  v2.4h
+        mla             v16.4h, v7.4h,  v3.4h
+        ldr             s4,  [x1]
+        ldur            s5,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v17.4h, v6.4h,  v0.4h
+        mla             v17.4h, v7.4h,  v1.4h
+        mla             v17.4h, v4.4h,  v2.4h
+        mla             v17.4h, v5.4h,  v3.4h
+        urshr           v16.4h, v16.4h, #6
+        urshr           v17.4h, v17.4h, #6
+  .ifc \type,avg
+        ldr             s20, [x0]
+        ldr             s21, [x8]
+        urhadd          v16.4h, v16.4h, v20.4h
+        urhadd          v17.4h, v17.4h, v21.4h
+  .endif
+        str             s16, [x0]
+        str             s17, [x8]
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.gt            1b
+        ret
+
+2:      adds            w12, w12, w6
+        b.eq            5f
+        dup             v0.4h,  w4
+        dup             v1.4h,  w12
+        cbz             w6,  4f
+
+        // Vertical-only (x == 0, y != 0)
+        ldr             s4,  [x1]
+        add             x1,  x1,  x2
+3:      ldr             s6,  [x1]
+        add             x1,  x1,  x2
+        mul             v16.4h, v4.4h,  v0.4h
+        mla             v16.4h, v6.4h,  v1.4h
+        ldr             s4,  [x1]
+        add             x1,  x1,  x2
+        mul             v17.4h, v6.4h,  v0.4h
+        mla             v17.4h, v4.4h,  v1.4h
+        urshr           v16.4h, v16.4h, #6
+        urshr           v17.4h, v17.4h, #6
+  .ifc \type,avg
+        ldr             s20, [x0]
+        ldr             s21, [x8]
+        urhadd          v16.4h, v16.4h, v20.4h
+        urhadd          v17.4h, v17.4h, v21.4h
+  .endif
+        str             s16, [x0]
+        str             s17, [x8]
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.gt            3b
+        ret
+
+        // Horizontal-only (x != 0, y == 0)
+4:      ldr             s4,  [x1]
+        ldur            s5,  [x1, #2]
+        add             x1,  x1,  x2
+        ldr             s6,  [x1]
+        ldur            s7,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v16.4h, v4.4h,  v0.4h
+        mla             v16.4h, v5.4h,  v1.4h
+        mul             v17.4h, v6.4h,  v0.4h
+        mla             v17.4h, v7.4h,  v1.4h
+        urshr           v16.4h, v16.4h, #6
+        urshr           v17.4h, v17.4h, #6
+  .ifc \type,avg
+        ldr             s20, [x0]
+        ldr             s21, [x8]
+        urhadd          v16.4h, v16.4h, v20.4h
+        urhadd          v17.4h, v17.4h, v21.4h
+  .endif
+        str             s16, [x0]
+        str             s17, [x8]
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.gt            4b
+        ret
+
+        // Copy / avg only (x == 0, y == 0)
+5:      add             x9,  x1,  x2
+6:      ldr             s16, [x1]
+        ldr             s17, [x9]
+  .ifc \type,avg
+        ldr             s20, [x0]
+        ldr             s21, [x8]
+        urhadd          v16.4h, v16.4h, v20.4h
+        urhadd          v17.4h, v17.4h, v21.4h
+  .endif
+        str             s16, [x0]
+        str             s17, [x8]
+        add             x1,  x1,  x2,  lsl #1
+        add             x9,  x9,  x2,  lsl #1
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.gt            6b
+        ret
+endfunc
+.endm
+
+        h264_chroma_mc8_10 put
+        h264_chroma_mc8_10 avg
+        h264_chroma_mc4_10 put
+        h264_chroma_mc4_10 avg
+        h264_chroma_mc2_10 put
+        h264_chroma_mc2_10 avg

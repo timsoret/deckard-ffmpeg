@@ -1082,3 +1082,663 @@ function ff_h264_h_loop_filter_chroma422_intra_neon_10, export=1
         mov             x30, x7
         b               h_loop_filter_chroma420_intra_10
 endfunc
+
+/* ----------------------------------------------------------------------------
+ * 10-bit H.264 Luma Deblocking (inter & intra) + Weight / Biweight
+ * ---------------------------------------------------------------------------- */
+
+// 8-pixel 10-bit luma inter deblock on v1(p2), v2(p1), v3(p0), v4(q0), v5(q1), v6(q2).
+// Inputs: v22=alpha<<2, v23=beta<<2, v24=tc0 (signed int16 unshifted).
+// Preserves: v22, v23, v25, v8..v15. Clobbers: x8, x9, v16..v21, v26..v31.
+.macro  h264_loop_filter_luma_8_10      skip_label
+        uabd            v26.8h, v3.8h,  v4.8h           // |p0 - q0|
+        uabd            v27.8h, v2.8h,  v3.8h           // |p1 - p0|
+        uabd            v28.8h, v5.8h,  v4.8h           // |q1 - q0|
+        cmhi            v26.8h, v22.8h, v26.8h          // |p0 - q0| < alpha
+        cmhi            v27.8h, v23.8h, v27.8h          // |p1 - p0| < beta
+        cmhi            v28.8h, v23.8h, v28.8h          // |q1 - q0| < beta
+        cmlt            v29.8h, v24.8h, #0              // tc0 < 0
+        and             v26.16b, v26.16b, v27.16b
+        and             v26.16b, v26.16b, v28.16b
+        bic             v26.16b, v26.16b, v29.16b       // active mask m0
+        mov             x8,  v26.d[0]
+        mov             x9,  v26.d[1]
+        orr             x8,  x8,  x9
+        cbz             x8,  \skip_label
+
+        uabd            v27.8h, v1.8h,  v3.8h           // |p2 - p0|
+        uabd            v28.8h, v6.8h,  v4.8h           // |q2 - q0|
+        cmhi            v27.8h, v23.8h, v27.8h
+        cmhi            v28.8h, v23.8h, v28.8h
+        and             v27.16b, v27.16b, v26.16b       // mp2
+        and             v28.16b, v28.16b, v26.16b       // mq2
+
+        shl             v29.8h, v24.8h, #2              // tc_orig = tc0 << 2
+        and             v29.16b, v29.16b, v26.16b
+        sub             v30.8h, v29.8h, v27.8h          // tc = tc_orig + (mp2 ? 1 : 0)
+        sub             v30.8h, v30.8h, v28.8h          // tc += (mq2 ? 1 : 0)
+
+        // i_delta from original p1 (v2), q1 (v5), p0 (v3), q0 (v4)
+        sub             v31.8h, v4.8h,  v3.8h           // q0 - p0
+        sub             v16.8h, v2.8h,  v5.8h           // p1 - q1
+        shl             v31.8h, v31.8h, #2
+        add             v31.8h, v31.8h, v16.8h
+        srshr           v31.8h, v31.8h, #3
+        neg             v16.8h, v30.8h
+        smin            v31.8h, v31.8h, v30.8h
+        smax            v31.8h, v31.8h, v16.8h          // i_delta
+
+        // p1' and q1'
+        urhadd          v16.8h, v3.8h,  v4.8h           // (p0 + q0 + 1) >> 1
+        uhadd           v17.8h, v1.8h,  v16.8h          // (p2 + avg_pq) >> 1
+        uhadd           v18.8h, v6.8h,  v16.8h          // (q2 + avg_pq) >> 1
+        add             v19.8h, v2.8h,  v29.8h
+        sub             v20.8h, v2.8h,  v29.8h
+        smin            v17.8h, v17.8h, v19.8h
+        smax            v17.8h, v17.8h, v20.8h
+        add             v19.8h, v5.8h,  v29.8h
+        sub             v20.8h, v5.8h,  v29.8h
+        smin            v18.8h, v18.8h, v19.8h
+        smax            v18.8h, v18.8h, v20.8h
+        bit             v2.16b, v17.16b, v27.16b        // p1'
+        bit             v5.16b, v18.16b, v28.16b        // q1'
+
+        // p0' and q0'
+        mvni            v19.8h, #0xFC,  lsl #8          // 1023
+        movi            v20.8h, #0
+        add             v3.8h,  v3.8h,  v31.8h
+        sub             v4.8h,  v4.8h,  v31.8h
+        smax            v3.8h,  v3.8h,  v20.8h
+        smax            v4.8h,  v4.8h,  v20.8h
+        smin            v3.8h,  v3.8h,  v19.8h
+        smin            v4.8h,  v4.8h,  v19.8h
+.endm
+
+function ff_h264_v_loop_filter_luma_neon_10, export=1
+        h264_loop_filter_start_10
+        dup             v22.8h, w2
+        dup             v23.8h, w3
+        sxtl            v24.8h, v24.8b
+        zip1            v24.8h, v24.8h, v24.8h
+        zip2            v25.8h, v24.8h, v24.8h          // [t2,t2,t2,t2, t3,t3,t3,t3]
+        zip1            v24.8h, v24.8h, v24.8h          // [t0,t0,t0,t0, t1,t1,t1,t1]
+        and             w7,  w6,  w6,  lsl #8
+        sub             x5,  x0,  x1
+        sub             x5,  x5,  x1,  lsl #1           // pix - 3*stride
+
+        tbnz            w7,  #15, 10f
+        mov             x10, x5
+        ld1             {v1.8h}, [x10], x1              // p2
+        ld1             {v2.8h}, [x10], x1              // p1
+        ld1             {v3.8h}, [x10], x1              // p0
+        ld1             {v4.8h}, [x10], x1              // q0
+        ld1             {v5.8h}, [x10], x1              // q1
+        ld1             {v6.8h}, [x10]                  // q2
+
+        h264_loop_filter_luma_8_10 10f
+
+        add             x10, x5,  x1
+        st1             {v2.8h}, [x10], x1
+        st1             {v3.8h}, [x10], x1
+        st1             {v4.8h}, [x10], x1
+        st1             {v5.8h}, [x10]
+
+10:
+        tbnz            w7,  #31, 9f
+        mov             v24.16b, v25.16b
+        add             x5,  x5,  #16
+        mov             x10, x5
+        ld1             {v1.8h}, [x10], x1
+        ld1             {v2.8h}, [x10], x1
+        ld1             {v3.8h}, [x10], x1
+        ld1             {v4.8h}, [x10], x1
+        ld1             {v5.8h}, [x10], x1
+        ld1             {v6.8h}, [x10]
+
+        h264_loop_filter_luma_8_10 9f
+
+        add             x10, x5,  x1
+        st1             {v2.8h}, [x10], x1
+        st1             {v3.8h}, [x10], x1
+        st1             {v4.8h}, [x10], x1
+        st1             {v5.8h}, [x10]
+9:
+        ret
+endfunc
+
+function ff_h264_h_loop_filter_luma_neon_10, export=1
+        h264_loop_filter_start_10
+        dup             v22.8h, w2
+        dup             v23.8h, w3
+        sxtl            v24.8h, v24.8b
+        zip1            v24.8h, v24.8h, v24.8h
+        zip2            v25.8h, v24.8h, v24.8h
+        zip1            v24.8h, v24.8h, v24.8h
+        and             w7,  w6,  w6,  lsl #8
+        sub             x5,  x0,  #8                    // p3 of row 0
+
+        tbnz            w7,  #15, 10f
+        mov             x10, x5
+        ld1             {v0.8h}, [x10], x1
+        ld1             {v1.8h}, [x10], x1
+        ld1             {v2.8h}, [x10], x1
+        ld1             {v3.8h}, [x10], x1
+        ld1             {v4.8h}, [x10], x1
+        ld1             {v5.8h}, [x10], x1
+        ld1             {v6.8h}, [x10], x1
+        ld1             {v7.8h}, [x10]
+
+        transpose_8x8H  v0, v1, v2, v3, v4, v5, v6, v7, v26, v27
+        h264_loop_filter_luma_8_10 10f
+        transpose_4x8H  v2, v3, v4, v5, v26, v27, v28, v29
+
+        add             x10, x5,  #4                    // p1 of row 0
+        add             x11, x10, x1,  lsl #2           // p1 of row 4
+        st1             {v2.d}[0], [x10], x1
+        st1             {v2.d}[1], [x11], x1
+        st1             {v3.d}[0], [x10], x1
+        st1             {v3.d}[1], [x11], x1
+        st1             {v4.d}[0], [x10], x1
+        st1             {v4.d}[1], [x11], x1
+        st1             {v5.d}[0], [x10]
+        st1             {v5.d}[1], [x11]
+
+10:
+        tbnz            w7,  #31, 9f
+        mov             v24.16b, v25.16b
+        add             x5,  x5,  x1,  lsl #3           // p3 of row 8
+        mov             x10, x5
+        ld1             {v0.8h}, [x10], x1
+        ld1             {v1.8h}, [x10], x1
+        ld1             {v2.8h}, [x10], x1
+        ld1             {v3.8h}, [x10], x1
+        ld1             {v4.8h}, [x10], x1
+        ld1             {v5.8h}, [x10], x1
+        ld1             {v6.8h}, [x10], x1
+        ld1             {v7.8h}, [x10]
+
+        transpose_8x8H  v0, v1, v2, v3, v4, v5, v6, v7, v26, v27
+        h264_loop_filter_luma_8_10 9f
+        transpose_4x8H  v2, v3, v4, v5, v26, v27, v28, v29
+
+        add             x10, x5,  #4
+        add             x11, x10, x1,  lsl #2
+        st1             {v2.d}[0], [x10], x1
+        st1             {v2.d}[1], [x11], x1
+        st1             {v3.d}[0], [x10], x1
+        st1             {v3.d}[1], [x11], x1
+        st1             {v4.d}[0], [x10], x1
+        st1             {v4.d}[1], [x11], x1
+        st1             {v5.d}[0], [x10]
+        st1             {v5.d}[1], [x11]
+9:
+        ret
+endfunc
+
+// 8-pixel 10-bit luma intra deblock on v0(p3), v1(p2), v2(p1), v3(p0),
+// v4(q0), v5(q1), v6(q2), v7(q3).
+// Inputs: v22=alpha<<2, v23=beta<<2, v24=(alpha_scaled>>2)+2.
+// Preserves: v0, v7, v22, v23, v24, v8..v15. Clobbers: x8, x9, v16..v21, v25..v31.
+.macro  h264_loop_filter_luma_intra_8_10 skip_label
+        uabd            v16.8h, v3.8h,  v4.8h           // |p0 - q0|
+        uabd            v17.8h, v2.8h,  v3.8h           // |p1 - p0|
+        uabd            v18.8h, v5.8h,  v4.8h           // |q1 - q0|
+        cmhi            v19.8h, v22.8h, v16.8h          // < alpha
+        cmhi            v17.8h, v23.8h, v17.8h          // < beta
+        cmhi            v18.8h, v23.8h, v18.8h          // < beta
+        and             v19.16b, v19.16b, v17.16b
+        and             v19.16b, v19.16b, v18.16b       // if_1
+        mov             x8,  v19.d[0]
+        mov             x9,  v19.d[1]
+        orr             x8,  x8,  x9
+        cbz             x8,  \skip_label
+
+        cmhi            v16.8h, v24.8h, v16.8h          // if_2: < (alpha>>2)+2
+        uabd            v17.8h, v1.8h,  v3.8h           // |p2 - p0|
+        uabd            v18.8h, v6.8h,  v4.8h           // |q2 - q0|
+        cmhi            v17.8h, v23.8h, v17.8h          // if_3
+        cmhi            v18.8h, v23.8h, v18.8h          // if_4
+
+        and             v17.16b, v16.16b, v17.16b       // if_2 && if_3
+        and             v18.16b, v16.16b, v18.16b       // if_2 && if_4
+        bic             v30.16b, v19.16b, v17.16b       // m_p_weak
+        bic             v31.16b, v19.16b, v18.16b       // m_q_weak
+        and             v17.16b, v19.16b, v17.16b       // m_p_strong
+        and             v18.16b, v19.16b, v18.16b       // m_q_strong
+
+        shl             v20.8h, v2.8h,  #1              // 2*p1
+        shl             v21.8h, v5.8h,  #1              // 2*q1
+        add             v20.8h, v20.8h, v3.8h           // 2*p1 + p0
+        add             v21.8h, v21.8h, v4.8h           // 2*q1 + q0
+        add             v20.8h, v20.8h, v5.8h           // S_p0_1 = 2*p1 + p0 + q1
+        add             v21.8h, v21.8h, v2.8h           // S_q0_1 = 2*q1 + q0 + p1
+        urshr           v25.8h, v20.8h, #2              // p0'_1
+        urshr           v26.8h, v21.8h, #2              // q0'_1
+
+        add             v27.8h, v3.8h,  v4.8h           // p0 + q0
+        add             v28.8h, v27.8h, v1.8h           // p2 + p0 + q0
+        add             v20.8h, v20.8h, v28.8h
+        add             v20.8h, v20.8h, v4.8h
+        urshr           v20.8h, v20.8h, #3              // p0'_2
+        add             v28.8h, v28.8h, v2.8h           // p2 + p1 + p0 + q0
+        urshr           v19.8h, v28.8h, #2              // p1'_2
+        add             v29.8h, v0.8h,  v1.8h           // p3 + p2
+        shl             v29.8h, v29.8h, #1
+        add             v29.8h, v29.8h, v28.8h
+        urshr           v29.8h, v29.8h, #3              // p2'_2
+
+        add             v28.8h, v27.8h, v6.8h           // q2 + p0 + q0
+        add             v21.8h, v21.8h, v28.8h
+        add             v21.8h, v21.8h, v3.8h
+        urshr           v21.8h, v21.8h, #3              // q0'_2
+        add             v28.8h, v28.8h, v5.8h           // p0 + q0 + q1 + q2
+        urshr           v27.8h, v28.8h, #2              // q1'_2
+        add             v16.8h, v7.8h,  v6.8h           // q3 + q2
+        shl             v16.8h, v16.8h, #1
+        add             v16.8h, v16.8h, v28.8h
+        urshr           v16.8h, v16.8h, #3              // q2'_2
+
+        bit             v3.16b, v25.16b, v30.16b
+        bit             v4.16b, v26.16b, v31.16b
+        bit             v3.16b, v20.16b, v17.16b
+        bit             v2.16b, v19.16b, v17.16b
+        bit             v1.16b, v29.16b, v17.16b
+        bit             v4.16b, v21.16b, v18.16b
+        bit             v5.16b, v27.16b, v18.16b
+        bit             v6.16b, v16.16b, v18.16b
+.endm
+
+function ff_h264_v_loop_filter_luma_intra_neon_10, export=1
+        cmp             w2,  #0
+        ccmp            w3,  #0,  #0,  ne
+        b.eq            9f
+        lsl             w2,  w2,  #2
+        lsl             w3,  w3,  #2
+        dup             v22.8h, w2
+        dup             v23.8h, w3
+        lsr             w4,  w2,  #2
+        add             w4,  w4,  #2
+        dup             v24.8h, w4
+
+        sub             x5,  x0,  x1,  lsl #2           // p3 = pix - 4*stride
+        mov             x10, x5
+        ld1             {v0.8h}, [x10], x1
+        ld1             {v1.8h}, [x10], x1
+        ld1             {v2.8h}, [x10], x1
+        ld1             {v3.8h}, [x10], x1
+        ld1             {v4.8h}, [x10], x1
+        ld1             {v5.8h}, [x10], x1
+        ld1             {v6.8h}, [x10], x1
+        ld1             {v7.8h}, [x10]
+
+        h264_loop_filter_luma_intra_8_10 10f
+
+        add             x10, x5,  x1
+        st1             {v1.8h}, [x10], x1
+        st1             {v2.8h}, [x10], x1
+        st1             {v3.8h}, [x10], x1
+        st1             {v4.8h}, [x10], x1
+        st1             {v5.8h}, [x10], x1
+        st1             {v6.8h}, [x10]
+
+10:
+        add             x5,  x5,  #16
+        mov             x10, x5
+        ld1             {v0.8h}, [x10], x1
+        ld1             {v1.8h}, [x10], x1
+        ld1             {v2.8h}, [x10], x1
+        ld1             {v3.8h}, [x10], x1
+        ld1             {v4.8h}, [x10], x1
+        ld1             {v5.8h}, [x10], x1
+        ld1             {v6.8h}, [x10], x1
+        ld1             {v7.8h}, [x10]
+
+        h264_loop_filter_luma_intra_8_10 9f
+
+        add             x10, x5,  x1
+        st1             {v1.8h}, [x10], x1
+        st1             {v2.8h}, [x10], x1
+        st1             {v3.8h}, [x10], x1
+        st1             {v4.8h}, [x10], x1
+        st1             {v5.8h}, [x10], x1
+        st1             {v6.8h}, [x10]
+9:
+        ret
+endfunc
+
+function ff_h264_h_loop_filter_luma_intra_neon_10, export=1
+        cmp             w2,  #0
+        ccmp            w3,  #0,  #0,  ne
+        b.eq            9f
+        lsl             w2,  w2,  #2
+        lsl             w3,  w3,  #2
+        dup             v22.8h, w2
+        dup             v23.8h, w3
+        lsr             w4,  w2,  #2
+        add             w4,  w4,  #2
+        dup             v24.8h, w4
+
+        sub             x5,  x0,  #8                    // p3 of row 0
+        mov             x10, x5
+        ld1             {v0.8h}, [x10], x1
+        ld1             {v1.8h}, [x10], x1
+        ld1             {v2.8h}, [x10], x1
+        ld1             {v3.8h}, [x10], x1
+        ld1             {v4.8h}, [x10], x1
+        ld1             {v5.8h}, [x10], x1
+        ld1             {v6.8h}, [x10], x1
+        ld1             {v7.8h}, [x10]
+
+        transpose_8x8H  v0, v1, v2, v3, v4, v5, v6, v7, v26, v27
+        h264_loop_filter_luma_intra_8_10 10f
+        transpose_8x8H  v0, v1, v2, v3, v4, v5, v6, v7, v26, v27
+
+        mov             x10, x5
+        st1             {v0.8h}, [x10], x1
+        st1             {v1.8h}, [x10], x1
+        st1             {v2.8h}, [x10], x1
+        st1             {v3.8h}, [x10], x1
+        st1             {v4.8h}, [x10], x1
+        st1             {v5.8h}, [x10], x1
+        st1             {v6.8h}, [x10], x1
+        st1             {v7.8h}, [x10]
+
+10:
+        add             x5,  x5,  x1,  lsl #3           // p3 of row 8
+        mov             x10, x5
+        ld1             {v0.8h}, [x10], x1
+        ld1             {v1.8h}, [x10], x1
+        ld1             {v2.8h}, [x10], x1
+        ld1             {v3.8h}, [x10], x1
+        ld1             {v4.8h}, [x10], x1
+        ld1             {v5.8h}, [x10], x1
+        ld1             {v6.8h}, [x10], x1
+        ld1             {v7.8h}, [x10]
+
+        transpose_8x8H  v0, v1, v2, v3, v4, v5, v6, v7, v26, v27
+        h264_loop_filter_luma_intra_8_10 9f
+        transpose_8x8H  v0, v1, v2, v3, v4, v5, v6, v7, v26, v27
+
+        mov             x10, x5
+        st1             {v0.8h}, [x10], x1
+        st1             {v1.8h}, [x10], x1
+        st1             {v2.8h}, [x10], x1
+        st1             {v3.8h}, [x10], x1
+        st1             {v4.8h}, [x10], x1
+        st1             {v5.8h}, [x10], x1
+        st1             {v6.8h}, [x10], x1
+        st1             {v7.8h}, [x10]
+9:
+        ret
+endfunc
+
+// 10-bit weight & biweight (32-bit exact accumulation, branchless on weight sign)
+.macro  weight_10_setup
+        add             w6,  w3,  #2
+        lsl             w5,  w5,  w6                    // offset << (log2_denom + 2)
+        mov             w7,  #1
+        sub             w6,  w3,  #1
+        lsl             w7,  w7,  w6
+        cmp             w3,  #0
+        csel            w7,  wzr, w7,  eq
+        add             w5,  w5,  w7
+        neg             w3,  w3
+        dup             v16.4s, w5                      // offset
+        dup             v17.4s, w3                      // -log2_denom
+        fmov            s7,  w4                         // v7.h[0] = weight
+        mvni            v19.8h, #0xFC, lsl #8           // 1023
+.endm
+
+function ff_weight_h264_pixels_16_neon_10, export=1
+        weight_10_setup
+        add             x6,  x0,  x1
+1:      ldp             q0,  q1,  [x0]
+        ldp             q20, q21, [x6]
+        mov             v2.16b,  v16.16b
+        mov             v3.16b,  v16.16b
+        mov             v4.16b,  v16.16b
+        mov             v5.16b,  v16.16b
+        mov             v22.16b, v16.16b
+        mov             v23.16b, v16.16b
+        mov             v24.16b, v16.16b
+        mov             v25.16b, v16.16b
+        smlal           v2.4s,   v0.4h,   v7.h[0]
+        smlal2          v3.4s,   v0.8h,   v7.h[0]
+        smlal           v4.4s,   v1.4h,   v7.h[0]
+        smlal2          v5.4s,   v1.8h,   v7.h[0]
+        smlal           v22.4s,  v20.4h,  v7.h[0]
+        smlal2          v23.4s,  v20.8h,  v7.h[0]
+        smlal           v24.4s,  v21.4h,  v7.h[0]
+        smlal2          v25.4s,  v21.8h,  v7.h[0]
+        sshl            v2.4s,   v2.4s,   v17.4s
+        sshl            v3.4s,   v3.4s,   v17.4s
+        sshl            v4.4s,   v4.4s,   v17.4s
+        sshl            v5.4s,   v5.4s,   v17.4s
+        sshl            v22.4s,  v22.4s,  v17.4s
+        sshl            v23.4s,  v23.4s,  v17.4s
+        sshl            v24.4s,  v24.4s,  v17.4s
+        sshl            v25.4s,  v25.4s,  v17.4s
+        sqxtun          v0.4h,   v2.4s
+        sqxtun2         v0.8h,   v3.4s
+        sqxtun          v1.4h,   v4.4s
+        sqxtun2         v1.8h,   v5.4s
+        sqxtun          v20.4h,  v22.4s
+        sqxtun2         v20.8h,  v23.4s
+        sqxtun          v21.4h,  v24.4s
+        sqxtun2         v21.8h,  v25.4s
+        umin            v0.8h,   v0.8h,   v19.8h
+        umin            v1.8h,   v1.8h,   v19.8h
+        umin            v20.8h,  v20.8h,  v19.8h
+        umin            v21.8h,  v21.8h,  v19.8h
+        stp             q0,  q1,  [x0]
+        stp             q20, q21, [x6]
+        add             x0,  x0,  x1,  lsl #1
+        add             x6,  x6,  x1,  lsl #1
+        subs            w2,  w2,  #2
+        b.ne            1b
+        ret
+endfunc
+
+function ff_weight_h264_pixels_8_neon_10, export=1
+        weight_10_setup
+        add             x6,  x0,  x1
+1:      ldr             q0,  [x0]
+        ldr             q1,  [x6]
+        mov             v2.16b, v16.16b
+        mov             v3.16b, v16.16b
+        mov             v4.16b, v16.16b
+        mov             v5.16b, v16.16b
+        smlal           v2.4s,  v0.4h,  v7.h[0]
+        smlal2          v3.4s,  v0.8h,  v7.h[0]
+        smlal           v4.4s,  v1.4h,  v7.h[0]
+        smlal2          v5.4s,  v1.8h,  v7.h[0]
+        sshl            v2.4s,  v2.4s,  v17.4s
+        sshl            v3.4s,  v3.4s,  v17.4s
+        sshl            v4.4s,  v4.4s,  v17.4s
+        sshl            v5.4s,  v5.4s,  v17.4s
+        sqxtun          v0.4h,  v2.4s
+        sqxtun2         v0.8h,  v3.4s
+        sqxtun          v1.4h,  v4.4s
+        sqxtun2         v1.8h,  v5.4s
+        umin            v0.8h,  v0.8h,  v19.8h
+        umin            v1.8h,  v1.8h,  v19.8h
+        str             q0,  [x0]
+        str             q1,  [x6]
+        add             x0,  x0,  x1,  lsl #1
+        add             x6,  x6,  x1,  lsl #1
+        subs            w2,  w2,  #2
+        b.ne            1b
+        ret
+endfunc
+
+function ff_weight_h264_pixels_4_neon_10, export=1
+        weight_10_setup
+        add             x6,  x0,  x1
+1:      ldr             d0,  [x0]
+        ldr             d1,  [x6]
+        mov             v2.16b, v16.16b
+        mov             v3.16b, v16.16b
+        smlal           v2.4s,  v0.4h,  v7.h[0]
+        smlal           v3.4s,  v1.4h,  v7.h[0]
+        sshl            v2.4s,  v2.4s,  v17.4s
+        sshl            v3.4s,  v3.4s,  v17.4s
+        sqxtun          v0.4h,  v2.4s
+        sqxtun          v1.4h,  v3.4s
+        umin            v0.4h,  v0.4h,  v19.4h
+        umin            v1.4h,  v1.4h,  v19.4h
+        str             d0,  [x0]
+        str             d1,  [x6]
+        add             x0,  x0,  x1,  lsl #1
+        add             x6,  x6,  x1,  lsl #1
+        subs            w2,  w2,  #2
+        b.ne            1b
+        ret
+endfunc
+
+.macro  biweight_10_setup
+        lsl             w7,  w7,  #2
+        orr             w7,  w7,  #1                    // ((offset << 2) + 1) | 1
+        lsl             w7,  w7,  w4                    // << log2_denom
+        add             w4,  w4,  #1
+        neg             w4,  w4                         // -(log2_denom + 1)
+        dup             v16.4s, w7                      // offset
+        dup             v17.4s, w4                      // -(log2_denom + 1)
+        fmov            s7,  w5                         // v7.h[0] = weightd
+        ins             v7.h[1], w6                     // v7.h[1] = weights
+        mvni            v19.8h, #0xFC, lsl #8           // 1023
+.endm
+
+function ff_biweight_h264_pixels_16_neon_10, export=1
+        biweight_10_setup
+        add             x8,  x0,  x2
+        add             x9,  x1,  x2
+1:      ldp             q0,  q1,  [x0]
+        ldp             q2,  q3,  [x1]
+        mov             v4.16b,  v16.16b
+        mov             v5.16b,  v16.16b
+        mov             v6.16b,  v16.16b
+        mov             v20.16b, v16.16b
+        smlal           v4.4s,   v0.4h,  v7.h[0]
+        smlal2          v5.4s,   v0.8h,  v7.h[0]
+        smlal           v6.4s,   v1.4h,  v7.h[0]
+        smlal2          v20.4s,  v1.8h,  v7.h[0]
+        smlal           v4.4s,   v2.4h,  v7.h[1]
+        smlal2          v5.4s,   v2.8h,  v7.h[1]
+        smlal           v6.4s,   v3.4h,  v7.h[1]
+        smlal2          v20.4s,  v3.8h,  v7.h[1]
+        ldp             q21, q22, [x8]
+        ldp             q23, q24, [x9]
+        mov             v25.16b, v16.16b
+        mov             v26.16b, v16.16b
+        mov             v27.16b, v16.16b
+        mov             v28.16b, v16.16b
+        smlal           v25.4s,  v21.4h, v7.h[0]
+        smlal2          v26.4s,  v21.8h, v7.h[0]
+        smlal           v27.4s,  v22.4h, v7.h[0]
+        smlal2          v28.4s,  v22.8h, v7.h[0]
+        smlal           v25.4s,  v23.4h, v7.h[1]
+        smlal2          v26.4s,  v23.8h, v7.h[1]
+        smlal           v27.4s,  v24.4h, v7.h[1]
+        smlal2          v28.4s,  v24.8h, v7.h[1]
+        sshl            v4.4s,   v4.4s,  v17.4s
+        sshl            v5.4s,   v5.4s,  v17.4s
+        sshl            v6.4s,   v6.4s,  v17.4s
+        sshl            v20.4s,  v20.4s, v17.4s
+        sshl            v25.4s,  v25.4s, v17.4s
+        sshl            v26.4s,  v26.4s, v17.4s
+        sshl            v27.4s,  v27.4s, v17.4s
+        sshl            v28.4s,  v28.4s, v17.4s
+        sqxtun          v0.4h,   v4.4s
+        sqxtun2         v0.8h,   v5.4s
+        sqxtun          v1.4h,   v6.4s
+        sqxtun2         v1.8h,   v20.4s
+        sqxtun          v21.4h,  v25.4s
+        sqxtun2         v21.8h,  v26.4s
+        sqxtun          v22.4h,  v27.4s
+        sqxtun2         v22.8h,  v28.4s
+        umin            v0.8h,   v0.8h,  v19.8h
+        umin            v1.8h,   v1.8h,  v19.8h
+        umin            v21.8h,  v21.8h, v19.8h
+        umin            v22.8h,  v22.8h, v19.8h
+        stp             q0,  q1,  [x0]
+        stp             q21, q22, [x8]
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        add             x1,  x1,  x2,  lsl #1
+        add             x9,  x9,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.ne            1b
+        ret
+endfunc
+
+function ff_biweight_h264_pixels_8_neon_10, export=1
+        biweight_10_setup
+        add             x8,  x0,  x2
+        add             x9,  x1,  x2
+1:      ldr             q0,  [x0]
+        ldr             q1,  [x8]
+        ldr             q2,  [x1]
+        ldr             q3,  [x9]
+        mov             v4.16b,  v16.16b
+        mov             v5.16b,  v16.16b
+        mov             v6.16b,  v16.16b
+        mov             v20.16b, v16.16b
+        smlal           v4.4s,   v0.4h,  v7.h[0]
+        smlal2          v5.4s,   v0.8h,  v7.h[0]
+        smlal           v6.4s,   v1.4h,  v7.h[0]
+        smlal2          v20.4s,  v1.8h,  v7.h[0]
+        smlal           v4.4s,   v2.4h,  v7.h[1]
+        smlal2          v5.4s,   v2.8h,  v7.h[1]
+        smlal           v6.4s,   v3.4h,  v7.h[1]
+        smlal2          v20.4s,  v3.8h,  v7.h[1]
+        sshl            v4.4s,   v4.4s,  v17.4s
+        sshl            v5.4s,   v5.4s,  v17.4s
+        sshl            v6.4s,   v6.4s,  v17.4s
+        sshl            v20.4s,  v20.4s, v17.4s
+        sqxtun          v0.4h,   v4.4s
+        sqxtun2         v0.8h,   v5.4s
+        sqxtun          v1.4h,   v6.4s
+        sqxtun2         v1.8h,   v20.4s
+        umin            v0.8h,   v0.8h,  v19.8h
+        umin            v1.8h,   v1.8h,  v19.8h
+        str             q0,  [x0]
+        str             q1,  [x8]
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        add             x1,  x1,  x2,  lsl #1
+        add             x9,  x9,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.ne            1b
+        ret
+endfunc
+
+function ff_biweight_h264_pixels_4_neon_10, export=1
+        biweight_10_setup
+        add             x8,  x0,  x2
+        add             x9,  x1,  x2
+1:      ldr             d0,  [x0]
+        ldr             d1,  [x8]
+        ldr             d2,  [x1]
+        ldr             d3,  [x9]
+        mov             v4.16b, v16.16b
+        mov             v5.16b, v16.16b
+        smlal           v4.4s,  v0.4h,  v7.h[0]
+        smlal           v5.4s,  v1.4h,  v7.h[0]
+        smlal           v4.4s,  v2.4h,  v7.h[1]
+        smlal           v5.4s,  v3.4h,  v7.h[1]
+        sshl            v4.4s,  v4.4s,  v17.4s
+        sshl            v5.4s,  v5.4s,  v17.4s
+        sqxtun          v0.4h,  v4.4s
+        sqxtun          v1.4h,  v5.4s
+        umin            v0.4h,  v0.4h,  v19.4h
+        umin            v1.4h,  v1.4h,  v19.4h
+        str             d0,  [x0]
+        str             d1,  [x8]
+        add             x0,  x0,  x2,  lsl #1
+        add             x8,  x8,  x2,  lsl #1
+        add             x1,  x1,  x2,  lsl #1
+        add             x9,  x9,  x2,  lsl #1
+        subs            w3,  w3,  #2
+        b.ne            1b
+        ret
+endfunc

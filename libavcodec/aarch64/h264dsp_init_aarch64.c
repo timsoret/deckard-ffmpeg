@@ -106,6 +106,44 @@ void ff_h264_h_loop_filter_chroma422_intra_neon_10(uint8_t *pix, ptrdiff_t strid
 void ff_h264_h_loop_filter_chroma_mbaff_intra_neon_10(uint8_t *pix, ptrdiff_t stride,
                                                       int alpha, int beta);
 
+void ff_weight_h264_pixels_16_neon_10(uint8_t *dst, ptrdiff_t stride, int height,
+                                      int log2_den, int weight, int offset);
+void ff_weight_h264_pixels_8_neon_10(uint8_t *dst, ptrdiff_t stride, int height,
+                                     int log2_den, int weight, int offset);
+void ff_weight_h264_pixels_4_neon_10(uint8_t *dst, ptrdiff_t stride, int height,
+                                     int log2_den, int weight, int offset);
+
+void ff_biweight_h264_pixels_16_neon_10(uint8_t *dst, uint8_t *src, ptrdiff_t stride,
+                                        int height, int log2_den, int weightd,
+                                        int weights, int offset);
+void ff_biweight_h264_pixels_8_neon_10(uint8_t *dst, uint8_t *src, ptrdiff_t stride,
+                                       int height, int log2_den, int weightd,
+                                       int weights, int offset);
+void ff_biweight_h264_pixels_4_neon_10(uint8_t *dst, uint8_t *src, ptrdiff_t stride,
+                                       int height, int log2_den, int weightd,
+                                       int weights, int offset);
+
+void ff_h264_idct_add_neon_10(uint8_t *dst, int16_t *block, ptrdiff_t stride);
+void ff_h264_idct_dc_add_neon_10(uint8_t *dst, int16_t *block, ptrdiff_t stride);
+void ff_h264_idct_add16_neon_10(uint8_t *dst, const int *block_offset,
+                                int16_t *block, ptrdiff_t stride,
+                                const uint8_t nnzc[5 * 8]);
+void ff_h264_idct_add16intra_neon_10(uint8_t *dst, const int *block_offset,
+                                     int16_t *block, ptrdiff_t stride,
+                                     const uint8_t nnzc[5 * 8]);
+void ff_h264_idct_add8_neon_10(uint8_t **dest, const int *block_offset,
+                               int16_t *block, ptrdiff_t stride,
+                               const uint8_t nnzc[15 * 8]);
+void ff_h264_idct_add8_422_neon_10(uint8_t **dest, const int *block_offset,
+                                   int16_t *block, ptrdiff_t stride,
+                                   const uint8_t nnzc[15 * 8]);
+
+void ff_h264_idct8_add_neon_10(uint8_t *dst, int16_t *block, ptrdiff_t stride);
+void ff_h264_idct8_dc_add_neon_10(uint8_t *dst, int16_t *block, ptrdiff_t stride);
+void ff_h264_idct8_add4_neon_10(uint8_t *dst, const int *block_offset,
+                                int16_t *block, ptrdiff_t stride,
+                                const uint8_t nnzc[5 * 8]);
+
 av_cold void ff_h264dsp_init_aarch64(H264DSPContext *c, const int bit_depth,
                                      const int chroma_format_idc)
 {
@@ -149,6 +187,11 @@ av_cold void ff_h264dsp_init_aarch64(H264DSPContext *c, const int bit_depth,
         c->idct8_dc_add    = ff_h264_idct8_dc_add_neon;
         c->idct8_add4      = ff_h264_idct8_add4_neon;
     } else if (have_neon(cpu_flags) && bit_depth == 10) {
+        c->v_loop_filter_luma       = ff_h264_v_loop_filter_luma_neon_10;
+        c->h_loop_filter_luma       = ff_h264_h_loop_filter_luma_neon_10;
+        c->v_loop_filter_luma_intra = ff_h264_v_loop_filter_luma_intra_neon_10;
+        c->h_loop_filter_luma_intra = ff_h264_h_loop_filter_luma_intra_neon_10;
+
         c->v_loop_filter_chroma = ff_h264_v_loop_filter_chroma_neon_10;
         c->v_loop_filter_chroma_intra = ff_h264_v_loop_filter_chroma_intra_neon_10;
 
@@ -162,5 +205,25 @@ av_cold void ff_h264dsp_init_aarch64(H264DSPContext *c, const int bit_depth,
             c->h_loop_filter_chroma_intra = ff_h264_h_loop_filter_chroma422_intra_neon_10;
             c->h_loop_filter_chroma_mbaff_intra = ff_h264_h_loop_filter_chroma_intra_neon_10;
         }
+
+        c->weight_pixels_tab[0] = ff_weight_h264_pixels_16_neon_10;
+        c->weight_pixels_tab[1] = ff_weight_h264_pixels_8_neon_10;
+        c->weight_pixels_tab[2] = ff_weight_h264_pixels_4_neon_10;
+
+        c->biweight_pixels_tab[0] = ff_biweight_h264_pixels_16_neon_10;
+        c->biweight_pixels_tab[1] = ff_biweight_h264_pixels_8_neon_10;
+        c->biweight_pixels_tab[2] = ff_biweight_h264_pixels_4_neon_10;
+
+        c->idct_add        = ff_h264_idct_add_neon_10;
+        c->idct_dc_add     = ff_h264_idct_dc_add_neon_10;
+        c->idct_add16      = ff_h264_idct_add16_neon_10;
+        c->idct_add16intra = ff_h264_idct_add16intra_neon_10;
+        if (chroma_format_idc <= 1)
+            c->idct_add8   = ff_h264_idct_add8_neon_10;
+        else
+            c->idct_add8   = ff_h264_idct_add8_422_neon_10;
+        c->idct8_add       = ff_h264_idct8_add_neon_10;
+        c->idct8_dc_add    = ff_h264_idct8_dc_add_neon_10;
+        c->idct8_add4      = ff_h264_idct8_add4_neon_10;
     }
 }
