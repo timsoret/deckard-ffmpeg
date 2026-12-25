@@ -51,6 +51,8 @@ FFMPEG_X86_SUITES = [
     ("vvc_mc",       "apply_bdof_*",         r"apply_bdof_(8|10|12)_(8x16|16x8|16x16)_avx2$"),
     ("sw_ops",       "*read_planar_fh*",     r"read_planar_fh_.*_avx2$"),
     ("v210enc",      None,                   r"v210_planar_pack_10_avx2$"),
+    # Wave 5 Same-ISA FMA3-vs-FMA3 Flagships
+    ("opusdsp",      None,                   r"(postfilter_(15|512|1022)|deemphasis)_fma3$"),
 ]
 
 DAV1D_X86_SUITES = [
@@ -60,6 +62,10 @@ DAV1D_X86_SUITES = [
     ("filmgrain_8bpc",  "gen_grain*",              "avx2"),
     ("filmgrain_16bpc", "gen_grain*",              "avx2"),
     ("cdef_16bpc",      "cdef_filter_*",           "avx2"),
+    # Wave 5 Same-ISA AVX2-vs-AVX2 Flagships
+    ("looprestoration_8bpc",  "wiener*",           "avx2"),
+    ("looprestoration_16bpc", "wiener*",           "avx2"),
+    ("cdef_8bpc",       "cdef_filter_*",           "avx2"),
 ]
 
 FFMPEG_ARM64_SUITES = [
@@ -68,12 +74,19 @@ FFMPEG_ARM64_SUITES = [
     ("vvc_sao",    None,                     r"vvc_sao_(band|edge)_(8|16|32|64|128)_(8|10|12)_neon$"),
     ("vvc_alf",    "vvc_alf_filter_chroma_*", r"vvc_alf_filter_chroma_(4x4|8x8|16x16|32x32|64x64|128x128)_(8|10|12)_neon$"),
     ("vvc_alf",    "vvc_alf_filter_luma_*",   r"vvc_alf_filter_luma_(8x8|16x16|32x32|64x64|128x128)_(8|10|12)_neon$"),
+    # Wave 5 Same-ISA NEON-vs-NEON Flagship (H.264 8-bit QPel)
+    ("h264qpel",   "*_8",                    r"(put|avg)_h264_qpel_(16|8)_mc(10|20|30|01|11|21|31|02|12|22|32|03|13|23|33)_8_neon$"),
 ]
 
 DAV1D_ARM64_SUITES = [
     ("ipred_8bpc",            "intra_pred_paeth*", "neon"),
     ("ipred_16bpc",           "intra_pred_paeth*", "neon"),
     ("looprestoration_16bpc", "wiener_*",          "neon"),
+    # Wave 5 Same-ISA NEON-vs-NEON Flagships
+    ("filmgrain_8bpc",        "gen_grain*",        "neon"),
+    ("filmgrain_16bpc",       "gen_grain*",        "neon"),
+    ("cdef_8bpc",             "cdef_filter_*",     "neon"),
+    ("cdef_16bpc",            "cdef_filter_*",     "neon"),
 ]
 
 
@@ -197,7 +210,7 @@ def evaluate_ffmpeg(args, arch: str):
 
     summary_lines = []
     p9_details = []
-    sao_nl_details, alf_details = [], []
+    sao_nl_details, alf_details, qpel_details = [], [], []
     warnings = []
     hard_failures = []
     new_records = []
@@ -288,7 +301,12 @@ def evaluate_ffmpeg(args, arch: str):
             p9_details.append(f"[{test}/{fn_pat or 'all'}] " + ", ".join(parts))
         if arch == "arm64" and keys:
             entry = f"[{test}/{fn_pat or 'all'}] " + ", ".join(parts)
-            (alf_details if test == "vvc_alf" else sao_nl_details).append(entry)
+            if test == "vvc_alf":
+                alf_details.append(entry)
+            elif test == "h264qpel":
+                qpel_details.append(entry)
+            else:
+                sao_nl_details.append(entry)
 
     if arch == "x86_64":
         if p9_details:
@@ -297,6 +315,8 @@ def evaluate_ffmpeg(args, arch: str):
     else:
         print(f"::notice title=FFmpeg ARM64 ({args.cpu}) SAO & NLMeans::" + " || ".join(sao_nl_details))
         print(f"::notice title=FFmpeg ARM64 ({args.cpu}) VVC ALF::" + " || ".join(alf_details))
+        if qpel_details:
+            print(f"::notice title=Wave 5 FFmpeg ARM64 ({args.cpu}) H.264 QPel Same-ISA NEON::" + " || ".join(qpel_details))
 
     rec_str = (" | NEW RECORDS: " + ", ".join(new_records[:12])) if new_records else ""
     print(f"::notice title=Deckard High-Water Ratchet (ffmpeg-{arch} | {cfg['matched_label']})::{total_kernels} kernels gated | {len(hard_failures)} hard regressions | {len(warnings)} watchlist | {len(new_records)} new records{rec_str}")

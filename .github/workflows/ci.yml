@@ -52,7 +52,7 @@ jobs:
             --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav,av2,ivf,gif \
             --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
             --enable-parser=h264,hevc,vvc,vp9,av1,gif,aac,opus \
-            --enable-filter=scale,format,null,anull,gblur,blend
+            --enable-filter=scale,format,null,anull,gblur,blend,colorspace
       - name: Build FFmpeg & checkasm
         run: make -C build -j$(nproc) ffmpeg ffprobe tests/checkasm/checkasm
       - name: Verify LGPL-2.1+ license & run full checkasm
@@ -83,6 +83,21 @@ jobs:
           ABENCH=$(./build/tests/checkasm/checkasm --test=alacdsp --bench 2>&1)
           echo "$ABENCH"
           echo "::notice title=x86_64 ALAC DSP AVX2 Bench::$(echo "$ABENCH" | grep -E 'alac_' | tr '\n' ' ')"
+          W5_HEVC=$(./build/tests/checkasm/checkasm --test=hevc_deblock --bench 2>&1)
+          echo "$W5_HEVC"
+          echo "::notice title=Wave 5 x86_64 HEVC Deblock AVX2 Bench::$(echo "$W5_HEVC" | grep -E 'hevc_[hv]_loop_filter_luma(8|10)_(strong|weak|skip)_avx2' | tr '\n' ' ')"
+          W5_YUV=$(./build/tests/checkasm/checkasm --test=sw_yuv2rgb --bench 2>&1)
+          echo "$W5_YUV"
+          echo "::notice title=Wave 5 x86_64 sw_yuv2rgb AVX2/AVX-512 Bench::$(echo "$W5_YUV" | grep -E 'yuv420p_(bgra|rgba|rgb24|argb)_1920_(ssse3|avx2|avx512)' | tr '\n' ' ')"
+          W5_COL=$(./build/tests/checkasm/checkasm --test=vf_colorspace --bench 2>&1)
+          echo "$W5_COL"
+          echo "::notice title=Wave 5 x86_64 vf_colorspace AVX2 Bench::$(echo "$W5_COL" | grep -E '(multiply3x3|yuv2yuv_420p(8|10)to(8|10)|yuv2rgb_420p(8|10)|rgb2yuv_420p(8|12))_(sse2|avx2)' | tr '\n' ' ')"
+          W5_OPUS=$(./build/tests/checkasm/checkasm --test=opusdsp --bench 2>&1)
+          echo "$W5_OPUS"
+          echo "::notice title=Wave 5 x86_64 opusdsp FMA3/AVX2/AVX-512 Bench::$(echo "$W5_OPUS" | grep -E '(postfilter|deemphasis)_' | tr '\n' ' ')"
+          W5_VP9=$(./build/tests/checkasm/checkasm --test=vp9dsp --function='*add_10' --bench 2>&1)
+          echo "$W5_VP9"
+          echo "::notice title=Wave 5 x86_64 VP9 10-bit HDR itxfm AVX2 Bench::$(echo "$W5_VP9" | grep -E 'vp9_inv_dct_dct_(16x16_sub(1|8|16)|32x32_sub(1|2|8|32))_add_10_(sse2|avx2)' | tr '\n' ' ')"
           # Zero-PGO identical-binary real 4K60 H.264 8-bit benchmark on Linux GCC (interleaved 5-run median)
           curl -fsSL -o /tmp/jf_4k_avc_40m.mp4 "https://repo.jellyfin.org/test-videos/SDR/AVC/Test%20Jellyfin%204K%20AVC%2040M.mp4"
           CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
@@ -113,12 +128,12 @@ jobs:
               --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vvc,vp9,apv,bitpacked,vc1 \
+              --enable-decoder=h264,hevc,vvc,vp9,apv,bitpacked,vc1,opus \
               --enable-encoder=rawvideo,v210 \
               --enable-demuxer=mov,matroska \
               --enable-muxer=rawvideo,null \
-              --enable-parser=h264,hevc,vvc,vp9 \
-              --enable-filter=null,scale,gblur,blend
+              --enable-parser=h264,hevc,vvc,vp9,opus \
+              --enable-filter=null,scale,gblur,blend,colorspace
             make -j$(nproc) ffmpeg tests/checkasm/checkasm
           )
           echo "=== Linux CI CPU: $CPU_MODEL ==="
@@ -929,6 +944,12 @@ jobs:
           ABENCH=$(./build/tests/checkasm/checkasm --test=alacdsp --bench 2>&1)
           echo "$ABENCH"
           echo "::notice title=Apple Silicon ALAC NEON Bench::$(echo "$ABENCH" | grep -E 'alac_' | tr '\n' ' ')"
+          W5_SAO10=$(./build/tests/checkasm/checkasm --test=hevc_sao --function='*band*_10' --bench 2>&1)
+          echo "$W5_SAO10"
+          echo "::notice title=Wave 5 Apple Silicon 10-bit HEVC SAO Band NEON::$(echo "$W5_SAO10" | grep -E 'hevc_sao_band_(16|32|64)_10_' | tr '\n' ' ')"
+          W5_MC10=$(./build/tests/checkasm/checkasm --test=hevc_pel --function='*16_10' --bench 2>&1)
+          echo "$W5_MC10"
+          echo "::notice title=Wave 5 Apple Silicon 10-bit HEVC MC NEON::$(echo "$W5_MC10" | grep -E 'put_hevc_(pel_uni_pixels|qpel_uni_v|qpel_uni_hv|epel_uni_v)16_10_' | tr '\n' ' ')"
           DYLD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
           python3 -c '
           import subprocess, hashlib
@@ -1222,6 +1243,9 @@ jobs:
             --deckard /tmp/dav1d-dk/build/tests/checkasm \
             --highwater bench/highwater.json \
             --cpu "$CPU_BRAND"
+          LFM_ARM=$(/tmp/dav1d-dk/build/tests/checkasm --test=lfmask --bench --duration=30000 1 2>&1)
+          echo "$LFM_ARM"
+          echo "::notice title=Wave 5 Apple Silicon libdav1d lf_mask NEON ($CPU_BRAND)::$(echo "$LFM_ARM" | grep -E 'mask_edges_inter_outer_w(8|16|32)_(c|neon):' | tr '\n' ' ')"
       - name: "Bleeding-Edge AV2 — libdav2d Apple Silicon ARM64 NEON checkasm, A/B Proof & Bit-Exact Decode"
         run: |
           CPU_BRAND=$(sysctl -n machdep.cpu.brand_string)
@@ -1242,19 +1266,25 @@ jobs:
             fi
             tail -n 5 /tmp/dav2d_arm_chk.log
           done
-          echo "=== dav2d Apple Silicon CCSO & STX NEON Benchmark ($CPU_BRAND) ==="
+          echo "=== dav2d Apple Silicon CCSO, STX, MSAC & LoopRestoration NEON Benchmark ($CPU_BRAND) ==="
           CCSO8=$(/tmp/dav2d-dk/build/tests/checkasm --test=ccso_8bpc --bench --duration=50000 1 2>&1)
           CCSO16=$(/tmp/dav2d-dk/build/tests/checkasm --test=ccso_16bpc --bench --duration=50000 1 2>&1)
           STX8=$(/tmp/dav2d-dk/build/tests/checkasm --test=stx_8bpc --bench --duration=50000 1 2>&1)
           STX16=$(/tmp/dav2d-dk/build/tests/checkasm --test=stx_16bpc --bench --duration=50000 1 2>&1)
+          LR8=$(/tmp/dav2d-dk/build/tests/checkasm --test=looprestoration_8bpc --bench --duration=30000 1 2>&1)
+          LR16=$(/tmp/dav2d-dk/build/tests/checkasm --test=looprestoration_16bpc --bench --duration=30000 1 2>&1)
           echo "$CCSO8"
           echo "$CCSO16"
           echo "$STX8"
           echo "$STX16"
+          echo "$LR8"
+          echo "$LR16"
           SUMMARY_CCSO=$(printf "%s\n%s\n" "$CCSO8" "$CCSO16" | grep -E 'neon:' | tr '\n' ' ')
           SUMMARY_STX=$(printf "%s\n%s\n" "$STX8" "$STX16" | grep -E 'neon:' | tr '\n' ' ')
+          SUMMARY_LR=$(printf "%s\n%s\n" "$LR8" "$LR16" | grep -E '(gdf_prep|wiener_single|wiener_multi|wiener_uv_chroma)_.*neon:' | tr '\n' ' ')
           echo "::notice title=Apple Silicon AV2 dav2d CCSO NEON Bench ($CPU_BRAND)::$SUMMARY_CCSO"
           echo "::notice title=Apple Silicon AV2 dav2d STX NEON Bench ($CPU_BRAND)::$SUMMARY_STX"
+          echo "::notice title=Wave 5 Apple Silicon AV2 dav2d LoopRestoration NEON Bench ($CPU_BRAND)::$SUMMARY_LR"
           git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-td
           git -C /tmp/dav2d-td sparse-checkout set --no-cone \
             /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
