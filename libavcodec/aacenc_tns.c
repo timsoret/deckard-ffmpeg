@@ -26,9 +26,10 @@
  */
 
 #include <math.h>
-
-#include "aacenc.h"
 #include <float.h>
+
+#include "libavutil/mem_internal.h"
+#include "aacenc.h"
 #include "aacenc_tns.h"
 #include "aactab.h"
 #include "aacenc_utils.h"
@@ -323,12 +324,8 @@ void ff_aac_search_for_tns(AACEncContext *s, SingleChannelElement *sce)
          * so the quantization noise stays in the loud masked part rather than spilling
          * into the quiet part. */
         const float *tw = sce->ret_buf + w*tlen;
-        float e_early = 0.0f, e_late = 0.0f;
-        int ti;
-        for (ti = 0; ti < tlen/2; ti++)
-            e_early += tw[ti]*tw[ti];
-        for (; ti < tlen; ti++)
-            e_late += tw[ti]*tw[ti];
+        float e_early = s->fdsp->scalarproduct_float(tw, tw, tlen / 2);
+        float e_late  = s->fdsp->scalarproduct_float(tw + tlen / 2, tw + tlen / 2, tlen / 2);
         const int tdir = e_early > e_late;
 
         /* Walk the frequency regions exactly as the decoder does: filter 0 is the
@@ -337,7 +334,9 @@ void ff_aac_search_for_tns(AACEncContext *s, SingleChannelElement *sce)
         int top_sfb = sce->ics.num_swb;
         for (filt = 0; filt < n_filt; filt++) {
             double coefs[MAX_LPC_ORDER];
-            float wspec[1024], tmp[1024], lpc_q[TNS_MAX_ORDER];
+            LOCAL_ALIGNED_32(float, wspec, [1024]);
+            LOCAL_ALIGNED_32(float, tmp,   [1024]);
+            float lpc_q[TNS_MAX_ORDER];
             int len_sfb = (filt == n_filt - 1) ? sfb_len - filt*(sfb_len/n_filt)
                                                : sfb_len/n_filt;
             int bot_sfb = FFMAX(0, top_sfb - len_sfb);
@@ -404,10 +403,8 @@ void ff_aac_search_for_tns(AACEncContext *s, SingleChannelElement *sce)
                     acc += lpc_q[i-1] * msrc[idx - i*inc];
                 tmp[idx] = acc;
             }
-            for (m = 0; m < clen; m++) {
-                orig_e += msrc[m]*msrc[m];
-                filt_e += tmp[m]*tmp[m];
-            }
+            orig_e = s->fdsp->scalarproduct_float(msrc, msrc, clen);
+            filt_e = s->fdsp->scalarproduct_float(tmp,  tmp,  clen);
             filt_e = FFMAX(filt_e, 1e-9f);
 
             /* Keep only if measured post-quantization gain clears C1 (Apple's outcome gate). */

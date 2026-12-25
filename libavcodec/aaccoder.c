@@ -120,6 +120,62 @@ static av_always_inline float quantize_and_encode_band_cost_template(
         scaled = s->scoefs;
     }
     s->aacdsp.quant_bands(s->qcoefs, in, scaled, size, !BT_UNSIGNED, aac_cb_maxval[cb], Q34, ROUNDING);
+    if (!pb && !out && !energy) {
+        const uint8_t *const sbits = ff_aac_spectral_bits[cb-1];
+        const float   *const cbvec = ff_aac_codebook_vectors[cb-1];
+        const int range = aac_cb_range[cb];
+        for (int i = 0; i < size; i += dim) {
+            const int *quants = s->qcoefs + i;
+            const float *vec;
+            int curidx, curbits;
+            float rd = 0.0f;
+            if (!BT_PAIR) {
+                curidx = quants[0]*27 + quants[1]*9 + quants[2]*3 + quants[3] + (BT_UNSIGNED ? 0 : 40);
+            } else if (!BT_UNSIGNED) {
+                curidx = quants[0]*9 + quants[1] + 40;
+            } else if (BT_ESC) {
+                curidx = quants[0]*17 + quants[1];
+            } else {
+                curidx = quants[0]*range + quants[1];
+            }
+            curbits = sbits[curidx];
+            vec     = &cbvec[curidx * dim];
+            if (BT_UNSIGNED) {
+                for (int j = 0; j < dim; j++) {
+                    float t = fabsf(in[i+j]);
+                    float quantized, di;
+                    if (BT_ESC && quants[j] == 16) {
+                        if (t >= CLIPPED_ESCAPE) {
+                            quantized = CLIPPED_ESCAPE;
+                            curbits += 21;
+                        } else {
+                            int c = av_clip_uintp2(quant_fast_exact(t, scaled[i+j], Q, Q34, ROUNDING), 13);
+                            quantized = esc_pow43[c]*IQ;
+                            curbits += av_log2(c)*2 - 4 + 1;
+                        }
+                    } else {
+                        quantized = vec[j]*IQ;
+                    }
+                    di = t - quantized;
+                    if (quants[j])
+                        curbits++;
+                    rd += di*di;
+                }
+            } else {
+                for (int j = 0; j < dim; j++) {
+                    float di = in[i+j] - vec[j]*IQ;
+                    rd += di*di;
+                }
+            }
+            cost    += rd * lambda + curbits;
+            resbits += curbits;
+            if (cost >= uplim)
+                return uplim;
+        }
+        if (bits)
+            *bits = resbits;
+        return cost;
+    }
     if (BT_UNSIGNED) {
         off = 0;
     } else {
@@ -141,12 +197,12 @@ static av_always_inline float quantize_and_encode_band_cost_template(
             for (int j = 0; j < dim; j++) {
                 float t = fabsf(in[i+j]);
                 float di;
-                if (BT_ESC && vec[j] == 64.0f) { //FIXME: slow
+                if (BT_ESC && quants[j] == 16) {
                     if (t >= CLIPPED_ESCAPE) {
                         quantized = CLIPPED_ESCAPE;
                         curbits += 21;
                     } else {
-                        int c = av_clip_uintp2(quant(t, Q, ROUNDING), 13);
+                        int c = av_clip_uintp2(quant_fast_exact(t, scaled[i+j], Q, Q34, ROUNDING), 13);
                         quantized = esc_pow43[c]*IQ;
                         curbits += av_log2(c)*2 - 4 + 1;
                     }
@@ -156,15 +212,17 @@ static av_always_inline float quantize_and_encode_band_cost_template(
                 di = t - quantized;
                 if (out)
                     out[i+j] = in[i+j] >= 0 ? quantized : -quantized;
-                if (vec[j] != 0.0f)
+                if (quants[j])
                     curbits++;
-                qenergy += quantized*quantized;
+                if (energy)
+                    qenergy += quantized*quantized;
                 rd += di*di;
             }
         } else {
             for (int j = 0; j < dim; j++) {
                 quantized = vec[j]*IQ;
-                qenergy += quantized*quantized;
+                if (energy)
+                    qenergy += quantized*quantized;
                 if (out)
                     out[i+j] = quantized;
                 rd += (in[i+j] - quantized)*(in[i+j] - quantized);
@@ -182,8 +240,8 @@ static av_always_inline float quantize_and_encode_band_cost_template(
                         put_bits(pb, 1, in[i+j] < 0.0f);
             if (BT_ESC) {
                 for (int j = 0; j < 2; j++) {
-                    if (ff_aac_codebook_vectors[cb-1][curidx*2+j] == 64.0f) {
-                        int coef = av_clip(quant(fabsf(in[i+j]), Q, ROUNDING), 16, (1 << 13) - 1);
+                    if (quants[j] == 16) {
+                        int coef = av_clip(quant_fast_exact(fabsf(in[i+j]), scaled[i+j], Q, Q34, ROUNDING), 16, (1 << 13) - 1);
                         int len = av_log2(coef);
 
                         put_bits(pb, len - 4 + 1, (1 << (len - 4 + 1)) - 2);
@@ -285,11 +343,77 @@ float ff_quantize_and_encode_band_cost(struct AACEncContext *s, PutBitContext *p
                                                  bits, energy);
 }
 
+int ff_quantize_band_cost_bits(struct AACEncContext *s, const float *in,
+                               const float *scaled, int size, int scale_idx,
+                               int cb)
+{
+    const int q_idx = POW_SF2_ZERO - scale_idx + SCALE_ONE_POS - SCALE_DIV_512;
+    const float Q34 = ff_aac_pow34sf_tab[q_idx];
+    const uint8_t *sbits;
+    int resbits = 0;
+
+    if (cb == ZERO_BT || cb >= RESERVED_BT)
+        return 0;
+    if (!scaled) {
+        s->aacdsp.abs_pow34(s->scoefs, in, size);
+        scaled = s->scoefs;
+    }
+    sbits = ff_aac_spectral_bits[cb - 1];
+    if (cb <= 2) {
+        s->aacdsp.quant_bands(s->qcoefs, in, scaled, size, 1, 1, Q34, ROUND_STANDARD);
+        for (int i = 0; i < size; i += 4) {
+            const int *q = s->qcoefs + i;
+            resbits += sbits[q[0]*27 + q[1]*9 + q[2]*3 + q[3] + 40];
+        }
+    } else if (cb <= 4) {
+        s->aacdsp.quant_bands(s->qcoefs, in, scaled, size, 0, 2, Q34, ROUND_STANDARD);
+        for (int i = 0; i < size; i += 4) {
+            const int *q = s->qcoefs + i;
+            resbits += sbits[q[0]*27 + q[1]*9 + q[2]*3 + q[3]]
+                     + (q[0] != 0) + (q[1] != 0) + (q[2] != 0) + (q[3] != 0);
+        }
+    } else if (cb <= 6) {
+        s->aacdsp.quant_bands(s->qcoefs, in, scaled, size, 1, 4, Q34, ROUND_STANDARD);
+        for (int i = 0; i < size; i += 2) {
+            const int *q = s->qcoefs + i;
+            resbits += sbits[q[0]*9 + q[1] + 40];
+        }
+    } else if (cb <= 10) {
+        const int range = aac_cb_range[cb];
+        s->aacdsp.quant_bands(s->qcoefs, in, scaled, size, 0, aac_cb_maxval[cb], Q34, ROUND_STANDARD);
+        for (int i = 0; i < size; i += 2) {
+            const int *q = s->qcoefs + i;
+            resbits += sbits[q[0]*range + q[1]] + (q[0] != 0) + (q[1] != 0);
+        }
+    } else {
+        const float Q  = ff_aac_pow2sf_tab[q_idx];
+        const float IQ = ff_aac_pow2sf_tab[POW_SF2_ZERO + scale_idx - SCALE_ONE_POS + SCALE_DIV_512];
+        const float CLIPPED_ESCAPE = 165140.0f * IQ;
+        s->aacdsp.quant_bands(s->qcoefs, in, scaled, size, 0, 16, Q34, ROUND_STANDARD);
+        for (int i = 0; i < size; i += 2) {
+            const int *q = s->qcoefs + i;
+            resbits += sbits[q[0]*17 + q[1]] + (q[0] != 0) + (q[1] != 0);
+            if (q[0] == 16) {
+                float t = fabsf(in[i]);
+                resbits += t >= CLIPPED_ESCAPE ? 21 :
+                           av_log2(av_clip_uintp2(quant_fast_exact(t, scaled[i], Q, Q34, ROUND_STANDARD), 13))*2 - 4 + 1;
+            }
+            if (q[1] == 16) {
+                float t = fabsf(in[i+1]);
+                resbits += t >= CLIPPED_ESCAPE ? 21 :
+                           av_log2(av_clip_uintp2(quant_fast_exact(t, scaled[i+1], Q, Q34, ROUND_STANDARD), 13))*2 - 4 + 1;
+            }
+        }
+    }
+    return resbits;
+}
+
 static inline void quantize_and_encode_band(struct AACEncContext *s, PutBitContext *pb,
-                                            const float *in, float *out, int size, int scale_idx,
+                                            const float *in, float *out, const float *scaled,
+                                            int size, int scale_idx,
                                             int cb, const float lambda, int rtz)
 {
-    (rtz ? quantize_and_encode_band_cost_rtz_arr : quantize_and_encode_band_cost_arr)[cb](s, pb, in, out, NULL, size, scale_idx, cb,
+    (rtz ? quantize_and_encode_band_cost_rtz_arr : quantize_and_encode_band_cost_arr)[cb](s, pb, in, out, scaled, size, scale_idx, cb,
                                      lambda, INFINITY, NULL, NULL);
 }
 

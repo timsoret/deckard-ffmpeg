@@ -49,14 +49,22 @@ static inline float quantize_band_cost(struct AACEncContext *s, const float *in,
                                             cb, lambda, uplim, bits, energy);
 }
 
+int ff_quantize_band_cost_bits(AACEncContext *s, const float *in,
+                               const float *scaled, int size, int scale_idx,
+                               int cb);
+
 static inline int quantize_band_cost_bits(struct AACEncContext *s, const float *in,
                                 const float *scaled, int size, int scale_idx,
                                 int cb, const float lambda, const float uplim,
                                 int *bits, float *energy)
 {
     int auxbits;
-    ff_quantize_and_encode_band_cost(s, NULL, in, NULL, scaled, size, scale_idx,
-                                     cb, 0.0f, uplim, &auxbits, energy);
+    if (energy) {
+        ff_quantize_and_encode_band_cost(s, NULL, in, NULL, scaled, size, scale_idx,
+                                         cb, 0.0f, uplim, &auxbits, energy);
+    } else {
+        auxbits = ff_quantize_band_cost_bits(s, in, scaled, size, scale_idx, cb);
+    }
     if (bits) {
         *bits = auxbits;
     }

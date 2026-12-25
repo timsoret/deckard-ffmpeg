@@ -36,11 +36,14 @@ static inline float quantize_band_cost_cached(struct AACEncContext *s, int w, in
     AACQuantizeBandCostCacheEntry *entry;
     av_assert1(scale_idx >= 0 && scale_idx < 256);
     entry = &s->quantize_band_cost_cache[scale_idx][w*16+g];
-    if (entry->generation != s->quantize_band_cost_cache_generation || entry->cb != cb || entry->rtz != rtz) {
+    if (entry->generation != s->quantize_band_cost_cache_generation ||
+        entry->cb != cb || (entry->rtz & 1) != rtz ||
+        (energy && !(entry->rtz & 2))) {
         entry->rd = quantize_band_cost(s, in, scaled, size, scale_idx,
-                                       cb, lambda, uplim, &entry->bits, &entry->energy);
+                                       cb, lambda, uplim, &entry->bits,
+                                       energy ? &entry->energy : NULL);
         entry->cb = cb;
-        entry->rtz = rtz;
+        entry->rtz = rtz | (energy ? 2 : 0);
         entry->generation = s->quantize_band_cost_cache_generation;
     }
     if (bits)

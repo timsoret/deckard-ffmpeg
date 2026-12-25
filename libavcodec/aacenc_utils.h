@@ -53,6 +53,20 @@ static inline int quant(float coef, const float Q, const float rounding)
     return sqrtf(a * sqrtf(a)) + rounding;
 }
 
+/* Exact escape quantizer: uses precomputed sc = |coef|^(3/4) * Q34 + rounding
+ * whenever safely away from an integer boundary (99.98%+ of bins), falling back
+ * to exact quant(coef, Q, rounding) within +/- 1e-5*f for 100% bit-exactness. */
+static av_always_inline int quant_fast_exact(float coef, float sc, float Q,
+                                             float Q34, float rounding)
+{
+    float f = sc * Q34 + rounding;
+    int c = (int)f;
+    float frac = f - (float)c;
+    if (fabsf(frac - 0.5f) >= 0.5f - f * 1e-5f)
+        return quant(coef, Q, rounding);
+    return c;
+}
+
 static inline float find_max_val(int group_len, int swb_size, const float *scaled)
 {
     float maxval = 0.0f;

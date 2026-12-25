@@ -75,11 +75,26 @@ static void nmr_trellis_step_c(float *dp, uint8_t *bp, const float *dpp,
     }
 }
 
+static void psy_hp_filter_c(const float *firbuf, float *hpfsmpl,
+                            const float *psy_fir_coeffs)
+{
+    for (int i = 0; i < 1024; i++) {
+        float sum1 = firbuf[i + 10];
+        float sum2 = 0.0f;
+        for (int j = 0; j < 9; j += 2) {
+            sum1 += psy_fir_coeffs[j]     * (firbuf[i + j]     + firbuf[i + 21 - j]);
+            sum2 += psy_fir_coeffs[j + 1] * (firbuf[i + j + 1] + firbuf[i + 20 - j]);
+        }
+        hpfsmpl[i] = (sum1 + sum2) * 32768.0f;
+    }
+}
+
 void ff_aacenc_dsp_init(AACEncDSPContext *s)
 {
     s->abs_pow34        = abs_pow34_v;
     s->quant_bands      = quantize_bands;
     s->nmr_trellis_step = nmr_trellis_step_c;
+    s->psy_hp_filter    = psy_hp_filter_c;
 
 #if ARCH_RISCV
     ff_aacenc_dsp_init_riscv(s);

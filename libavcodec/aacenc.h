@@ -146,7 +146,8 @@ typedef struct AACCoefficientsEncoder {
                                   SingleChannelElement *sce, const float lambda);
     void (*encode_window_bands_info)(struct AACEncContext *s, SingleChannelElement *sce,
                                      int win, int group_len, const float lambda);
-    void (*quantize_and_encode_band)(struct AACEncContext *s, PutBitContext *pb, const float *in, float *out, int size,
+    void (*quantize_and_encode_band)(struct AACEncContext *s, PutBitContext *pb, const float *in,
+                                     float *out, const float *scaled, int size,
                                      int scale_idx, int cb, const float lambda, int rtz);
     void (*encode_tns_info)(struct AACEncContext *s, SingleChannelElement *sce);
     void (*apply_tns_filt)(struct AACEncContext *s, SingleChannelElement *sce);
@@ -214,6 +215,7 @@ typedef struct AACNMRCurves {
     int   rc_gl;                                 ///< rc_global latched at frame start: the corridor bootstrap must not flip the CPE defer logic between channels of one frame
     int   rc_fill_seeded;                        ///< reservoir seeded full at stream start (decoder buffer starts full)
     int   pending;                               ///< slot 0 holds a deferred first channel
+    int   last_cache_si;                         ///< slot index whose scoefs & cost cache are currently resident
     uint8_t zero_prev[16][128];                  ///< per-channel band zero state last frame (zeroing hysteresis)
     int     zero_nw[16];                         ///< window count zero_prev was recorded on
     float thr_prev[16][64];                      ///< per-channel long-grid law thresholds of the previous frame

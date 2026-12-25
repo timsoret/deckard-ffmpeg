@@ -197,7 +197,7 @@ static float nmr_solve(AACEncContext *s,
                        const int *act, int nact, int destbits, int *chosen,
                        float lo_l, float hi_l, int iters)
 {
-    float dp[NMR_NCAND], dpp[NMR_NCAND], node[NMR_NCAND];
+    float dp_buf[2][NMR_NCAND], node[NMR_NCAND];
     float lamsf[2*SCALE_MAX_DIFF + 1];   /* lam*sfdiff bit cost, per lambda */
     uint8_t bp[128][NMR_NCAND];
     float lam = 1.0f;
@@ -206,22 +206,28 @@ static float nmr_solve(AACEncContext *s,
         return lam;
 
     for (int it = 0; it < iters; it++) {
+        float *cur = dp_buf[0], *prev = dp_buf[1];
         lam = sqrtf(lo_l * hi_l);
         for (int i = 0; i <= 2*SCALE_MAX_DIFF; i++)
             lamsf[i] = lam * ff_aac_scalefactor_bits[i];   /* edge cost for this lambda */
 
         int b0 = act[0];
+        const float *nd0 = nd[b0];
+        const int   *nb0 = nb[b0];
         for (int o = 0; o < bnc[b0]; o++)
-            dp[o] = nd[b0][o] + lam * nb[b0][o];   /* anchor band node cost */
+            cur[o] = nd0[o] + lam * nb0[o];   /* anchor band node cost */
 
         for (int k = 1; k < nact; k++) {
             int b = act[k], pb = act[k-1];
-            memcpy(dpp, dp, sizeof(dp));
-            for (int o = 0; o < bnc[b]; o++)
-                node[o] = nd[b][o] + lam * nb[b][o];
-            /* dp[o] = node[o] + min_op(dpp[op] + edge cost) */
-            s->aacdsp.nmr_trellis_step(dp, bp[k], dpp, node, lamsf,
-                                       bnc[b], bnc[pb], blo[b] - blo[pb], step,
+            const float *ndb = nd[b];
+            const int   *nbb = nb[b];
+            const int nc = bnc[b];
+            FFSWAP(float *, cur, prev);
+            for (int o = 0; o < nc; o++)
+                node[o] = ndb[o] + lam * nbb[o];
+            /* cur[o] = node[o] + min_op(prev[op] + edge cost) */
+            s->aacdsp.nmr_trellis_step(cur, bp[k], prev, node, lamsf,
+                                       nc, bnc[pb], blo[b] - blo[pb], step,
                                        SCALE_MAX_DIFF);
         }
 
@@ -229,7 +235,7 @@ static float nmr_solve(AACEncContext *s,
         int beo = 0, b = act[nact-1];
         float bec = FLT_MAX;
         for (int o = 0; o < bnc[b]; o++)
-            if (dp[o] < bec) { bec = dp[o]; beo = o; }
+            if (cur[o] < bec) { bec = cur[o]; beo = o; }
         chosen[b] = beo;
         for (int k = nact-1; k > 0; k--)
             chosen[act[k-1]] = bp[k][chosen[act[k]]];
@@ -470,6 +476,7 @@ static int nmr_setup_channel(AVCodecContext *avctx, AACEncContext *s,
 
     s->aacdsp.abs_pow34(s->scoefs, sce->coeffs, 1024);
     ff_quantize_band_cost_cache_init(s);
+    s->nmr->last_cache_si = t->si;
 
     /* TNS synthesis gain per band: the decoder re-amplifies residual-domain
      * quantization noise by the whitening gain (shorts only). */
@@ -942,15 +949,18 @@ static void nmr_solve_group(AVCodecContext *avctx, AACEncContext *s,
     if (NMR_COARSE > 0) {
         /* nmr_speed, 0 = slowest/best, higher = faster; see the option docs. */
         int win = NMR_COARSE - av_clip(s->options.nmr_speed, 0, 4);
-        for (int k = 0; k < nsl; k++) {
+        for (int k = nsl - 1; k >= 0; k--) {
             NMRSlot *t = sl[k];
             float (*ndk)[NMR_NCAND] = s->nmr->nd[t->si];
             int   (*nbk)[NMR_NCAND] = s->nmr->nb[t->si];
             if (!t->nact)
                 continue;
-            /* the pow34 spectrum and the quantize cache are per-channel state */
-            s->aacdsp.abs_pow34(s->scoefs, t->sce->coeffs, 1024);
-            ff_quantize_band_cost_cache_init(s);
+            /* Reuse resident pow34 spectrum & cost cache when this slot was the last built */
+            if (t->si != s->nmr->last_cache_si) {
+                s->aacdsp.abs_pow34(s->scoefs, t->sce->coeffs, 1024);
+                ff_quantize_band_cost_cache_init(s);
+                s->nmr->last_cache_si = t->si;
+            }
             for (int b = 0; b < t->nbnd; b++) {
                 int center = t->blo[b] + t->chosen[b]*cstep;
                 int flo    = av_clip(center - win, av_clip(t->minsf[t->bidx[b]], 0, SCALE_MAX_POS), SCALE_MAX_POS);

@@ -217,10 +217,26 @@ double ff_lpc_calc_ref_coefs_f(LPCContext *s, const float *samples, int len,
     /* Apply windowing. apply_window == 0 uses a rectangular (unity) window: a Hann
      * taper zeros the edges, which over a very short region (e.g. a short-block TNS
      * region of a few dozen lines) discards most of the data and wrecks the fit. */
-    for (i = 0; i <= len / 2; i++) {
-        double weight = apply_window ? a - b*cos((2*M_PI*i)/(len - 1)) : 1.0;
-        s->windowed_samples[i] = weight*samples[i];
-        s->windowed_samples[len-1-i] = weight*samples[len-1-i];
+    if (!apply_window) {
+        for (i = 0; i < len; i++)
+            s->windowed_samples[i] = samples[i];
+    } else if (len <= 1) {
+        if (len == 1)
+            s->windowed_samples[0] = 0.0;
+    } else {
+        const double theta = (2.0 * M_PI) / (len - 1);
+        const double c1 = cos(theta), s1 = sin(theta);
+        double cw = 1.0, sw = 0.0;
+        const int half = len / 2;
+        for (i = 0; i <= half; i++) {
+            double weight = a - b * cw;
+            double nc = cw * c1 - sw * s1;
+            double ns = sw * c1 + cw * s1;
+            s->windowed_samples[i]         = weight * samples[i];
+            s->windowed_samples[len-1-i]   = weight * samples[len-1-i];
+            cw = nc;
+            sw = ns;
+        }
     }
 
     s->lpc_compute_autocorr(s->windowed_samples, len, order, autoc);

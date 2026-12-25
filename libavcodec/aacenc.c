@@ -1185,7 +1185,9 @@ static void encode_spectral_coeffs(AACEncContext *s, SingleChannelElement *sce)
             for (w2 = w; w2 < w + sce->ics.group_len[w]; w2++) {
                 s->coder->quantize_and_encode_band(s, &s->pb,
                                                    &sce->coeffs[start + w2*128],
-                                                   NULL, sce->ics.swb_sizes[i],
+                                                   NULL,
+                                                   &s->scoefs[start + w2*128],
+                                                   sce->ics.swb_sizes[i],
                                                    sce->sf_idx[w*16 + i],
                                                    sce->band_type[w*16 + i],
                                                    s->lambda,
@@ -1223,6 +1225,8 @@ static int encode_individual_channel(AVCodecContext *avctx, AACEncContext *s,
                                      SingleChannelElement *sce,
                                      int common_window)
 {
+    if (sce->ics.max_sfb > 0)
+        s->aacdsp.abs_pow34(s->scoefs, sce->coeffs, 1024);
     put_bits(&s->pb, 8, sce->sf_idx[0]);
     if (!common_window)
         put_ics_info(s, &sce->ics);
@@ -1516,8 +1520,10 @@ static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
             }
             /* NMR pools the CPE bit budget: both channels of a pair are solved
              * jointly under one shared lambda (see aaccoder_nmr.h). */
-            if (s->options.coder == AAC_CODER_NMR && s->nmr)
+            if (s->options.coder == AAC_CODER_NMR && s->nmr) {
                 s->nmr->pair = (chans == 2);
+                s->nmr->last_cache_si = -1;
+            }
             for (ch = 0; ch < chans; ch++) {
                 s->cur_channel = start_ch + ch;
                 /* NMR PNS is mono-only */
@@ -1804,6 +1810,7 @@ static av_cold int alloc_buffers(AVCodecContext *avctx, AACEncContext *s)
         s->nmr = av_mallocz(sizeof(*s->nmr));
         if (!s->nmr)
             return AVERROR(ENOMEM);
+        s->nmr->last_cache_si = -1;
     }
 
     return 0;

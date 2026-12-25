@@ -30,6 +30,8 @@ typedef struct AACEncDSPContext {
     void (*nmr_trellis_step)(float *dp, uint8_t *bp, const float *dpp,
                              const float *node, const float *lamsf,
                              int n_cur, int n_prev, int base, int step, int mdiff);
+    void (*psy_hp_filter)(const float *firbuf, float *hpfsmpl,
+                          const float *psy_fir_coeffs);
 } AACEncDSPContext;
 
 void ff_aacenc_dsp_init(AACEncDSPContext *s);

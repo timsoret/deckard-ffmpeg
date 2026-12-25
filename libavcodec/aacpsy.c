@@ -30,6 +30,7 @@
 
 #include "avcodec.h"
 #include "aac.h"
+#include "aacencdsp.h"
 #include "psymodel.h"
 
 /***********************************
@@ -238,6 +239,7 @@ typedef struct AacPsyContext{
     int     rc_first_ch;  ///< first channel analyzed in that frame
     int     rc_fill_level;
     float   rc_pe_min, rc_pe_max, rc_pe_previous;
+    AACEncDSPContext aacdsp;
 }AacPsyContext;
 
 /**
@@ -459,6 +461,7 @@ static av_cold int psy_3gpp_init(FFPsyContext *ctx) {
         pctx->ch[i].rc_frame_num = -1;
 
     lame_window_init(ctx, pctx, ctx->avctx);
+    ff_aacenc_dsp_init(&pctx->aacdsp);
 
     return 0;
 }
@@ -695,7 +698,7 @@ static void calc_thr_3gpp(const FFPsyWindowInfo *wi, const int num_bands, AacPsy
             if (wstart < cutoff) {
                 for (i = 0; i < band_sizes[g]; i++) {
                     band->energy += coefs[start+i] * coefs[start+i];
-                    form_factor  += sqrtf(fabs(coefs[start+i]));
+                    form_factor  += sqrtf(fabsf(coefs[start+i]));
                 }
             }
             Temp = band->energy > 0 ? sqrtf((float)band_sizes[g] / band->energy) : 0;
@@ -705,23 +708,6 @@ static void calc_thr_3gpp(const FFPsyWindowInfo *wi, const int num_bands, AacPsy
             start += band_sizes[g];
             wstart += band_sizes[g];
         }
-    }
-}
-
-static void psy_hp_filter(const float *firbuf, float *hpfsmpl, const float *psy_fir_coeffs)
-{
-    int i, j;
-    for (i = 0; i < AAC_BLOCK_SIZE_LONG; i++) {
-        float sum1, sum2;
-        sum1 = firbuf[i + (PSY_LAME_FIR_LEN - 1) / 2];
-        sum2 = 0.0;
-        for (j = 0; j < ((PSY_LAME_FIR_LEN - 1) / 2) - 1; j += 2) {
-            sum1 += psy_fir_coeffs[j] * (firbuf[i + j] + firbuf[i + PSY_LAME_FIR_LEN - j]);
-            sum2 += psy_fir_coeffs[j + 1] * (firbuf[i + j + 1] + firbuf[i + PSY_LAME_FIR_LEN - j - 1]);
-        }
-        /* NOTE: The LAME psymodel expects it's input in the range -32768 to 32768.
-         *       Tuning this for normalized floats would be difficult. */
-        hpfsmpl[i] = (sum1 + sum2) * 32768.0f;
     }
 }
 
@@ -907,7 +893,7 @@ static void psy_3gpp_analyze_channel(FFPsyContext *ctx, int channel,
                 }
             }
             delta_pe = desired_pe - pe;
-            if (fabs(delta_pe) > 0.05f * desired_pe)
+            if (fabsf(delta_pe) > 0.05f * desired_pe)
                 break;
         }
 
@@ -1076,7 +1062,7 @@ static int psy_lame_detect(AacPsyContext *pctx, AacPsyChannel *pch,
         int att_sum = 0;
 
         /* LAME comment: apply high pass filter of fs/4 */
-        psy_hp_filter(firbuf, hpfsmpl, psy_fir_coeffs);
+        pctx->aacdsp.psy_hp_filter(firbuf, hpfsmpl, psy_fir_coeffs);
 
         /* Calculate the energies of each sub-shortblock */
         for (i = 0; i < PSY_LAME_NUM_SUBBLOCKS; i++) {
