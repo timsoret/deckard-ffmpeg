@@ -112,22 +112,36 @@ SECTION .text align=64
     SAVE_W16    [%1 + %3]    , m3
 %endmacro
 
-; DMVR_4xW16_OFF(dst, dst_stride, dst_stride3, src, src_stride, src_stride3, doff, soff)
-%macro DMVR_4xW16_OFF 8
-    LOAD_W16               m0, [%4 + %8]
-    LOAD_W16               m1, [%4 + %5 + %8]
-    LOAD_W16               m2, [%4 + 2 * %5 + %8]
-    LOAD_W16               m3, [%4 + %6 + %8]
-
-    SHIFT_W16              m0, m4
-    SHIFT_W16              m1, m4
-    SHIFT_W16              m2, m4
-    SHIFT_W16              m3, m4
-
-    SAVE_W16    [%1 + %7]         , m0
-    SAVE_W16    [%1 + %2 + %7]    , m1
-    SAVE_W16    [%1 + 2 * %2 + %7], m2
-    SAVE_W16    [%1 + %3 + %7]    , m3
+; Exact 4-pixel tail (cols 16..19) for 20-wide DMVR (8 bytes written per row, zero 2nd loop / zero imul)
+%macro DMVR_4xW4_TAIL 6 ; dst, ds, ds3, src, ss, ss3
+%if bd == 8
+    pmovzxbw             xm0, [%4 + 16]
+    pmovzxbw             xm1, [%4 + %5 + 16]
+    pmovzxbw             xm2, [%4 + 2 * %5 + 16]
+    pmovzxbw             xm3, [%4 + %6 + 16]
+    psllw                xm0, 2
+    psllw                xm1, 2
+    psllw                xm2, 2
+    psllw                xm3, 2
+%elif bd == 10
+    movq                 xm0, [%4 + 32]
+    movq                 xm1, [%4 + %5 + 32]
+    movq                 xm2, [%4 + 2 * %5 + 32]
+    movq                 xm3, [%4 + %6 + 32]
+%else ; bd == 12
+    movq                 xm0, [%4 + 32]
+    movq                 xm1, [%4 + %5 + 32]
+    movq                 xm2, [%4 + 2 * %5 + 32]
+    movq                 xm3, [%4 + %6 + 32]
+    pmulhrsw             xm0, xm4
+    pmulhrsw             xm1, xm4
+    pmulhrsw             xm2, xm4
+    pmulhrsw             xm3, xm4
+%endif
+    movq         [%1 + 32],          xm0
+    movq         [%1 + %2 + 32],     xm1
+    movq         [%1 + 2 * %2 + 32], xm2
+    movq         [%1 + %3 + 32],     xm3
 %endmacro
 
 ; buf += -stride * h + off
@@ -147,35 +161,7 @@ SECTION .text align=64
 ; void ff_vvc_dmvr_%1_avx2(int16_t *dst, const uint8_t *src, ptrdiff_t src_stride,
 ;     int height, intptr_t mx, intptr_t my, int width);
 %macro DMVR_AVX2 1
-%if %1 == 8
-cglobal vvc_dmvr_%1, 4, 8, 5, dst, src, ss, h, ds, ds3, w, ss3
-%define bd %1
-
-    LOAD_STRIDES
-
-    mov                   wd, wm
-    cmp                   wd, 16
-    jg                  .w20
-ALIGN 16
-.w16:
-    sub                   hd, 4
-    jl                  .end
-    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
-    NEXT_4_LINES           0
-    jmp                 .w16
-
-ALIGN 16
-.w20:
-    sub                   hd, 4
-    jl                  .end
-    DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
-    DMVR_4xW16_OFF      dstq, dsq, ds3q, srcq, ssq, ss3q, 32, 16
-    NEXT_4_LINES           0
-    jmp                 .w20
-.end:
-    RET
-%else
-cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
+cglobal vvc_dmvr_%1, 4, 8, 4 + (%1 > 10), dst, src, ss, h, ds, ds3, w, ss3
 %define bd %1
 
     LOAD_STRIDES
@@ -185,30 +171,26 @@ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
 %endif
 
     mov                   wd, wm
-    mov                   id, hd
+    cmp                   wd, 16
+    jg                  .w20
 ALIGN 32
 .w16:
-    sub                   id, 4
-    jl              .w16_end
+    sub                   hd, 4
+    jl                  .end
     DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
     NEXT_4_LINES           0
     jmp                 .w16
-.w16_end:
 
-    sub                   wd, 16
-    jl               .w4_end
-
-    OFFSET_TO_W4
-.w4:
+ALIGN 32
+.w20:
     sub                   hd, 4
-    jl               .w4_end
+    jl                  .end
     DMVR_4xW16          dstq, dsq, ds3q, srcq, ssq, ss3q
+    DMVR_4xW4_TAIL      dstq, dsq, ds3q, srcq, ssq, ss3q
     NEXT_4_LINES           0
-    jmp                 .w4
-.w4_end:
-
+    jmp                 .w20
+.end:
     RET
-%endif
 %endmacro
 
 ; Load bilinear weight coefficients:
