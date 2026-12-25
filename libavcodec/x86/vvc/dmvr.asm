@@ -460,35 +460,31 @@ ALIGN 32
     jmp                 .w16
 
 .w20_init:
-    movd                 xm10, [srcq + 16]
-    pmovzxbw             xm10, xm10
-    psllw                xm10, 2                 ; xm10[0..7] = r0[16..19] << 2
+    pmovzxbw             xm10, [srcq + 16]
+    psllw                xm10, 2                 ; xm10 = r0[16..23] << 2 (pure 128-bit XMM)
 ALIGN 32
 .w20:
     sub                   hd, 4
     jl                  .end
     DMVR_V8_4xW16_OFF   dstq, dsq, ds3q, srcq, ssq, ss3q, m0, 0, 0
-    ; 4-row-packed 4-px tail (cols 16..19): 1 YMM BILINEAR_10 vs 4x16-px pass
-    movd                  xm1, [srcq + ssq + 16]
-    movd                  xm5, [srcq + 2 * ssq + 16]
-    movd                  xm6, [srcq + ss3q + 16]
-    movd                  xm7, [srcq + 4 * ssq + 16]
-    punpckldq             xm1, xm5               ; [r1, r2]
-    punpckldq             xm6, xm7               ; [r3, r4]
-    punpcklqdq            xm1, xm6               ; [r1, r2, r3, r4] (16 uint8)
-    pmovzxbw               m1, xm1               ; [r1, r2 | r3, r4] (16 int16)
-    psllw                  m1, 2
-    vextracti128          xm3, m1, 1             ; [r3, r4]
-    punpcklqdq            xm2, xm10, xm1         ; [r0, r1]
-    vpalignr              xm4, xm3, xm1, 8       ; [r2, r3]
-    vinserti128            m2, m2, xm4, 1        ; [r0, r1 | r2, r3]
-    BILINEAR_10            m2, m1, m9, m5
-    vextracti128          xm5, m2, 1
-    movq        [dstq + 32],             xm2
-    movhps      [dstq + dsq + 32],       xm2
-    movq        [dstq + 2 * dsq + 32],   xm5
-    movhps      [dstq + ds3q + 32],      xm5
-    psrldq               xm10, xm3, 8            ; next r0 = r4[16..19] << 2
+    ; Pure 128-bit XMM 4-row tail (cols 16..19): zero cross-lane ops, zero movhps, exact 8B stores
+    pmovzxbw              xm1, [srcq + ssq + 16]
+    pmovzxbw              xm2, [srcq + 2 * ssq + 16]
+    pmovzxbw              xm3, [srcq + ss3q + 16]
+    pmovzxbw              xm4, [srcq + 4 * ssq + 16]
+    psllw                 xm1, 2
+    psllw                 xm2, 2
+    psllw                 xm3, 2
+    psllw                 xm4, 2
+    BILINEAR_10          xm10, xm1, xm9, xm5
+    BILINEAR_10           xm1, xm2, xm9, xm6
+    BILINEAR_10           xm2, xm3, xm9, xm7
+    BILINEAR_10           xm3, xm4, xm9, xm8
+    movq        [dstq + 32],             xm10
+    movq        [dstq + dsq + 32],       xm1
+    movq        [dstq + 2 * dsq + 32],   xm2
+    movq        [dstq + ds3q + 32],      xm3
+    movaps               xm10, xm4
     NEXT_4_LINES           0
     jmp                 .w20
 .end:

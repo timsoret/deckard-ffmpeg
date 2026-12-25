@@ -139,29 +139,33 @@ DIFF_BYTES_PROLOGUE
 %if HAVE_AVX2_EXTERNAL
 %if ARCH_X86_64
 INIT_YMM avx2
-cglobal diff_bytes, 4, 5, 4, dst, src1, src2, w, tmp0
-    cmp                 wq, 128
-    jl .check32
+cglobal diff_bytes, 4, 5, 4, dst, src1, src2, w, i
+    mov                 iq, wq
+    and                 iq, -128
+    jle .lt128
+    add               dstq, iq
+    add              src1q, iq
+    add              src2q, iq
+    neg                 iq
+ALIGN 32
 .loop128:
-    vmovdqu             m0, [src1q     ]
-    vmovdqu             m1, [src1q + 32]
-    vmovdqu             m2, [src1q + 64]
-    vmovdqu             m3, [src1q + 96]
-    vpsubb              m0, m0, [src2q     ]
-    vpsubb              m1, m1, [src2q + 32]
-    vpsubb              m2, m2, [src2q + 64]
-    vpsubb              m3, m3, [src2q + 96]
-    vmovdqu     [dstq     ], m0
-    vmovdqu     [dstq + 32], m1
-    vmovdqu     [dstq + 64], m2
-    vmovdqu     [dstq + 96], m3
-    add              src1q, 128
-    add              src2q, 128
-    add               dstq, 128
-    sub                 wq, 128
-    cmp                 wq, 128
-    jge .loop128
-.check32:
+    vmovdqu             m0, [src1q + iq]
+    vmovdqu             m1, [src1q + iq + 32]
+    vpsubb              m0, m0, [src2q + iq]
+    vpsubb              m1, m1, [src2q + iq + 32]
+    vmovdqu    [dstq + iq], m0
+    vmovdqu [dstq + iq + 32], m1
+    vmovdqu             m2, [src1q + iq + 64]
+    vmovdqu             m3, [src1q + iq + 96]
+    vpsubb              m2, m2, [src2q + iq + 64]
+    vpsubb              m3, m3, [src2q + iq + 96]
+    vmovdqu [dstq + iq + 64], m2
+    vmovdqu [dstq + iq + 96], m3
+    add                 iq, 128
+    jl .loop128
+    and                 wq, 127
+    jz .done
+.lt128:
     cmp                 wq, 32
     jl .check16
 .loop32:
@@ -188,9 +192,9 @@ cglobal diff_bytes, 4, 5, 4, dst, src1, src2, w, tmp0
     test                wq, wq
     jle .done
 .loop_s:
-    mov              tmp0b, [src1q]
-    sub              tmp0b, [src2q]
-    mov             [dstq], tmp0b
+    mov                 ib, [src1q]
+    sub                 ib, [src2q]
+    mov             [dstq], ib
     inc              src1q
     inc              src2q
     inc               dstq
