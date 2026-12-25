@@ -99,13 +99,17 @@ pd_1shl18:             times 8 dd (1 << 18)
 pd_65536:              times 8 dd 65536
 pd_1023:               times 8 dd 1023
 pw_1023:               times 16 dw 1023
+pw_511_ymm:            times 16 dw 511
+pw_32_ymm:             times 16 dw 32
 pw_16_ymm:             times 16 dw 16
+pd_4_ymm:              times 8 dd 4
 pd_neg_128shl19:       times 8 dd -(128 << 19)
 pd_128shl7:            times 8 dd (128 << 7)
 pb_yuv2nv12_interleave: times 2 db 0,  8, 1,  9, 2, 10, 3, 11, \
                                    4, 12, 5, 13, 6, 14, 7, 15
 pb_yuv2nv21_interleave: times 2 db 8,  0, 9,  1, 10, 2, 11, 3, \
                                   12,  4, 13, 5, 14, 6, 15, 7
+pb_dither_rot:         db 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7
 
 SECTION .text
 
@@ -547,6 +551,206 @@ yuv2plane1_fn 16, 5, 3
 %endif
 
 %undef movsx
+
+%if ARCH_X86_64
+%if HAVE_AVX2_EXTERNAL
+INIT_YMM avx2
+
+;-----------------------------------------------------------------------------
+; 256-bit AVX2 yuv2plane1_{8,9,10,16}: OOB-safe, bit-exact for all offsets,
+; zero Win64 XMM callee saves.
+;-----------------------------------------------------------------------------
+cglobal yuv2plane1_8, 5, 7, 3, src, dst, w, dither, offset, x, tmp
+    movsxd          wq, wd
+    test            wq, wq
+    jle .end
+    and        offsetd, 7
+    vmovq          xm2, [ditherq]
+    LEA           tmpq, pb_dither_rot
+    vmovq          xm0, [tmpq + offsetq]
+    vpshufb        xm2, xm2, xm0
+    vmovq      ditherq, xm2                 ; save rotated 8 dither bytes for .tail1
+    vpmovzxbw      xm2, xm2
+    vinserti128     m2, m2, xm2, 1          ; [d0..d7 | d0..d7] as 16 words
+
+    xor             xq, xq
+    lea           tmpq, [wq - 32]
+    cmp             xq, tmpq
+    jg .tail16
+.loop32:
+    vpaddsw         m0, m2, [srcq + xq*2]
+    vpaddsw         m1, m2, [srcq + xq*2 + 32]
+    vpsraw          m0, m0, 7
+    vpsraw          m1, m1, 7
+    vpackuswb       m0, m0, m1
+    vpermq          m0, m0, 0xD8
+    vmovdqu [dstq + xq], m0
+    add             xq, 32
+    cmp             xq, tmpq
+    jle .loop32
+.tail16:
+    lea           tmpq, [xq + 16]
+    cmp           tmpq, wq
+    jg .tail8
+    vpaddsw         m0, m2, [srcq + xq*2]
+    vpsraw          m0, m0, 7
+    vpackuswb       m0, m0, m0
+    vpermq          m0, m0, 0xD8
+    vmovdqu [dstq + xq], xm0
+    add             xq, 16
+.tail8:
+    lea           tmpq, [xq + 8]
+    cmp           tmpq, wq
+    jg .tail1
+    vpaddsw        xm0, xm2, [srcq + xq*2]
+    vpsraw         xm0, xm0, 7
+    vpackuswb      xm0, xm0, xm0
+    vmovq  [dstq + xq], xm0
+    add             xq, 8
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    movsx      offsetd, word [srcq + xq*2]
+    movzx         tmpd, ditherb
+    ror        ditherq, 8
+    add        offsetd, tmpd
+    sar        offsetd, 7
+    xor           tmpd, tmpd
+    test       offsetd, offsetd
+    cmovs      offsetd, tmpd
+    mov           tmpd, 255
+    cmp        offsetd, tmpd
+    cmovg      offsetd, tmpd
+    mov    [dstq + xq], offsetb
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+
+%macro YUV2PLANE1_NBPS_AVX2 3 ; %1 = bits (9/10), %2 = rnd_sym, %3 = max_sym
+cglobal yuv2plane1_%1, 3, 6, 5, src, dst, w, x, end, tmp
+    movsxd          wq, wd
+    test            wq, wq
+    jle .end
+    vmovdqa         m2, [%2]
+    vmovdqa         m3, [%3]
+    vpxor           m4, m4, m4
+    xor             xq, xq
+    lea           endq, [wq - 32]
+    cmp             xq, endq
+    jg .tail16
+.loop32:
+    vpaddsw         m0, m2, [srcq + xq*2]
+    vpaddsw         m1, m2, [srcq + xq*2 + 32]
+    vpsraw          m0, m0, 15 - %1
+    vpsraw          m1, m1, 15 - %1
+    vpmaxsw         m0, m0, m4
+    vpmaxsw         m1, m1, m4
+    vpminsw         m0, m0, m3
+    vpminsw         m1, m1, m3
+    vmovdqu [dstq + xq*2],      m0
+    vmovdqu [dstq + xq*2 + 32], m1
+    add             xq, 32
+    cmp             xq, endq
+    jle .loop32
+.tail16:
+    lea           endq, [xq + 16]
+    cmp           endq, wq
+    jg .tail8
+    vpaddsw         m0, m2, [srcq + xq*2]
+    vpsraw          m0, m0, 15 - %1
+    vpmaxsw         m0, m0, m4
+    vpminsw         m0, m0, m3
+    vmovdqu [dstq + xq*2], m0
+    add             xq, 16
+.tail8:
+    lea           endq, [xq + 8]
+    cmp           endq, wq
+    jg .tail1
+    vpaddsw        xm0, xm2, [srcq + xq*2]
+    vpsraw         xm0, xm0, 15 - %1
+    vpmaxsw        xm0, xm0, xm4
+    vpminsw        xm0, xm0, xm3
+    vmovdqu [dstq + xq*2], xm0
+    add             xq, 8
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    movsx         endd, word [srcq + xq*2]
+    add           endd, (1 << (14 - %1))
+    sar           endd, (15 - %1)
+    xor           tmpd, tmpd
+    test          endd, endd
+    cmovs         endd, tmpd
+    mov           tmpd, ((1 << %1) - 1)
+    cmp           endd, tmpd
+    cmovg         endd, tmpd
+    mov  [dstq + xq*2], endw
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endmacro
+
+YUV2PLANE1_NBPS_AVX2  9, pw_32_ymm, pw_511_ymm
+YUV2PLANE1_NBPS_AVX2 10, pw_16_ymm, pw_1023
+
+cglobal yuv2plane1_16, 3, 6, 5, src, dst, w, x, end, tmp
+    movsxd          wq, wd
+    test            wq, wq
+    jle .end
+    vmovdqa         m4, [pd_4_ymm]
+    xor             xq, xq
+    lea           endq, [wq - 16]
+    cmp             xq, endq
+    jg .tail8
+.loop16:
+    vpaddd          m0, m4, [srcq + xq*4]
+    vpaddd          m1, m4, [srcq + xq*4 + 32]
+    vpsrad          m0, m0, 3
+    vpsrad          m1, m1, 3
+    vpackusdw       m0, m0, m1
+    vpermq          m0, m0, 0xD8
+    vmovdqu [dstq + xq*2], m0
+    add             xq, 16
+    cmp             xq, endq
+    jle .loop16
+.tail8:
+    lea           endq, [xq + 8]
+    cmp           endq, wq
+    jg .tail1
+    vpaddd         xm0, xm4, [srcq + xq*4]
+    vpaddd         xm1, xm4, [srcq + xq*4 + 16]
+    vpsrad         xm0, xm0, 3
+    vpsrad         xm1, xm1, 3
+    vpackusdw      xm0, xm0, xm1
+    vmovdqu [dstq + xq*2], xm0
+    add             xq, 8
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    mov           endd, dword [srcq + xq*4]
+    add           endd, 4
+    sar           endd, 3
+    xor           tmpd, tmpd
+    test          endd, endd
+    cmovs         endd, tmpd
+    mov           tmpd, 65535
+    cmp           endd, tmpd
+    cmovg         endd, tmpd
+    mov  [dstq + xq*2], endw
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endif
+%endif
 
 ;-----------------------------------------------------------------------------
 ; AVX2 yuv2nv12cX implementation

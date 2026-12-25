@@ -1245,7 +1245,94 @@ planer_rgbxx_a_fn_decl rgbf32, 32, 1
 %if HAVE_AVX2_EXTERNAL
 SECTION_RODATA 32
 pb_deint_uv16: times 2 db 0,1, 4,5, 8,9, 12,13, 2,3, 6,7, 10,11, 14,15
+pw_00ff_ymm:   times 16 dw 0x00ff
 SECTION .text
+
+%macro NVXX_TO_UV_AVX2 1 ; %1 = nv12 or nv21
+INIT_YMM avx2
+cglobal %1ToUV, 6, 8, 5, dstU, dstV, u0, src1, src2, w, x, end
+    movsxd          wq, wd
+    xor             xq, xq
+    vmovdqa         m4, [pw_00ff_ymm]
+    lea           endq, [wq - 32]
+    cmp             xq, endq
+    jg .tail16
+.loop32:
+    vmovdqu         m0, [src1q + xq*2]
+    vmovdqu         m1, [src1q + xq*2 + 32]
+    vpand           m2, m0, m4
+    vpand           m3, m1, m4
+    vpsrlw          m0, m0, 8
+    vpsrlw          m1, m1, 8
+    vpackuswb       m2, m2, m3
+    vpackuswb       m0, m0, m1
+    vpermq          m2, m2, 0xD8
+    vpermq          m0, m0, 0xD8
+%ifidn %1, nv12
+    vmovdqu [dstUq + xq], m2
+    vmovdqu [dstVq + xq], m0
+%else
+    vmovdqu [dstVq + xq], m2
+    vmovdqu [dstUq + xq], m0
+%endif
+    add             xq, 32
+    cmp             xq, endq
+    jle .loop32
+.tail16:
+    lea           endq, [xq + 16]
+    cmp           endq, wq
+    jg .tail8
+    vmovdqu        xm0, [src1q + xq*2]
+    vmovdqu        xm1, [src1q + xq*2 + 16]
+    vpand          xm2, xm0, xm4
+    vpand          xm3, xm1, xm4
+    vpsrlw         xm0, xm0, 8
+    vpsrlw         xm1, xm1, 8
+    vpackuswb      xm2, xm2, xm3
+    vpackuswb      xm0, xm0, xm1
+%ifidn %1, nv12
+    vmovdqu [dstUq + xq], xm2
+    vmovdqu [dstVq + xq], xm0
+%else
+    vmovdqu [dstVq + xq], xm2
+    vmovdqu [dstUq + xq], xm0
+%endif
+    add             xq, 16
+.tail8:
+    lea           endq, [xq + 8]
+    cmp           endq, wq
+    jg .tail1
+    vmovdqu        xm0, [src1q + xq*2]
+    vpand          xm2, xm0, xm4
+    vpsrlw         xm0, xm0, 8
+    vpackuswb      xm2, xm2, xm0
+%ifidn %1, nv12
+    vmovq   [dstUq + xq], xm2
+    vmovhps [dstVq + xq], xm2
+%else
+    vmovq   [dstVq + xq], xm2
+    vmovhps [dstUq + xq], xm2
+%endif
+    add             xq, 8
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    movzx          u0d, byte [src1q + xq*2]
+    movzx         endd, byte [src1q + xq*2 + 1]
+%ifidn %1, nv12
+    mov   [dstUq + xq], u0b
+    mov   [dstVq + xq], endb
+%else
+    mov   [dstVq + xq], u0b
+    mov   [dstUq + xq], endb
+%endif
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endmacro
 
 %macro P01X_TO_Y_AVX2 2 ; %1 = name (p010/p012), %2 = shift (6/4)
 INIT_YMM avx2
@@ -1334,6 +1421,8 @@ INIT_YMM avx2
 planar_rgb_y_all_fn_decl
 planar_rgb_uv_all_fn_decl
 planar_rgb_a_all_fn_decl
+NVXX_TO_UV_AVX2 nv12
+NVXX_TO_UV_AVX2 nv21
 P01X_TO_Y_AVX2  p010, 6
 P01X_TO_Y_AVX2  p012, 4
 P01X_TO_UV_AVX2 p010, 6

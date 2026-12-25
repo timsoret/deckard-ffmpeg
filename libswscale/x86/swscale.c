@@ -252,7 +252,13 @@ SCALE_FUNCS_SSE(ssse3);
 SCALE_FUNCS_SSE(sse4);
 
 SCALE_FUNC(4, 8, 15, avx2);
+SCALE_FUNC(8, 8, 15, avx2);
 SCALE_FUNC(X4, 8, 15, avx2);
+SCALE_FUNC(1_id, 8, 15, avx2);
+SCALE_FUNC(4_half, 8, 15, avx2);
+SCALE_FUNC(8_half, 8, 15, avx2);
+SCALE_FUNC(12_half, 8, 15, avx2);
+SCALE_FUNC(4_up2, 8, 15, avx2);
 SCALE_FUNC(4, 10, 15, avx2);
 SCALE_FUNC(4, 12, 15, avx2);
 SCALE_FUNC(8, 10, 15, avx2);
@@ -384,6 +390,9 @@ void ff_yuv2plane1_ ## size ## _ ## opt(const int16_t *src, uint8_t *dst, int ds
 VSCALE_FUNCS(sse2, sse2);
 VSCALE_FUNC(16, sse4);
 VSCALE_FUNCS(avx, avx);
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+VSCALE_FUNCS(avx2, avx2);
+#endif
 
 #define INPUT_Y_FUNC(fmt, opt) \
 void ff_ ## fmt ## ToY_  ## opt(uint8_t *dst, const uint8_t *src, \
@@ -420,6 +429,8 @@ INPUT_FUNC(abgr, avx2);
 INPUT_FUNC(rgb24, avx2);
 INPUT_FUNC(bgr24, avx2);
 #if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+INPUT_UV_FUNC(nv12, avx2);
+INPUT_UV_FUNC(nv21, avx2);
 INPUT_Y_FUNC(p010LE, avx2);
 INPUT_Y_FUNC(p012LE, avx2);
 INPUT_UV_FUNC(p010LE, avx2);
@@ -939,24 +950,60 @@ switch(c->dstBpc){ \
     }
 
 #if ARCH_X86_64
-#define ASSIGN_AVX2_SCALE_FUNC(hscalefn, filtersize) \
-    switch (filtersize) { \
-    case 4:  hscalefn = ff_hscale8to15_4_avx2; break; \
-    default:  hscalefn = ff_hscale8to15_X4_avx2; break; \
-             break; \
-    }
-
-    if (EXTERNAL_AVX2_FAST(cpu_flags) && !(cpu_flags & AV_CPU_FLAG_SLOW_GATHER)) {
-        if ((c->srcBpc == 8) && (c->dstBpc <= 14)) {
-            ASSIGN_AVX2_SCALE_FUNC(c->hcScale, c->hChrFilterSize);
-            ASSIGN_AVX2_SCALE_FUNC(c->hyScale, c->hLumFilterSize);
-        }
-    }
-
     if (EXTERNAL_AVX2_FAST(cpu_flags)) {
 #if HAVE_AVX2_EXTERNAL
         if (c->dstBpc <= 14) {
-            if (c->srcBpc == 10) {
+            if (c->srcBpc == 8) {
+                if (is_hscale_identity_filter(c->hLumFilter, c->hLumFilterPos,
+                                              c->hLumFilterSize, c->opts.dst_w, c->opts.src_w)) {
+                    c->hyScale = ff_hscale8to15_1_id_avx2;
+                } else if (c->hLumFilterSize == 4) {
+                    if (is_hscale10_4_half_filter(c->hLumFilter, c->hLumFilterPos,
+                                                  c->opts.dst_w, c->opts.src_w))
+                        c->hyScale = ff_hscale8to15_4_half_avx2;
+                    else if (is_hscale10_4_up2_filter(c->hLumFilter, c->hLumFilterPos,
+                                                      c->opts.dst_w, c->opts.src_w))
+                        c->hyScale = ff_hscale8to15_4_up2_avx2;
+                    else
+                        c->hyScale = ff_hscale8to15_4_avx2;
+                } else if (c->hLumFilterSize == 8) {
+                    c->hyScale = is_hscale_half_const_filter(c->hLumFilter, c->hLumFilterPos,
+                                                             8, c->opts.dst_w, c->opts.src_w)
+                                     ? ff_hscale8to15_8_half_avx2
+                                     : ff_hscale8to15_8_avx2;
+                } else if (c->hLumFilterSize == 12 &&
+                           is_hscale_half_const_filter(c->hLumFilter, c->hLumFilterPos,
+                                                       12, c->opts.dst_w, c->opts.src_w)) {
+                    c->hyScale = ff_hscale8to15_12_half_avx2;
+                } else if ((c->hLumFilterSize & 3) == 0 && c->hLumFilterSize > 8) {
+                    c->hyScale = ff_hscale8to15_X4_avx2;
+                }
+
+                if (is_hscale_identity_filter(c->hChrFilter, c->hChrFilterPos,
+                                              c->hChrFilterSize, c->chrDstW, c->chrSrcW)) {
+                    c->hcScale = ff_hscale8to15_1_id_avx2;
+                } else if (c->hChrFilterSize == 4) {
+                    if (is_hscale10_4_half_filter(c->hChrFilter, c->hChrFilterPos,
+                                                  c->chrDstW, c->chrSrcW))
+                        c->hcScale = ff_hscale8to15_4_half_avx2;
+                    else if (is_hscale10_4_up2_filter(c->hChrFilter, c->hChrFilterPos,
+                                                      c->chrDstW, c->chrSrcW))
+                        c->hcScale = ff_hscale8to15_4_up2_avx2;
+                    else
+                        c->hcScale = ff_hscale8to15_4_avx2;
+                } else if (c->hChrFilterSize == 8) {
+                    c->hcScale = is_hscale_half_const_filter(c->hChrFilter, c->hChrFilterPos,
+                                                             8, c->chrDstW, c->chrSrcW)
+                                     ? ff_hscale8to15_8_half_avx2
+                                     : ff_hscale8to15_8_avx2;
+                } else if (c->hChrFilterSize == 12 &&
+                           is_hscale_half_const_filter(c->hChrFilter, c->hChrFilterPos,
+                                                       12, c->chrDstW, c->chrSrcW)) {
+                    c->hcScale = ff_hscale8to15_12_half_avx2;
+                } else if ((c->hChrFilterSize & 3) == 0 && c->hChrFilterSize > 8) {
+                    c->hcScale = ff_hscale8to15_X4_avx2;
+                }
+            } else if (c->srcBpc == 10) {
                 if (is_hscale_identity_filter(c->hLumFilter, c->hLumFilterPos,
                                               c->hLumFilterSize, c->opts.dst_w, c->opts.src_w)) {
                     c->hyScale = ff_hscale10to15_1_id_avx2;
@@ -1042,6 +1089,7 @@ switch(c->dstBpc){ \
                     c->hcScale = ff_hscale12to15_X4_avx2;
             }
         }
+        ASSIGN_VSCALE_FUNC(c->yuv2plane1, avx2);
         if (c->dstBpc == 8 && !c->use_mmx_vfilter)
             c->yuv2planeX = ff_yuv2planeX_8_avx2;
 #endif
@@ -1054,6 +1102,12 @@ switch(c->dstBpc){ \
             case_rgb(abgr,  ABGR,  avx2);
             case_rgb(argb,  ARGB,  avx2);
 #if HAVE_AVX2_EXTERNAL
+            case AV_PIX_FMT_NV12:
+                c->chrToYV12 = ff_nv12ToUV_avx2;
+                break;
+            case AV_PIX_FMT_NV21:
+                c->chrToYV12 = ff_nv21ToUV_avx2;
+                break;
             case AV_PIX_FMT_P010LE:
                 c->lumToYV12 = ff_p010LEToY_avx2;
                 c->chrToYV12 = ff_p010LEToUV_avx2;

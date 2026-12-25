@@ -23,7 +23,7 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA
+SECTION_RODATA 64
 
 ; below variables are named like mask_dwXY, which means to preserve dword No.X & No.Y
 mask_dw036 : db -1, -1,  0,  0,  0,  0, -1, -1,  0,  0,  0,  0, -1, -1,  0,  0
@@ -32,12 +32,24 @@ mask_dw25  : db  0,  0,  0,  0, -1, -1,  0,  0,  0,  0, -1, -1,  0,  0,  0,  0
 rgb24_shuf1: db  0,  1,  6,  7, 12, 13,  2,  3,  8,  9, 14, 15,  4,  5, 10, 11
 rgb24_shuf2: db 10, 11,  0,  1,  6,  7, 12, 13,  2,  3,  8,  9, 14, 15,  4,  5
 rgb24_shuf3: db  4,  5, 10, 11,  0,  1,  6,  7, 12, 13,  2,  3,  8,  9, 14, 15
-gbrp_shuf  : db  0,  8,  1,  9,  2, 10,  3, 11,  4, 12,  5, 13,  6, 14,  7, 15
-pw_00ff: times 8 dw 255
-pb_f8:   times 16 db 248
-pb_e0:   times 16 db 224
-pb_03:   times 16 db 3
-pb_07:   times 16 db 7
+ALIGN 64
+gbrp_shuf  : times 4 db  0,  8,  1,  9,  2, 10,  3, 11,  4, 12,  5, 13,  6, 14,  7, 15
+pw_00ff    : times 32 dw 255
+pb_f8      : times 64 db 248
+pb_e0      : times 64 db 224
+pb_03      : times 64 db 3
+pb_07      : times 64 db 7
+; Direct scatter-shuffle masks for AVX2/AVX-512 RGB24/BGR24 from packuswb(even, odd)
+rgb24_c0_0 : times 4 db  0, -1, -1,  8, -1, -1,  1, -1, -1,  9, -1, -1,  2, -1, -1, 10
+rgb24_c1_0 : times 4 db -1,  0, -1, -1,  8, -1, -1,  1, -1, -1,  9, -1, -1,  2, -1, -1
+rgb24_c2_0 : times 4 db -1, -1,  0, -1, -1,  8, -1, -1,  1, -1, -1,  9, -1, -1,  2, -1
+rgb24_c0_1 : times 4 db -1, -1,  3, -1, -1, 11, -1, -1,  4, -1, -1, 12, -1, -1,  5, -1
+rgb24_c1_1 : times 4 db 10, -1, -1,  3, -1, -1, 11, -1, -1,  4, -1, -1, 12, -1, -1,  5
+rgb24_c2_1 : times 4 db -1, 10, -1, -1,  3, -1, -1, 11, -1, -1,  4, -1, -1, 12, -1, -1
+rgb24_c0_2 : times 4 db -1, 13, -1, -1,  6, -1, -1, 14, -1, -1,  7, -1, -1, 15, -1, -1
+rgb24_c1_2 : times 4 db -1, -1, 13, -1, -1,  6, -1, -1, 14, -1, -1,  7, -1, -1, 15, -1
+rgb24_c2_2 : times 4 db  5, -1, -1, 13, -1, -1,  6, -1, -1, 14, -1, -1,  7, -1, -1, 15
+perm_rgb32_zmm: dd 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15
 
 SECTION .text
 
@@ -326,4 +338,331 @@ yuv2rgb_fn yuv,  rgb, 15
 yuv2rgb_fn yuv,  rgb, 16
 %if ARCH_X86_64
 yuv2rgb_fn yuv,  gbrp, 24
+
+;-----------------------------------------------------------------------------
+; 256-bit AVX2 (32 px/iter) and 512-bit AVX-512 (64 px/iter) YUV -> RGB/BGR
+;-----------------------------------------------------------------------------
+%macro yuv2rgb_fn_wide 3
+
+%if %3 == 32
+    %ifidn %1, yuva
+    %define parameters index, image, pu_index, pv_index, pointer_c_dither, py_2index, pa_2index
+    %define GPR_num 7
+    %else
+    %define parameters index, image, pu_index, pv_index, pointer_c_dither, py_2index
+    %define GPR_num 6
+    %endif
+%else
+    %ifidn %2, gbrp
+    %define parameters index, image, dst_b, dst_r, pu_index, pv_index, pointer_c_dither, py_2index
+    %define GPR_num 8
+    %else
+    %define parameters index, image, pu_index, pv_index, pointer_c_dither, py_2index
+    %define GPR_num 6
+    %endif
 %endif
+
+%if mmsize == 64 && %3 == 32
+    %define reg_num 17
+%elif mmsize == 64 && (%3 == 15 || %3 == 16)
+    %define reg_num 19
+%else
+    %define reg_num 16
+%endif
+
+%define y_offset m8
+%define u_offset m9
+%define v_offset m10
+%define ug_coff  m11
+%define vg_coff  m12
+%define y_coff   m13
+%define ub_coff  m14
+%define vr_coff  m15
+
+%ifidn %2, rgb
+%define m_red  m1
+%define m_blue m0
+%else
+%define m_red  m0
+%define m_blue m1
+%endif
+
+cglobal %1_420_%2%3, GPR_num, GPR_num, reg_num, parameters
+    movsxd       indexq, indexd
+    vpbroadcastq y_offset, qword [pointer_c_ditherq + 8  * 8]
+    vpbroadcastq u_offset, qword [pointer_c_ditherq + 9  * 8]
+    vpbroadcastq v_offset, qword [pointer_c_ditherq + 10 * 8]
+    vpbroadcastq ug_coff,  qword [pointer_c_ditherq + 7  * 8]
+    vpbroadcastq vg_coff,  qword [pointer_c_ditherq + 6  * 8]
+    vpbroadcastq y_coff,   qword [pointer_c_ditherq + 3  * 8]
+    vpbroadcastq ub_coff,  qword [pointer_c_ditherq + 5  * 8]
+    vpbroadcastq vr_coff,  qword [pointer_c_ditherq + 4  * 8]
+%if mmsize == 64 && %3 == 32
+    mova         m16, [perm_rgb32_zmm]
+%elif mmsize == 64 && (%3 == 15 || %3 == 16)
+    vpbroadcastq m16, qword [pointer_c_ditherq + 0 * 8] ; red_dither
+    vpbroadcastq m17, qword [pointer_c_ditherq + 1 * 8] ; green_dither
+    vpbroadcastq m18, qword [pointer_c_ditherq + 2 * 8] ; blue_dither
+%endif
+
+.loop0:
+%if mmsize == 64
+    vpmovzxbw    m0, yword [pu_indexq + indexq]
+    vpmovzxbw    m1, yword [pv_indexq + indexq]
+%else
+    vpmovzxbw    m0, oword [pu_indexq + indexq]
+    vpmovzxbw    m1, oword [pv_indexq + indexq]
+%endif
+    movu         m6, [py_2indexq + 2 * indexq]
+    vpsrlw       m7, m6, 8
+    vpsllw       m6, m6, 8
+    vpsrlw       m6, m6, 5                  ; Y_even << 3
+    vpsllw       m7, m7, 3                  ; Y_odd  << 3
+    vpsllw       m0, m0, 3                  ; U      << 3
+    vpsllw       m1, m1, 3                  ; V      << 3
+
+    vpsubsw      m0, m0, u_offset
+    vpsubsw      m1, m1, v_offset
+    vpsubw       m6, m6, y_offset
+    vpsubw       m7, m7, y_offset
+
+    vpmulhw      m2, m0, ug_coff
+    vpmulhw      m3, m1, vg_coff
+    vpmulhw      m6, m6, y_coff
+    vpmulhw      m7, m7, y_coff
+    vpmulhw      m0, m0, ub_coff
+    vpmulhw      m1, m1, vr_coff
+
+    vpaddsw      m2, m2, m3
+
+    vpaddsw      m3, m7, m0                 ; B_odd
+    vpaddsw      m5, m7, m1                 ; R_odd
+    vpaddsw      m7, m7, m2                 ; G_odd
+    vpaddsw      m0, m0, m6                 ; B_even
+    vpaddsw      m1, m1, m6                 ; R_even
+    vpaddsw      m2, m2, m6                 ; G_even
+
+%if %3 == 24
+    vpackuswb    m0, m0, m3                 ; B [even | odd] per lane
+    vpackuswb    m1, m1, m5                 ; R [even | odd] per lane
+    vpackuswb    m2, m2, m7                 ; G [even | odd] per lane
+%ifidn %2, gbrp
+%define depth 1
+    vpshufb      m0, m0, [gbrp_shuf]
+    vpshufb      m1, m1, [gbrp_shuf]
+    vpshufb      m2, m2, [gbrp_shuf]
+    movu         [imageq], m2
+    movu         [dst_bq], m0
+    movu         [dst_rq], m1
+    add          dst_bq, mmsize
+    add          dst_rq, mmsize
+%else ; RGB24 / BGR24
+%define depth 3
+    vpshufb      m3, m_red,  [rgb24_c0_0]
+    vpshufb      m4, m2,     [rgb24_c1_0]
+    vpshufb      m5, m_blue, [rgb24_c2_0]
+    por          m3, m3, m4
+    por          m3, m3, m5                 ; chunk 0: [A0 | B0 (| C0 | D0)]
+
+    vpshufb      m4, m_red,  [rgb24_c0_1]
+    vpshufb      m5, m2,     [rgb24_c1_1]
+    vpshufb      m6, m_blue, [rgb24_c2_1]
+    por          m4, m4, m5
+    por          m4, m4, m6                 ; chunk 1: [A1 | B1 (| C1 | D1)]
+
+    vpshufb      m5, m_red,  [rgb24_c0_2]
+    vpshufb      m6, m2,     [rgb24_c1_2]
+    vpshufb      m7, m_blue, [rgb24_c2_2]
+    por          m5, m5, m6
+    por          m5, m5, m7                 ; chunk 2: [A2 | B2 (| C2 | D2)]
+
+%if mmsize == 32
+    vperm2i128   m0, m3, m4, 0x20           ; [A0 | A1]
+    vperm2i128   m1, m5, m3, 0x30           ; [A2 | B0]
+    vperm2i128   m2, m4, m5, 0x31           ; [B1 | B2]
+    movu         [imageq +  0], m0
+    movu         [imageq + 32], m1
+    movu         [imageq + 64], m2
+%else ; mmsize == 64
+    vshufi64x2   m6, m3, m4, 0x44           ; [A0, B0, A1, B1]
+    vshufi64x2   m7, m5, m3, 0x98           ; [A2, C2, B0, C0]
+    vshufi64x2   m0, m6, m7, 0x88           ; [A0, A1, A2, B0]
+    vshufi64x2   m6, m4, m5, 0xD9           ; [B1, C1, B2, D2]
+    vshufi64x2   m7, m3, m4, 0xEE           ; [C0, D0, C1, D1]
+    vshufi64x2   m1, m6, m7, 0x88           ; [B1, B2, C0, C1]
+    vshufi64x2   m2, m5, m7, 0xDE           ; [C2, D2, D0, D1]
+    vshufi64x2   m2, m2, m2, 0x78           ; [C2, D0, D1, D2]
+    movu         [imageq +   0], m0
+    movu         [imageq +  64], m1
+    movu         [imageq + 128], m2
+%endif
+%endif ; gbrp / rgb24
+%else ; RGB32 / BGR32 / ABGR32 / ARGB32 / RGB15 / RGB16 / BGR15 / BGR16
+    vpackuswb    m0, m0, m1                 ; [Be | Re]
+    vpackuswb    m3, m3, m5                 ; [Bo | Ro]
+    vpackuswb    m2, m2, m7                 ; [Ge | Go]
+    vpunpckhbw   m1, m0, m3                 ; R0..R15 | R16..R31 ...
+    vpunpcklbw   m0, m0, m3                 ; B0..B15 | B16..B31 ...
+    vpshufb      m2, m2, [gbrp_shuf]        ; G0..G15 | G16..G31 ...
+
+%if %3 == 32
+%define depth 4
+%ifidn %1, yuv
+%if mmsize == 64
+    vpternlogd   m3, m3, m3, 0xFF
+%else
+    vpcmpeqd     m3, m3, m3
+%endif
+%else
+    movu         m3, [pa_2indexq + 2 * indexq]
+%endif
+
+%if mmsize == 64
+    vpermd       m0, m16, m0
+    vpermd       m1, m16, m1
+    vpermd       m2, m16, m2
+%ifidn %1, yuva
+    vpermd       m3, m16, m3
+%endif
+%endif
+
+%ifidn %2, rgb                              ; BGRA: [B, G, R, A]
+    vpunpcklbw   m4, m0, m2
+    vpunpckhbw   m5, m0, m2
+    vpunpcklbw   m6, m1, m3
+    vpunpckhbw   m7, m1, m3
+%elifidn %2, bgr                            ; RGBA: [R, G, B, A]
+    vpunpcklbw   m4, m1, m2
+    vpunpckhbw   m5, m1, m2
+    vpunpcklbw   m6, m0, m3
+    vpunpckhbw   m7, m0, m3
+%elifidn %2, abgr                           ; ABGR: [A, B, G, R]
+    vpunpcklbw   m4, m3, m0
+    vpunpckhbw   m5, m3, m0
+    vpunpcklbw   m6, m2, m1
+    vpunpckhbw   m7, m2, m1
+%else                                       ; ARGB: [A, R, G, B]
+    vpunpcklbw   m4, m3, m1
+    vpunpckhbw   m5, m3, m1
+    vpunpcklbw   m6, m2, m0
+    vpunpckhbw   m7, m2, m0
+%endif
+    vpunpcklwd   m0, m4, m6
+    vpunpckhwd   m1, m4, m6
+    vpunpcklwd   m2, m5, m7
+    vpunpckhwd   m3, m5, m7
+
+%if mmsize == 32
+    vperm2i128   m4, m0, m1, 0x20
+    vperm2i128   m5, m2, m3, 0x20
+    vperm2i128   m6, m0, m1, 0x31
+    vperm2i128   m7, m2, m3, 0x31
+    movu         [imageq +  0], m4
+    movu         [imageq + 32], m5
+    movu         [imageq + 64], m6
+    movu         [imageq + 96], m7
+%else ; mmsize == 64 (already in linear order via vpermd!)
+    movu         [imageq +   0], m0
+    movu         [imageq +  64], m1
+    movu         [imageq + 128], m2
+    movu         [imageq + 192], m3
+%endif
+%else ; RGB15 / RGB16 / BGR15 / BGR16
+%define depth 2
+%if %3 == 15
+%define gmask pb_03
+%define isRGB15 1
+%else
+%define gmask pb_07
+%define isRGB15 0
+%endif
+%if mmsize == 64
+    vpaddusb     m0, m0, m18                ; B + blue_dither
+    vpaddusb     m2, m2, m17                ; G + green_dither
+    vpaddusb     m1, m1, m16                ; R + red_dither
+%else
+    vpbroadcastq m3, qword [pointer_c_ditherq + 0 * 8] ; red_dither
+    vpbroadcastq m4, qword [pointer_c_ditherq + 1 * 8] ; green_dither
+    vpbroadcastq m5, qword [pointer_c_ditherq + 2 * 8] ; blue_dither
+    vpaddusb     m0, m0, m5                 ; B + blue_dither
+    vpaddusb     m2, m2, m4                 ; G + green_dither
+    vpaddusb     m1, m1, m3                 ; R + red_dither
+%endif
+    pand         m0, m0, [pb_f8]
+    pand         m1, m1, [pb_f8]
+    vpsrlw       m3, m2, 5 + isRGB15
+    vpsllw       m2, m2, 3 - isRGB15
+    vpsrlw       m_blue, m_blue, 3
+%if isRGB15
+    vpsrlw       m_red, m_red, 1
+%endif
+    pand         m2, m2, [pb_e0]
+    pand         m3, m3, [gmask]
+    por          m_blue, m_blue, m2
+    por          m_red,  m_red,  m3
+    vpunpcklbw   m2, m_blue, m_red
+    vpunpckhbw   m3, m_blue, m_red
+%if mmsize == 32
+    vperm2i128   m0, m2, m3, 0x20
+    vperm2i128   m1, m2, m3, 0x31
+    movu         [imageq +  0], m0
+    movu         [imageq + 32], m1
+%else ; mmsize == 64
+    vshufi64x2   m0, m2, m3, 0x44
+    vshufi64x2   m1, m2, m3, 0xEE
+    vshufi64x2   m0, m0, m0, 0xD8
+    vshufi64x2   m1, m1, m1, 0xD8
+    movu         [imageq +  0], m0
+    movu         [imageq + 64], m1
+%endif
+%endif ; RGB32 / RGB15/16
+%endif ; 24 / 15,16,32
+
+    add          imageq, mmsize * depth
+    add          indexq, mmsize / 2
+    jns .end
+    cmp          indexq, -(mmsize / 2)
+    jle .loop0
+    ; overlap-last-block tail (even pixel offset preserves dither phase)
+    add          indexq, mmsize / 2
+    imul         indexq, 2 * depth
+    sub          imageq, indexq
+%ifidn %2, gbrp
+    sub          dst_bq, indexq
+    sub          dst_rq, indexq
+%endif
+    mov          indexq, -(mmsize / 2)
+    jmp .loop0
+
+.end:
+    RET
+%endmacro
+
+%macro yuv2rgb_fn_wide_all 0
+yuv2rgb_fn_wide yuv,  rgb,  24
+yuv2rgb_fn_wide yuv,  bgr,  24
+yuv2rgb_fn_wide yuv,  rgb,  32
+yuv2rgb_fn_wide yuv,  bgr,  32
+yuv2rgb_fn_wide yuv,  abgr, 32
+yuv2rgb_fn_wide yuv,  argb, 32
+yuv2rgb_fn_wide yuva, rgb,  32
+yuv2rgb_fn_wide yuva, bgr,  32
+yuv2rgb_fn_wide yuva, abgr, 32
+yuv2rgb_fn_wide yuva, argb, 32
+yuv2rgb_fn_wide yuv,  rgb,  15
+yuv2rgb_fn_wide yuv,  rgb,  16
+yuv2rgb_fn_wide yuv,  bgr,  15
+yuv2rgb_fn_wide yuv,  bgr,  16
+yuv2rgb_fn_wide yuv,  gbrp, 24
+%endmacro
+
+%if HAVE_AVX2_EXTERNAL
+INIT_YMM avx2
+yuv2rgb_fn_wide_all
+%endif
+
+%if HAVE_AVX512_EXTERNAL
+INIT_ZMM avx512
+yuv2rgb_fn_wide_all
+%endif
+%endif ; ARCH_X86_64
