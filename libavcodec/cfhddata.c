@@ -21,6 +21,8 @@
 #include <stdint.h>
 
 #include "libavutil/attributes.h"
+#include "libavutil/avassert.h"
+#include "libavutil/thread.h"
 
 #include "cfhd.h"
 #include "vlc.h"
@@ -28,11 +30,21 @@
 #define NB_VLC_TABLE_9   (71 + 3)
 #define NB_VLC_TABLE_18 (263 + 1)
 
+/* Static shared 12-bit VLC tables (primary 4096 entries = 16 KB L1D-hot) */
+#define CFHD_TABLE_9_SIZE   8742
+#define CFHD_TABLE_18_SIZE 21886
+
 typedef struct CFHD_RL_ELEM {
     uint16_t run;
     uint8_t level;
     uint8_t len;
 } CFHD_RL_ELEM;
+
+typedef struct CFHD_RL_TMP {
+    int16_t level;
+    int8_t  len8;
+    uint16_t run;
+} CFHD_RL_TMP;
 
 static const CFHD_RL_ELEM table_9_vlc[NB_VLC_TABLE_9] = {
     {   1,   0,  1 }, {   1,   1,  2 }, {   1,   2,  4 }, {   1,   3,  5 },
@@ -125,15 +137,18 @@ static const CFHD_RL_ELEM table_18_vlc[NB_VLC_TABLE_18] = {
     {   1,  29, 12 }, {   1,  18, 10 }, {   1,   8,  7 }, {   1,   2,  3 },
 };
 
-static av_cold int cfhd_init_vlc(CFHD_RL_VLC_ELEM out[], unsigned out_size,
-                                 const CFHD_RL_ELEM table_vlc[], unsigned table_size,
-                                 CFHD_RL_VLC_ELEM tmp[], void *logctx)
+static CFHDVlcElem cfhd_table_9_static[CFHD_TABLE_9_SIZE];
+static CFHDVlcElem cfhd_table_18_static[CFHD_TABLE_18_SIZE];
+static AVOnce cfhd_vlc_once = AV_ONCE_INIT;
+static int cfhd_vlc_init_ret = 0;
+
+static av_cold int cfhd_init_vlc(CFHDVlcElem out[], unsigned max_size,
+                                 const CFHD_RL_ELEM table_vlc[], unsigned table_size)
 {
+    CFHD_RL_TMP tmp[NB_VLC_TABLE_18 * 2];
     VLC vlc;
     unsigned j;
     int ret;
-
-    /** Similar to dv.c, generate signed VLC tables **/
 
     for (unsigned i = j = 0; i < table_size; i++, j++) {
         tmp[j].len8  = table_vlc[i].len;
@@ -150,50 +165,88 @@ static av_cold int cfhd_init_vlc(CFHD_RL_VLC_ELEM out[], unsigned out_size,
         }
     }
 
-    ret = ff_vlc_init_from_lengths(&vlc, VLC_BITS, j,
+    ret = ff_vlc_init_from_lengths(&vlc, CFHD_VLC_BITS, j,
                                    &tmp[0].len8, sizeof(tmp[0]),
-                                   NULL, 0, 0, 0, 0, logctx);
+                                   NULL, 0, 0, 0, 0, NULL);
     if (ret < 0)
         return ret;
-    av_assert0(vlc.table_size == out_size);
+    av_assert0((unsigned)vlc.table_size == max_size);
+    av_assert0(vlc.table_size <= 32767);
 
-    for (unsigned i = out_size; i-- > 0;) {
+    for (unsigned i = 0; i < (unsigned)vlc.table_size; i++) {
         int code = vlc.table[i].sym;
         int len  = vlc.table[i].len;
-        int level, run;
 
-        if (len < 0) { // more bits needed
-            run   = 0;
-            level = code;
+        av_assert0(len != 0);
+        if (len < 0) {
+            out[i].val   = (int16_t)code;
+            out[i].len   = (int8_t)len;
+            out[i].flags = 0;
         } else {
-            run   = tmp[code].run;
-            level = tmp[code].level;
+            int run   = tmp[code].run;
+            int level = tmp[code].level;
+            if (!run) {
+                /* escape */
+                out[i].val   = 0;
+                out[i].len   = (int8_t)len;
+                out[i].flags = 1;
+            } else if (!level) {
+                /* zero run (run >= 1) */
+                out[i].val   = (int16_t)run;
+                out[i].len   = (int8_t)len;
+                out[i].flags = 1;
+            } else {
+                /* single non-zero coeff (run == 1) */
+                av_assert0(run == 1);
+                out[i].val   = (int16_t)level;
+                out[i].len   = (int8_t)len;
+                out[i].flags = 0;
+            }
         }
-        out[i].len8  = len;
-        out[i].level = level;
-        out[i].run   = run;
     }
     ff_vlc_free(&vlc);
+
+    /* Pack multi-zero runs (1..12 consecutive 1-bit '0' symbols) into primary entries [0..2047].
+     * Every codeword other than {run=1, level=0} starts with bit '1', so any prefix starting
+     * with k leading zero bits decodes to exactly k consecutive zero coefficients. */
+    av_assert0(out[0].len == 1 && out[0].flags == 1 && out[0].val == 1);
+    out[0].val   = CFHD_VLC_BITS;
+    out[0].len   = CFHD_VLC_BITS;
+    out[0].flags = 1;
+    for (unsigned i = 1; i < (1U << (CFHD_VLC_BITS - 1)); i++) {
+        int k = 0;
+        unsigned mask = 1U << (CFHD_VLC_BITS - 1);
+        while (!(i & mask)) {
+            k++;
+            mask >>= 1;
+        }
+        out[i].val   = (int16_t)k;
+        out[i].len   = (int8_t)k;
+        out[i].flags = 1;
+    }
 
     return 0;
 }
 
+static av_cold void cfhd_init_vlcs_once(void)
+{
+    int ret = cfhd_init_vlc(cfhd_table_18_static, CFHD_TABLE_18_SIZE,
+                            table_18_vlc, FF_ARRAY_ELEMS(table_18_vlc));
+    if (ret < 0) {
+        cfhd_vlc_init_ret = ret;
+        return;
+    }
+    ret = cfhd_init_vlc(cfhd_table_9_static, CFHD_TABLE_9_SIZE,
+                        table_9_vlc, FF_ARRAY_ELEMS(table_9_vlc));
+    cfhd_vlc_init_ret = ret;
+}
+
 av_cold int ff_cfhd_init_vlcs(CFHDContext *s)
 {
-    int ret;
-
-    /* Table 18 - we reuse the unused table_9_rl_vlc as scratch buffer here */
-    ret = cfhd_init_vlc(s->table_18_rl_vlc, FF_ARRAY_ELEMS(s->table_18_rl_vlc),
-                        table_18_vlc,       FF_ARRAY_ELEMS(table_18_vlc),
-                        s->table_9_rl_vlc, s->avctx);
-    if (ret < 0)
-        return ret;
-    /* Table 9 - table_9_rl_vlc itself is used as scratch buffer; it works
-     * because we are counting down in the final loop */
-    ret = cfhd_init_vlc(s->table_9_rl_vlc, FF_ARRAY_ELEMS(s->table_9_rl_vlc),
-                        table_9_vlc,       FF_ARRAY_ELEMS(table_9_vlc),
-                        s->table_9_rl_vlc, s->avctx);
-    if (ret < 0)
-        return ret;
+    ff_thread_once(&cfhd_vlc_once, cfhd_init_vlcs_once);
+    if (cfhd_vlc_init_ret < 0)
+        return cfhd_vlc_init_ret;
+    s->table_9_vlc  = cfhd_table_9_static;
+    s->table_18_vlc = cfhd_table_18_static;
     return 0;
 }

@@ -32,10 +32,21 @@ typedef struct CFHDEncDSPContext {
                         ptrdiff_t in_stride, ptrdiff_t low_stride,
                         ptrdiff_t high_stride,
                         int width, int height);
+
+    void (*vert_filter_div4)(const int16_t *input, int16_t *low, int16_t *high,
+                             ptrdiff_t in_stride, ptrdiff_t low_stride,
+                             ptrdiff_t high_stride,
+                             int width, int height);
+
+    void (*quantize_band)(int16_t *input, int width, ptrdiff_t a_width,
+                          int height, unsigned quantization);
+
+    void (*nonzero_mask)(const int16_t *src, uint64_t *mask, int width);
 } CFHDEncDSPContext;
 
 void ff_cfhdencdsp_init(CFHDEncDSPContext *c);
 
 void ff_cfhdencdsp_init_x86(CFHDEncDSPContext *c);
+void ff_cfhdencdsp_init_aarch64(CFHDEncDSPContext *c);
 
 #endif /* AVCODEC_CFHDENCDSP_H */

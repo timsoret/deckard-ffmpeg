@@ -28,10 +28,20 @@ typedef struct CFHDDSPContext {
                          const int16_t *high, ptrdiff_t high_stride,
                          int width, int height);
 
+    void (*horiz_filter_shl2)(int16_t *output, ptrdiff_t out_stride,
+                              const int16_t *low, ptrdiff_t low_stride,
+                              const int16_t *high, ptrdiff_t high_stride,
+                              int width, int height);
+
     void (*vert_filter)(int16_t *output, ptrdiff_t out_stride,
                         const int16_t *low, ptrdiff_t low_stride,
                         const int16_t *high, ptrdiff_t high_stride,
                         int width, int height);
+
+    void (*vert_filter_mid)(int16_t *output, ptrdiff_t out_stride,
+                            const int16_t *low, ptrdiff_t low_stride,
+                            const int16_t *high, ptrdiff_t high_stride,
+                            int width, int height);
 
     void (*horiz_filter_clip)(int16_t *output, const int16_t *low, const int16_t *high,
                               int width, int bpc);
@@ -40,5 +50,6 @@ typedef struct CFHDDSPContext {
 void ff_cfhddsp_init(CFHDDSPContext *c, int format, int bayer);
 
 void ff_cfhddsp_init_x86(CFHDDSPContext *c, int format, int bayer);
+void ff_cfhddsp_init_aarch64(CFHDDSPContext *c, int format, int bayer);
 
 #endif /* AVCODEC_CFHDDSP_H */

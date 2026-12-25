@@ -77,6 +77,28 @@ static void vert_filter(int16_t *output, ptrdiff_t out_stride,
     }
 }
 
+static void vert_filter_mid(int16_t *output, ptrdiff_t out_stride,
+                            const int16_t *low, ptrdiff_t low_stride,
+                            const int16_t *high, ptrdiff_t high_stride,
+                            int width, int height)
+{
+    for (int y = 0; y < height; y++) {
+        const int16_t *lp = low  + (y - 1) * low_stride;
+        const int16_t *lc = low  +  y      * low_stride;
+        const int16_t *ln = low  + (y + 1) * low_stride;
+        const int16_t *hc = high +  y      * high_stride;
+        int16_t *o0 = output + (2 * y + 0) * out_stride;
+        int16_t *o1 = output + (2 * y + 1) * out_stride;
+
+        for (int x = 0; x < width; x++) {
+            int16_t tmp0 = (lp[x] - ln[x] + 4) >> 3;
+            int16_t tmp1 = (ln[x] - lp[x] + 4) >> 3;
+            o0[x] = (tmp0 + lc[x] + hc[x]) >> 1;
+            o1[x] = (tmp1 + lc[x] - hc[x]) >> 1;
+        }
+    }
+}
+
 static void horiz_filter(int16_t *output, ptrdiff_t ostride,
                          const int16_t *low, ptrdiff_t lstride,
                          const int16_t *high, ptrdiff_t hstride,
@@ -84,6 +106,21 @@ static void horiz_filter(int16_t *output, ptrdiff_t ostride,
 {
     for (int i = 0; i < height; i++) {
         filter(output, 1, low, 1, high, 1, width, 0);
+        low    += lstride;
+        high   += hstride;
+        output += ostride * 2;
+    }
+}
+
+static void horiz_filter_shl2(int16_t *output, ptrdiff_t ostride,
+                              const int16_t *low, ptrdiff_t lstride,
+                              const int16_t *high, ptrdiff_t hstride,
+                              int width, int height)
+{
+    for (int i = 0; i < height; i++) {
+        filter(output, 1, low, 1, high, 1, width, 0);
+        for (int j = 0; j < width * 2; j++)
+            output[j] = (int16_t)((uint16_t)output[j] << 2);
         low    += lstride;
         high   += hstride;
         output += ostride * 2;
@@ -104,8 +141,10 @@ static void horiz_filter_clip_bayer(int16_t *output, const int16_t *low, const i
 
 av_cold void ff_cfhddsp_init(CFHDDSPContext *c, int depth, int bayer)
 {
-    c->horiz_filter = horiz_filter;
-    c->vert_filter = vert_filter;
+    c->horiz_filter      = horiz_filter;
+    c->horiz_filter_shl2 = horiz_filter_shl2;
+    c->vert_filter       = vert_filter;
+    c->vert_filter_mid   = vert_filter_mid;
 
     if (bayer)
         c->horiz_filter_clip = horiz_filter_clip_bayer;
@@ -114,5 +153,7 @@ av_cold void ff_cfhddsp_init(CFHDDSPContext *c, int depth, int bayer)
 
 #if ARCH_X86 && HAVE_X86ASM
     ff_cfhddsp_init_x86(c, depth, bayer);
+#elif ARCH_AARCH64
+    ff_cfhddsp_init_aarch64(c, depth, bayer);
 #endif
 }

@@ -96,6 +96,12 @@ static const CheckasmTest tests[] = {
     #if CONFIG_CAVS_DECODER
         { "cavsdsp", checkasm_check_cavsdsp },
     #endif
+    #if CONFIG_CFHD_DECODER
+        { "cfhddsp", checkasm_check_cfhddsp },
+    #endif
+    #if CONFIG_CFHD_ENCODER
+        { "cfhdencdsp", checkasm_check_cfhdencdsp },
+    #endif
     #if CONFIG_DCA_DECODER
         { "dcadsp", checkasm_check_dcadsp },
         { "synth_filter", checkasm_check_synth_filter },

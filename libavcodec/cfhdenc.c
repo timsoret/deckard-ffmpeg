@@ -24,7 +24,11 @@
  */
 
 #include <stddef.h>
+#include <string.h>
 
+#include "libavutil/avassert.h"
+#include "libavutil/intmath.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
@@ -35,7 +39,6 @@
 #include "cfhdencdsp.h"
 #include "codec_internal.h"
 #include "encode.h"
-#include "put_bits.h"
 
 /* Derived from existing tables from decoder */
 static const unsigned codebook[256][2] = {
@@ -210,6 +213,12 @@ typedef struct Runbook {
     unsigned run;
 } Runbook;
 
+typedef struct SubbandBuf {
+    uint8_t *data;
+    size_t   cap;
+    size_t   size;
+} SubbandBuf;
+
 typedef struct PlaneEnc {
     unsigned size;
 
@@ -226,7 +235,6 @@ typedef struct PlaneEnc {
 typedef struct CFHDEncContext {
     const AVClass *class;
 
-    PutBitContext       pb;
     PutByteContext      pby;
 
     int quality;
@@ -238,6 +246,8 @@ typedef struct CFHDEncContext {
     uint16_t lut[1024];
     Runbook  rb[321];
     Codebook cb[513];
+    Codebook cb_q[2048]; /* direct LUT indexed by quantized coeff + 1024 */
+    SubbandBuf sb_buf[4 * 9];
     int16_t *alpha;
 
     CFHDEncDSPContext dsp;
@@ -273,7 +283,7 @@ static av_cold int cfhd_encode_init(AVCodecContext *avctx)
         int w8, h8, w4, h4, w2, h2;
         const int a_height = FFALIGN(avctx->height, 8);
         int width  = i ? AV_CEIL_RSHIFT(avctx->width, s->chroma_h_shift) : avctx->width;
-        int height = i ? a_height >> s->chroma_v_shift: a_height;
+        int height = i ? a_height >> s->chroma_v_shift : a_height;
 
         w8 = width / 8 + 64;
         h8 = height / 8;
@@ -302,8 +312,8 @@ static av_cold int cfhd_encode_init(AVCodecContext *avctx)
 
         for (int j = 0; j < DWT_LEVELS; j++) {
             for (int k = 0; k < FF_ARRAY_ELEMS(s->plane[i].band[j]); k++) {
-                s->plane[i].band[j][k].width  = (width / 8) << j;
-                s->plane[i].band[j][k].height = height >> (DWT_LEVELS - j);
+                s->plane[i].band[j][k].width    = (width / 8) << j;
+                s->plane[i].band[j][k].height   = height >> (DWT_LEVELS - j);
                 s->plane[i].band[j][k].a_width  = w8 << j;
                 s->plane[i].band[j][k].a_height = h8 << j;
             }
@@ -321,7 +331,7 @@ static av_cold int cfhd_encode_init(AVCodecContext *avctx)
     }
 
     for (int i = 0; i < 512; i++) {
-        int value = (i & sign_mask) ? twos_complement + (i & mag_mask): i;
+        int value = (i & sign_mask) ? twos_complement + (i & mag_mask) : i;
         int mag = FFMIN(FFABS(value), 255);
 
         if (mag) {
@@ -340,22 +350,21 @@ static av_cold int cfhd_encode_init(AVCodecContext *avctx)
 
     for (int i = 1, j = 0; i < 320 && j < 17; j++) {
         int run = runbook[j][2];
-        int end = runbook[j+1][2];
+        int end = runbook[j + 1][2];
 
         while (i < end) {
-            s->rb[i].run = run;
-            s->rb[i].bits = runbook[j][1];
+            s->rb[i].run    = run;
+            s->rb[i].bits   = runbook[j][1];
             s->rb[i++].size = runbook[j][0];
         }
     }
 
     s->rb[320].bits = runbook[17][1];
     s->rb[320].size = runbook[17][0];
-    s->rb[320].run = 320;
+    s->rb[320].run  = 320;
 
     for (int i = 0; i < 256; i++) {
         int idx = i + ((768LL * i * i * i) / (256 * 256 * 256));
-
         s->lut[idx] = i;
     }
     for (int i = 0; i < 1024; i++) {
@@ -363,6 +372,15 @@ static av_cold int cfhd_encode_init(AVCodecContext *avctx)
             last = s->lut[i];
         else
             s->lut[i] = last;
+    }
+
+    /* Pre-build direct Codebook LUT indexed by quantized coeff + 1024 */
+    s->cb_q[0] = s->cb[0]; /* -1024 -> matches zeroed entry past lut[1023] */
+    for (int v = -1023; v <= 1023; v++) {
+        int idx = FFSIGN(v) * (int)s->lut[FFABS(v)];
+        if (idx < 0)
+            idx += 512;
+        s->cb_q[v + 1024] = s->cb[idx];
     }
 
     ff_cfhdencdsp_init(&s->dsp);
@@ -373,30 +391,6 @@ static av_cold int cfhd_encode_init(AVCodecContext *avctx)
     s->alpha = av_calloc(avctx->width * avctx->height, sizeof(*s->alpha));
     if (!s->alpha)
         return AVERROR(ENOMEM);
-
-    return 0;
-}
-
-static void quantize_band(int16_t *input, int width, int a_width,
-                          int height, unsigned quantization)
-{
-    const int16_t factor = (uint32_t)(1U << 15) / quantization;
-
-    for (int i = 0; i < height; i++) {
-        for (int j = 0; j < width; j++)
-            input[j] = av_clip_intp2(((input[j] * factor + 16384 * FFSIGN(input[j])) / 32768), 10);
-        input += a_width;
-    }
-}
-
-static int put_runcode(PutBitContext *pb, int count, const Runbook *const rb)
-{
-    while (count > 0) {
-        const int index = FFMIN(320, count);
-
-        put_bits(pb, rb[index].size, rb[index].bits);
-        count -= rb[index].run;
-    }
 
     return 0;
 }
@@ -422,140 +416,484 @@ static void process_alpha(const int16_t *src, int width, int height, ptrdiff_t s
     }
 }
 
+static void dwt_plane_l21(AVCodecContext *avctx, CFHDEncContext *s, int plane)
+{
+    CFHDEncDSPContext *dsp = &s->dsp;
+    int a_width, width, height, low_stride, high_stride;
+    const int16_t *input;
+    int16_t *low, *high;
+
+    /* Level 2 */
+    a_width     = s->plane[plane].band[1][0].a_width;
+    width       = s->plane[plane].band[1][0].width;
+    height      = s->plane[plane].band[1][0].height;
+    input       = s->plane[plane].l_h[7];
+    low         = s->plane[plane].l_h[3];
+    low_stride  = a_width;
+    high        = s->plane[plane].l_h[4];
+    high_stride = a_width;
+
+    dsp->horiz_filter(input, low, high,
+                      a_width * 2, low_stride, high_stride,
+                      width * 2, height * 2);
+
+    input = s->plane[plane].l_h[4];
+    low   = s->plane[plane].subband[4];
+    high  = s->plane[plane].subband[6];
+    dsp->vert_filter(input, low, high,
+                     a_width, low_stride, high_stride,
+                     width, height * 2);
+
+    input = s->plane[plane].l_h[3];
+    low   = s->plane[plane].l_h[4];
+    high  = s->plane[plane].subband[5];
+    if (avctx->pix_fmt != AV_PIX_FMT_YUV422P10)
+        dsp->vert_filter_div4(input, low, high,
+                              a_width, low_stride, high_stride,
+                              width, height * 2);
+    else
+        dsp->vert_filter(input, low, high,
+                         a_width, low_stride, high_stride,
+                         width, height * 2);
+
+    /* Level 1 */
+    a_width     = s->plane[plane].band[0][0].a_width;
+    width       = s->plane[plane].band[0][0].width;
+    height      = s->plane[plane].band[0][0].height;
+    input       = s->plane[plane].l_h[4];
+    low         = s->plane[plane].l_h[0];
+    low_stride  = a_width;
+    high        = s->plane[plane].l_h[1];
+    high_stride = a_width;
+
+    dsp->horiz_filter(input, low, high,
+                      a_width * 2, low_stride, high_stride,
+                      width * 2, height * 2);
+
+    low   = s->plane[plane].subband[1];
+    high  = s->plane[plane].subband[3];
+    input = s->plane[plane].l_h[1];
+    dsp->vert_filter(input, low, high,
+                     a_width, low_stride, high_stride,
+                     width, height * 2);
+
+    low   = s->plane[plane].subband[0];
+    high  = s->plane[plane].subband[2];
+    input = s->plane[plane].l_h[0];
+    dsp->vert_filter(input, low, high,
+                     a_width, low_stride, high_stride,
+                     width, height * 2);
+}
+
+static int dwt_plane_full_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    const AVFrame *frame = arg;
+    CFHDEncContext *s = avctx->priv_data;
+    CFHDEncDSPContext *dsp = &s->dsp;
+    const int plane = jobnr;
+    const int h_shift = plane ? s->chroma_h_shift : 0;
+    const int width   = s->plane[plane].band[2][0].width;
+    const int a_width = s->plane[plane].band[2][0].a_width;
+    const int height  = s->plane[plane].band[2][0].height;
+    const int act_plane = plane == 1 ? 2 : plane == 2 ? 1 : plane;
+    const int16_t *input = (const int16_t *)frame->data[act_plane];
+    ptrdiff_t in_stride  = frame->linesize[act_plane] / 2;
+
+    if (plane == 3) {
+        process_alpha(input, avctx->width, avctx->height, in_stride, s->alpha);
+        input     = s->alpha;
+        in_stride = avctx->width;
+    }
+
+    dsp->horiz_filter(input, s->plane[plane].l_h[6], s->plane[plane].l_h[7],
+                      in_stride, a_width, a_width,
+                      avctx->width >> h_shift, avctx->height);
+
+    dsp->vert_filter(s->plane[plane].l_h[7],
+                     s->plane[plane].subband[7], s->plane[plane].subband[9],
+                     a_width, a_width, a_width,
+                     width, height * 2);
+
+    dsp->vert_filter_div4(s->plane[plane].l_h[6],
+                          s->plane[plane].l_h[7], s->plane[plane].subband[8],
+                          a_width, a_width, a_width,
+                          width, height * 2);
+
+    dwt_plane_l21(avctx, s, plane);
+    return 0;
+}
+
+#define CFHDENC_MAX_DWT_JOBS 64
+
+typedef struct DwtL3HJob {
+    int plane;
+    int y0;
+    int y1;
+} DwtL3HJob;
+
+typedef struct DwtL3HArg {
+    const AVFrame *frame;
+    DwtL3HJob jobs[CFHDENC_MAX_DWT_JOBS];
+} DwtL3HArg;
+
+static int dwt_l3_horiz_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    DwtL3HArg *a = arg;
+    const AVFrame *frame = a->frame;
+    const DwtL3HJob *j = &a->jobs[jobnr];
+    CFHDEncContext *s = avctx->priv_data;
+    CFHDEncDSPContext *dsp = &s->dsp;
+    const int plane     = j->plane;
+    const int y0        = j->y0;
+    const int h         = j->y1 - y0;
+    const int h_shift   = plane ? s->chroma_h_shift : 0;
+    const int a_width   = s->plane[plane].band[2][0].a_width;
+    const int act_plane = plane == 1 ? 2 : plane == 2 ? 1 : plane;
+    const int16_t *input = (const int16_t *)frame->data[act_plane];
+    ptrdiff_t in_stride  = frame->linesize[act_plane] / 2;
+
+    if (plane == 3) {
+        int16_t *alpha_dst = s->alpha + (ptrdiff_t)y0 * avctx->width;
+        process_alpha(input + (ptrdiff_t)y0 * in_stride, avctx->width, h, in_stride, alpha_dst);
+        dsp->horiz_filter(alpha_dst,
+                          s->plane[plane].l_h[6] + (ptrdiff_t)y0 * a_width,
+                          s->plane[plane].l_h[7] + (ptrdiff_t)y0 * a_width,
+                          avctx->width, a_width, a_width,
+                          avctx->width, h);
+    } else {
+        dsp->horiz_filter(input + (ptrdiff_t)y0 * in_stride,
+                          s->plane[plane].l_h[6] + (ptrdiff_t)y0 * a_width,
+                          s->plane[plane].l_h[7] + (ptrdiff_t)y0 * a_width,
+                          in_stride, a_width, a_width,
+                          avctx->width >> h_shift, h);
+    }
+    return 0;
+}
+
+typedef struct DwtL3VJob {
+    int plane;
+    int x0;
+    int w;
+} DwtL3VJob;
+
+static int dwt_l3_vert_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    const DwtL3VJob *jobs = arg;
+    const DwtL3VJob *j = &jobs[jobnr];
+    CFHDEncContext *s = avctx->priv_data;
+    CFHDEncDSPContext *dsp = &s->dsp;
+    const int plane   = j->plane;
+    const int x0      = j->x0;
+    const int w       = j->w;
+    const int a_width = s->plane[plane].band[2][0].a_width;
+    const int height  = s->plane[plane].band[2][0].height;
+
+    /* Run both vert calls on the SAME disjoint column slice [x0, x0+w):
+     * l_h[7] is read in call 1 and overwritten in-place in call 2, staying L2-hot! */
+    dsp->vert_filter(s->plane[plane].l_h[7] + x0,
+                     s->plane[plane].subband[7] + x0,
+                     s->plane[plane].subband[9] + x0,
+                     a_width, a_width, a_width, w, height * 2);
+
+    dsp->vert_filter_div4(s->plane[plane].l_h[6] + x0,
+                          s->plane[plane].l_h[7] + x0,
+                          s->plane[plane].subband[8] + x0,
+                          a_width, a_width, a_width, w, height * 2);
+    return 0;
+}
+
+static int dwt_plane_l21_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    CFHDEncContext *s = avctx->priv_data;
+    dwt_plane_l21(avctx, s, jobnr);
+    return 0;
+}
+
+#define CFHD_PUT_BITS(n, v) do {                                            \
+    int _n = (int)(n);                                                      \
+    uint64_t _v = (uint64_t)(v);                                            \
+    if (_n < bit_left) {                                                    \
+        bit_buf = (bit_buf << _n) | _v;                                     \
+        bit_left -= _n;                                                     \
+    } else {                                                                \
+        bit_buf = (bit_buf << bit_left) | (_v >> (_n - bit_left));          \
+        AV_WB64(buf_ptr, bit_buf);                                          \
+        buf_ptr += 8;                                                       \
+        bit_left += 64 - _n;                                                \
+        bit_buf = _v;                                                       \
+    }                                                                       \
+} while (0)
+
+#define CFHD_PUT_RUNCODE(cnt) do {                                          \
+    int _c = (cnt);                                                         \
+    if (_c <= 11) {                                                         \
+        CFHD_PUT_BITS(_c, 0);                                               \
+    } else {                                                                \
+        while (_c >= 320) {                                                 \
+            CFHD_PUT_BITS(13, 0x1BA5);                                      \
+            _c -= 320;                                                      \
+        }                                                                   \
+        while (_c > 0) {                                                    \
+            const Runbook *_r = &rb[_c];                                    \
+            CFHD_PUT_BITS(_r->size, _r->bits);                              \
+            _c -= _r->run;                                                  \
+        }                                                                   \
+    }                                                                       \
+} while (0)
+
+typedef struct SubbandJob {
+    int plane;
+    int level;
+    int band;
+} SubbandJob;
+
+static int encode_subband_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    const SubbandJob *jobs = arg;
+    const SubbandJob *jb   = &jobs[jobnr];
+    CFHDEncContext *s      = avctx->priv_data;
+    CFHDEncDSPContext *dsp = &s->dsp;
+    const int p            = jb->plane;
+    const int l            = jb->level;
+    const int i            = jb->band;
+    const int sb_idx       = l * 3 + i;
+    SubbandBuf *sb         = &s->sb_buf[p * 9 + sb_idx];
+    int16_t *data          = s->plane[p].subband[1 + sb_idx];
+    const int a_width      = s->plane[p].band[l][0].a_width;
+    const int width        = s->plane[p].band[l][0].width;
+    const int stride       = FFALIGN(width, 8);
+    const int height       = s->plane[p].band[l][0].height;
+    const unsigned quant   = s->plane[p].quantization[1 + sb_idx];
+    const Codebook *const cb_q = s->cb_q + 1024;
+    const Runbook  *const rb   = s->rb;
+    const size_t row_need  = (size_t)stride * 4 + 128;
+    uint64_t row_mask[128]; /* 128 * 64 = 8192 coeffs per chunk */
+    uint8_t *buf_start, *buf_ptr, *buf_end;
+    uint64_t bit_buf = 0;
+    int bit_left = 64;
+    int count = 0;
+
+    dsp->quantize_band(data, width, a_width, height, quant);
+
+    /* Ensure reusable scratch buffer has reasonable starting capacity */
+    {
+        size_t init_cap = FFMAX(row_need * 2, ((size_t)height * stride) / 2 + 256);
+        if (sb->cap < init_cap) {
+            uint8_t *nbuf = av_realloc(sb->data, init_cap);
+            if (!nbuf)
+                return AVERROR(ENOMEM);
+            sb->data = nbuf;
+            sb->cap  = init_cap;
+        }
+    }
+
+    buf_start = sb->data;
+    buf_ptr   = buf_start;
+    buf_end   = buf_start + sb->cap;
+
+    for (int m = 0; m < height; m++) {
+        if ((size_t)(buf_end - buf_ptr) < row_need) {
+            size_t used    = (size_t)(buf_ptr - buf_start);
+            size_t new_cap = FFMAX(sb->cap * 2, used + row_need * 2);
+            uint8_t *nbuf  = av_realloc(sb->data, new_cap);
+            if (!nbuf)
+                return AVERROR(ENOMEM);
+            sb->data  = nbuf;
+            sb->cap   = new_cap;
+            buf_start = nbuf;
+            buf_ptr   = nbuf + used;
+            buf_end   = nbuf + new_cap;
+        }
+
+        for (int x_base = 0; x_base < width; x_base += 8192) {
+            const int chunk   = FFMIN(width - x_base, 8192);
+            const int n_words = (chunk + 63) >> 6;
+            const int16_t *src = data + x_base;
+
+            dsp->nonzero_mask(src, row_mask, chunk);
+
+            for (int k = 0; k < n_words; k++) {
+                uint64_t w = row_mask[k];
+                if (!w) {
+                    count += 64;
+                    continue;
+                }
+                int base = k << 6;
+                int prev = 0;
+                do {
+                    int tz = ff_ctzll(w);
+                    int16_t v = src[base + tz];
+                    w &= w - 1;
+                    count += tz - prev;
+                    if (v == -1024) {
+                        /* Preserve bit-exact parity with upstream lut[1024] == 0 */
+                        count++;
+                    } else {
+                        if (count > 0) {
+                            CFHD_PUT_RUNCODE(count);
+                            count = 0;
+                        }
+                        {
+                            const Codebook c = cb_q[v];
+                            CFHD_PUT_BITS(c.size, c.bits);
+                        }
+                    }
+                    prev = tz + 1;
+                } while (w);
+                count += 64 - prev;
+            }
+            count -= (n_words * 64 - chunk);
+        }
+
+        count += stride - width;
+        data  += a_width;
+    }
+
+    if ((size_t)(buf_end - buf_ptr) < 64) {
+        size_t used    = (size_t)(buf_ptr - buf_start);
+        size_t new_cap = sb->cap + 256;
+        uint8_t *nbuf  = av_realloc(sb->data, new_cap);
+        if (!nbuf)
+            return AVERROR(ENOMEM);
+        sb->data  = nbuf;
+        sb->cap   = new_cap;
+        buf_start = nbuf;
+        buf_ptr   = nbuf + used;
+    }
+
+    if (count > 0) {
+        CFHD_PUT_RUNCODE(count);
+    }
+
+    /* Escape codeword */
+    CFHD_PUT_BITS(s->cb[512].size, s->cb[512].bits);
+
+    /* Flush remaining bits to byte boundary */
+    if (bit_left < 64)
+        bit_buf <<= bit_left;
+    while (bit_left < 64) {
+        *buf_ptr++ = (uint8_t)(bit_buf >> 56);
+        bit_buf  <<= 8;
+        bit_left  += 8;
+    }
+
+    sb->size = (size_t)(buf_ptr - buf_start);
+    return 0;
+}
+
 static int cfhd_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                              const AVFrame *frame, int *got_packet)
 {
     CFHDEncContext *s = avctx->priv_data;
-    CFHDEncDSPContext *dsp = &s->dsp;
     PutByteContext *pby = &s->pby;
-    PutBitContext *pb = &s->pb;
-    const Codebook *const cb = s->cb;
-    const Runbook *const rb = s->rb;
-    const uint16_t *lut = s->lut;
+    const int use_slice = (avctx->active_thread_type & FF_THREAD_SLICE) && avctx->thread_count > 1;
+    SubbandJob sb_jobs[4 * 9];
+    int sb_rets[4 * 9];
+    int nb_sb_jobs = 0;
+    size_t total_size;
     unsigned pos;
     int ret;
 
-    for (int plane = 0; plane < s->planes; plane++) {
-        const int h_shift = plane ? s->chroma_h_shift : 0;
-        int width = s->plane[plane].band[2][0].width;
-        int a_width = s->plane[plane].band[2][0].a_width;
-        int height = s->plane[plane].band[2][0].height;
-        int act_plane = plane == 1 ? 2 : plane == 2 ? 1 : plane;
-        const int16_t *input = (int16_t *)frame->data[act_plane];
-        int16_t *buf;
-        int16_t *low = s->plane[plane].l_h[6];
-        int16_t *high = s->plane[plane].l_h[7];
-        ptrdiff_t in_stride = frame->linesize[act_plane] / 2;
-        int low_stride, high_stride;
+    /* 1. 3-level DWT */
+    if (use_slice && avctx->thread_count > s->planes && avctx->height >= 64) {
+        DwtL3HArg h_arg;
+        DwtL3VJob v_jobs[CFHDENC_MAX_DWT_JOBS];
+        int nb_h = 0, nb_v = 0;
+        const int h_strips = FFMIN(CFHDENC_MAX_DWT_JOBS / s->planes,
+                                   FFMAX(2, (avctx->thread_count * 2 + s->planes - 1) / s->planes));
+        const int v_strips = FFMIN(CFHDENC_MAX_DWT_JOBS / s->planes,
+                                   FFMAX(2, (avctx->thread_count * 2 + s->planes - 1) / s->planes));
 
-        if (plane == 3) {
-            process_alpha(input, avctx->width, avctx->height,
-                          in_stride, s->alpha);
-            input = s->alpha;
-            in_stride = avctx->width;
-        }
-
-        dsp->horiz_filter(input, low, high,
-                          in_stride, a_width, a_width,
-                          avctx->width >> h_shift, avctx->height);
-
-        input = s->plane[plane].l_h[7];
-        low = s->plane[plane].subband[7];
-        low_stride = s->plane[plane].band[2][0].a_width;
-        high = s->plane[plane].subband[9];
-        high_stride = s->plane[plane].band[2][0].a_width;
-
-        dsp->vert_filter(input, low, high,
-                         a_width, low_stride, high_stride,
-                         width, height * 2);
-
-        input = s->plane[plane].l_h[6];
-        low = s->plane[plane].l_h[7];
-        high = s->plane[plane].subband[8];
-
-        dsp->vert_filter(input, low, high,
-                         a_width, low_stride, high_stride,
-                         width, height * 2);
-
-        a_width = s->plane[plane].band[1][0].a_width;
-        width = s->plane[plane].band[1][0].width;
-        height = s->plane[plane].band[1][0].height;
-        input = s->plane[plane].l_h[7];
-        low = s->plane[plane].l_h[3];
-        low_stride = s->plane[plane].band[1][0].a_width;
-        high = s->plane[plane].l_h[4];
-        high_stride = s->plane[plane].band[1][0].a_width;
-
-        buf = s->plane[plane].l_h[7];
-        for (int i = 0; i < height * 2; i++) {
-            for (int j = 0; j < width * 2; j++)
-                buf[j] /= 4;
-            buf += a_width * 2;
-        }
-
-        dsp->horiz_filter(input, low, high,
-                          a_width * 2, low_stride, high_stride,
-                          width * 2, height * 2);
-
-        input = s->plane[plane].l_h[4];
-        low = s->plane[plane].subband[4];
-        high = s->plane[plane].subband[6];
-
-        dsp->vert_filter(input, low, high,
-                         a_width, low_stride, high_stride,
-                         width, height * 2);
-
-        input = s->plane[plane].l_h[3];
-        low = s->plane[plane].l_h[4];
-        high = s->plane[plane].subband[5];
-
-        dsp->vert_filter(input, low, high,
-                         a_width, low_stride, high_stride,
-                         width, height * 2);
-
-        a_width = s->plane[plane].band[0][0].a_width;
-        width = s->plane[plane].band[0][0].width;
-        height = s->plane[plane].band[0][0].height;
-        input = s->plane[plane].l_h[4];
-        low = s->plane[plane].l_h[0];
-        low_stride = s->plane[plane].band[0][0].a_width;
-        high = s->plane[plane].l_h[1];
-        high_stride = s->plane[plane].band[0][0].a_width;
-
-        if (avctx->pix_fmt != AV_PIX_FMT_YUV422P10) {
-            int16_t *buf = s->plane[plane].l_h[4];
-            for (int i = 0; i < height * 2; i++) {
-                for (int j = 0; j < width * 2; j++)
-                    buf[j] /= 4;
-                buf += a_width * 2;
+        h_arg.frame = frame;
+        for (int p = 0; p < s->planes; p++) {
+            for (int st = 0; st < h_strips; st++) {
+                int y0 = (avctx->height * st) / h_strips;
+                int y1 = (avctx->height * (st + 1)) / h_strips;
+                if (y1 > y0)
+                    h_arg.jobs[nb_h++] = (DwtL3HJob){ p, y0, y1 };
             }
         }
+        avctx->execute2(avctx, dwt_l3_horiz_job, &h_arg, NULL, nb_h);
 
-        dsp->horiz_filter(input, low, high,
-                          a_width * 2, low_stride, high_stride,
-                          width * 2, height * 2);
-
-        low = s->plane[plane].subband[1];
-        high = s->plane[plane].subband[3];
-        input = s->plane[plane].l_h[1];
-
-        dsp->vert_filter(input, low, high,
-                         a_width, low_stride, high_stride,
-                         width, height * 2);
-
-        low = s->plane[plane].subband[0];
-        high = s->plane[plane].subband[2];
-        input = s->plane[plane].l_h[0];
-
-        dsp->vert_filter(input, low, high,
-                         a_width, low_stride, high_stride,
-                         width, height * 2);
+        for (int p = 0; p < s->planes; p++) {
+            int pw = s->plane[p].band[2][0].width;
+            /* Align column cuts to 64 int16_t (128 bytes) to avoid cache-line false sharing */
+            int chunks = FFMIN(v_strips, FFMAX(1, pw / 64));
+            for (int st = 0; st < chunks; st++) {
+                int x0 = ((pw * st) / chunks) & ~63;
+                int x1 = (st + 1 == chunks) ? pw : (((pw * (st + 1)) / chunks) & ~63);
+                if (x1 > x0)
+                    v_jobs[nb_v++] = (DwtL3VJob){ p, x0, x1 - x0 };
+            }
+        }
+        avctx->execute2(avctx, dwt_l3_vert_job, v_jobs, NULL, nb_v);
+        avctx->execute2(avctx, dwt_plane_l21_job, NULL, NULL, s->planes);
+    } else if (use_slice && s->planes > 1) {
+        avctx->execute2(avctx, dwt_plane_full_job, (void *)frame, NULL, s->planes);
+    } else {
+        for (int plane = 0; plane < s->planes; plane++)
+            dwt_plane_full_job(avctx, (void *)frame, plane, 0);
     }
 
-    ret = ff_alloc_packet(avctx, pkt, 256LL + s->planes * (4LL * avctx->width * (avctx->height + 15) + 2048LL));
+    /* 2. Prepare quantizers and launch subband-parallel Quantize + VLC (largest-first!) */
+    for (int p = 0; p < s->planes; p++) {
+        for (int l = 0; l < 3; l++) {
+            for (int i = 0; i < 3; i++) {
+                s->plane[p].quantization[1 + l * 3 + i] =
+                    quantization_per_subband[avctx->pix_fmt != AV_PIX_FMT_YUV422P10][p >= 3 ? 0 : p][s->quality][l * 3 + i];
+            }
+        }
+    }
+
+    for (int l = 2; l >= 0; l--) {
+        for (int p = 0; p < s->planes; p++) {
+            for (int i = 0; i < 3; i++)
+                sb_jobs[nb_sb_jobs++] = (SubbandJob){ p, l, i };
+        }
+    }
+
+    if (use_slice) {
+        avctx->execute2(avctx, encode_subband_job, sb_jobs, sb_rets, nb_sb_jobs);
+        for (int k = 0; k < nb_sb_jobs; k++) {
+            if (sb_rets[k] < 0)
+                return sb_rets[k];
+        }
+    } else {
+        for (int k = 0; k < nb_sb_jobs; k++) {
+            ret = encode_subband_job(avctx, sb_jobs, k, 0);
+            if (ret < 0)
+                return ret;
+        }
+    }
+
+    /* 3. Compute exact output packet size (avoids 100-133 MB/frame ff_alloc_packet waste!) */
+    total_size = 8 + (size_t)s->planes * 4 + 15 * 4; /* global header */
+    for (int p = 0; p < s->planes; p++) {
+        size_t lp_w = (size_t)s->plane[p].band[0][0].width;
+        size_t lp_h = (size_t)s->plane[p].band[0][0].height;
+        if (p)
+            total_size += 2 * 4;
+        total_size += 9 * 4;             /* LowPassSegment .. CoefficientSegment */
+        total_size += lp_w * lp_h * 2;   /* raw big-endian lowpass coeffs */
+        total_size += 4;                 /* LowPassEndSegment */
+        for (int l = 0; l < 3; l++) {
+            total_size += 11 * 4;        /* HighPassSegment .. LowpassDivisor */
+            for (int i = 0; i < 3; i++) {
+                total_size += 10 * 4;    /* BandSegment .. BandHeader */
+                total_size += s->sb_buf[p * 9 + l * 3 + i].size;
+                total_size += (4 - (total_size & 3)) & 3;
+                total_size += 4;         /* BandTrailer */
+            }
+            total_size += 4;             /* HighPassEndSegment */
+        }
+    }
+    total_size += 4;                     /* GroupTrailer */
+
+    ret = ff_alloc_packet(avctx, pkt, (int64_t)total_size);
     if (ret < 0)
         return ret;
 
+    /* 4. Deterministic bitstream assembly + SampleIndexTable patch */
     bytestream2_init_writer(pby, pkt->data, pkt->size);
 
     bytestream2_put_be16(pby, SampleType);
@@ -613,9 +951,9 @@ static int cfhd_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     bytestream2_put_be16(pby, 1);
 
     for (int p = 0; p < s->planes; p++) {
-        int width = s->plane[p].band[0][0].width;
+        int width   = s->plane[p].band[0][0].width;
         int a_width = s->plane[p].band[0][0].a_width;
-        int height = s->plane[p].band[0][0].height;
+        int height  = s->plane[p].band[0][0].height;
         int16_t *data = s->plane[p].subband[0];
 
         if (p) {
@@ -665,15 +1003,7 @@ static int cfhd_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
         bytestream2_put_be16(pby, LowPassEndSegment);
 
         for (int l = 0; l < 3; l++) {
-            for (int i = 0; i < 3; i++) {
-                s->plane[p].quantization[1 + l * 3 + i] = quantization_per_subband[avctx->pix_fmt != AV_PIX_FMT_YUV422P10][p >= 3 ? 0 : p][s->quality][l * 3 + i];
-            }
-        }
-
-        for (int l = 0; l < 3; l++) {
-            int a_width = s->plane[p].band[l][0].a_width;
-            int width = s->plane[p].band[l][0].width;
-            int stride = FFALIGN(width, 8);
+            int width  = s->plane[p].band[l][0].width;
             int height = s->plane[p].band[l][0].height;
 
             bytestream2_put_be16(pby, BitstreamMarker);
@@ -710,8 +1040,8 @@ static int cfhd_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
             bytestream2_put_be16(pby, 1);
 
             for (int i = 0; i < 3; i++) {
-                int16_t *data = s->plane[p].subband[1 + l * 3 + i];
-                int count = 0, padd = 0;
+                const SubbandBuf *sb = &s->sb_buf[p * 9 + l * 3 + i];
+                int padd;
 
                 bytestream2_put_be16(pby, BitstreamMarker);
                 bytestream2_put_be16(pby, BandSegment);
@@ -743,37 +1073,7 @@ static int cfhd_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                 bytestream2_put_be16(pby, BandHeader);
                 bytestream2_put_be16(pby, 0);
 
-                quantize_band(data, width, a_width, height,
-                              s->plane[p].quantization[1 + l * 3 + i]);
-
-                init_put_bits(pb, pkt->data + bytestream2_tell_p(pby), bytestream2_get_bytes_left_p(pby));
-
-                for (int m = 0; m < height; m++) {
-                    for (int j = 0; j < stride; j++) {
-                        int16_t index = j >= width ? 0 : FFSIGN(data[j]) * lut[FFABS(data[j])];
-
-                        if (index < 0)
-                            index += 512;
-                        if (index == 0) {
-                            count++;
-                            continue;
-                        } else if (count > 0) {
-                            count = put_runcode(pb, count, rb);
-                        }
-                        put_bits(pb, cb[index].size, cb[index].bits);
-                    }
-
-                    data += a_width;
-                }
-
-                if (count > 0) {
-                    count = put_runcode(pb, count, rb);
-                }
-
-                put_bits(pb, cb[512].size, cb[512].bits);
-
-                flush_put_bits(pb);
-                bytestream2_skip_p(pby, put_bytes_output(pb));
+                bytestream2_put_buffer(pby, sb->data, (unsigned)sb->size);
                 padd = (4 - (bytestream2_tell_p(pby) & 3)) & 3;
                 while (padd--)
                     bytestream2_put_byte(pby, 0);
@@ -792,6 +1092,7 @@ static int cfhd_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     bytestream2_put_be16(pby, GroupTrailer);
     bytestream2_put_be16(pby, 0);
 
+    av_assert1(bytestream2_tell_p(pby) == total_size);
     av_shrink_packet(pkt, bytestream2_tell_p(pby));
 
     pkt->flags |= AV_PKT_FLAG_KEY;
@@ -818,6 +1119,12 @@ static av_cold int cfhd_encode_close(AVCodecContext *avctx)
 
         for (int j = 0; j < 8; j++)
             s->plane[i].l_h[j] = NULL;
+    }
+
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(s->sb_buf); i++) {
+        av_freep(&s->sb_buf[i].data);
+        s->sb_buf[i].cap  = 0;
+        s->sb_buf[i].size = 0;
     }
 
     av_freep(&s->alpha);
@@ -858,6 +1165,7 @@ const FFCodec ff_cfhd_encoder = {
     .p.type           = AVMEDIA_TYPE_VIDEO,
     .p.id             = AV_CODEC_ID_CFHD,
     .p.capabilities   = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS |
+                        AV_CODEC_CAP_SLICE_THREADS |
                         AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE,
     .priv_data_size   = sizeof(CFHDEncContext),
     .p.priv_class     = &cfhd_class,

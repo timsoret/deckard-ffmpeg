@@ -100,15 +100,17 @@ enum CFHDSegment {
     CoefficientSegment  = 0x0f0f,
 };
 
-#define VLC_BITS       9
+#define CFHD_VLC_BITS  12
 #define SUBBAND_COUNT 10
 #define SUBBAND_COUNT_3D 17
 
-typedef struct CFHD_RL_VLC_ELEM {
-    int16_t level;
-    int8_t len8;
-    uint16_t run;
-} CFHD_RL_VLC_ELEM;
+typedef struct CFHDVlcElem {
+    int16_t val;   /* len < 0: subtable offset;
+                      len > 0 && flags == 0: signed level [-255..255] (run = 1);
+                      len > 0 && flags == 1: zero-run length [1..320] (0 = escape) */
+    int8_t  len;   /* > 0: bits consumed; < 0: -subtable_bits */
+    uint8_t flags; /* 0 = single non-zero coeff; 1 = zero run / escape */
+} CFHDVlcElem;
 
 #define DWT_LEVELS 3
 #define DWT_LEVELS_3D 6
@@ -147,10 +149,14 @@ typedef struct Peak {
 typedef struct CFHDContext {
     AVCodecContext *avctx;
 
-    CFHD_RL_VLC_ELEM table_9_rl_vlc[2088];
-    CFHD_RL_VLC_ELEM table_18_rl_vlc[4572];
+    const CFHDVlcElem *table_9_vlc;
+    const CFHDVlcElem *table_18_vlc;
 
     int lut[2][256];
+    int16_t dq_lut[512];
+    int dq_cb;
+    int dq_q;
+    int dq_lossless;
 
     int planes;
     int frame_type;

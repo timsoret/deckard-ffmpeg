@@ -34,19 +34,31 @@
 #include "bytestream.h"
 #include "codec_internal.h"
 #include "decode.h"
-#include "get_bits.h"
 #include "internal.h"
 #include "thread.h"
 #include "cfhd.h"
 
 #define ALPHA_COMPAND_DC_OFFSET 256
 #define ALPHA_COMPAND_GAIN 9400
+#define CFHD_L3_STRIP_H 16
+#define CFHD_MAX_L3_JOBS 256
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CFHD_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define CFHD_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define CFHD_LIKELY(x)   (x)
+#define CFHD_UNLIKELY(x) (x)
+#endif
 
 static av_cold int cfhd_init(AVCodecContext *avctx)
 {
     CFHDContext *s = avctx->priv_data;
 
-    s->avctx                   = avctx;
+    s->avctx       = avctx;
+    s->dq_cb       = -1;
+    s->dq_q        = -1;
+    s->dq_lossless = -1;
 
     for (int i = 0; i < 64; i++) {
         int val = i;
@@ -108,19 +120,230 @@ static void init_frame_defaults(CFHDContext *s)
     init_peak_table_defaults(s);
 }
 
-static inline int dequant_and_decompand(CFHDContext *s, int level, int quantisation, int codebook)
+static void update_dq_lut(CFHDContext *s, int codebook, uint16_t quantisation, int lossless)
 {
-    if (codebook == 0 || codebook == 1) {
-        return s->lut[codebook][abs(level)] * FFSIGN(level) * quantisation;
-    } else
-        return level * quantisation;
+    if (codebook == s->dq_cb && (int)quantisation == s->dq_q && lossless == s->dq_lossless)
+        return;
+
+    s->dq_cb       = codebook;
+    s->dq_q        = quantisation;
+    s->dq_lossless = lossless;
+
+    if (lossless) {
+        for (int v = -255; v <= 255; v++)
+            s->dq_lut[256 + v] = (int16_t)v;
+    } else if (codebook == 0 || codebook == 1) {
+        const int *lut = s->lut[codebook];
+        s->dq_lut[256] = 0;
+        for (int v = 1; v <= 255; v++) {
+            int val = lut[v];
+            s->dq_lut[256 + v] = (int16_t)( val * (int)quantisation);
+            s->dq_lut[256 - v] = (int16_t)(-val * (int)quantisation);
+        }
+    } else {
+        for (int v = -255; v <= 255; v++)
+            s->dq_lut[256 + v] = (int16_t)(v * (int)quantisation);
+    }
+}
+
+static av_always_inline void fill_zeros_fast(int16_t **dst_p, int run)
+{
+    int16_t *dst = *dst_p;
+    if (run == 1) {
+        *dst++ = 0;
+    } else if (run <= 12) {
+        int16_t *end = dst + run;
+        while (dst + 4 <= end) {
+            AV_WN64(dst, 0);
+            dst += 4;
+        }
+        while (dst < end)
+            *dst++ = 0;
+    } else {
+        memset(dst, 0, (size_t)run * sizeof(int16_t));
+        dst += run;
+    }
+    *dst_p = dst;
+}
+
+static av_always_inline CFHDVlcElem cfhd_read_vlc(uint64_t *bitbuf_p, int *bits_left_p,
+                                                  const CFHDVlcElem *const table)
+{
+    uint64_t bitbuf = *bitbuf_p;
+    int bits_left   = *bits_left_p;
+    CFHDVlcElem e   = table[bitbuf >> (64 - CFHD_VLC_BITS)];
+    int len         = e.len;
+
+    if (CFHD_LIKELY(len > 0)) {
+        bitbuf    <<= len;
+        bits_left  -= len;
+    } else {
+        int nb = -len;
+        bitbuf    <<= CFHD_VLC_BITS;
+        bits_left  -= CFHD_VLC_BITS;
+        e           = table[e.val + (bitbuf >> (64 - nb))];
+        len         = e.len;
+        if (CFHD_UNLIKELY(len < 0)) {
+            bitbuf    <<= nb;
+            bits_left  -= nb;
+            nb          = -len;
+            e           = table[e.val + (bitbuf >> (64 - nb))];
+            len         = e.len;
+        }
+        bitbuf    <<= len;
+        bits_left  -= len;
+    }
+
+    *bitbuf_p    = bitbuf;
+    *bits_left_p = bits_left;
+    return e;
+}
+
+static int cfhd_decode_subband_vlc(CFHDContext *s, GetByteContext *gb,
+                                   int16_t **coeff_data_p, int expected,
+                                   int codebook, int lossless, int second_pass,
+                                   int *out_count)
+{
+    const CFHDVlcElem *const table = codebook ? s->table_18_vlc : s->table_9_vlc;
+    const uint8_t *const start     = gb->buffer;
+    const int bytes_left           = bytestream2_get_bytes_left(gb);
+    const uint8_t *ptr             = start;
+    const uint8_t *const end       = start + bytes_left;
+    const uint8_t *const fast_end  = bytes_left >= 4 ? end - 4 : NULL;
+    int16_t *coeff_data            = *coeff_data_p;
+    uint64_t bitbuf                = 0;
+    int bits_left                  = 0;
+    int count                      = 0;
+    int64_t bits_consumed;
+    int bytes;
+
+    if (bytes_left >= 8) {
+        bitbuf    = AV_RB64(ptr);
+        ptr      += 8;
+        bits_left = 64;
+    } else {
+        while (ptr < end) {
+            bitbuf    |= (uint64_t)(*ptr++) << (56 - bits_left);
+            bits_left += 8;
+        }
+    }
+
+    if (CFHD_LIKELY(!second_pass)) {
+        const int16_t *const dq_base = s->dq_lut + 256;
+        update_dq_lut(s, codebook, s->quantisation, lossless);
+
+        while (fast_end && ptr <= fast_end) {
+            CFHDVlcElem e;
+            if (bits_left < 28) {
+                bitbuf    |= (uint64_t)AV_RB32(ptr) << (32 - bits_left);
+                ptr       += 4;
+                bits_left += 32;
+            }
+            e = cfhd_read_vlc(&bitbuf, &bits_left, table);
+            if (!e.flags) {
+                if (CFHD_UNLIKELY(++count > expected))
+                    goto done;
+                *coeff_data++ = dq_base[e.val];
+            } else {
+                int run = e.val;
+                if (CFHD_UNLIKELY(!run))
+                    goto done;
+                count += run;
+                if (CFHD_UNLIKELY(count > expected))
+                    goto done;
+                fill_zeros_fast(&coeff_data, run);
+            }
+        }
+
+        /* Safe tail near end of packet */
+        while (1) {
+            CFHDVlcElem e;
+            while (bits_left <= 56 && ptr < end) {
+                bitbuf    |= (uint64_t)(*ptr++) << (56 - bits_left);
+                bits_left += 8;
+            }
+            e = cfhd_read_vlc(&bitbuf, &bits_left, table);
+            if (bits_left < 0)
+                return AVERROR(EINVAL);
+            if (!e.flags) {
+                if (CFHD_UNLIKELY(++count > expected))
+                    goto done;
+                *coeff_data++ = dq_base[e.val];
+            } else {
+                int run = e.val;
+                if (CFHD_UNLIKELY(!run))
+                    goto done;
+                count += run;
+                if (CFHD_UNLIKELY(count > expected))
+                    goto done;
+                fill_zeros_fast(&coeff_data, run);
+            }
+        }
+    } else {
+        const uint16_t q = s->quantisation;
+        const int16_t *const dq_base = s->dq_lut + 256;
+        update_dq_lut(s, codebook, q, lossless);
+
+        while (1) {
+            CFHDVlcElem e;
+            if (fast_end && ptr <= fast_end) {
+                if (bits_left < 28) {
+                    bitbuf    |= (uint64_t)AV_RB32(ptr) << (32 - bits_left);
+                    ptr       += 4;
+                    bits_left += 32;
+                }
+            } else {
+                while (bits_left <= 56 && ptr < end) {
+                    bitbuf    |= (uint64_t)(*ptr++) << (56 - bits_left);
+                    bits_left += 8;
+                }
+            }
+            e = cfhd_read_vlc(&bitbuf, &bits_left, table);
+            if (bits_left < 0)
+                return AVERROR(EINVAL);
+            if (!e.flags) {
+                int coeff = dq_base[e.val];
+                if (CFHD_UNLIKELY(++count > expected))
+                    goto done;
+                *coeff_data |= (int16_t)(coeff * 256U);
+                *coeff_data++ *= q;
+            } else {
+                int run = e.val;
+                if (CFHD_UNLIKELY(!run))
+                    goto done;
+                count += run;
+                if (CFHD_UNLIKELY(count > expected))
+                    goto done;
+                for (int i = 0; i < run; i++)
+                    *coeff_data++ *= q;
+            }
+        }
+    }
+
+done:
+    *coeff_data_p = coeff_data;
+    *out_count    = count;
+
+    if (count > expected)
+        return AVERROR(EINVAL);
+
+    bits_consumed = (int64_t)(ptr - start) * 8 - bits_left;
+    if (bits_consumed < 0)
+        return AVERROR(EINVAL);
+
+    bytes = (int)FFALIGN(AV_CEIL_RSHIFT(bits_consumed, 3), 4);
+    if (bytes > bytes_left)
+        return AVERROR(EINVAL);
+
+    bytestream2_seek(gb, bytes, SEEK_CUR);
+    return 0;
 }
 
 static inline void difference_coding(int16_t *band, int width, int height)
 {
     for (int i = 0; i < height; i++) {
         for (int j = 1; j < width; j++) {
-          band[j] += band[j-1];
+            band[j] += band[j - 1];
         }
         band += width;
     }
@@ -191,11 +414,11 @@ static inline void process_bayer(AVFrame *frame, int bpc)
 }
 
 static inline void interlaced_vertical_filter(int16_t *output, int16_t *low, int16_t *high,
-                         int width, int linesize, int plane)
+                                              int width, int linesize, int plane)
 {
     for (int i = 0; i < width; i++) {
-        int16_t even = (low[i] - high[i])/2;
-        int16_t odd  = (low[i] + high[i])/2;
+        int16_t even = (low[i] - high[i]) / 2;
+        int16_t odd  = (low[i] + high[i]) / 2;
         output[i]            = av_clip_uintp2(even, 10);
         output[i + linesize] = av_clip_uintp2(odd, 10);
     }
@@ -210,6 +433,236 @@ static inline void inverse_temporal_filter(int16_t *low, int16_t *high, int widt
         low[i]  = even;
         high[i] = odd;
     }
+}
+
+static inline void cfhd_vert_top_row(int16_t *output, ptrdiff_t out_stride,
+                                     const int16_t *low, ptrdiff_t low_stride,
+                                     const int16_t *high, int width)
+{
+    const int16_t *r0 = low;
+    const int16_t *r1 = low + low_stride;
+    const int16_t *r2 = r1  + low_stride;
+    int16_t *o0 = output;
+    int16_t *o1 = output + out_stride;
+
+    for (int x = 0; x < width; x++) {
+        int16_t tmp0 = (11 * r0[x] - 4 * r1[x] + r2[x] + 4) >> 3;
+        int16_t tmp1 = ( 5 * r0[x] + 4 * r1[x] - r2[x] + 4) >> 3;
+        o0[x] = (tmp0 + high[x]) >> 1;
+        o1[x] = (tmp1 - high[x]) >> 1;
+    }
+}
+
+static inline void cfhd_vert_bot_row(int16_t *output, ptrdiff_t out_stride,
+                                     const int16_t *low_last, ptrdiff_t low_stride,
+                                     const int16_t *high_last, int width)
+{
+    const int16_t *r0 = low_last;
+    const int16_t *r1 = low_last - low_stride;
+    const int16_t *r2 = r1       - low_stride;
+    int16_t *o0 = output;
+    int16_t *o1 = output + out_stride;
+
+    for (int x = 0; x < width; x++) {
+        int16_t tmp0 = ( 5 * r0[x] + 4 * r1[x] - r2[x] + 4) >> 3;
+        int16_t tmp1 = (11 * r0[x] - 4 * r1[x] + r2[x] + 4) >> 3;
+        o0[x] = (tmp0 + high_last[x]) >> 1;
+        o1[x] = (tmp1 - high_last[x]) >> 1;
+    }
+}
+
+typedef struct CFHDIdwtL12Arg {
+    CFHDContext *s;
+    AVFrame *pic;
+} CFHDIdwtL12Arg;
+
+static int cfhd_idwt_l12_job(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    CFHDIdwtL12Arg *a = arg;
+    CFHDContext *s = a->s;
+    AVFrame *pic = a->pic;
+    CFHDDSPContext *dsp = &s->dsp;
+    const int plane = jobnr;
+    int lowpass_height, output_stride, lowpass_width, highpass_stride;
+    int16_t *low, *high, *output;
+
+    /* level 1 */
+    lowpass_height  = s->plane[plane].band[0][0].height;
+    output_stride   = s->plane[plane].band[0][0].a_width;
+    lowpass_width   = s->plane[plane].band[0][0].width;
+    highpass_stride = s->plane[plane].band[0][1].stride;
+
+    low    = s->plane[plane].subband[0];
+    high   = s->plane[plane].subband[2];
+    output = s->plane[plane].l_h[0];
+    dsp->vert_filter(output, output_stride, low, lowpass_width, high, highpass_stride, lowpass_width, lowpass_height);
+
+    low    = s->plane[plane].subband[1];
+    high   = s->plane[plane].subband[3];
+    output = s->plane[plane].l_h[1];
+    dsp->vert_filter(output, output_stride, low, highpass_stride, high, highpass_stride, lowpass_width, lowpass_height);
+
+    low    = s->plane[plane].l_h[0];
+    high   = s->plane[plane].l_h[1];
+    output = s->plane[plane].subband[0];
+    if (s->bpc == 12)
+        dsp->horiz_filter_shl2(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
+    else
+        dsp->horiz_filter(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
+
+    /* level 2 */
+    lowpass_height  = s->plane[plane].band[1][1].height;
+    output_stride   = s->plane[plane].band[1][1].a_width;
+    lowpass_width   = s->plane[plane].band[1][1].width;
+    highpass_stride = s->plane[plane].band[1][1].stride;
+
+    low    = s->plane[plane].subband[0];
+    high   = s->plane[plane].subband[5];
+    output = s->plane[plane].l_h[3];
+    dsp->vert_filter(output, output_stride, low, output_stride, high, highpass_stride, lowpass_width, lowpass_height);
+
+    low    = s->plane[plane].subband[4];
+    high   = s->plane[plane].subband[6];
+    output = s->plane[plane].l_h[4];
+    dsp->vert_filter(output, output_stride, low, highpass_stride, high, highpass_stride, lowpass_width, lowpass_height);
+
+    low    = s->plane[plane].l_h[3];
+    high   = s->plane[plane].l_h[4];
+    output = s->plane[plane].subband[0];
+    dsp->horiz_filter_shl2(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
+
+    /* interlaced level 3 runs right inside plane-parallel job */
+    if (!s->progressive) {
+        int act_plane = plane == 1 ? 2 : plane == 2 ? 1 : plane;
+        int16_t *dst;
+
+        lowpass_height  = s->plane[plane].band[2][1].height;
+        output_stride   = s->plane[plane].band[2][1].a_width;
+        lowpass_width   = s->plane[plane].band[2][1].width;
+        highpass_stride = s->plane[plane].band[2][1].stride;
+
+        low    = s->plane[plane].subband[0];
+        high   = s->plane[plane].subband[7];
+        output = s->plane[plane].l_h[6];
+        dsp->horiz_filter(output, output_stride, low, output_stride, high, highpass_stride, lowpass_width, lowpass_height);
+
+        low    = s->plane[plane].subband[8];
+        high   = s->plane[plane].subband[9];
+        output = s->plane[plane].l_h[7];
+        dsp->horiz_filter(output, output_stride, low, highpass_stride, high, highpass_stride, lowpass_width, lowpass_height);
+
+        dst  = (int16_t *)pic->data[act_plane];
+        low  = s->plane[plane].l_h[6];
+        high = s->plane[plane].l_h[7];
+        for (int i = 0; i < s->plane[act_plane].height / 2; i++) {
+            interlaced_vertical_filter(dst, low, high, lowpass_width * 2, pic->linesize[act_plane] / 2, act_plane);
+            low  += output_stride * 2;
+            high += output_stride * 2;
+            dst  += pic->linesize[act_plane];
+        }
+    }
+
+    return 0;
+}
+
+static void cfhd_idwt_l3_strip(AVCodecContext *avctx, CFHDContext *s, AVFrame *pic,
+                               int plane, int y0, int y1, int reuse_tmp_zero)
+{
+    CFHDDSPContext *dsp = &s->dsp;
+    const int lowpass_height  = s->plane[plane].band[2][1].height;
+    const int output_stride   = s->plane[plane].band[2][1].a_width;
+    const int lowpass_width   = s->plane[plane].band[2][1].width;
+    const int highpass_stride = s->plane[plane].band[2][1].stride;
+    const int is_bayer        = avctx->pix_fmt == AV_PIX_FMT_BAYER_RGGB16;
+    const int act_plane       = is_bayer ? 0 : (plane == 1 ? 2 : plane == 2 ? 1 : plane);
+    const ptrdiff_t dst_linesize = is_bayer ? pic->linesize[0] : (pic->linesize[act_plane] / 2);
+    const int16_t *sb0 = s->plane[plane].subband[0];
+    const int16_t *sb8 = s->plane[plane].subband[8];
+    const int16_t *sb7 = s->plane[plane].subband[7];
+    const int16_t *sb9 = s->plane[plane].subband[9];
+    int16_t *t_low  = reuse_tmp_zero ? s->plane[plane].l_h[6]
+                                     : (s->plane[plane].l_h[6] + (ptrdiff_t)2 * y0 * output_stride);
+    int16_t *t_high = reuse_tmp_zero ? s->plane[plane].l_h[7]
+                                     : (s->plane[plane].l_h[7] + (ptrdiff_t)2 * y0 * output_stride);
+    int16_t *dst;
+    int out_y0, out_y1;
+
+    if (y0 == 0 && y1 == lowpass_height) {
+        dsp->vert_filter(t_low,  output_stride, sb0, output_stride,   sb8, highpass_stride, lowpass_width, lowpass_height);
+        dsp->vert_filter(t_high, output_stride, sb7, highpass_stride, sb9, highpass_stride, lowpass_width, lowpass_height);
+    } else {
+        int cur_out = 0;
+        int mid_start = FFMAX(y0, 1);
+        int mid_end   = FFMIN(y1, lowpass_height - 1);
+
+        if (y0 == 0) {
+            cfhd_vert_top_row(t_low,  output_stride, sb0, output_stride,   sb8, lowpass_width);
+            cfhd_vert_top_row(t_high, output_stride, sb7, highpass_stride, sb9, lowpass_width);
+            cur_out = 2;
+        }
+        if (mid_end > mid_start) {
+            int mid_h = mid_end - mid_start;
+            dsp->vert_filter_mid(t_low  + (ptrdiff_t)cur_out * output_stride, output_stride,
+                                 sb0 + (ptrdiff_t)mid_start * output_stride,   output_stride,
+                                 sb8 + (ptrdiff_t)mid_start * highpass_stride, highpass_stride,
+                                 lowpass_width, mid_h);
+            dsp->vert_filter_mid(t_high + (ptrdiff_t)cur_out * output_stride, output_stride,
+                                 sb7 + (ptrdiff_t)mid_start * highpass_stride, highpass_stride,
+                                 sb9 + (ptrdiff_t)mid_start * highpass_stride, highpass_stride,
+                                 lowpass_width, mid_h);
+            cur_out += 2 * mid_h;
+        }
+        if (y1 == lowpass_height) {
+            const int last = lowpass_height - 1;
+            cfhd_vert_bot_row(t_low  + (ptrdiff_t)cur_out * output_stride, output_stride,
+                              sb0 + (ptrdiff_t)last * output_stride,   output_stride,
+                              sb8 + (ptrdiff_t)last * highpass_stride, lowpass_width);
+            cfhd_vert_bot_row(t_high + (ptrdiff_t)cur_out * output_stride, output_stride,
+                              sb7 + (ptrdiff_t)last * highpass_stride, highpass_stride,
+                              sb9 + (ptrdiff_t)last * highpass_stride, lowpass_width);
+        }
+    }
+
+    dst = (int16_t *)pic->data[act_plane];
+    if (is_bayer) {
+        if (plane & 1)
+            dst++;
+        if (plane > 1)
+            dst += pic->linesize[0] >> 1;
+    }
+
+    out_y0 = 2 * y0;
+    out_y1 = FFMIN(2 * y1, s->plane[act_plane].height);
+    dst += (ptrdiff_t)out_y0 * dst_linesize;
+
+    for (int i = out_y0; i < out_y1; i++) {
+        dsp->horiz_filter_clip(dst, t_low, t_high, lowpass_width, s->bpc);
+        if (avctx->pix_fmt == AV_PIX_FMT_GBRAP12 && act_plane == 3)
+            process_alpha(dst, lowpass_width * 2);
+        t_low  += output_stride;
+        t_high += output_stride;
+        dst    += dst_linesize;
+    }
+}
+
+typedef struct CFHDIdwtL3Job {
+    int plane;
+    int y0;
+    int y1;
+} CFHDIdwtL3Job;
+
+typedef struct CFHDIdwtL3Arg {
+    CFHDContext *s;
+    AVFrame *pic;
+    CFHDIdwtL3Job jobs[CFHD_MAX_L3_JOBS];
+} CFHDIdwtL3Arg;
+
+static int cfhd_idwt_l3_exec(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    CFHDIdwtL3Arg *a = arg;
+    const CFHDIdwtL3Job *j = &a->jobs[jobnr];
+    cfhd_idwt_l3_strip(avctx, a->s, a->pic, j->plane, j->y0, j->y1, 0);
+    return 0;
 }
 
 static void free_buffers(CFHDContext *s)
@@ -375,7 +828,7 @@ static int cfhd_decode(AVCodecContext *avctx, AVFrame *pic,
     CFHDContext *s = avctx->priv_data;
     CFHDDSPContext *dsp = &s->dsp;
     GetByteContext gb;
-    int ret = 0, got_buffer = 0;
+    int ret = 0, got_buffer = 0, setup_done = 0;
 
     init_frame_defaults(s);
     s->planes = av_pix_fmt_count_planes(s->coded_format);
@@ -612,7 +1065,7 @@ static int cfhd_decode(AVCodecContext *avctx, AVFrame *pic,
             s->peak.level   = 0;
         } else if (tag == -PeakOffsetHigh) {
             s->peak.offset &= 0xffff;
-            s->peak.offset |= (data & 0xffffU)<<16;
+            s->peak.offset |= (data & 0xffffU) << 16;
             s->peak.base    = gb;
             s->peak.level   = 0;
         } else if (tag == -PeakLevel && s->peak.offset) {
@@ -625,7 +1078,7 @@ static int cfhd_decode(AVCodecContext *avctx, AVFrame *pic,
             }
             bytestream2_seek(&s->peak.base, s->peak.offset - 4, SEEK_CUR);
         } else
-            av_log(avctx, AV_LOG_DEBUG,  "Unknown tag %i data %x\n", tag, data);
+            av_log(avctx, AV_LOG_DEBUG, "Unknown tag %i data %x\n", tag, data);
 
         if (s->channel_num >= s->planes) {
             av_log(avctx, AV_LOG_ERROR, "Invalid channel number\n");
@@ -694,7 +1147,19 @@ static int cfhd_decode(AVCodecContext *avctx, AVFrame *pic,
             s->coded_height = 0;
             s->coded_format = AV_PIX_FMT_NONE;
             got_buffer = 1;
+
+            /* For 2D spatial transform (transform_type == 0), update_thread_context
+             * is a complete no-op; finish setup immediately so the next Frame-MT
+             * worker starts parsing & VLC decoding in parallel instead of stalling. */
+            if (s->transform_type == 0 && !setup_done) {
+                ff_thread_finish_setup(avctx);
+                setup_done = 1;
+            }
         } else if (tag == FrameIndex && data == 1 && s->sample_type == 1 && s->frame_type == 2) {
+            if (got_buffer) {
+                ret = AVERROR_INVALIDDATA;
+                goto end;
+            }
             if (avctx->coded_width  != s->a_width  ||
                 avctx->coded_height != s->a_height ||
                 avctx->pix_fmt      != s->a_format) {
@@ -788,21 +1253,19 @@ static int cfhd_decode(AVCodecContext *avctx, AVFrame *pic,
         av_assert0(s->subband_num_actual != 255);
         if (tag == BandHeader || tag == BandSecondPass) {
             int highpass_height, highpass_width, highpass_a_width, highpass_a_height, highpass_stride, a_expected;
-            int expected;
-            GetBitContext gbit;
-            int count = 0, bytes;
+            int expected, count = 0;
 
             if (!s->a_width || !s->a_height) {
                 ret = AVERROR_INVALIDDATA;
                 goto end;
             }
 
-            highpass_height = s->plane[s->channel_num].band[s->level][s->subband_num].height;
-            highpass_width  = s->plane[s->channel_num].band[s->level][s->subband_num].width;
-            highpass_a_width = s->plane[s->channel_num].band[s->level][s->subband_num].a_width;
+            highpass_height   = s->plane[s->channel_num].band[s->level][s->subband_num].height;
+            highpass_width    = s->plane[s->channel_num].band[s->level][s->subband_num].width;
+            highpass_a_width  = s->plane[s->channel_num].band[s->level][s->subband_num].a_width;
             highpass_a_height = s->plane[s->channel_num].band[s->level][s->subband_num].a_height;
-            highpass_stride = s->plane[s->channel_num].band[s->level][s->subband_num].stride;
-            a_expected = highpass_a_height * highpass_a_width;
+            highpass_stride   = s->plane[s->channel_num].band[s->level][s->subband_num].stride;
+            a_expected        = highpass_a_height * highpass_a_width;
 
             if (!got_buffer) {
                 av_log(avctx, AV_LOG_ERROR, "No end of header tag found\n");
@@ -810,7 +1273,8 @@ static int cfhd_decode(AVCodecContext *avctx, AVFrame *pic,
                 goto end;
             }
 
-            if (highpass_height > highpass_a_height || highpass_width > highpass_a_width || a_expected < highpass_height * (uint64_t)highpass_stride) {
+            if (highpass_height > highpass_a_height || highpass_width > highpass_a_width ||
+                a_expected < highpass_height * (uint64_t)highpass_stride) {
                 av_log(avctx, AV_LOG_ERROR, "Too many highpass coefficients\n");
                 ret = AVERROR(EINVAL);
                 goto end;
@@ -819,103 +1283,20 @@ static int cfhd_decode(AVCodecContext *avctx, AVFrame *pic,
 
             av_log(avctx, AV_LOG_DEBUG, "Start subband coeffs plane %i level %i codebook %i expected %i\n", s->channel_num, s->level, s->codebook, expected);
 
-            ret = init_get_bits8(&gbit, gb.buffer, bytestream2_get_bytes_left(&gb));
-            if (ret < 0)
-                goto end;
-            {
-                OPEN_READER(re, &gbit);
+            if (s->codebook == 0 && s->transform_type == 2 && s->subband_num_actual == 7)
+                s->codebook = 1;
 
-                const int lossless = s->band_encoding == 5;
-
-                if (s->codebook == 0 && s->transform_type == 2 && s->subband_num_actual == 7)
-                    s->codebook = 1;
-                if (!s->codebook) {
-                    while (1) {
-                        int level, run, coeff;
-
-                        UPDATE_CACHE(re, &gbit);
-                        GET_RL_VLC(level, run, re, &gbit, s->table_9_rl_vlc,
-                                   VLC_BITS, 3, 1);
-
-                        /* escape */
-                        if (!run)
-                            break;
-
-                        count += run;
-
-                        if (count > expected)
-                            break;
-
-                        if (!lossless)
-                            coeff = dequant_and_decompand(s, level, s->quantisation, 0);
-                        else
-                            coeff = level;
-                        if (tag == BandSecondPass) {
-                            const uint16_t q = s->quantisation;
-
-                            for (int i = 0; i < run; i++) {
-                                *coeff_data |= coeff * 256U;
-                                *coeff_data++ *= q;
-                            }
-                        } else {
-                            for (int i = 0; i < run; i++)
-                                *coeff_data++ = coeff;
-                        }
-                    }
-                } else {
-                    while (1) {
-                        int level, run, coeff;
-
-                        UPDATE_CACHE(re, &gbit);
-                        GET_RL_VLC(level, run, re, &gbit, s->table_18_rl_vlc,
-                                   VLC_BITS, 3, 1);
-
-                        /* escape */
-                        if (!run)
-                            break;
-
-                        count += run;
-
-                        if (count > expected)
-                            break;
-
-                        if (!lossless)
-                            coeff = dequant_and_decompand(s, level, s->quantisation, s->codebook);
-                        else
-                            coeff = level;
-                        if (tag == BandSecondPass) {
-                            const uint16_t q = s->quantisation;
-
-                            for (int i = 0; i < run; i++) {
-                                *coeff_data |= coeff * 256U;
-                                *coeff_data++ *= q;
-                            }
-                        } else {
-                            for (int i = 0; i < run; i++)
-                                *coeff_data++ = coeff;
-                        }
-                    }
-                }
-                CLOSE_READER(re, &gbit);
-            }
-
-            if (count > expected) {
-                av_log(avctx, AV_LOG_ERROR, "Escape codeword not found, probably corrupt data\n");
-                ret = AVERROR(EINVAL);
+            ret = cfhd_decode_subband_vlc(s, &gb, &coeff_data, expected,
+                                          s->codebook, s->band_encoding == 5,
+                                          tag == BandSecondPass, &count);
+            if (ret < 0) {
+                av_log(avctx, AV_LOG_ERROR, "Subband VLC decode error\n");
                 goto end;
             }
             if (s->peak.level)
                 peak_table(coeff_data - count, &s->peak, count);
             if (s->difference_coding)
                 difference_coding(s->plane[s->channel_num].subband[s->subband_num_actual], highpass_width, highpass_height);
-
-            bytes = FFALIGN(AV_CEIL_RSHIFT(get_bits_count(&gbit), 3), 4);
-            if (bytes > bytestream2_get_bytes_left(&gb)) {
-                av_log(avctx, AV_LOG_ERROR, "Bitstream overread error\n");
-                ret = AVERROR(EINVAL);
-                goto end;
-            } else
-                bytestream2_seek(&gb, bytes, SEEK_CUR);
 
             av_log(avctx, AV_LOG_DEBUG, "End subband coeffs %i extra %i\n", count, count - expected);
             s->plane[s->channel_num].band[s->level][s->subband_num].read_ok = 1;
@@ -931,7 +1312,8 @@ finish:
         s->planes = 4;
     }
 
-    ff_thread_finish_setup(avctx);
+    if (!setup_done)
+        ff_thread_finish_setup(avctx);
 
     if (!s->a_width || !s->a_height || s->a_format == AV_PIX_FMT_NONE ||
         s->a_transform_type == INT_MIN) {
@@ -947,11 +1329,11 @@ finish:
     }
 
     for (int plane = 0; plane < s->planes; plane++) {
-        for (int level = 0; level < (s->transform_type == 0 ? DWT_LEVELS : DWT_LEVELS_3D) ; level++) {
+        for (int level = 0; level < (s->transform_type == 0 ? DWT_LEVELS : DWT_LEVELS_3D); level++) {
             if (s->transform_type == 2)
                 if (level == 2 || level == 5)
                     continue;
-            for (int o = !!level; o < 4 ; o++) {
+            for (int o = !!level; o < 4; o++) {
                 if (!s->plane[plane].band[level][o].read_ok) {
                     ret = AVERROR_INVALIDDATA;
                     goto end;
@@ -961,170 +1343,108 @@ finish:
     }
 
     if (s->transform_type == 0 && s->sample_type != 1) {
-        for (int plane = 0; plane < s->planes && !ret; plane++) {
-            /* level 1 */
-            int lowpass_height  = s->plane[plane].band[0][0].height;
-            int output_stride   = s->plane[plane].band[0][0].a_width;
-            int lowpass_width   = s->plane[plane].band[0][0].width;
-            int highpass_stride = s->plane[plane].band[0][1].stride;
-            int act_plane = plane == 1 ? 2 : plane == 2 ? 1 : plane;
-            ptrdiff_t dst_linesize;
-            int16_t *low, *high, *output, *dst;
+        const int is_bayer = avctx->pix_fmt == AV_PIX_FMT_BAYER_RGGB16;
+        CFHDIdwtL12Arg l12_arg = { .s = s, .pic = pic };
 
-            if (avctx->pix_fmt == AV_PIX_FMT_BAYER_RGGB16) {
-                act_plane = 0;
-                dst_linesize = pic->linesize[act_plane];
+        /* Validate all plane dimensions upfront for deterministic error handling */
+        for (int plane = 0; plane < s->planes; plane++) {
+            int lh, lw, hs;
+
+            lh = s->plane[plane].band[0][0].height;
+            lw = s->plane[plane].band[0][0].width;
+            hs = s->plane[plane].band[0][1].stride;
+            if (lh > s->plane[plane].band[0][0].a_height || lw > s->plane[plane].band[0][0].a_width ||
+                !hs || s->plane[plane].band[0][1].width > s->plane[plane].band[0][1].a_width ||
+                lw < 3 || lh < 3) {
+                av_log(avctx, AV_LOG_ERROR, "Invalid plane dimensions\n");
+                ret = AVERROR(EINVAL);
+                goto end;
+            }
+
+            lh = s->plane[plane].band[1][1].height;
+            lw = s->plane[plane].band[1][1].width;
+            hs = s->plane[plane].band[1][1].stride;
+            if (lh > s->plane[plane].band[1][1].a_height || lw > s->plane[plane].band[1][1].a_width ||
+                !hs || s->plane[plane].band[1][1].width > s->plane[plane].band[1][1].a_width ||
+                lw < 3 || lh < 3) {
+                av_log(avctx, AV_LOG_ERROR, "Invalid plane dimensions\n");
+                ret = AVERROR(EINVAL);
+                goto end;
+            }
+
+            lh = s->plane[plane].band[2][1].height;
+            lw = s->plane[plane].band[2][1].width;
+            hs = s->plane[plane].band[2][1].stride;
+            if (lh > s->plane[plane].band[2][1].a_height || lw > s->plane[plane].band[2][1].a_width ||
+                !hs || s->plane[plane].band[2][1].width > s->plane[plane].band[2][1].a_width ||
+                lh < 3 || lw < 3 || lw * 2 > s->plane[plane].width) {
+                av_log(avctx, AV_LOG_ERROR, "Invalid plane dimensions\n");
+                ret = AVERROR(EINVAL);
+                goto end;
+            }
+            if (s->progressive && is_bayer &&
+                (lh * 2 > avctx->coded_height / 2 || lw * 2 > avctx->coded_width / 2)) {
+                ret = AVERROR_INVALIDDATA;
+                goto end;
+            }
+        }
+
+        if (!s->progressive)
+            pic->flags |= AV_FRAME_FLAG_INTERLACED;
+
+        /* Pass 1: Level 1 + Level 2 (and interlaced Level 3) across planes */
+        if ((avctx->active_thread_type & FF_THREAD_SLICE) && s->planes > 1) {
+            avctx->execute2(avctx, cfhd_idwt_l12_job, &l12_arg, NULL, s->planes);
+        } else {
+            for (int plane = 0; plane < s->planes; plane++)
+                cfhd_idwt_l12_job(avctx, &l12_arg, plane, 0);
+        }
+
+        /* Pass 2: Progressive Level 3 strip-fused (vert_filter + horiz_filter_clip) */
+        if (s->progressive) {
+            if ((avctx->active_thread_type & FF_THREAD_SLICE) && avctx->thread_count > 1 && !is_bayer) {
+                CFHDIdwtL3Arg l3_arg;
+                int nb_jobs = 0;
+                const int target_per_plane = FFMAX(1, FFMIN(CFHD_MAX_L3_JOBS / s->planes,
+                                                            (avctx->thread_count * 4 + s->planes - 1) / s->planes));
+
+                l3_arg.s   = s;
+                l3_arg.pic = pic;
+
+                for (int plane = 0; plane < s->planes; plane++) {
+                    const int lh = s->plane[plane].band[2][1].height;
+                    const int act_plane = plane == 1 ? 2 : plane == 2 ? 1 : plane;
+                    int n_strips;
+
+                    if (lh < 6 || lh * 2 < s->plane[act_plane].height) {
+                        l3_arg.jobs[nb_jobs++] = (CFHDIdwtL3Job){ plane, 0, lh };
+                        continue;
+                    }
+                    n_strips = FFMIN(target_per_plane, lh / CFHD_L3_STRIP_H);
+                    if (n_strips < 1)
+                        n_strips = 1;
+                    for (int st = 0; st < n_strips; st++) {
+                        int y0 = (lh * st) / n_strips;
+                        int y1 = (lh * (st + 1)) / n_strips;
+                        if (y1 > y0)
+                            l3_arg.jobs[nb_jobs++] = (CFHDIdwtL3Job){ plane, y0, y1 };
+                    }
+                }
+                avctx->execute2(avctx, cfhd_idwt_l3_exec, &l3_arg, NULL, nb_jobs);
             } else {
-                dst_linesize = pic->linesize[act_plane] / 2;
-            }
+                /* 1T / Frame-MT / Bayer: reuse L2-hot offset-0 strip buffer (zero DRAM spill!) */
+                for (int plane = 0; plane < s->planes; plane++) {
+                    const int lh = s->plane[plane].band[2][1].height;
+                    const int act_plane = is_bayer ? 0 : (plane == 1 ? 2 : plane == 2 ? 1 : plane);
 
-            if (lowpass_height > s->plane[plane].band[0][0].a_height || lowpass_width > s->plane[plane].band[0][0].a_width ||
-                !highpass_stride || s->plane[plane].band[0][1].width > s->plane[plane].band[0][1].a_width ||
-                lowpass_width < 3 || lowpass_height < 3) {
-                av_log(avctx, AV_LOG_ERROR, "Invalid plane dimensions\n");
-                ret = AVERROR(EINVAL);
-                goto end;
-            }
-
-            av_log(avctx, AV_LOG_DEBUG, "Decoding level 1 plane %i %i %i %i\n", plane, lowpass_height, lowpass_width, highpass_stride);
-
-            low    = s->plane[plane].subband[0];
-            high   = s->plane[plane].subband[2];
-            output = s->plane[plane].l_h[0];
-            dsp->vert_filter(output, output_stride, low, lowpass_width, high, highpass_stride, lowpass_width, lowpass_height);
-
-            low    = s->plane[plane].subband[1];
-            high   = s->plane[plane].subband[3];
-            output = s->plane[plane].l_h[1];
-
-            dsp->vert_filter(output, output_stride, low, highpass_stride, high, highpass_stride, lowpass_width, lowpass_height);
-
-            low    = s->plane[plane].l_h[0];
-            high   = s->plane[plane].l_h[1];
-            output = s->plane[plane].subband[0];
-            dsp->horiz_filter(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
-            if (s->bpc == 12) {
-                output = s->plane[plane].subband[0];
-                for (int i = 0; i < lowpass_height * 2; i++) {
-                    for (int j = 0; j < lowpass_width * 2; j++)
-                        output[j] *= 4;
-
-                    output += output_stride * 2;
-                }
-            }
-
-            /* level 2 */
-            lowpass_height  = s->plane[plane].band[1][1].height;
-            output_stride   = s->plane[plane].band[1][1].a_width;
-            lowpass_width   = s->plane[plane].band[1][1].width;
-            highpass_stride = s->plane[plane].band[1][1].stride;
-
-            if (lowpass_height > s->plane[plane].band[1][1].a_height || lowpass_width > s->plane[plane].band[1][1].a_width ||
-                !highpass_stride || s->plane[plane].band[1][1].width > s->plane[plane].band[1][1].a_width ||
-                lowpass_width < 3 || lowpass_height < 3) {
-                av_log(avctx, AV_LOG_ERROR, "Invalid plane dimensions\n");
-                ret = AVERROR(EINVAL);
-                goto end;
-            }
-
-            av_log(avctx, AV_LOG_DEBUG, "Level 2 plane %i %i %i %i\n", plane, lowpass_height, lowpass_width, highpass_stride);
-
-            low    = s->plane[plane].subband[0];
-            high   = s->plane[plane].subband[5];
-            output = s->plane[plane].l_h[3];
-            dsp->vert_filter(output, output_stride, low, output_stride, high, highpass_stride, lowpass_width, lowpass_height);
-
-            low    = s->plane[plane].subband[4];
-            high   = s->plane[plane].subband[6];
-            output = s->plane[plane].l_h[4];
-            dsp->vert_filter(output, output_stride, low, highpass_stride, high, highpass_stride, lowpass_width, lowpass_height);
-
-            low    = s->plane[plane].l_h[3];
-            high   = s->plane[plane].l_h[4];
-            output = s->plane[plane].subband[0];
-            dsp->horiz_filter(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
-
-            output = s->plane[plane].subband[0];
-            for (int i = 0; i < lowpass_height * 2; i++) {
-                for (int j = 0; j < lowpass_width * 2; j++)
-                    output[j] *= 4;
-
-                output += output_stride * 2;
-            }
-
-            /* level 3 */
-            lowpass_height  = s->plane[plane].band[2][1].height;
-            output_stride   = s->plane[plane].band[2][1].a_width;
-            lowpass_width   = s->plane[plane].band[2][1].width;
-            highpass_stride = s->plane[plane].band[2][1].stride;
-
-            if (lowpass_height > s->plane[plane].band[2][1].a_height || lowpass_width > s->plane[plane].band[2][1].a_width ||
-                !highpass_stride || s->plane[plane].band[2][1].width > s->plane[plane].band[2][1].a_width ||
-                lowpass_height < 3 || lowpass_width < 3 || lowpass_width * 2 > s->plane[plane].width) {
-                av_log(avctx, AV_LOG_ERROR, "Invalid plane dimensions\n");
-                ret = AVERROR(EINVAL);
-                goto end;
-            }
-
-            av_log(avctx, AV_LOG_DEBUG, "Level 3 plane %i %i %i %i\n", plane, lowpass_height, lowpass_width, highpass_stride);
-            if (s->progressive) {
-                low    = s->plane[plane].subband[0];
-                high   = s->plane[plane].subband[8];
-                output = s->plane[plane].l_h[6];
-                dsp->vert_filter(output, output_stride, low, output_stride, high, highpass_stride, lowpass_width, lowpass_height);
-
-                low    = s->plane[plane].subband[7];
-                high   = s->plane[plane].subband[9];
-                output = s->plane[plane].l_h[7];
-                dsp->vert_filter(output, output_stride, low, highpass_stride, high, highpass_stride, lowpass_width, lowpass_height);
-
-                dst = (int16_t *)pic->data[act_plane];
-                if (avctx->pix_fmt == AV_PIX_FMT_BAYER_RGGB16) {
-                    if (plane & 1)
-                        dst++;
-                    if (plane > 1)
-                        dst += pic->linesize[act_plane] >> 1;
-                }
-                low  = s->plane[plane].l_h[6];
-                high = s->plane[plane].l_h[7];
-
-                if (avctx->pix_fmt == AV_PIX_FMT_BAYER_RGGB16 &&
-                    (lowpass_height * 2 > avctx->coded_height / 2 ||
-                     lowpass_width  * 2 > avctx->coded_width  / 2    )
-                    ) {
-                    ret = AVERROR_INVALIDDATA;
-                    goto end;
-                }
-
-                for (int i = 0; i < s->plane[act_plane].height; i++) {
-                    dsp->horiz_filter_clip(dst, low, high, lowpass_width, s->bpc);
-                    if (avctx->pix_fmt == AV_PIX_FMT_GBRAP12 && act_plane == 3)
-                        process_alpha(dst, lowpass_width * 2);
-                    low  += output_stride;
-                    high += output_stride;
-                    dst  += dst_linesize;
-                }
-            } else {
-                av_log(avctx, AV_LOG_DEBUG, "interlaced frame ? %d", !!(pic->flags & AV_FRAME_FLAG_INTERLACED));
-                pic->flags |= AV_FRAME_FLAG_INTERLACED;
-                low    = s->plane[plane].subband[0];
-                high   = s->plane[plane].subband[7];
-                output = s->plane[plane].l_h[6];
-                dsp->horiz_filter(output, output_stride, low, output_stride, high, highpass_stride, lowpass_width, lowpass_height);
-
-                low    = s->plane[plane].subband[8];
-                high   = s->plane[plane].subband[9];
-                output = s->plane[plane].l_h[7];
-                dsp->horiz_filter(output, output_stride, low, highpass_stride, high, highpass_stride, lowpass_width, lowpass_height);
-
-                dst  = (int16_t *)pic->data[act_plane];
-                low  = s->plane[plane].l_h[6];
-                high = s->plane[plane].l_h[7];
-                for (int i = 0; i < s->plane[act_plane].height / 2; i++) {
-                    interlaced_vertical_filter(dst, low, high, lowpass_width * 2,  pic->linesize[act_plane]/2, act_plane);
-                    low  += output_stride * 2;
-                    high += output_stride * 2;
-                    dst  += pic->linesize[act_plane];
+                    if (lh < 6 || lh * 2 < s->plane[act_plane].height) {
+                        cfhd_idwt_l3_strip(avctx, s, pic, plane, 0, lh, 1);
+                    } else {
+                        for (int y0 = 0; y0 < lh; y0 += CFHD_L3_STRIP_H) {
+                            int y1 = FFMIN(y0 + CFHD_L3_STRIP_H, lh);
+                            cfhd_idwt_l3_strip(avctx, s, pic, plane, y0, y1, 1);
+                        }
+                    }
                 }
             }
         }
@@ -1168,16 +1488,10 @@ finish:
             low    = s->plane[plane].l_h[0];
             high   = s->plane[plane].l_h[1];
             output = s->plane[plane].l_h[7];
-            dsp->horiz_filter(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
-            if (s->bpc == 12) {
-                output = s->plane[plane].l_h[7];
-                for (int i = 0; i < lowpass_height * 2; i++) {
-                    for (int j = 0; j < lowpass_width * 2; j++)
-                        output[j] *= 4;
-
-                    output += output_stride * 2;
-                }
-            }
+            if (s->bpc == 12)
+                dsp->horiz_filter_shl2(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
+            else
+                dsp->horiz_filter(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
 
             lowpass_height  = s->plane[plane].band[1][1].height;
             output_stride   = s->plane[plane].band[1][1].a_width;
@@ -1207,14 +1521,7 @@ finish:
             low    = s->plane[plane].l_h[3];
             high   = s->plane[plane].l_h[4];
             output = s->plane[plane].l_h[7];
-            dsp->horiz_filter(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
-
-            output = s->plane[plane].l_h[7];
-            for (int i = 0; i < lowpass_height * 2; i++) {
-                for (int j = 0; j < lowpass_width * 2; j++)
-                    output[j] *= 4;
-                output += output_stride * 2;
-            }
+            dsp->horiz_filter_shl2(output, output_stride, low, output_stride, high, output_stride, lowpass_width, lowpass_height * 2);
 
             low    = s->plane[plane].subband[7];
             high   = s->plane[plane].subband[9];
@@ -1330,7 +1637,7 @@ finish:
                 low  = s->plane[plane].l_h[6];
                 high = s->plane[plane].l_h[7];
                 for (int i = 0; i < s->plane[act_plane].height / 2; i++) {
-                    interlaced_vertical_filter(dst, low, high, lowpass_width * 2,  pic->linesize[act_plane]/2, act_plane);
+                    interlaced_vertical_filter(dst, low, high, lowpass_width * 2,  pic->linesize[act_plane] / 2, act_plane);
                     low  += output_stride * 2;
                     high += output_stride * 2;
                     dst  += pic->linesize[act_plane];
@@ -1397,7 +1704,7 @@ finish:
                 low  = s->plane[plane].l_h[8];
                 high = s->plane[plane].l_h[9];
                 for (int i = 0; i < s->plane[act_plane].height / 2; i++) {
-                    interlaced_vertical_filter(dst, low, high, lowpass_width * 2,  pic->linesize[act_plane]/2, act_plane);
+                    interlaced_vertical_filter(dst, low, high, lowpass_width * 2,  pic->linesize[act_plane] / 2, act_plane);
                     low  += output_stride * 2;
                     high += output_stride * 2;
                     dst  += pic->linesize[act_plane];
@@ -1483,6 +1790,7 @@ const FFCodec ff_cfhd_decoder = {
     .close            = cfhd_close,
     FF_CODEC_DECODE_CB(cfhd_decode),
     UPDATE_THREAD_CONTEXT(update_thread_context),
-    .p.capabilities   = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS,
+    .p.capabilities   = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS |
+                        AV_CODEC_CAP_SLICE_THREADS,
     .caps_internal    = FF_CODEC_CAP_INIT_CLEANUP,
 };
