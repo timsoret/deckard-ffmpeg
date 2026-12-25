@@ -322,11 +322,11 @@ Cflags: -I`${includedir}
         }
     }
 
-    $decoders = "h264,hevc,vvc,vp8,vp9,av1,libdav1d,libdav2d,prores,prores_raw,apv,bitpacked,dnxhd,mjpeg,mpeg4,mpeg2video,vc1,wmv1,wmv2,wmv3,flv,vp6,vp6f,vp6a,flashsv,flashsv2,gif,apng,png,exr,dpx,tiff,targa,webp,bmp,ppm,rawvideo,v210,ffv1,cfhd,utvideo,jpeg2000,aac,aac_latm,mp3,mp2,opus,vorbis,flac,alac,wavpack,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,ac3,eac3,dca,truehd,mlp,nellymoser,adpcm_swf,wmav1,wmav2,wmapro,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,subrip,srt,ass,ssa,webvtt,movtext,dvdsub,pgssub,text"
+    $decoders = "h264,hevc,vvc,vp8,vp9,av1,libdav1d,libdav2d,prores,prores_raw,apv,bitpacked,dnxhd,mjpeg,mpeg4,mpeg2video,vc1,wmv1,wmv2,wmv3,flv,vp6,vp6f,vp6a,flashsv,flashsv2,gif,apng,png,exr,dpx,tiff,targa,webp,bmp,ppm,rawvideo,v210,ffv1,cfhd,hap,utvideo,jpeg2000,aac,aac_latm,mp3,mp2,opus,vorbis,flac,alac,wavpack,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,ac3,eac3,dca,truehd,mlp,nellymoser,adpcm_swf,wmav1,wmav2,wmapro,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,subrip,srt,ass,ssa,webvtt,movtext,dvdsub,pgssub,text"
     $hwaccels = "h264_d3d11va,h264_d3d11va2,h264_d3d12va,h264_dxva2,hevc_d3d11va,hevc_d3d11va2,hevc_d3d12va,hevc_dxva2,vp9_d3d11va,vp9_d3d11va2,vp9_d3d12va,vp9_dxva2,av1_d3d11va,av1_d3d11va2,av1_d3d12va,av1_dxva2,mpeg2_d3d11va,mpeg2_d3d11va2,mpeg2_d3d12va,mpeg2_dxva2,vc1_d3d11va,vc1_d3d11va2,vc1_d3d12va,vc1_dxva2,wmv3_d3d11va,wmv3_d3d11va2,wmv3_d3d12va,wmv3_dxva2"
-    $encoders = "h264_mf,hevc_mf,aac_mf,gif,prores_ks,prores_aw,dnxhd,png,exr,ffv1,flac,alac,rawvideo,pcm_s16le,movtext"
+    $encoders = "h264_mf,hevc_mf,aac_mf,aac,opus,gif,prores_ks,prores_aw,dnxhd,v210,png,exr,dpx,ljpeg,mjpeg,ffv1,utvideo,jpeg2000,cfhd,hap,flac,alac,rawvideo,pcm_s16le,movtext"
     $demuxers = "mov,matroska,avi,asf,flv,mpegts,mpegps,mxf,ogg,wav,flac,mp3,aac,aiff,dsf,iff,wv,gif,image2,image2pipe,rawvideo,srt,ass,webvtt,apng,webp,png_pipe,exr_pipe,dpx_pipe,tiff_pipe,jpeg_pipe,bmp_pipe,ppm_pipe,image_j2k_pipe,concat,vvc,apv,bitpacked,av2,ivf"
-    $muxers   = "mp4,mov,ipod,matroska,webm,gif,flac,image2,rawvideo,wav,null,ivf"
+    $muxers   = "mp4,mov,ipod,matroska,webm,avi,ogg,opus,adts,gif,flac,image2,rawvideo,wav,null,ivf"
     $parsers  = "h264,hevc,vvc,vp8,vp9,av1,prores_raw,apv,mpeg4video,mpegvideo,vc1,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3,dca,mjpeg,png,webp,bmp,gif,jpeg2000"
     $filters  = "scale,fps,trim,setpts,split,palettegen,paletteuse,format,aformat,anull,null,buffer,buffersink,abuffer,abuffersink,crop,aresample"
 
@@ -469,6 +469,8 @@ make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
 
     Copy-Item (Join-Path $ffSrc "COPYING.LGPLv2.1") -Destination (Join-Path $OutDir "COPYING.LGPLv2.1") -Force
     Copy-Item (Join-Path $ffSrc "COPYING.LGPLv2.1") -Destination (Join-Path $OutDir "LICENSE.txt") -Force
+    $licDeckard = Join-Path $ffSrc "LICENSE.DECKARD"
+    if (Test-Path $licDeckard) { Copy-Item $licDeckard -Destination (Join-Path $OutDir "LICENSE.DECKARD") -Force }
     $gitHead = (cmd /c "git -C `"$ffSrc`" rev-parse --short HEAD 2>nul")
     if (-not $gitHead) { $gitHead = "unknown" }
     $buildInfo = @(
