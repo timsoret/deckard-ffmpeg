@@ -277,11 +277,13 @@ jobs:
           echo "::notice title=AV2 dav2d 10/12-bit CCSO AVX2 Bench ($CPU_MODEL)::$SUMMARY_CCSO"
           echo "::notice title=AV2 dav2d 10/12-bit GDF+Wiener AVX2 Bench ($CPU_MODEL)::$SUMMARY_LR"
           echo "::notice title=Wave 6 AV2 dav2d 16bpc Deblock+ITX64 AVX2 ($CPU_MODEL)::$SUMMARY_DB16 | $SUMMARY_ITX16"
-          W7_D2_IP=$(/tmp/dav2d-dk/build/tests/checkasm --test=ipred_16bpc --function='intra_pred_(z1|dip)_w(16|32)*' --bench --duration=25000 1 2>&1)
+          W7_D2_Z1=$(/tmp/dav2d-dk/build/tests/checkasm --test=ipred_16bpc --function='intra_pred_z1_w16*' --bench --duration=25000 1 2>&1)
+          W7_D2_DIP=$(/tmp/dav2d-dk/build/tests/checkasm --test=ipred_16bpc --function='intra_pred_dip_w16*' --bench --duration=25000 1 2>&1)
           W7_D2_EW=$(/tmp/dav2d-dk/build/tests/checkasm --test=mc_16bpc --function='ext_warp4x4*' --bench --duration=25000 1 2>&1)
-          echo "$W7_D2_IP"
+          echo "$W7_D2_Z1"
+          echo "$W7_D2_DIP"
           echo "$W7_D2_EW"
-          echo "::notice title=Wave 7 AV2 dav2d x86 16bpc Z1/DIP/ExtWarp4x4 AVX2 ($CPU_MODEL)::$(echo "$W7_D2_IP" | grep -E '(z1|dip).*avx2:' | head -n 6 | tr '\n' ' ' || true) | $(echo "$W7_D2_EW" | grep -E 'ext_warp4x4.*avx2:' | head -n 4 | tr '\n' ' ' || true)"
+          echo "::notice title=Wave 7 AV2 dav2d x86 16bpc Z1/DIP/ExtWarp4x4 AVX2 ($CPU_MODEL)::$(echo "$W7_D2_Z1" | grep -E 'avx2:' | head -n 4 | tr '\n' ' ' || true) | $(echo "$W7_D2_DIP" | grep -E 'avx2:' | head -n 4 | tr '\n' ' ' || true) | $(echo "$W7_D2_EW" | grep -E 'avx2:' | head -n 4 | tr '\n' ' ' || true)"
           git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-td
           git -C /tmp/dav2d-td sparse-checkout set --no-cone \
             /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
@@ -1366,11 +1368,15 @@ jobs:
           DB16_ARM=$(/tmp/dav2d-dk/build/tests/checkasm --test=deblock_16bpc --bench --duration=30000 1 2>&1)
           echo "$DB16_ARM"
           echo "::notice title=Wave 6 Apple Silicon AV2 dav2d 16bpc Deblock NEON ($CPU_BRAND)::$(echo "$DB16_ARM" | grep -E 'deblock_[hv]_sb_(y|uv)_16bpc.*neon:' | head -n 8 | tr '\n' ' ')"
-          W7_D2_ARM_REF=$(/tmp/dav2d-dk/build/tests/checkasm --test=refmvs --function='(splat_mv_w64|tip_fill_holes|load_tmvs_refs_traj1_mfmv0)*' --bench --duration=25000 1 2>&1)
-          W7_D2_ARM_IP=$(/tmp/dav2d-dk/build/tests/checkasm --test=ipred_16bpc --function='(intra_pred_dip_w16|cfl_mh_pred_c_w16)*' --bench --duration=25000 1 2>&1)
-          echo "$W7_D2_ARM_REF"
-          echo "$W7_D2_ARM_IP"
-          echo "::notice title=Wave 7 Apple Silicon AV2 dav2d RefMVs+CFL/DIP NEON ($CPU_BRAND)::$(echo "$W7_D2_ARM_REF" | grep -E 'neon:' | head -n 6 | tr '\n' ' ' || true) | $(echo "$W7_D2_ARM_IP" | grep -E 'neon:' | head -n 6 | tr '\n' ' ' || true)"
+          W7_D2_ARM_REF1=$(/tmp/dav2d-dk/build/tests/checkasm --test=refmvs --function='splat_mv_w64*' --bench --duration=25000 1 2>&1)
+          W7_D2_ARM_REF2=$(/tmp/dav2d-dk/build/tests/checkasm --test=refmvs --function='tip_fill_holes*' --bench --duration=25000 1 2>&1)
+          W7_D2_ARM_IP1=$(/tmp/dav2d-dk/build/tests/checkasm --test=ipred_16bpc --function='intra_pred_dip_w16*' --bench --duration=25000 1 2>&1)
+          W7_D2_ARM_IP2=$(/tmp/dav2d-dk/build/tests/checkasm --test=ipred_16bpc --function='cfl_mh_pred_c_w16*' --bench --duration=25000 1 2>&1)
+          echo "$W7_D2_ARM_REF1"
+          echo "$W7_D2_ARM_REF2"
+          echo "$W7_D2_ARM_IP1"
+          echo "$W7_D2_ARM_IP2"
+          echo "::notice title=Wave 7 Apple Silicon AV2 dav2d RefMVs+CFL/DIP NEON ($CPU_BRAND)::$(printf "%s\n%s\n" "$W7_D2_ARM_REF1" "$W7_D2_ARM_REF2" | grep -E 'neon:' | head -n 6 | tr '\n' ' ' || true) | $(printf "%s\n%s\n" "$W7_D2_ARM_IP1" "$W7_D2_ARM_IP2" | grep -E 'neon:' | head -n 6 | tr '\n' ' ' || true)"
           ARM_E2E_AV2=$(python3 -c '
           import subprocess, time, statistics
           for lbl, p in [("8b-bus", "/tmp/dav2d-td/avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu"), ("10b-422-tools", "/tmp/dav2d-td/avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu")]:

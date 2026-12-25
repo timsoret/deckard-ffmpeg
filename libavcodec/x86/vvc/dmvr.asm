@@ -33,7 +33,7 @@ pw_16       times 2 dw 16
 
 %if HAVE_AVX2_EXTERNAL
 
-SECTION .text
+SECTION .text align=64
 
 %define pstride (bd / 10 + 1)
 
@@ -69,12 +69,15 @@ SECTION .text
     vinserti128          m%1, m%1, %2, 1
 %endmacro
 
-; Pack 4 rows x 4 bytes (16 bytes total) into 1 XMM: [row0 | row1 | row2 | row3] (8-bit)
-%macro LOAD_4xW4_8 4 ; dst_xmm, base, s, s3
-    movd                  %1, [%2]
-    pinsrd                %1, [%2 + %3], 1
-    pinsrd                %1, [%2 + 2 * %3], 2
-    pinsrd                %1, [%2 + %4], 3
+; Pack 4 rows x 4 bytes (16 bytes total) into 1 XMM: [row0 | row1 | row2 | row3] (8-bit, zero serial pinsrd)
+%macro LOAD_4xW4_8 7 ; dst_xmm, t1_xmm, t2_xmm, t3_xmm, base, s, s3
+    movd                  %1, [%5]
+    movd                  %2, [%5 + %6]
+    movd                  %3, [%5 + 2 * %6]
+    movd                  %4, [%5 + %7]
+    punpckldq             %1, %2
+    punpckldq             %3, %4
+    punpcklqdq            %1, %3
 %endmacro
 
 ; Store 4 rows x 4 pixels (int16) from 1 YMM ([row0 | row1 || row2 | row3])
@@ -194,6 +197,7 @@ cglobal vvc_dmvr_%1, 4, 9, 5, dst, src, ss, h, ds, ds3, w, ss3, i
 
     mov                   wd, wm
     mov                   id, hd
+ALIGN 32
 .w16:
     sub                   id, 4
     jl              .w16_end
@@ -320,6 +324,7 @@ cglobal vvc_dmvr_h_%1, 4, 10, 9 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds,
 
     mov                   wd, wm
     mov                   id, hd
+ALIGN 32
 .w16:
     sub                   id, 4
     jl              .w16_end
@@ -333,12 +338,13 @@ cglobal vvc_dmvr_h_%1, 4, 10, 9 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds,
 
     OFFSET_TO_W4
     lea                src1q, [srcq + pstride]
+ALIGN 32
 .w4:
     sub                   hd, 4
     jl               .w4_end
 %if bd == 8
-    LOAD_4xW4_8          xm0, srcq,  ssq, ss3q
-    LOAD_4xW4_8          xm1, src1q, ssq, ss3q
+    LOAD_4xW4_8          xm0, xm3, xm4, xm5, srcq,  ssq, ss3q
+    LOAD_4xW4_8          xm1, xm3, xm4, xm5, src1q, ssq, ss3q
     punpcklbw            xm2, xm0, xm1
     punpckhbw            xm0, xm0, xm1
     vinserti128           m2, m2, xm0, 1
@@ -421,6 +427,7 @@ cglobal vvc_dmvr_v_%1, 4, 9, 10 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds,
 %else
     movu                  m0, [srcq]
 %endif
+ALIGN 32
 .w16:
     sub                   id, 4
     jl              .w16_end
@@ -435,13 +442,17 @@ cglobal vvc_dmvr_v_%1, 4, 9, 10 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds,
     OFFSET_TO_W4
 %if bd == 8
     pinsrd               xm0, [srcq], 3          ; xm0[12..15] = r0
+ALIGN 32
 .w4:
     sub                   hd, 4
     jl               .w4_end
     movd                 xm1, [srcq + ssq]
-    pinsrd               xm1, [srcq + 2*ssq], 1
-    pinsrd               xm1, [srcq + ss3q],  2
-    pinsrd               xm1, [srcq + 4*ssq], 3  ; xm1 = [r1, r2, r3, r4]
+    movd                 xm5, [srcq + 2*ssq]
+    movd                 xm6, [srcq + ss3q]
+    movd                 xm7, [srcq + 4*ssq]     ; parallel loads (zero serial pinsrd)
+    punpckldq            xm1, xm5
+    punpckldq            xm6, xm7
+    punpcklqdq           xm1, xm6                ; xm1 = [r1, r2, r3, r4]
     vpalignr             xm2, xm1, xm0, 12       ; xm2 = [r0, r1, r2, r3]
     punpcklbw            xm3, xm2, xm1
     punpckhbw            xm4, xm2, xm1
@@ -527,6 +538,7 @@ cglobal vvc_dmvr_hv_%1, 7, 10, 11 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, d
 
     mov                   id, hd
     DMVR_HV_H_1xW16        0, srcq, src1q, 0, 5, 6
+ALIGN 32
 .w16:
     sub                   id, 4
     jl              .w16_end
@@ -549,11 +561,12 @@ cglobal vvc_dmvr_hv_%1, 7, 10, 11 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, d
     pmulhrsw             xm0, xm11
     add                 srcq, ssq
     lea                src1q, [srcq + pstride]
+ALIGN 32
 .w4:
     sub                   hd, 4
     jl               .w4_end
-    LOAD_4xW4_8          xm1, srcq,  ssq, ss3q
-    LOAD_4xW4_8          xm3, src1q, ssq, ss3q
+    LOAD_4xW4_8          xm1, xm5, xm6, xm7, srcq,  ssq, ss3q
+    LOAD_4xW4_8          xm3, xm5, xm6, xm7, src1q, ssq, ss3q
     punpcklbw            xm2, xm1, xm3
     punpckhbw            xm1, xm1, xm3
     vinserti128           m1, m2, xm1, 1
