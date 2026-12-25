@@ -1,58 +1,45 @@
-# Deckard `libdav1d 1.5.5` Final Boss Patch Series (BSD-2-Clause)
+# Deckard `libdav1d 1.5.5` Patch Series (22 Patches, BSD-2-Clause)
 
-Nine self-contained, strictly **BSD-2-Clause** patches against upstream VideoLAN **`libdav1d 1.5.5`** (base commit `12da134`), verified **100% bit-exact** across:
-- **Linux x86-64 GCC** (`ubuntu-24.04` CI, Intel Xeon 6975P-C Granite Rapids, **AVX-512 ICL + AVX2**): **`7,836 / 7,836` `checkasm` tests PASS across 3 random seeds** (`-Dtrim_dsp=false`, zero PGO, zero regressions across all 49 benchmarked kernels!)
-- **macOS Apple Silicon M1** (`macos-15` CI, Apple Clang, **ARM64 NEON**): **Full ARM64 `checkasm` PASS across 3 random seeds** (`-Dtrim_dsp=false`, zero PGO)
-- **Windows x64 MSVC LTO** (`windows-2022` CI + local Intel Core i7-7800X Skylake-X): **`6,013 / 6,013` `checkasm` tests PASS across 5 random seeds** + **bit-exact 4K 10-bit HDR10 AV1 real-footage MD5 parity** (`75695337369173f788a23e264c4682ed`)
+Twenty-two self-contained, strictly **BSD-2-Clause** patches against upstream VideoLAN **`libdav1d 1.5.5`** (base commit `12da134`), verified **100% bit-exact** in public **`6/6` GREEN CI Run `#119`** ([`51771400412`](https://github.com/timsoret/deckard-ffmpeg/actions/runs/51771400412), commit `0f6055c1dd`):
 
----
-
-## 1. Same-ISA x86-64 AVX2-vs-AVX2 & New ISA Upgrade (`0003`–`0007`)
-
-Measured with **ZERO PGO**, unmodified upstream `dav1d` `checkasm --bench --csv --affinity=0` directly comparing clean upstream `12da134` against patched `12da134` on **Intel Xeon 6975P-C (Granite Rapids, Linux GCC CI)** and **Intel Core i7-7800X (Skylake-X, Windows MSVC)**:
-
-### Exact Same-ISA AVX2-vs-AVX2 (Beating Hand-Written `libdav1d` AVX2 with Better AVX2)
-
-| Patch | Target (`libdav1d 1.5.5` AVX2) | Intel Xeon 6975P-C (Linux GCC, Zero PGO) | Intel i7-7800X (Win64, Zero PGO) | Microarchitectural Upgrade |
-|---|---|---:|---:|---|
-| `0003-x86-resize-avx2.patch` | `mc_8bpc` `resize_8bpc_avx2` | **`4.83x`** (`70,542 -> 14,594` cyc) | **`3.05x–3.75x`** | 32-row strip-tiled transposed traversal hoisting filter weights & 1-load `vbroadcasti128` + `pshufb` replacing 8-gather per row |
-| `0003-x86-resize-avx2.patch` | `mc_16bpc` `resize_16bpc_avx2` | **`2.84x`** (`81,564 -> 28,728` cyc) | **`1.86x–2.00x`** | 32-row strip-tiled hoisting of 16-bit filter & edge-emulation masks + zero-`phaddd` unpack/add reduction |
-| `0004-x86-lf-mask-avx2.patch` | `lfmask` `mask_edges_inter_outer_w{1..32}_avx2` | **6/6 wins: `4.17x`** (`w32`), **`3.10x`** (`w16`), **`2.30x`** (`w8`), **`2.13x`** (`w4`), **`1.45x`** (`w2`), **`1.10x`** (`w1`) | **`1.18x–1.94x`** | Gather-free GPR parallel tree packing + full AVX2 `pminub`/`pmovmskb` vectorization for left edges (`h4=4..32`) and `w4=4` top edges |
-| `0005-x86-filmgrain-avx2.patch` | `filmgrain_8bpc` `gen_grain_{y,uv}_ar{0..3}_8bpc` (**16/16 wins**) | **`2.21x`** (`y_ar2`), **`2.15x`** (`uv_ar2_422`), **`2.14x`** (`uv_ar2_444`), **`2.12x`** (`y_ar3`), **`1.97x–2.10x`** (all AR2/3), **`1.52x–1.68x`** (AR0), **`1.27x–1.29x`** (AR1) | **`1.12x–1.94x`** | 4-step/8-step parallel GPR LFSR (zero XMM-to-GPR stalls) + pre-folded `noise << shift` off critical path + scalar GPR AR recurrence eliminating XMM-domain `pblendw`/`psrad` chains |
-| `0005-x86-filmgrain-avx2.patch` | `filmgrain_16bpc` `gen_grain_{y,uv}_ar{0..3}_16bpc` (**16/16 wins**) | **`1.96x`** (`uv_ar2_422`), **`1.93x`** (`uv_ar2_420`), **`1.92x`** (`uv_ar2_444`), **`1.90x`** (`y_ar2`), **`1.80x–1.89x`** (AR3), **`1.46x–1.67x`** (AR0), **`1.28x–1.30x`** (AR1) | **`1.12x–1.90x`** | Same parallel GPR LFSR + pre-folded `noise << shift` + unrolled 4-pixel scalar AR recurrence for 10/12-bit grain |
-| `0006-x86-cdef16-avx2.patch` | `cdef_16bpc` `cdef_filter_8x8_{01,10,11}_16bpc` (**3/3 8×8 wins**) | **`1.12x`** (`01`), **`1.11x`** (`11`), **`1.09x`** (`10`) (`4x4`/`4x8` `0.99x–1.00x` untouched) | **`1.09x–1.21x`** | Direction-specialized jump-table kernels with pre-padded dual-row YMM buffers & `pmulhuw` reciprocal shift replacing variable `psrlw` |
-
-### New ISA Upgrade (Explicitly Separated from Same-ISA: New AVX2 vs Upstream SSE4.1)
-
-| Patch | Target (`libdav1d 1.5.5`) | Intel Xeon 6975P-C (Linux GCC, Zero PGO) | Intel i7-7800X (Win64, Zero PGO) | Implementation |
-|---|---|---:|---:|---|
-| `0007-x86-refmvs-load-tmvs-avx2.patch` | `refmvs` `load_tmvs_avx2` (upstream stops at `sse4`) | **`1.27x–1.34x`** vs SSE4.1 (**`1.92x–2.06x`** vs C, 3 seeds) | **`2.39x–2.67x`** vs SSE4.1 (**`3.57x`** vs C) | 8-block aligned superblock AVX2 temporal MV projection with uniform-chunk fast path & 32-block YMM `inv_mv_pat` init (`ALIGN 64` preserved for `save_tmvs_avx512icl`) |
+- **Linux x86-64 GCC** (`ubuntu-24.04` CI, AMD EPYC 9V74 & Intel Xeon 6975P-C, **AVX-512 ICL + AVX2**): **`66 / 66` high-water gated kernels PASS** (`0` hard regressions, `0` watchlist) + full `checkasm` PASS (`-Dtrim_dsp=false`, zero PGO)
+- **macOS Apple Silicon M1 & Local Apple M4** (`macos-15` CI + bare-metal 10-core M4, Apple Clang, **ARM64 NEON / DOTPROD / I8MM**): **`75 / 75` high-water gated kernels PASS** (`0` hard regressions, `4` new records in Run `#119`) + full ARM64 `checkasm` PASS (`-Dtrim_dsp=false`, zero PGO)
+- **Windows x64 MSVC LTO** (`windows-2022` CI + local Intel Core i7-7800X Skylake-X): Full `checkasm` PASS across multiple seeds + **bit-exact 4K 10-bit HDR10 AV1 real-footage MD5 parity** (`75695337369173f788a23e264c4682ed`)
 
 ---
 
-## 2. Same-ISA ARM64 NEON-vs-NEON on Apple Silicon M1 (`0008`–`0009`)
+## Complete 22-Patch Inventory (`0001`–`0022`)
 
-Measured with **ZERO PGO**, unmodified `dav1d` `checkasm --bench --csv` across 3 independent CI runs on **Apple Silicon M1 (`macos-15`, Apple Clang)** directly beating Martin Storsjö's hand-written `libdav1d` ARM64 NEON assembly under the **exact same baseline ARMv8.0 NEON ISA**:
-
-| Patch | Target (`libdav1d 1.5.5` ARM64 NEON) | Apple Silicon M1 (Zero PGO, `checkasm --csv`) | Microarchitectural Upgrade |
+| # | Patch | Arch / Class | Target Kernels & Verified Speedup (Zero PGO, Bit-Exact) |
 |---|---|---|---|
-| `0009-arm64-wiener16-neon.patch` | `looprestoration_16bpc` `wiener_{5,7}tap_{10,12}bpc_neon` (**4/4 unanimous wins across 3 runs**) | **`wiener_7tap_10bpc` `1.12x–1.35x`**, **`wiener_7tap_12bpc` `1.13x–1.22x`**, **`wiener_5tap_12bpc` `1.11x–1.23x`**, **`wiener_5tap_10bpc` `1.12x–1.14x`** | Fused symmetric tap pairing & reduced narrowing/widening overhead in 10/12-bit horizontal + vertical Wiener filter |
-| `0008-arm64-ipred-paeth-neon.patch` | `ipred_8bpc` & `ipred_16bpc` `intra_pred_paeth_w*_neon` | **`w64_8bpc` `1.37x`** (`142–156 -> 102–114 ns`), **`w32_16bpc` `1.28x–1.41x`**, **`w64_16bpc` `1.12x–1.37x`**, **`w16_16bpc` `1.05x–1.27x`**, **`w16_8bpc` up to `1.21x`** | Algebraic sign/magnitude Paeth eliminating 16-bit `usubl`/`uaddw`/`sqxtun` widening on 8-bit; hoisted `A`/`ldiff` & `negB`/`tdiff` + dedicated hoisted `w16` `stp` loop on 16-bit |
+| `0001` | `0001-packed-2d-scan-descriptors.patch` | Portable C | Pre-packed 16-bit `dav1d_scan_ctx[tx]` tables eliminating per-coeff 2D coordinate extraction in `decode_coefs()` |
+| `0002` | `0002-inline-msac-bool-equi.patch` | Portable C / x86 | Inlined 10-op scalar `dav1d_msac_decode_bool_equi_inline` + register-cached `dav1d_msac_decode_bools` |
+| `0003` | `0003-x86-resize-avx2.patch` | **Same-ISA AVX2** | `resize_8bpc_avx2` **`4.83x`** Xeon / **`4.48x`** EPYC 9V74 / **`3.75x`** Skylake-X; `resize_16bpc_avx2` **`2.84x`** Xeon / **`2.24x`** EPYC 9V74 (32-row strip-tiled transposed traversal) |
+| `0004` | `0004-x86-lf-mask-avx2.patch` | **Same-ISA AVX2** | `mask_edges_inter_outer_w{1..32}_avx2` **6/6 wins**: **`4.17x`** (`w32`) / **`3.10x`** (`w16`) Xeon; **`1.92x`** (`w32`) / **`1.76x`** (`w16`) EPYC 9V74 |
+| `0005` | `0005-x86-filmgrain-avx2.patch` | **Same-ISA AVX2** | `gen_grain_{y,uv}_ar{0..3}_{8,16}bpc` **32/32 wins**: up to **`2.21x`** Xeon / **`2.16x`** EPYC 9V74 (8bpc) & **`1.96x`** Xeon / **`1.82x`** EPYC 9V74 (16bpc) |
+| `0006` | `0006-x86-cdef16-avx2.patch` | **Same-ISA AVX2** | `cdef_filter_8x8_{01,10,11}_16bpc_avx2` **3/3 wins**: **`1.19x–1.30x`** EPYC 9V74, **`1.09x–1.12x`** Xeon, **`1.09x–1.21x`** Skylake-X |
+| `0007` | `0007-x86-refmvs-load-tmvs-avx2.patch` | *ISA Upgrade (AVX2 vs SSE4.1)* | `load_tmvs_avx2`: **`1.21x–1.35x`** vs SSE4.1 (**`2.16x–2.34x`** vs C) EPYC 9V74; **`2.39x–2.67x`** vs SSE4.1 (**`3.57x`** vs C) Skylake-X |
+| `0008` | `0008-arm64-ipred-paeth-neon.patch` | **Same-ISA NEON** | `intra_pred_paeth_w*_{8,16}bpc_neon`: **`1.43x`** (`w64_8bpc`), **`1.57x`** (`w16_16bpc`), **`1.37x`** (`w64_16bpc`) on Apple M1 CI |
+| `0009` | `0009-arm64-wiener16-neon.patch` | **Same-ISA NEON** | `wiener_{5,7}tap_{10,12}bpc_neon` **4/4 wins**: **`1.14x–1.22x`** on Apple M1 CI (Run `#119`) |
+| `0010` | `0010-x86-wiener-avx2.patch` | **Same-ISA AVX2** | `wiener_{5,7}tap_{8,10,12}bpc_avx2`: **`1.10x`** (8bpc) & **`1.02x–1.08x`** (10/12bpc) on EPYC 9V74 (Run `#119`) |
+| `0011` | `0011-x86-cdef8-avx2.patch` | **Same-ISA AVX2** | `cdef_filter_{4x4,4x8,8x8}_{01,10,11}_8bpc_avx2` **9/9 wins**: **`1.06x–1.63x`** on EPYC 9V74 (`4x8_01` **`1.63x`**, `4x8_10` **`1.60x`**, `4x8_11` **`1.57x`**, `8x8_11` **`1.38x`**) |
+| `0012` | `0012-arm64-lf-mask-neon.patch` | *ARM64 NEON vs C* | `mask_edges_inter_outer_w{8,16,32}_neon`: **`4.79x`** (`w32`), **`4.08x`** (`w16`), **`1.44x–2.62x`** (`w8`) on Apple M1 CI |
+| `0013` | `0013-arm64-filmgrain-neon.patch` | **Same-ISA NEON** | `gen_grain_{y,uv}_ar{0..3}_{8,16}bpc_neon`: up to **`1.41x`** (8bpc) & **`1.99x`** (`y_ar1_16bpc`) / **`1.78x`** (`uv_ar2_420_16bpc`) on Apple M1 CI |
+| `0014` | `0014-arm64-cdef-neon.patch` | **Same-ISA NEON** | `cdef_filter_*_{8,16}bpc_neon`: up to **`2.22x`** (`4x8_01_8bpc`) / **`2.06x`** (`8x8_01_8bpc`) / **`2.53x`** (`4x8_10_16bpc`) on Apple M1 CI |
+| `0015` | `0015-arm64-sgr-neon.patch` | **Same-ISA NEON** | `sgr_{3x3,5x5,mix}_{8,10}bpc_neon` **6/6 wins**: **`1.21x–1.32x`** (8bpc) & **`1.11x–1.18x`** (10bpc) on Apple M1 CI |
+| `0016` | `0016-arm64-refmvs-neon.patch` | **Same-ISA NEON** | `load_tmvs_neon`: **`1.46x`** (`14,998.9 -> 10,304.6 ns`) on Apple M1 CI (Run `#119`) |
+| `0017` | `0017-x86-filmgrain-apply-nogather-avx2.patch` | **Same-ISA AVX2** | Gather-free 8bpc `fgy_32x32xn` / `fguv_32x32xn` film-grain application eliminating slow `vpgatherdd` microcode on Zen/older Intel |
+| `0018` | `0018-x86-msac-nostlf-bmi2.patch` | **Same-ISA SSE2 + AVX2/BMI2** | STLF-free + BMI2 MSAC: `hi_tok` **`1.75x–2.06x`** Same-ISA SSE2 / **`2.16x–2.53x`** AVX2+BMI2, `adapt16` **`1.15x–1.18x`** Same-ISA AVX2 (Skylake-X; `1.04x` EPYC 9V74), `adapt4` **`1.14x–1.21x`** |
+| `0019` | `0019-x86-filmgrain16-nogather-avx2-avx512.patch` | **Same-ISA AVX2 + AVX-512** | Dual-path 16bpc HDR10 film-grain apply: **`1.13x–1.24x`** Same-ISA Intel `csfl0`, **`1.21x–1.42x`** gather-free on Zen 1–4 |
+| `0020` | `0020-arm64-wiener8-neon-dotprod-i8mm.patch` | **Same-ISA NEON + DOTPROD/I8MM** | 8bpc Wiener loop restoration: **`1.08x`** Baseline NEON / **`1.22x`** M1 DOTPROD / **`1.25x`** M4 I8MM |
+| `0021` | `0021-arm64-warp-mc16-neon-dotprod-i8mm.patch` | **Same-ISA NEON + DOTPROD/I8MM** | Warp8x8 + 16bpc MC: **`1.04x–1.10x`** Same-ISA NEON, **`1.17x`** DOTPROD, **`1.24x`** M4 I8MM |
+| `0022` | `0022-arm64-resize-neon.patch` | *ARM64 NEON/DOTPROD/I8MM vs C* | First ARM64 `resize` SIMD in `dav1d`: **`18.6x`** Baseline NEON / **`22.5x`** DOTPROD / **`24.1x`** I8MM (8bpc) & **`11.8x`** (16bpc) on Apple M4 |
 
 ---
 
-## 3. Portable C Entropy & Coefficient Decoding (`0001`–`0002`)
+## Real-Footage End-to-End 4K 10-bit HDR10 AV1 Cinema Decode Proof
 
-| Patch | Target | Description |
-|---|---|---|
-| `0001-packed-2d-scan-descriptors.patch` | `src/scan.c`, `src/recon_tmpl.c`, `src/lib.c` | Pre-packs `(rc \| (lo_ctx_offset << 10) \| (hi_flag << 15))` into 16-bit `dav1d_scan_ctx[tx]` tables initialized via `pthread_once`, eliminating per-coefficient 2D coordinate extraction and lookup indirection in `decode_coefs()` |
-| `0002-inline-msac-bool-equi.patch` | `src/msac.c`, `src/msac.h`, `src/x86/msac.h` | Inlines 10-op scalar `dav1d_msac_decode_bool_equi_inline` and register-cached `dav1d_msac_decode_bools` with cold `dav1d_msac_refill_c` call on x86-64 |
-
----
-
-## 4. Real-Footage End-to-End 4K 10-bit HDR10 AV1 Cinema Decode Proof
-
-Measured with identical MSVC Release builds of upstream `dav1d 1.5.5` (`12da134`) vs patched `dav1d 1.5.5` (`0001`–`0009`), **ZERO PGO**, **pure AVX2**, 5-run interleaved median on **Intel Core i7-7800X (6C/12T)** decoding **438 real frames** of a **4K 10-bit HDR10 (`yuv420p10le`, BT.2020 PQ) Blu-ray AV1** cinema clip (`-c:v copy` stream extract):
+Measured with identical MSVC Release builds of upstream `dav1d 1.5.5` (`12da134`) vs patched `dav1d 1.5.5`, **ZERO PGO**, **pure AVX2**, 5-run interleaved median on **Intel Core i7-7800X (6C/12T)** decoding **438 real frames** of a **4K 10-bit HDR10 (`yuv420p10le`, BT.2020 PQ) Blu-ray AV1** cinema clip:
 
 - **Bit-exact decoded MD5 parity (all 438 frames):** `75695337369173f788a23e264c4682ed == 75695337369173f788a23e264c4682ed` (**0 byte differences**)
 - **1-Thread (pure SW):** `19.634 s (22.31 fps)` -> **`19.071 s (22.97 fps)` = `+2.95%`**

@@ -1,98 +1,69 @@
-# Deckard FFmpeg `dav2d` SIMD Patch Series (BSD-2-Clause)
+# Deckard FFmpeg `dav2d` AV2 SIMD Patch Series (16 Patches, BSD-2-Clause)
 
 Target upstream base: [`videolan/dav2d`](https://code.videolan.org/videolan/dav2d) commit `3a55fdf` (BSD 2-Clause).
-All **7 patches** are strictly AV2 v1.0.0 bitstream-conformant, licensed under BSD 2-Clause to match upstream `dav2d`, ready for upstream VideoLAN Merge Requests ([`UPSTREAMING.md`](UPSTREAMING.md)), and verified across 4 CI platforms (Run [`#73`](https://github.com/timsoret/deckard-ffmpeg/actions/runs/50188790302): Linux x86-64 GCC-13, Linux TSan + ASan/LSan/UBSan, macOS Apple Silicon M1, Windows x64 MSVC) with full `checkasm` across multiple seeds and **100% SHA-256 bit-exact parity** on real conformance bitstreams from `videolan/dav2d-test-data`.
+All **16 patches** are strictly AV2 v1.0.0 bitstream-conformant, licensed under BSD 2-Clause to match upstream `dav2d`, ready for upstream VideoLAN Merge Requests ([`UPSTREAMING.md`](UPSTREAMING.md)), and verified across all 6 CI jobs in **`6/6` GREEN CI Run `#119`** ([`51771400412`](https://github.com/timsoret/deckard-ffmpeg/actions/runs/51771400412), commit `0f6055c1dd`) — including **`3,291 / 3,291`** Win64 x86-64 `checkasm`, **`3,525 / 3,525`** Apple M4 ARM64 `checkasm`, Linux ASan/LSan/UBSan (`0` leaks), and **100% SHA-256 bit-exact parity** on real conformance bitstreams from `videolan/dav2d-test-data` (+ IVF & Matroska container roundtrip).
 
-## End-to-End Real 10-bit HDR AV2 Decode Speedup (Stock `dav2d 3a55fdf` vs Deckard Wave 2)
+## End-to-End Real AV2 Decode Speedup (Stock `dav2d 3a55fdf` vs Deckard `0001`–`0016`, Run `#119`)
 
-Controlled A/B (`dav2d --muxer null --threads 1`, identical compiler & build flags, zero PGO, SHA-256 bit-exact):
+Controlled A/B (`dav2d --muxer null --threads 1`, identical compiler & build flags, zero PGO, **100% SHA-256 bit-exact**):
 
-| Conformance Bitstream (`videolan/dav2d-test-data`) | Platform | Stock `dav2d 3a55fdf` | Deckard (`0001`–`0007`) | End-to-End Speedup |
+| Conformance Bitstream (`videolan/dav2d-test-data`) | Platform (CI Run `#119` / Local) | Stock `dav2d 3a55fdf` | Deckard (`0001`–`0016`) | End-to-End Speedup |
 |---|---|---:|---:|---:|
-| `avm.flower.352x288.l10.422.10bit.tools.obu` (10-bit 4:2:2, all tools) | Linux GCC-13 (`Intel Xeon 6975P-C`) | `86.5 ms` | **`28.5 ms`** | **`3.03x`** |
-| `avm.flower.352x288.l10.422.10bit.tools.obu` (10-bit 4:2:2, all tools) | Win64 MSVC (`Intel Core i7-7800X`) | `166.4 ms` | **`49.2 ms`** | **`3.38x`** |
-| `avm.flower.352x288.l3.444.10bit.tools.obu` (10-bit 4:4:4, all tools) | Linux GCC-13 (`Intel Xeon 6975P-C`) | `33.2 ms` | **`15.1 ms`** | **`2.21x`** |
-| `avm.flower.352x288.l3.444.10bit.tools.obu` (10-bit 4:4:4, all tools) | Win64 MSVC (`Intel Core i7-7800X`) | `66.4 ms` | **`32.2 ms`** | **`2.06x`** |
+| `avm.flower.352x288.l10.422.10bit.tools.obu` (10-bit 4:2:2 HDR, all tools) | Linux GCC-13 (`AMD EPYC 9V74`, Run `#119`) | `104.5 ms` | **`29.8 ms`** | **`3.50x`** |
+| `avm.flower.352x288.l3.444.10bit.tools.obu` (10-bit 4:4:4 HDR, all tools) | Linux GCC-13 (`AMD EPYC 9V74`, Run `#119`) | `39.2 ms` | **`15.6 ms`** | **`2.52x`** |
+| `avm.bus.352x288.l10.420.8bit.obu` (8-bit 4:2:0) | macOS Apple Clang (`Apple M1` CI, Run `#119`) | `95.3 ms` | **`40.9 ms`** | **`2.33x`** (`2.44x` Run `#117`) |
+| `avm.flower.352x288.l10.422.10bit.tools.obu` (10-bit 4:2:2 HDR, all tools) | macOS Apple Clang (`Apple M1` CI, Run `#119`) | `83.0 ms` | **`36.1 ms`** | **`2.30x`** (`2.32x` Run `#117`) |
+| `avm.flower.352x288.l10.422.10bit.tools.obu` (10-bit 4:2:2 HDR, all tools) | Win64 MSVC (`Intel Core i7-7800X`) | `166.4 ms` | **`49.2 ms`** | **`3.38x`** *(Wave 2 baseline; Wave 6–7 adds ITX64/Deblock/Intra/Warp)* |
 
-## Patch Inventory (7 Patches — 53 Accelerated Kernels + 1 Upstream `checkasm` Bugfix)
+## Complete 16-Patch Inventory (`0001`–`0016`)
 
-| # | Patch | Arch / Bitdepth | Kernels Accelerated | Verified Speedup vs Upstream C (`checkasm`, Zero PGO) |
+| # | Patch | Arch / Bitdepth | Kernels Accelerated | Verified Speedup vs Upstream C (`checkasm`, Zero PGO, Run `#119`) |
 |---|---|---|---|---|
-| 0001 | `0001-x86-ccso16-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | All 10 16bpc CCSO kernels (`prep_{444,422,420}_{bo,clf}`, `add_{444,422,420}`) | **`8.08x - 40.88x`** Linux Xeon 6975P-C (`11.60x - 62.15x` Win64 Skylake-X) |
-| 0002 | `0002-x86-gdf16-add-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | `gdf_add_16bpc` | **`11.06x`** Linux Xeon 6975P-C (`37.90x - 48.82x` Win64 Skylake-X) |
-| 0003 | `0003-arm64-ccso-neon.patch` | AArch64 NEON (8/10/12-bit) | All 18 CCSO kernels (`prep` BO/CLF & `add`, 8bpc & 16bpc) | **`4.81x - 21.99x`** (8-bit) & **`4.47x - 18.75x`** (10/12-bit HDR) Apple M1 |
-| 0004 | `0004-x86-gdf16-prep-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | `gdf_prep_16bpc` | **`14.13x`** Linux Xeon 6975P-C (`26.27x - 31.45x` Win64 Skylake-X) |
-| 0005 | `0005-checkasm-fix-looprestoration-16bpc-top-init.patch` | All arches (`checkasm`) | Upstream bugfix: fixes 16bpc `top` stride/init & 4-vs-6-row buffer in `tests/checkasm/looprestoration.c` | Fixes uninitialized `LR_HAVE_TOP` reads & 16bpc stack OOB write |
-| 0006 | `0006-x86-wiener16-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | All 7 16bpc Wiener kernels (`ns_wiener_single`, `ns_wiener_multi`, `pc_wiener`, `wiener_uv_chroma`, `wiener_uv_luma_{420,422,444}`) | **`5.48x - 9.58x`** Linux Xeon 6975P-C (`6.98x - 21.91x` Win64 Skylake-X) |
-| 0007 | `0007-arm64-stx-neon.patch` | AArch64 NEON (8/10/12-bit) | All 4 secondary transforms (`stx4`, `stx8` for 8bpc & 16bpc; 16 transpose/packing configs) | **`2.48x - 3.97x`** (8-bit) & **`1.80x - 5.42x`** (10/12-bit HDR) Apple M1 |
+| `0001` | `0001-x86-ccso16-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | All 10 16bpc CCSO kernels (`prep_{444,422,420}_{bo,clf}`, `add_{444,422,420}`) | **`14.71x–40.54x`** EPYC 9V74 (`11.60x–62.15x` Skylake-X) |
+| `0002` | `0002-x86-gdf16-add-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | `gdf_add_16bpc` | **`14.05x`** EPYC 9V74 (`37.90x–48.82x` Skylake-X) |
+| `0003` | `0003-arm64-ccso-neon.patch` | AArch64 NEON (8/10/12-bit) | All 18 CCSO kernels (`prep` BO/CLF & `add`, 8bpc & 16bpc) | **`4.03x–34.22x`** (8bpc) & **`5.09x–16.21x`** (16bpc) Apple M1 CI |
+| `0004` | `0004-x86-gdf16-prep-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | `gdf_prep_16bpc` | **`19.32x`** EPYC 9V74 (`26.27x–31.45x` Skylake-X) |
+| `0005` | `0005-checkasm-fix-looprestoration-16bpc-top-init.patch` | All arches (`checkasm`) | **Upstream bugfix:** fixes 16bpc `top` stride/init & 4-vs-6-row buffer in `tests/checkasm/looprestoration.c` | Eliminates uninitialized `LR_HAVE_TOP` reads & 16bpc stack OOB write |
+| `0006` | `0006-x86-wiener16-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | All 7 16bpc Wiener kernels (`ns_wiener_{single,multi}`, `pc_wiener`, `wiener_uv_*`) | **`6.45x–9.91x`** EPYC 9V74 (`6.98x–21.91x` Skylake-X) |
+| `0007` | `0007-arm64-stx-neon.patch` | AArch64 NEON (8/10/12-bit) | All 4 secondary transforms (`stx4`, `stx8` for 8bpc & 16bpc; 16 configs) | **`2.45x–5.43x`** (8bpc) & **`2.22x–8.26x`** (16bpc) Apple M1 CI |
+| `0008` | `0008-arm64-msac-adapt-neon.patch` | AArch64 NEON | Adaptive MSAC symbol decoding (`adapt4`/`adapt8`/`adapt16`/`hi_tok`) | Bit-exact ARM64 entropy coding acceleration |
+| `0009` | `0009-arm64-looprestoration-neon.patch` | AArch64 NEON (8/10/12-bit) | GDF (`gdf_prep`/`gdf_add`) + all Wiener kernels (`single`, `multi`, `uv_chroma`, `uv_luma`) | **`3.65x–9.63x`** (8bpc) & **`4.00x–8.29x`** (16bpc) Apple M1 CI |
+| `0010` | `0010-x86-deblock16-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | 16bpc AV2 deblocking loop filter (`h`/`v`, luma + chroma) | Full 256-bit YMM 10/12-bit HDR loop filtering |
+| `0011` | `0011-arm64-deblock16-neon.patch` | AArch64 NEON (10/12-bit HDR) | 16bpc AV2 deblocking loop filter (`h`/`v`, luma + chroma) | Full 128-bit NEON 10/12-bit HDR loop filtering |
+| `0012` | `0012-x86-itx16-32-64-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | 16bpc large inverse transforms (`32x32` & `64x64` DCT/ADST/FLIPADST/IDTX) | `inv_txfm_add_64x64_dct_dct`: **`11.74x–23.41x`** on EPYC 9V74 (Run `#119`) |
+| `0013` | `0013-x86-ipred-z123-cfl16-dip16-extwarp16-avx2.patch` | x86-64 AVX2 (10/12-bit HDR) | Angular `Z1/Z2/Z3`, `CFL16`, `DIP16`, and `ext_warp4x4{,t}` | `ext_warp4x4` **`14.20x–17.69x`**, `DIP16` **`9.39x`** (up to `12.89x`), `Z1/Z2/Z3` **`2.14x–19.77x`**, `CFL16` **`2.76x–8.19x`** |
+| `0014` | `0014-arm64-ipred-z123-basic16-neon.patch` | AArch64 NEON (8/10/12-bit) | Angular `Z1/Z2/Z3` + 16bpc basic intra prediction (`dc`, `h`, `v`, `smooth`, `paeth`) | **`1.12x–13.28x`** on Apple M4 |
+| `0015` | `0015-arm64-cfl-mhccp-dip-neon.patch` | AArch64 NEON (8/10/12-bit) | 38-kernel `CFL` / `MHCCP` / `DIP` intra suite | `cfl_mh_pred_c_w16_16bpc` **`10.40x`** & `dip_w16_16bpc` **`4.57x`** Apple M1 CI (**`1.03x–12.38x`** M4) |
+| `0016` | `0016-arm64-refmvs-neon.patch` | AArch64 NEON | All `10/10` `refmvs` motion-vector projection & `tip_fill_holes` kernels | `tip_fill_holes_ss1` **`4.89x`**, `ss2` **`3.49x`** Apple M1 CI (**`1.11x–11.04x`** M4) |
 
-## Verified Cross-Platform `checkasm` Tables (CI Run `#73` + Local Skylake-X)
+## Verified Run `#119` Cross-Platform `checkasm` Snapshots (Zero PGO)
 
-### x86-64 AVX2 10/12-bit HDR (`dav2d 3a55fdf`, `--duration=50000`, Zero PGO)
+### x86-64 AVX2 10/12-bit HDR (`AMD EPYC 9V74`, Linux GCC-13 CI Run `#119`)
 
-| Kernel (`16bpc`) | Linux GCC-13 (`Intel Xeon 6975P-C`) | Win64 MSVC (`Intel Core i7-7800X`) |
+| Kernel (`16bpc`) | Deckard AVX2 | Speedup vs Upstream C |
 |---|---:|---:|
-| `ccso_prep_420_clf_16bpc_avx2` | **`40.88x`** (`48.2`) | **`62.15x`** |
-| `ccso_prep_444_clf_16bpc_avx2` | **`28.89x`** (`122.6`) | **`35.63x`** |
-| `ccso_prep_422_clf_16bpc_avx2` | **`26.02x`** (`95.9`) | **`35.01x`** |
-| `ccso_prep_444_bo_16bpc_avx2` | **`24.64x`** (`44.1`) | **`28.50x`** |
-| `gdf_prep_16bpc_avx2` | **`14.13x`** (`30563.3`) | **`26.27x - 31.45x`** (`50158.1`) |
-| `gdf_add_16bpc_avx2` | **`11.06x`** (`862.2`) | **`37.90x - 48.82x`** (`1340.4`) |
-| `ccso_prep_422_bo_16bpc_avx2` | **`9.98x`** (`49.3`) | **`16.10x`** |
-| `wiener_uv_luma_444_16bpc_avx2` | **`9.58x`** (`4506.8`) | **`9.41x - 9.52x`** (`9439.1`) |
-| `ccso_prep_420_bo_16bpc_avx2` | **`9.45x`** (`24.4`) | **`15.42x`** |
-| `wiener_uv_luma_422_16bpc_avx2` | **`9.21x`** (`2335.2`) | **`7.76x`** (`6121.2`) |
-| `wiener_single_16bpc_avx2` | **`8.34x`** (`8579.4`) | **`21.55x - 21.91x`** (`15884.7`) |
-| `ccso_add_420_16bpc_avx2` | **`8.14x`** (`39.0`) | **`11.60x`** |
-| `wiener_uv_luma_420_16bpc_avx2` | **`8.13x`** (`1355.3`) | **`7.37x`** (`3754.5`) |
-| `ccso_add_422_16bpc_avx2` | **`8.11x`** (`78.0`) | **`11.67x`** |
-| `ccso_add_444_16bpc_avx2` | **`8.08x`** (`154.2`) | **`11.71x`** |
-| `wiener_multi_user_16bpc_avx2` | **`6.49x`** (`15529.2`) | **`14.49x - 16.62x`** (`30273.1`) |
-| `wiener_multi_pretrained_16bpc_avx2` | **`6.42x`** (`13443.5`) | **`6.98x - 9.04x`** (`28880.5`) |
-| `wiener_uv_chroma_16bpc_avx2` | **`5.48x`** (`1574.7`) | **`7.37x - 8.89x`** (`3496.6`) |
+| `ccso_prep_444_bo_16bpc_avx2` | **`19.5`** | **`40.54x`** |
+| `ccso_prep_444_clf_16bpc_avx2` | **`103.1`** | **`38.46x`** |
+| `ccso_prep_420_clf_16bpc_avx2` | **`49.4`** | **`37.59x`** |
+| `ccso_prep_422_clf_16bpc_avx2` | **`93.3`** | **`26.70x`** |
+| `inv_txfm_add_64x64_dct_dct_1_16bpc_avx2` | **`960.0`** | **`23.41x`** |
+| `gdf_prep_16bpc_avx2` | **`25,328.0`** | **`19.32x`** |
+| `ext_warp4x4_0_16bpc_avx2` | **`2.4`** | **`17.69x`** |
+| `ext_warp4x4_h_16bpc_avx2` / `hv` / `v` | **`9.9`** / **`31.1`** / **`12.2`** | **`15.94x`** / **`15.93x`** / **`14.20x`** |
+| `gdf_add_16bpc_avx2` | **`688.1`** | **`14.05x`** |
+| `wiener_single_16bpc_avx2` / `wiener_uv_luma_444` | **`8,763.3`** / **`4,252.7`** | **`9.91x`** / **`9.90x`** |
+| `intra_pred_dip_w16_16bpc_avx2` / `z1_w16` | **`134.0`** / **`203.2`** | **`9.39x`** / **`6.61x`** |
 
-### Apple Silicon M1 ARM64 NEON (`macos-15` CI Run `#73`, Apple Clang `-O3`, `--duration=50000`)
+### Apple Silicon M1 ARM64 NEON (`macos-15` CI Run `#119`, Apple Clang `-O3`)
 
-#### Secondary Transforms (`stx4` & `stx8`, 8-bit & 10/12-bit HDR — 16/16 Faster)
-
-| Kernel (`stx`) | Deckard NEON | Speedup vs C |
+| Kernel (`8bpc` & `16bpc`) | Deckard NEON | Speedup vs Upstream C |
 |---|---:|---:|
-| `stx4_tp1_pck0_16bpc_neon` | **`9.1`** | **`5.42x`** |
-| `stx4_tp0_pck0_16bpc_neon` | **`9.8`** | **`4.41x`** |
-| `stx8_tp0_pck0_16bpc_neon` | **`68.1`** | **`4.29x`** |
-| `stx8_tp0_pck1_8bpc_neon` | **`39.9`** | **`3.97x`** |
-| `stx8_tp1_pck1_8bpc_neon` | **`37.8`** | **`3.57x`** |
-| `stx4_tp1_pck1_8bpc_neon` | **`4.8`** | **`3.49x`** |
-| `stx8_tp1_pck0_16bpc_neon` | **`69.4`** | **`3.30x`** |
-| `stx4_tp0_pck0_8bpc_neon` | **`8.7`** | **`3.11x`** |
-| `stx8_tp1_pck0_8bpc_neon` | **`36.4`** | **`2.85x`** |
-| `stx4_tp1_pck1_16bpc_neon` | **`8.2`** | **`2.81x`** |
-| `stx4_tp0_pck1_8bpc_neon` | **`6.1`** | **`2.62x`** |
-| `stx8_tp0_pck0_8bpc_neon` | **`36.3`** | **`2.56x`** |
-| `stx8_tp0_pck1_16bpc_neon` | **`44.7`** | **`2.54x`** |
-| `stx4_tp1_pck0_8bpc_neon` | **`7.8`** | **`2.48x`** |
-| `stx4_tp0_pck1_16bpc_neon` | **`9.4`** | **`2.33x`** |
-| `stx8_tp1_pck1_16bpc_neon` | **`43.3`** | **`1.80x`** |
-
-#### CCSO (8-bit & 10/12-bit HDR — 18/18 Faster)
-
-| Kernel (`ccso`) | Deckard NEON | Speedup vs C |
-|---|---:|---:|
-| `ccso_prep_444_bo_8bpc_neon` | **`6.3`** | **`21.99x`** |
-| `ccso_prep_420_clf_8bpc_neon` | **`35.6`** | **`19.60x`** |
-| `ccso_prep_420_clf_16bpc_neon` | **`41.4`** | **`18.75x`** |
-| `ccso_prep_420_bo_8bpc_neon` | **`3.7`** | **`13.14x`** |
-| `ccso_prep_444_bo_16bpc_neon` | **`9.1`** | **`12.70x`** |
-| `ccso_prep_444_clf_16bpc_neon` | **`97.8`** | **`11.42x`** |
-| `ccso_prep_422_clf_8bpc_neon` | **`69.5`** | **`11.21x`** |
-| `ccso_prep_422_bo_8bpc_neon` | **`8.0`** | **`10.61x`** |
-| `ccso_prep_422_clf_16bpc_neon` | **`87.6`** | **`9.27x`** |
-| `ccso_prep_444_clf_8bpc_neon` | **`122.9`** | **`8.54x`** |
-| `ccso_add_444_8bpc_neon` | **`37.3`** | **`8.19x`** |
-| `ccso_add_420_8bpc_neon` | **`8.8`** | **`7.35x`** |
-| `ccso_prep_420_bo_16bpc_neon` | **`6.8`** | **`5.78x`** |
-| `ccso_prep_422_bo_16bpc_neon` | **`13.3`** | **`5.75x`** |
-| `ccso_add_422_8bpc_neon` | **`17.3`** | **`4.81x`** |
-| `ccso_add_444_16bpc_neon` | **`47.7`** | **`4.69x`** |
-| `ccso_add_422_16bpc_neon` | **`24.8`** | **`4.53x`** |
-| `ccso_add_420_16bpc_neon` | **`12.4`** | **`4.47x`** |
+| `ccso_prep_444_bo_8bpc_neon` | **`5.9`** | **`34.22x`** |
+| `ccso_prep_420_clf_16bpc_neon` / `444_clf_16bpc` | **`45.9`** / **`87.8`** | **`16.21x`** / **`15.00x`** |
+| `ccso_prep_422_bo_8bpc_neon` / `420_bo_8bpc` | **`7.4`** / **`3.6`** | **`15.09x`** / **`14.04x`** |
+| `cfl_mh_pred_c_w16_16bpc_neon` | **`99.1`** | **`10.40x`** |
+| `wiener_single_8bpc_neon` / `wiener_single_16bpc_neon` | **`6,811.8`** / **`4,415.1`** | **`9.63x`** / **`7.20x`** |
+| `gdf_prep_16bpc_neon` / `gdf_prep_8bpc_neon` | **`22,078.5`** / **`26,860.7`** | **`8.29x`** / **`5.40x`** |
+| `stx4_tp1_pck0_16bpc_neon` / `stx8_tp1_pck0_16bpc` | **`10.0`** / **`75.6`** | **`8.26x`** / **`5.62x`** |
+| `tip_fill_holes_ss1_neon` / `ss2_neon` | **`3,070.1`** / **`1,038.9`** | **`4.89x`** / **`3.49x`** |
+| `intra_pred_dip_w16_16bpc_neon` | **`58.4`** | **`4.57x`** |
