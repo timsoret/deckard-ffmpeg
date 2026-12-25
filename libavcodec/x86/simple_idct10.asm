@@ -210,9 +210,13 @@ align 32
 pw_2_y:         times 16 dw 2
 pw_1023_y:      times 16 dw 1023
 pw_4095_y:      times 16 dw 4095
+pd_round_11_y:  times 8 dd 1<<(11-1)
 pd_round_12_y:  times 8 dd 1<<(12-1)
 pd_round_15_y:  times 8 dd 1<<(15-1)
 pd_round_19_y:  times 8 dd 1<<(19-1)
+pw_32_0_y:      times 8 dw 32, 0
+pm_not_dc0_y:   dw 0, -1, -1, -1, -1, -1, -1, -1
+                times 8 dw -1
 w4_plus_w4_y:   times 8 dw 16384,  16384
 w4_min_w4_y:    times 8 dw 16384, -16384
 w2_plus_w6_y:   times 8 dw 21407,   8867
@@ -225,6 +229,14 @@ w1_plus_w5_y:   times 8 dw 22725,  12873
 w5_min_w1_y:    times 8 dw 12873, -22725
 w5_plus_w7_y:   times 8 dw 12873,   4520
 w7_min_w5_y:    times 8 dw  4520, -12873
+w4_plus_w4_lo_y: times 8 dw W4sh2_lo, +W4sh2_lo
+w4_min_w4_lo_y:  times 8 dw W4sh2_lo, -W4sh2_lo
+w3_plus_w7_lo_y: times 8 dw W3sh2_lo, +W7sh2
+w3_min_w1_lo_y:  times 8 dw W3sh2_lo, -W1sh2
+w7_plus_w5_y:    times 8 dw W7sh2,    +W5sh2
+nw1_plus_w3_lo_y: times 8 dw -W1sh2,  +W3sh2_lo
+w7_plus_w3_lo_y: times 8 dw W7sh2,    +W3sh2_lo
+w5_plus_w1_y:    times 8 dw W5sh2,    +W1sh2
 
 SECTION .text
 
@@ -422,6 +434,299 @@ cglobal simple_idct%1_put2, 5, 6, 15, 384, out0, out1, lsize, blk0, blk1, lsize3
 INIT_YMM avx2
 SIMPLE_IDCT_PUT2_AVX2 10, pd_round_12_y, 12, "",     pd_round_19_y, 19, pw_1023_y
 SIMPLE_IDCT_PUT2_AVX2 12, pd_round_15_y, 15, pw_2_y, "",            16, pw_4095_y
+
+;-----------------------------------------------------------------------------
+; 256-bit AVX2 simple_idct8 (pure, put, add) with true DC-only early exit.
+; Packs all 8x32-bit pmaddwd intermediates per YMM with zero intermediate
+; stack or block spills, bit-exact with simple_idct8_sse2/avx.
+;-----------------------------------------------------------------------------
+%macro SUMSUB_SHPK8_YMM 5 ; dst, a, b, tmp, shift
+    vpsubd      %4, %2, %3
+    vpaddd      %1, %2, %3
+    vpsrad      %1, %1, %5
+    vpsrad      %4, %4, %5
+    vpackssdw   %1, %1, %4
+%endmacro
+
+; Runs full 2D 8-bit simple_idct into m0=[r0|r7], m1=[r1|r6], m2=[r2|r5], m3=[r3|r4].
+; Expects m0..m3 = [blockq+0/32/64/96] and m4 = m1|m2|m3 already loaded. Uses 14 YMMs (m0..m13).
+%macro SIMPLE_IDCT8_2D_FULL_AVX2 0
+    ; Per-row DC-only mask & value (bit-exact with C idctRowCondDC shortcut)
+    vextracti128 xm5, m4, 1
+    vextracti128 xm6, m0, 1
+    vpor        xm5, xm5, xm4
+    vpor        xm5, xm5, xm6
+    vpxor       xm6, xm6, xm6
+    vpcmpeqw    xm12, xm5, xm6
+    vpsllw      xm13, xm0, 3
+    vpermq      m12, m12, 0x50          ; [mask[0..3] x2 | mask[4..7] x2]
+    vpermq      m13, m13, 0x50          ; [dc[0..3]   x2 | dc[4..7]   x2]
+
+    ; Interleave Pass 1: m0=e04={r0,r4}, m1=o15={r1,r5}, m2=e26={r2,r6}, m3=o37={r3,r7}
+    vpunpcklwd  m4, m0, m2
+    vpunpckhwd  m5, m0, m2
+    vpunpcklwd  m6, m1, m3
+    vpunpckhwd  m7, m1, m3
+    vperm2i128  m0, m4, m5, 0x20        ; e04
+    vperm2i128  m1, m4, m5, 0x31        ; o15
+    vperm2i128  m2, m6, m7, 0x20        ; e26
+    vperm2i128  m3, m6, m7, 0x31        ; o37
+
+    ; Pass 1 Even (4 pmaddwd!) -> m4..m7 = a0..a3
+    vpmaddwd    m4, m0, [w4_plus_w4_lo_y]
+    vpmaddwd    m5, m0, [w4_min_w4_lo_y]
+    vmovdqa     m10, [pd_round_11_y]
+    vpmaddwd    m8, m2, [w2_plus_w6_y]
+    vpmaddwd    m9, m2, [w6_min_w2_y]
+    vpaddd      m4, m4, m10             ; t0 + round
+    vpaddd      m5, m5, m10             ; t1 + round
+    vpsubd      m7, m4, m8              ; a3 = t0 - u0
+    vpaddd      m4, m4, m8              ; a0 = t0 + u0
+    vpsubd      m6, m5, m9              ; a2 = t1 - u1
+    vpaddd      m5, m5, m9              ; a1 = t1 + u1
+
+    ; Pass 1 Odd -> m8..m11 = b0..b3
+    vpmaddwd    m8,  m1, [w1_plus_w5_y]
+    vpmaddwd    m0,  m3, [w3_plus_w7_lo_y]
+    vpmaddwd    m9,  m1, [w3_min_w1_lo_y]
+    vpmaddwd    m2,  m3, [w7_plus_w5_y]
+    vpaddd      m8,  m8,  m0            ; b0
+    vpsubd      m9,  m9,  m2            ; b1
+    vpmaddwd    m10, m1, [w5_plus_w7_y]
+    vpmaddwd    m0,  m3, [nw1_plus_w3_lo_y]
+    vpmaddwd    m11, m1, [w7_plus_w3_lo_y]
+    vpmaddwd    m2,  m3, [w5_plus_w1_y]
+    vpaddd      m10, m10, m0            ; b2
+    vpsubd      m11, m11, m2            ; b3
+
+    ; Pass 1 Butterfly + Shift 11 + Pack + Per-row DC Shortcut Blend
+    vpand       m13, m13, m12
+    SUMSUB_SHPK8_YMM m0, m4, m8,  m1, 11
+    SUMSUB_SHPK8_YMM m1, m5, m9,  m2, 11
+    SUMSUB_SHPK8_YMM m2, m6, m10, m3, 11
+    SUMSUB_SHPK8_YMM m3, m7, m11, m4, 11
+    vpandn      m0, m12, m0
+    vpandn      m1, m12, m1
+    vpandn      m2, m12, m2
+    vpandn      m3, m12, m3
+    vpor        m0, m0, m13
+    vpor        m1, m1, m13
+    vpor        m2, m2, m13
+    vpor        m3, m3, m13
+
+    ; Fused 8x8 Transpose + Pass 2 Interleave -> {y0,y4}, {y1,y5}, {y2,y6}, {y3,y7}
+    vpunpcklwd  m4,  m0, m1
+    vpunpckhwd  m5,  m3, m2
+    vpunpcklwd  m6,  m2, m3
+    vpunpckhwd  m7,  m1, m0
+    vpunpckldq  m8,  m4, m6             ; [y0[0..3],y1[0..3] | y4[0..3],y5[0..3]]
+    vpunpckhdq  m9,  m4, m6             ; [y2[0..3],y3[0..3] | y6[0..3],y7[0..3]]
+    vpunpckldq  m10, m5, m7             ; [y0[4..7],y1[4..7] | y4[4..7],y5[4..7]]
+    vpunpckhdq  m11, m5, m7             ; [y2[4..7],y3[4..7] | y6[4..7],y7[4..7]]
+    vperm2i128  m4,  m8, m10, 0x20      ; [y0[0..3],y1[0..3] | y0[4..7],y1[4..7]]
+    vperm2i128  m5,  m8, m10, 0x31      ; [y4[0..3],y5[0..3] | y4[4..7],y5[4..7]]
+    vperm2i128  m6,  m9, m11, 0x20      ; [y2[0..3],y3[0..3] | y2[4..7],y3[4..7]]
+    vperm2i128  m7,  m9, m11, 0x31      ; [y6[0..3],y7[0..3] | y6[4..7],y7[4..7]]
+    vpunpcklwd  m0,  m4, m5             ; e04 = {y0, y4}[0..7]
+    vpunpckhwd  m1,  m4, m5             ; o15 = {y1, y5}[0..7]
+    vpunpcklwd  m2,  m6, m7             ; e26 = {y2, y6}[0..7]
+    vpunpckhwd  m3,  m6, m7             ; o37 = {y3, y7}[0..7]
+
+    ; Add column rounding bias (+32 on y0)
+    vpaddw      m0,  m0, [pw_32_0_y]
+
+    ; Pass 2 Even (4 pmaddwd!) -> m4..m7 = a0..a3
+    vpmaddwd    m4, m0, [w4_plus_w4_lo_y]
+    vpmaddwd    m5, m0, [w4_min_w4_lo_y]
+    vpmaddwd    m8, m2, [w2_plus_w6_y]
+    vpmaddwd    m9, m2, [w6_min_w2_y]
+    vpsubd      m7, m4, m8              ; a3
+    vpaddd      m4, m4, m8              ; a0
+    vpsubd      m6, m5, m9              ; a2
+    vpaddd      m5, m5, m9              ; a1
+
+    ; Pass 2 Odd -> m8..m11 = b0..b3
+    vpmaddwd    m8,  m1, [w1_plus_w5_y]
+    vpmaddwd    m0,  m3, [w3_plus_w7_lo_y]
+    vpmaddwd    m9,  m1, [w3_min_w1_lo_y]
+    vpmaddwd    m2,  m3, [w7_plus_w5_y]
+    vpaddd      m8,  m8,  m0
+    vpsubd      m9,  m9,  m2
+    vpmaddwd    m10, m1, [w5_plus_w7_y]
+    vpmaddwd    m0,  m3, [nw1_plus_w3_lo_y]
+    vpmaddwd    m11, m1, [w7_plus_w3_lo_y]
+    vpmaddwd    m2,  m3, [w5_plus_w1_y]
+    vpaddd      m10, m10, m0
+    vpsubd      m11, m11, m2
+
+    ; Pass 2 Butterfly + Shift 20 + Pack + Row Order
+    SUMSUB_SHPK8_YMM m0, m4, m8,  m12, 20
+    SUMSUB_SHPK8_YMM m1, m5, m9,  m13, 20
+    SUMSUB_SHPK8_YMM m2, m6, m10, m12, 20
+    SUMSUB_SHPK8_YMM m3, m7, m11, m13, 20
+    vpermq      m0, m0, 0xD8            ; [row0 | row7]
+    vpermq      m1, m1, 0xD8            ; [row1 | row6]
+    vpermq      m2, m2, 0xD8            ; [row2 | row5]
+    vpermq      m3, m3, 0xD8            ; [row3 | row4]
+%endmacro
+
+%macro SIMPLE_IDCT8_ENTRY_DC_CHECK 1 ; full_target
+    vmovdqu     m0, [blockq +  0]       ; [r0 | r1]
+    vmovdqu     m1, [blockq + 32]       ; [r2 | r3]
+    vmovdqu     m2, [blockq + 64]       ; [r4 | r5]
+    vmovdqu     m3, [blockq + 96]       ; [r6 | r7]
+    vpor        m4, m1, m2
+    vpor        m4, m4, m3
+    vpand       m5, m0, [pm_not_dc0_y]
+    vpor        m5, m5, m4
+    vptest      m5, m5
+    jnz         %1
+%endmacro
+
+cglobal simple_idct8_full, 1, 2, 14, block
+    SIMPLE_IDCT8_2D_FULL_AVX2
+    vmovdqu      [blockq +   0], xm0
+    vmovdqu      [blockq +  16], xm1
+    vmovdqu      [blockq +  32], xm2
+    vmovdqu      [blockq +  48], xm3
+    vextracti128 [blockq +  64], m3, 1
+    vextracti128 [blockq +  80], m2, 1
+    vextracti128 [blockq +  96], m1, 1
+    vextracti128 [blockq + 112], m0, 1
+    RET
+
+cglobal simple_idct8, 1, 2, 6, block
+    SIMPLE_IDCT8_ENTRY_DC_CHECK mangle(private_prefix %+ _simple_idct8_full_avx2)
+    movsx        r1d, word [blockq]
+    shl          r1d, 3
+    add          r1d, 32
+    movsx        r1d, r1w
+    imul         r1d, W4sh2_lo
+    sar          r1d, 20
+    vmovd        xm0, r1d
+    vpbroadcastw m0,  xm0
+    vmovdqu      [blockq +  0], m0
+    vmovdqu      [blockq + 32], m0
+    vmovdqu      [blockq + 64], m0
+    vmovdqu      [blockq + 96], m0
+    RET
+
+cglobal simple_idct8_put_full, 3, 4, 14, pixels, lsize, block
+    SIMPLE_IDCT8_2D_FULL_AVX2
+    vpackuswb    m0,  m0, m1            ; lane0:[r0, r1], lane1:[r7, r6]
+    vpackuswb    m2,  m2, m3            ; lane0:[r2, r3], lane1:[r5, r4]
+    vextracti128 xm1, m0, 1             ; [r7, r6]
+    vextracti128 xm3, m2, 1             ; [r5, r4]
+    lea          r3,  [3 * lsizeq]
+    lea          r2,  [pixelsq + 4 * lsizeq]
+    movq         [pixelsq],              xm0
+    movhps       [pixelsq + lsizeq],     xm0
+    movq         [pixelsq + 2 * lsizeq], xm2
+    movhps       [pixelsq + r3],         xm2
+    movhps       [r2],                   xm3
+    movq         [r2 + lsizeq],          xm3
+    movhps       [r2 + 2 * lsizeq],      xm1
+    movq         [r2 + r3],              xm1
+    RET
+
+cglobal simple_idct8_put, 3, 4, 6, pixels, lsize, block
+    SIMPLE_IDCT8_ENTRY_DC_CHECK mangle(private_prefix %+ _simple_idct8_put_full_avx2)
+    movsx        r3d, word [blockq]
+    shl          r3d, 3
+    add          r3d, 32
+    movsx        r3d, r3w
+    imul         r3d, W4sh2_lo
+    sar          r3d, 20
+    vmovd        xm0, r3d
+    vpackuswb    xm0, xm0, xm0
+    vpbroadcastb xm0, xm0
+    lea          r3,  [3 * lsizeq]
+    lea          r2,  [pixelsq + 4 * lsizeq]
+    movq         [pixelsq],              xm0
+    movq         [pixelsq + lsizeq],     xm0
+    movq         [pixelsq + 2 * lsizeq], xm0
+    movq         [pixelsq + r3],         xm0
+    movq         [r2],                   xm0
+    movq         [r2 + lsizeq],          xm0
+    movq         [r2 + 2 * lsizeq],      xm0
+    movq         [r2 + r3],              xm0
+    RET
+
+cglobal simple_idct8_add_full, 3, 4, 14, pixels, lsize, block
+    SIMPLE_IDCT8_2D_FULL_AVX2
+    lea          r3,  [3 * lsizeq]
+    lea          r2,  [pixelsq + 4 * lsizeq]
+    vmovq        xm4, [pixelsq]
+    vmovhps      xm4, xm4, [r2 + r3]
+    vmovq        xm5, [pixelsq + lsizeq]
+    vmovhps      xm5, xm5, [r2 + 2 * lsizeq]
+    vmovq        xm6, [pixelsq + 2 * lsizeq]
+    vmovhps      xm6, xm6, [r2 + lsizeq]
+    vmovq        xm7, [pixelsq + r3]
+    vmovhps      xm7, xm7, [r2]
+    vpmovzxbw    m4,  xm4
+    vpmovzxbw    m5,  xm5
+    vpmovzxbw    m6,  xm6
+    vpmovzxbw    m7,  xm7
+    vpaddsw      m0,  m0, m4
+    vpaddsw      m1,  m1, m5
+    vpaddsw      m2,  m2, m6
+    vpaddsw      m3,  m3, m7
+    vpackuswb    m0,  m0, m1
+    vpackuswb    m2,  m2, m3
+    vextracti128 xm1, m0, 1
+    vextracti128 xm3, m2, 1
+    movq         [pixelsq],              xm0
+    movhps       [pixelsq + lsizeq],     xm0
+    movq         [pixelsq + 2 * lsizeq], xm2
+    movhps       [pixelsq + r3],         xm2
+    movhps       [r2],                   xm3
+    movq         [r2 + lsizeq],          xm3
+    movhps       [r2 + 2 * lsizeq],      xm1
+    movq         [r2 + r3],              xm1
+    RET
+
+cglobal simple_idct8_add, 3, 4, 6, pixels, lsize, block
+    SIMPLE_IDCT8_ENTRY_DC_CHECK mangle(private_prefix %+ _simple_idct8_add_full_avx2)
+    movsx        r3d, word [blockq]
+    shl          r3d, 3
+    add          r3d, 32
+    movsx        r3d, r3w
+    imul         r3d, W4sh2_lo
+    sar          r3d, 20
+    vmovd        xm0, r3d
+    vpbroadcastw m0,  xm0
+    lea          r3,  [3 * lsizeq]
+    lea          r2,  [pixelsq + 4 * lsizeq]
+    vmovq        xm1, [pixelsq]
+    vmovhps      xm1, xm1, [pixelsq + lsizeq]
+    vmovq        xm2, [pixelsq + 2 * lsizeq]
+    vmovhps      xm2, xm2, [pixelsq + r3]
+    vmovq        xm3, [r2]
+    vmovhps      xm3, xm3, [r2 + lsizeq]
+    vmovq        xm4, [r2 + 2 * lsizeq]
+    vmovhps      xm4, xm4, [r2 + r3]
+    vpmovzxbw    m1,  xm1
+    vpmovzxbw    m2,  xm2
+    vpmovzxbw    m3,  xm3
+    vpmovzxbw    m4,  xm4
+    vpaddsw      m1,  m1, m0
+    vpaddsw      m2,  m2, m0
+    vpaddsw      m3,  m3, m0
+    vpaddsw      m4,  m4, m0
+    vpackuswb    m1,  m1, m2            ; lane0:[r0, r2], lane1:[r1, r3]
+    vpackuswb    m3,  m3, m4            ; lane0:[r4, r6], lane1:[r5, r7]
+    vextracti128 xm2, m1, 1
+    vextracti128 xm4, m3, 1
+    movq         [pixelsq],              xm1
+    movq         [pixelsq + lsizeq],     xm2
+    movhps       [pixelsq + 2 * lsizeq], xm1
+    movhps       [pixelsq + r3],         xm2
+    movq         [r2],                   xm3
+    movq         [r2 + lsizeq],          xm4
+    movhps       [r2 + 2 * lsizeq],      xm3
+    movhps       [r2 + r3],              xm4
+    RET
 
 %endif ; HAVE_AVX2_EXTERNAL
 

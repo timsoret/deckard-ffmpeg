@@ -25,6 +25,12 @@
 #include "idctdsp.h"
 #include "simple_idct.h"
 
+#if ARCH_X86_64
+void ff_simple_idct8_avx2(int16_t *block);
+void ff_simple_idct8_put_avx2(uint8_t *dest, ptrdiff_t line_size, int16_t *block);
+void ff_simple_idct8_add_avx2(uint8_t *dest, ptrdiff_t line_size, int16_t *block);
+#endif
+
 /* Input permutation for the simple_idct_mmx */
 static const uint8_t simple_mmx_permutation[64] = {
     0x00, 0x08, 0x04, 0x09, 0x01, 0x0C, 0x05, 0x0D,
@@ -109,6 +115,17 @@ av_cold void ff_idctdsp_init_x86(IDCTDSPContext *c, AVCodecContext *avctx,
                 c->idct      = ff_simple_idct8_avx;
                 c->idct_put  = ff_simple_idct8_put_avx;
                 c->idct_add  = ff_simple_idct8_add_avx;
+                c->perm_type = FF_IDCT_PERM_TRANSPOSE;
+        }
+        if (EXTERNAL_AVX2_FAST(cpu_flags) &&
+            !high_bit_depth &&
+            (avctx->idct_algo == FF_IDCT_AUTO ||
+                avctx->idct_algo == FF_IDCT_SIMPLEAUTO ||
+                avctx->idct_algo == FF_IDCT_SIMPLEMMX ||
+                avctx->idct_algo == FF_IDCT_SIMPLE)) {
+                c->idct      = ff_simple_idct8_avx2;
+                c->idct_put  = ff_simple_idct8_put_avx2;
+                c->idct_add  = ff_simple_idct8_add_avx2;
                 c->perm_type = FF_IDCT_PERM_TRANSPOSE;
         }
 

@@ -913,6 +913,408 @@ static int decode_block(MJpegDecodeContext *s, int16_t *block, int component,
     return 0;
 }
 
+#define MJPEG_FAST_BITS 10
+#define MJPEG_FAST_SIZE (1 << MJPEG_FAST_BITS)
+
+static int build_mjpeg_fast_dc_lut(int32_t lut[MJPEG_FAST_SIZE],
+                                   const uint8_t lengths[16],
+                                   const uint8_t values[256])
+{
+    uint32_t code = 0;
+    int k = 0;
+
+    memset(lut, 0, sizeof(int32_t) * MJPEG_FAST_SIZE);
+    for (int len = 1; len <= 16; len++) {
+        int cnt = lengths[len - 1];
+        if (k + cnt > 256)
+            return 0;
+        for (int j = 0; j < cnt; j++, k++) {
+            int cat = values[k];
+            if (code >= (1u << len))
+                return 0;
+            if (len <= MJPEG_FAST_BITS && cat <= 15) {
+                if (cat == 0) {
+                    int shift = MJPEG_FAST_BITS - len;
+                    uint32_t base = code << shift;
+                    uint32_t end  = base + (1u << shift);
+                    for (uint32_t idx = base; idx < end; idx++)
+                        lut[idx] = len;
+                } else if (len + cat <= MJPEG_FAST_BITS) {
+                    int total   = len + cat;
+                    int shift   = MJPEG_FAST_BITS - total;
+                    int n_amp   = 1 << cat;
+                    int half    = 1 << (cat - 1);
+                    int neg_off = (1 << cat) - 1;
+                    uint32_t prefix = code << (MJPEG_FAST_BITS - len);
+                    for (int u = 0; u < n_amp; u++) {
+                        int val = (u < half) ? (u - neg_off) : u;
+                        int32_t entry = (int32_t)(((uint32_t)val << 8) | (uint32_t)total);
+                        uint32_t base = prefix | ((uint32_t)u << shift);
+                        uint32_t end  = base + (1u << shift);
+                        for (uint32_t idx = base; idx < end; idx++)
+                            lut[idx] = entry;
+                    }
+                } else {
+                    int shift = MJPEG_FAST_BITS - len;
+                    uint32_t base = code << shift;
+                    uint32_t end  = base + (1u << shift);
+                    int32_t entry = 0x80 | len | (cat << 8);
+                    for (uint32_t idx = base; idx < end; idx++)
+                        lut[idx] = entry;
+                }
+            }
+            code++;
+        }
+        code <<= 1;
+    }
+    return k > 0;
+}
+
+static int build_mjpeg_fast_ac_lut(int32_t lut[MJPEG_FAST_SIZE],
+                                   const uint8_t lengths[16],
+                                   const uint8_t values[256])
+{
+    uint32_t code = 0;
+    int k = 0;
+
+    for (int i = 0; i < MJPEG_FAST_SIZE; i++)
+        lut[i] = 0x8000;
+    for (int len = 1; len <= 16; len++) {
+        int cnt = lengths[len - 1];
+        if (k + cnt > 256)
+            return 0;
+        for (int j = 0; j < cnt; j++, k++) {
+            uint8_t sym = values[k];
+            int run = sym >> 4;
+            int cat = sym & 0x0F;
+            if (code >= (1u << len))
+                return 0;
+            if (len <= MJPEG_FAST_BITS) {
+                if (sym == 0) {
+                    int shift = MJPEG_FAST_BITS - len;
+                    uint32_t base = code << shift;
+                    uint32_t end  = base + (1u << shift);
+                    int32_t entry = 0x1000 | len;
+                    for (uint32_t idx = base; idx < end; idx++)
+                        lut[idx] = entry;
+                } else if (cat == 0) {
+                    int shift = MJPEG_FAST_BITS - len;
+                    uint32_t base = code << shift;
+                    uint32_t end  = base + (1u << shift);
+                    int32_t entry = 0x2000 | ((run + 1) << 5) | len;
+                    for (uint32_t idx = base; idx < end; idx++)
+                        lut[idx] = entry;
+                } else if (len + cat <= MJPEG_FAST_BITS) {
+                    int total   = len + cat;
+                    int shift   = MJPEG_FAST_BITS - total;
+                    int n_amp   = 1 << cat;
+                    int half    = 1 << (cat - 1);
+                    int neg_off = (1 << cat) - 1;
+                    uint32_t prefix   = code << (MJPEG_FAST_BITS - len);
+                    uint32_t low_meta = (uint32_t)(((run + 1) << 5) | total);
+                    for (int u = 0; u < n_amp; u++) {
+                        int val = (u < half) ? (u - neg_off) : u;
+                        int32_t entry = (int32_t)(((uint32_t)val << 16) | low_meta);
+                        uint32_t base = prefix | ((uint32_t)u << shift);
+                        uint32_t end  = base + (1u << shift);
+                        for (uint32_t idx = base; idx < end; idx++)
+                            lut[idx] = entry;
+                    }
+                } else {
+                    int shift = MJPEG_FAST_BITS - len;
+                    uint32_t base = code << shift;
+                    uint32_t end  = base + (1u << shift);
+                    int32_t entry = 0x4000 | (cat << 16) | ((run + 1) << 5) | len;
+                    for (uint32_t idx = base; idx < end; idx++)
+                        lut[idx] = entry;
+                }
+            }
+            code++;
+        }
+        code <<= 1;
+    }
+    return k > 0;
+}
+
+/* Fast baseline/sequential block decode using unified 10-bit DC & AC LUTs.
+ * Returns: < 0 on error, 1 if DC-only (dc_out set, block untouched),
+ *          0 if AC coefficients present (block cleared & populated). */
+#if HAVE_FAST_64BIT && !CACHED_BITSTREAM_READER
+static av_always_inline int decode_block_fast(MJpegDecodeContext *s, int16_t *block,
+                                              int component, int dc_index, int ac_index,
+                                              const uint16_t *quant_matrix,
+                                              const int32_t *dc_lut, const int32_t *ac_lut,
+                                              int16_t *dc_out)
+{
+    const uint8_t *const buf = s->gb.buffer;
+    const unsigned int size_plus8 = s->gb.size_in_bits_plus8;
+    const uint8_t *const perm = s->permutated_scantable;
+    const VLCElem *const ac_vlc = s->vlcs[1][ac_index].table;
+    unsigned int idx = s->gb.index;
+    uint64_t cache;
+    int avail, val, i;
+    int32_t dce, e;
+    int16_t dc_val;
+
+#define MJPEG_REFILL64() do {                                   \
+    if (idx > size_plus8)                                       \
+        idx = size_plus8;                                       \
+    cache = AV_RB64(buf + (idx >> 3)) << (idx & 7);             \
+    avail = 64 - (idx & 7);                                     \
+} while (0)
+
+    MJPEG_REFILL64();
+
+    /* DC coef */
+    dce = dc_lut[cache >> (64 - MJPEG_FAST_BITS)];
+    if (dce && !(dce & 0x80)) {
+        int nb = dce & 31;
+        val = (int16_t)((uint32_t)dce >> 8);
+        cache <<= nb;
+        idx   += nb;
+        avail -= nb;
+    } else if (dce & 0x80) {
+        int hlen = dce & 31;
+        int cat  = (dce >> 8) & 31;
+        cache <<= hlen;
+        idx   += hlen;
+        avail -= hlen;
+        {
+            int32_t top32 = (int32_t)(cache >> 32);
+            int sign = (~top32) >> 31;
+            val = (NEG_USR32(sign ^ (uint32_t)top32, cat) ^ sign) - sign;
+        }
+        cache <<= cat;
+        idx   += cat;
+        avail -= cat;
+    } else {
+        s->gb.index = FFMIN(idx, size_plus8);
+        if (mjpeg_decode_dc(s, dc_index, &val) < 0)
+            return AVERROR_INVALIDDATA;
+        idx = s->gb.index;
+        MJPEG_REFILL64();
+    }
+
+    val = val * (unsigned)quant_matrix[0] + s->last_dc[component];
+    s->last_dc[component] = val;
+    dc_val = av_clip_int16(val);
+
+    /* Fast exit on DC-only block (avail >= 32 >= MJPEG_FAST_BITS) */
+    e = ac_lut[cache >> (64 - MJPEG_FAST_BITS)];
+    if (e & 0x1000) {
+        idx += e & 31;
+        s->gb.index = FFMIN(idx, size_plus8);
+        *dc_out = dc_val;
+        return 1;
+    }
+
+    memset(block, 0, 64 * sizeof(*block));
+    block[0] = dc_val;
+    i = 0;
+
+    for (;;) {
+        if (!(e & 0xF000)) {
+            int nb    = e & 31;
+            int level = (int16_t)((uint32_t)e >> 16);
+            cache <<= nb;
+            idx   += nb;
+            avail -= nb;
+            i += (e >> 5) & 31;
+            if (i > 63) {
+                av_log(s->avctx, AV_LOG_ERROR, "error count: %d\n", i);
+                return AVERROR_INVALIDDATA;
+            }
+            block[perm[i]] = level * quant_matrix[i];
+        } else if (e & 0x1000) {
+            idx += e & 31;
+            break;
+        } else if (e & 0x2000) {
+            int nb = e & 31;
+            cache <<= nb;
+            idx   += nb;
+            avail -= nb;
+            i += (e >> 5) & 31;
+        } else if (e & 0x4000) {
+            int hlen = e & 31;
+            int cat  = (uint32_t)e >> 16;
+            int level;
+            if (avail < 25)
+                MJPEG_REFILL64();
+            cache <<= hlen;
+            idx   += hlen;
+            avail -= hlen;
+            {
+                int32_t top32 = (int32_t)(cache >> 32);
+                int sign = (~top32) >> 31;
+                level = (NEG_USR32(sign ^ (uint32_t)top32, cat) ^ sign) - sign;
+            }
+            cache <<= cat;
+            idx   += cat;
+            avail -= cat;
+            i += (e >> 5) & 31;
+            if (i > 63) {
+                av_log(s->avctx, AV_LOG_ERROR, "error count: %d\n", i);
+                return AVERROR_INVALIDDATA;
+            }
+            block[perm[i]] = level * quant_matrix[i];
+        } else {
+            int code;
+            s->gb.index = FFMIN(idx, size_plus8);
+            OPEN_READER(re, &s->gb);
+            UPDATE_CACHE(re, &s->gb);
+            GET_VLC(code, re, &s->gb, ac_vlc, 9, 2);
+            i += ((unsigned)code) >> 4;
+            code &= 0xf;
+            if (code) {
+                int c32   = GET_CACHE(re, &s->gb);
+                int sign  = (~c32) >> 31;
+                int level = (NEG_USR32(sign ^ c32, code) ^ sign) - sign;
+                LAST_SKIP_BITS(re, &s->gb, code);
+                if (i > 63) {
+                    av_log(s->avctx, AV_LOG_ERROR, "error count: %d\n", i);
+                    return AVERROR_INVALIDDATA;
+                }
+                block[perm[i]] = level * quant_matrix[i];
+            }
+            CLOSE_READER(re, &s->gb);
+            idx   = s->gb.index;
+            avail = 0;
+        }
+        if (i >= 63)
+            break;
+        if (avail < MJPEG_FAST_BITS)
+            MJPEG_REFILL64();
+        e = ac_lut[cache >> (64 - MJPEG_FAST_BITS)];
+    }
+
+    s->gb.index = FFMIN(idx, size_plus8);
+#undef MJPEG_REFILL64
+    return 0;
+}
+#else
+static av_always_inline int decode_block_fast(MJpegDecodeContext *s, int16_t *block,
+                                              int component, int dc_index, int ac_index,
+                                              const uint16_t *quant_matrix,
+                                              const int32_t *dc_lut, const int32_t *ac_lut,
+                                              int16_t *dc_out)
+{
+    const uint8_t *const perm = s->permutated_scantable;
+    const VLCElem *const ac_vlc = s->vlcs[1][ac_index].table;
+    int val, i, code;
+    int32_t dce, e;
+    int16_t dc_val;
+
+    OPEN_READER(re, &s->gb);
+
+    /* DC coef */
+    UPDATE_CACHE(re, &s->gb);
+    dce = dc_lut[SHOW_UBITS(re, &s->gb, MJPEG_FAST_BITS)];
+    if (dce && !(dce & 0x80)) {
+        val = (int16_t)((uint32_t)dce >> 8);
+        SKIP_BITS(re, &s->gb, dce & 31);
+        /* >= 15 valid bits remain in cache: peek first AC without refill */
+        e = ac_lut[SHOW_UBITS(re, &s->gb, MJPEG_FAST_BITS)];
+    } else if (dce & 0x80) {
+        int hlen = dce & 31;
+        int cat  = (dce >> 8) & 31;
+        SKIP_BITS(re, &s->gb, hlen);
+        {
+            int cache = GET_CACHE(re, &s->gb);
+            int sign  = (~cache) >> 31;
+            val = (NEG_USR32(sign ^ cache, cat) ^ sign) - sign;
+        }
+        LAST_SKIP_BITS(re, &s->gb, cat);
+        UPDATE_CACHE(re, &s->gb);
+        e = ac_lut[SHOW_UBITS(re, &s->gb, MJPEG_FAST_BITS)];
+    } else {
+        CLOSE_READER(re, &s->gb);
+        if (mjpeg_decode_dc(s, dc_index, &val) < 0)
+            return AVERROR_INVALIDDATA;
+        OPEN_READER(re, &s->gb);
+        UPDATE_CACHE(re, &s->gb);
+        e = ac_lut[SHOW_UBITS(re, &s->gb, MJPEG_FAST_BITS)];
+    }
+
+    val = val * (unsigned)quant_matrix[0] + s->last_dc[component];
+    s->last_dc[component] = val;
+    dc_val = av_clip_int16(val);
+
+    /* Fast exit on DC-only block (first AC symbol is fast-hit EOB) */
+    if (e & 0x1000) {
+        LAST_SKIP_BITS(re, &s->gb, e & 31);
+        CLOSE_READER(re, &s->gb);
+        *dc_out = dc_val;
+        return 1;
+    }
+
+    s->bdsp.clear_block(block);
+    block[0] = dc_val;
+    i = 0;
+
+    /* Process already-peeked first AC symbol; ensure full cache for partial/slow */
+    if (e & 0xC000)
+        UPDATE_CACHE(re, &s->gb);
+
+    for (;;) {
+        if (!(e & 0xF000)) {
+            int level = (int16_t)((uint32_t)e >> 16);
+            LAST_SKIP_BITS(re, &s->gb, e & 31);
+            i += (e >> 5) & 31;
+            if (i > 63) {
+                av_log(s->avctx, AV_LOG_ERROR, "error count: %d\n", i);
+                return AVERROR_INVALIDDATA;
+            }
+            block[perm[i]] = level * quant_matrix[i];
+        } else if (e & 0x1000) {
+            LAST_SKIP_BITS(re, &s->gb, e & 31);
+            break;
+        } else if (e & 0x2000) {
+            LAST_SKIP_BITS(re, &s->gb, e & 31);
+            i += (e >> 5) & 31;
+        } else if (e & 0x4000) {
+            int hlen = e & 31;
+            int cat  = (uint32_t)e >> 16;
+            int level;
+            SKIP_BITS(re, &s->gb, hlen);
+            {
+                int cache = GET_CACHE(re, &s->gb);
+                int sign  = (~cache) >> 31;
+                level = (NEG_USR32(sign ^ cache, cat) ^ sign) - sign;
+            }
+            LAST_SKIP_BITS(re, &s->gb, cat);
+            i += (e >> 5) & 31;
+            if (i > 63) {
+                av_log(s->avctx, AV_LOG_ERROR, "error count: %d\n", i);
+                return AVERROR_INVALIDDATA;
+            }
+            block[perm[i]] = level * quant_matrix[i];
+        } else {
+            GET_VLC(code, re, &s->gb, ac_vlc, 9, 2);
+            i += ((unsigned)code) >> 4;
+            code &= 0xf;
+            if (code) {
+                int cache = GET_CACHE(re, &s->gb);
+                int sign  = (~cache) >> 31;
+                int level = (NEG_USR32(sign ^ cache, code) ^ sign) - sign;
+                LAST_SKIP_BITS(re, &s->gb, code);
+                if (i > 63) {
+                    av_log(s->avctx, AV_LOG_ERROR, "error count: %d\n", i);
+                    return AVERROR_INVALIDDATA;
+                }
+                block[perm[i]] = level * quant_matrix[i];
+            }
+        }
+        if (i >= 63)
+            break;
+        UPDATE_CACHE(re, &s->gb);
+        e = ac_lut[SHOW_UBITS(re, &s->gb, MJPEG_FAST_BITS)];
+    }
+
+    CLOSE_READER(re, &s->gb);
+    return 0;
+}
+#endif
+
 static int decode_dc_progressive(MJpegDecodeContext *s, int16_t *block,
                                  int component, int dc_index,
                                  uint16_t *quant_matrix, int Al)
@@ -1456,6 +1858,43 @@ static int mjpeg_decode_scan(MJpegDecodeContext *s)
     int bytes_per_pixel = 1 + (s->bits > 8);
     int field_pos = -1;
     int ret;
+    int32_t dc_luts[4][MJPEG_FAST_SIZE];
+    int32_t ac_luts[4][MJPEG_FAST_SIZE];
+    int use_fast_huff = 0;
+    const int can_fast_dc = (s->bits == 8 && s->avctx->bits_per_raw_sample <= 8 &&
+                             s->avctx->lowres == 0 &&
+                             (s->avctx->idct_algo == FF_IDCT_AUTO ||
+                              s->avctx->idct_algo == FF_IDCT_SIMPLEAUTO ||
+                              s->avctx->idct_algo == FF_IDCT_SIMPLEMMX ||
+                              s->avctx->idct_algo == FF_IDCT_SIMPLE));
+
+    if (!s->progressive && (int64_t)s->mb_width * s->mb_height >= 16) {
+        int dc_built[4] = { 0 };
+        int ac_built[4] = { 0 };
+        use_fast_huff = 1;
+        for (i = 0; i < nb_components; i++) {
+            int di = s->dc_index[i];
+            int ai = s->ac_index[i];
+            if (!dc_built[di]) {
+                if (!build_mjpeg_fast_dc_lut(dc_luts[di],
+                                             s->raw_huffman_lengths[0][di],
+                                             s->raw_huffman_values[0][di])) {
+                    use_fast_huff = 0;
+                    break;
+                }
+                dc_built[di] = 1;
+            }
+            if (!ac_built[ai]) {
+                if (!build_mjpeg_fast_ac_lut(ac_luts[ai],
+                                             s->raw_huffman_lengths[1][ai],
+                                             s->raw_huffman_values[1][ai])) {
+                    use_fast_huff = 0;
+                    break;
+                }
+                ac_built[ai] = 1;
+            }
+        }
+    }
 
     if (s->avctx->codec_id == AV_CODEC_ID_MXPEG) {
         mb_bitmask = s->mb_bitmask;
@@ -1531,6 +1970,47 @@ next_field:
                                 mjpeg_copy_block(s, ptr, reference_data[c] + block_offset,
                                                  linesize[c], s->avctx->lowres);
 
+                        } else if (use_fast_huff) {
+                            int16_t dc_val;
+                            int blk_ret = decode_block_fast(s, s->block, i,
+                                                            s->dc_index[i], s->ac_index[i],
+                                                            s->quant_matrixes[s->quant_sindex[i]],
+                                                            dc_luts[s->dc_index[i]],
+                                                            ac_luts[s->ac_index[i]],
+                                                            &dc_val);
+                            if (blk_ret < 0) {
+                                av_log(s->avctx, AV_LOG_ERROR,
+                                       "error y=%d x=%d\n", mb_y, mb_x);
+                                return AVERROR_INVALIDDATA;
+                            }
+                            if (ptr && linesize[c]) {
+                                if (blk_ret > 0) {
+                                    if (can_fast_dc && dc_val >= -4092 && dc_val <= 4091) {
+                                        int v = ((int)((int16_t)(dc_val << 3) + 32) * 16383) >> 20;
+                                        uint64_t dc8 = (uint64_t)av_clip_uint8(v) * 0x0101010101010101ULL;
+                                        ptrdiff_t ls = linesize[c];
+                                        AV_WN64(ptr,          dc8);
+                                        AV_WN64(ptr + ls,     dc8);
+                                        AV_WN64(ptr + 2 * ls, dc8);
+                                        AV_WN64(ptr + 3 * ls, dc8);
+                                        ptr += 4 * ls;
+                                        AV_WN64(ptr,          dc8);
+                                        AV_WN64(ptr + ls,     dc8);
+                                        AV_WN64(ptr + 2 * ls, dc8);
+                                        AV_WN64(ptr + 3 * ls, dc8);
+                                    } else {
+                                        s->bdsp.clear_block(s->block);
+                                        s->block[0] = dc_val;
+                                        s->idsp.idct_put(ptr, linesize[c], s->block);
+                                        if (s->bits & 7)
+                                            shift_output(s, ptr, linesize[c]);
+                                    }
+                                } else {
+                                    s->idsp.idct_put(ptr, linesize[c], s->block);
+                                    if (s->bits & 7)
+                                        shift_output(s, ptr, linesize[c]);
+                                }
+                            }
                         } else {
                             s->bdsp.clear_block(s->block);
                             if (decode_block(s, s->block, i,
