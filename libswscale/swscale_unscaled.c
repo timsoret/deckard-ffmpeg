@@ -41,6 +41,11 @@
 void ff_p010_shift_y_avx2(uint16_t *dst, const uint16_t *src, int w16, int shift);
 void ff_p010_interleave_uv_avx2(uint16_t *dst, const uint16_t *srcU,
                                 const uint16_t *srcV, int w16, int shiftU, int shiftV);
+#elif ARCH_AARCH64 && HAVE_NEON
+#include "libavutil/aarch64/cpu.h"
+void ff_p010_shift_y_neon(uint16_t *dst, const uint16_t *src, int w, int shift);
+void ff_p010_interleave_uv_neon(uint16_t *dst, const uint16_t *srcU,
+                                const uint16_t *srcV, int cw, int shiftU, int shiftV);
 #endif
 
 DECLARE_ALIGNED(8, static const uint8_t, dithers)[8][8][8]={
@@ -330,6 +335,28 @@ static int planarToP01xWrapper(SwsInternal *c, const uint8_t *const src8[],
                     tdstUV[2 * x + 0] = tsrc1[x] << shift[1];
                     tdstUV[2 * x + 1] = tsrc2[x] << shift[2];
                 }
+                src[1] += srcStride[1] / 2;
+                src[2] += srcStride[2] / 2;
+                dstUV += dstStride[1] / 2;
+            }
+        }
+        return srcSliceH;
+    }
+#elif ARCH_AARCH64 && HAVE_NEON
+    if (have_neon(av_get_cpu_flags()) &&
+        shift[0] >= 0 && shift[0] < 16 &&
+        shift[1] >= 0 && shift[1] < 16 &&
+        shift[2] >= 0 && shift[2] < 16) {
+        const int w = c->opts.src_w;
+        const int cw = w / 2;
+
+        for (y = 0; y < srcSliceH; y++) {
+            ff_p010_shift_y_neon(dstY, src[0], w, shift[0]);
+            src[0] += srcStride[0] / 2;
+            dstY += dstStride[0] / 2;
+
+            if (!(y & 1)) {
+                ff_p010_interleave_uv_neon(dstUV, src[1], src[2], cw, shift[1], shift[2]);
                 src[1] += srcStride[1] / 2;
                 src[2] += srcStride[2] / 2;
                 dstUV += dstStride[1] / 2;

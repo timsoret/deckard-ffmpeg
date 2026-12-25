@@ -201,285 +201,245 @@ endfunc
 function ff_hscale8to15_4_neon, export=1
 // x0  SwsInternal *c (not used)
 // x1  int16_t *dst
-// x2  int dstW
+// w2  int dstW
 // x3  const uint8_t *src
 // x4  const int16_t *filter
 // x5  const int32_t *filterPos
-// x6  int filterSize
-// x8-x15 registers for gathering src data
+// w6  int filterSize
 
-// v0      madd accumulator 4S
-// v1-v4   filter values (16 bit) 8H
-// v5      madd accumulator 4S
-// v16-v19 src values (8 bit) 8B
-
-// This implementation has 4 sections:
-//  1. Prefetch src data
-//  2. Interleaved prefetching src data and madd
-//  3. Complete madd
-//  4. Complete remaining iterations when dstW % 8 != 0
-
-        sub             sp, sp, #32                 // allocate 32 bytes on the stack
-        cmp             w2, #16                     // if dstW <16, skip to the last block used for wrapping up
+        cmp             w2, #16
         b.lt            2f
 
-        // load 8 values from filterPos to be used as offsets into src
-        ldp             w8, w9,  [x5]               // filterPos[idx + 0], [idx + 1]
-        ldp             w10, w11, [x5, #8]          // filterPos[idx + 2], [idx + 3]
-        ldp             w12, w13, [x5, #16]         // filterPos[idx + 4], [idx + 5]
-        ldp             w14, w15, [x5, #24]         // filterPos[idx + 6], [idx + 7]
-        add             x5, x5, #32                 // advance filterPos
+        ldp             w8,  w9,  [x5]
+        ldp             w10, w11, [x5, #8]
+        ldp             w12, w13, [x5, #16]
+        ldp             w14, w15, [x5, #24]
+        add             x5, x5, #32
+        ldp             q28, q29, [x4], #32
+        ldp             q30, q31, [x4], #32
 
-        // gather random access data from src into contiguous memory
-        ldr             w8, [x3, w8, uxtw]          // src[filterPos[idx + 0]][0..3]
-        ldr             w9, [x3, w9, uxtw]          // src[filterPos[idx + 1]][0..3]
-        ldr             w10, [x3, w10, uxtw]        // src[filterPos[idx + 2]][0..3]
-        ldr             w11, [x3, w11, uxtw]        // src[filterPos[idx + 3]][0..3]
-        ldr             w12, [x3, w12, uxtw]        // src[filterPos[idx + 4]][0..3]
-        ldr             w13, [x3, w13, uxtw]        // src[filterPos[idx + 5]][0..3]
-        ldr             w14, [x3, w14, uxtw]        // src[filterPos[idx + 6]][0..3]
-        ldr             w15, [x3, w15, uxtw]        // src[filterPos[idx + 7]][0..3]
-        stp             w8, w9, [sp]                // *scratch_mem = { src[filterPos[idx + 0]][0..3], src[filterPos[idx + 1]][0..3] }
-        stp             w10, w11, [sp, #8]          // *scratch_mem = { src[filterPos[idx + 2]][0..3], src[filterPos[idx + 3]][0..3] }
-        stp             w12, w13, [sp, #16]         // *scratch_mem = { src[filterPos[idx + 4]][0..3], src[filterPos[idx + 5]][0..3] }
-        stp             w14, w15, [sp, #24]         // *scratch_mem = { src[filterPos[idx + 6]][0..3], src[filterPos[idx + 7]][0..3] }
-
+        ldr             s0, [x3, w8,  uxtw]
+        ldr             s1, [x3, w9,  uxtw]
+        ldr             s2, [x3, w10, uxtw]
+        ldr             s3, [x3, w11, uxtw]
+        ldr             s4, [x3, w12, uxtw]
+        ldr             s5, [x3, w13, uxtw]
+        ldr             s6, [x3, w14, uxtw]
+        ldr             s7, [x3, w15, uxtw]
 1:
-        ld4             {v16.8b, v17.8b, v18.8b, v19.8b}, [sp] // transpose 8 bytes each from src into 4 registers
+        ins             v0.s[1], v1.s[0]
+        ins             v2.s[1], v3.s[0]
+        ins             v4.s[1], v5.s[0]
+        ins             v6.s[1], v7.s[0]
+        uxtl            v0.8h, v0.8b
+        uxtl            v2.8h, v2.8b
+        uxtl            v4.8h, v4.8b
+        uxtl            v6.8h, v6.8b
 
-        // load 8 values from filterPos to be used as offsets into src
-        ldp             w8, w9,  [x5]               // filterPos[idx + 0][0..3], [idx + 1][0..3], next iteration
-        ldp             w10, w11, [x5, #8]          // filterPos[idx + 2][0..3], [idx + 3][0..3], next iteration
-        ldp             w12, w13, [x5, #16]         // filterPos[idx + 4][0..3], [idx + 5][0..3], next iteration
-        ldp             w14, w15, [x5, #24]         // filterPos[idx + 6][0..3], [idx + 7][0..3], next iteration
+        smull           v20.4s, v0.4h, v28.4h
+        smull2          v21.4s, v0.8h, v28.8h
+        ldp             w8,  w9,  [x5]
+        smull           v22.4s, v2.4h, v29.4h
+        smull2          v23.4s, v2.8h, v29.8h
+        ldp             w10, w11, [x5, #8]
+        smull           v24.4s, v4.4h, v30.4h
+        smull2          v25.4s, v4.8h, v30.8h
+        ldp             w12, w13, [x5, #16]
+        smull           v26.4s, v6.4h, v31.4h
+        smull2          v27.4s, v6.8h, v31.8h
+        ldp             w14, w15, [x5, #24]
+        sub             w2, w2, #8
+        add             x5, x5, #32
 
-        movi            v0.16b, #0                  // Clear madd accumulator for idx 0..3
-        movi            v5.16b, #0                  // Clear madd accumulator for idx 4..7
+        ldp             q28, q29, [x4], #32
+        ldp             q30, q31, [x4], #32
 
-        ld4             {v1.8h, v2.8h, v3.8h, v4.8h}, [x4], #64 // load filter idx + 0..7
-
-        add             x5, x5, #32                 // advance filterPos
-
-        // interleaved SIMD and prefetching intended to keep ld/st and vector pipelines busy
-        uxtl            v16.8h, v16.8b              // unsigned extend long, convert src data to 16-bit
-        uxtl            v17.8h, v17.8b              // unsigned extend long, convert src data to 16-bit
-        ldr             w8, [x3, w8, uxtw]          // src[filterPos[idx + 0]], next iteration
-        ldr             w9, [x3, w9, uxtw]          // src[filterPos[idx + 1]], next iteration
-        uxtl            v18.8h, v18.8b              // unsigned extend long, convert src data to 16-bit
-        uxtl            v19.8h, v19.8b              // unsigned extend long, convert src data to 16-bit
-        ldr             w10, [x3, w10, uxtw]        // src[filterPos[idx + 2]], next iteration
-        ldr             w11, [x3, w11, uxtw]        // src[filterPos[idx + 3]], next iteration
-
-        smlal           v0.4s, v1.4h, v16.4h        // multiply accumulate inner loop j = 0, idx = 0..3
-        smlal           v0.4s, v2.4h, v17.4h        // multiply accumulate inner loop j = 1, idx = 0..3
-        ldr             w12, [x3, w12, uxtw]        // src[filterPos[idx + 4]], next iteration
-        ldr             w13, [x3, w13, uxtw]        // src[filterPos[idx + 5]], next iteration
-        smlal           v0.4s, v3.4h, v18.4h        // multiply accumulate inner loop j = 2, idx = 0..3
-        smlal           v0.4s, v4.4h, v19.4h        // multiply accumulate inner loop j = 3, idx = 0..3
-        ldr             w14, [x3, w14, uxtw]        // src[filterPos[idx + 6]], next iteration
-        ldr             w15, [x3, w15, uxtw]        // src[filterPos[idx + 7]], next iteration
-
-        smlal2          v5.4s, v1.8h, v16.8h        // multiply accumulate inner loop j = 0, idx = 4..7
-        smlal2          v5.4s, v2.8h, v17.8h        // multiply accumulate inner loop j = 1, idx = 4..7
-        stp             w8, w9, [sp]                // *scratch_mem = { src[filterPos[idx + 0]][0..3], src[filterPos[idx + 1]][0..3] }
-        stp             w10, w11, [sp, #8]          // *scratch_mem = { src[filterPos[idx + 2]][0..3], src[filterPos[idx + 3]][0..3] }
-        smlal2          v5.4s, v3.8h, v18.8h        // multiply accumulate inner loop j = 2, idx = 4..7
-        smlal2          v5.4s, v4.8h, v19.8h        // multiply accumulate inner loop j = 3, idx = 4..7
-        stp             w12, w13, [sp, #16]         // *scratch_mem = { src[filterPos[idx + 4]][0..3], src[filterPos[idx + 5]][0..3] }
-        stp             w14, w15, [sp, #24]         // *scratch_mem = { src[filterPos[idx + 6]][0..3], src[filterPos[idx + 7]][0..3] }
-
-        sub             w2, w2, #8                  // dstW -= 8
-        sqshrn          v0.4h, v0.4s, #7            // shift and clip the 2x16-bit final values
-        sqshrn          v1.4h, v5.4s, #7            // shift and clip the 2x16-bit final values
-        st1             {v0.4h, v1.4h}, [x1], #16   // write to dst[idx + 0..7]
-        cmp             w2, #16                     // continue on main loop if there are at least 16 iterations left
+        addp            v20.4s, v20.4s, v21.4s
+        ldr             s0, [x3, w8,  uxtw]
+        addp            v22.4s, v22.4s, v23.4s
+        ldr             s1, [x3, w9,  uxtw]
+        addp            v24.4s, v24.4s, v25.4s
+        ldr             s2, [x3, w10, uxtw]
+        addp            v26.4s, v26.4s, v27.4s
+        ldr             s3, [x3, w11, uxtw]
+        addp            v20.4s, v20.4s, v22.4s
+        ldr             s4, [x3, w12, uxtw]
+        addp            v21.4s, v24.4s, v26.4s
+        ldr             s5, [x3, w13, uxtw]
+        cmp             w2, #16
+        sqshrn          v20.4h, v20.4s, #7
+        ldr             s6, [x3, w14, uxtw]
+        sqshrn2         v20.8h, v21.4s, #7
+        ldr             s7, [x3, w15, uxtw]
+        str             q20, [x1], #16
         b.ge            1b
 
-        // last full iteration
-        ld4             {v16.8b, v17.8b, v18.8b, v19.8b}, [sp]
-        ld4             {v1.8h, v2.8h, v3.8h, v4.8h}, [x4], #64 // load filter idx + 0..7
-
-        movi            v0.16b, #0                  // Clear madd accumulator for idx 0..3
-        movi            v5.16b, #0                  // Clear madd accumulator for idx 4..7
-
-        uxtl            v16.8h, v16.8b              // unsigned extend long, convert src data to 16-bit
-        uxtl            v17.8h, v17.8b              // unsigned extend long, convert src data to 16-bit
-        uxtl            v18.8h, v18.8b              // unsigned extend long, convert src data to 16-bit
-        uxtl            v19.8h, v19.8b              // unsigned extend long, convert src data to 16-bit
-
-        smlal           v0.4s, v1.4h, v16.4h        // multiply accumulate inner loop j = 0, idx = 0..3
-        smlal           v0.4s, v2.4h, v17.4h        // multiply accumulate inner loop j = 1, idx = 0..3
-        smlal           v0.4s, v3.4h, v18.4h        // multiply accumulate inner loop j = 2, idx = 0..3
-        smlal           v0.4s, v4.4h, v19.4h        // multiply accumulate inner loop j = 3, idx = 0..3
-
-        smlal2          v5.4s, v1.8h, v16.8h        // multiply accumulate inner loop j = 0, idx = 4..7
-        smlal2          v5.4s, v2.8h, v17.8h        // multiply accumulate inner loop j = 1, idx = 4..7
-        smlal2          v5.4s, v3.8h, v18.8h        // multiply accumulate inner loop j = 2, idx = 4..7
-        smlal2          v5.4s, v4.8h, v19.8h        // multiply accumulate inner loop j = 3, idx = 4..7
-
-        subs            w2, w2, #8                  // dstW -= 8
-        sqshrn          v0.4h, v0.4s, #7            // shift and clip the 2x16-bit final values
-        sqshrn          v1.4h, v5.4s, #7            // shift and clip the 2x16-bit final values
-        st1             {v0.4h, v1.4h}, [x1], #16   // write to dst[idx + 0..7]
-
-        cbnz            w2, 2f                      // if >0 iterations remain, jump to the wrap up section
-
-        add             sp, sp, #32                 // clean up stack
+        ins             v0.s[1], v1.s[0]
+        ins             v2.s[1], v3.s[0]
+        ins             v4.s[1], v5.s[0]
+        ins             v6.s[1], v7.s[0]
+        uxtl            v0.8h, v0.8b
+        uxtl            v2.8h, v2.8b
+        uxtl            v4.8h, v4.8b
+        uxtl            v6.8h, v6.8b
+        smull           v20.4s, v0.4h, v28.4h
+        smull2          v21.4s, v0.8h, v28.8h
+        smull           v22.4s, v2.4h, v29.4h
+        smull2          v23.4s, v2.8h, v29.8h
+        smull           v24.4s, v4.4h, v30.4h
+        smull2          v25.4s, v4.8h, v30.8h
+        smull           v26.4s, v6.4h, v31.4h
+        smull2          v27.4s, v6.8h, v31.8h
+        subs            w2, w2, #8
+        addp            v20.4s, v20.4s, v21.4s
+        addp            v22.4s, v22.4s, v23.4s
+        addp            v24.4s, v24.4s, v25.4s
+        addp            v26.4s, v26.4s, v27.4s
+        addp            v0.4s,  v20.4s, v22.4s
+        addp            v1.4s,  v24.4s, v26.4s
+        sqshrn          v0.4h,  v0.4s,  #7
+        sqshrn2         v0.8h,  v1.4s,  #7
+        str             q0, [x1], #16
+        cbnz            w2, 2f
         ret
 
-        // finish up when dstW % 8 != 0 or dstW < 16
 2:
-        // load src
-        ldr             w8, [x5], #4                // filterPos[i]
-        add             x9, x3, w8, uxtw            // calculate the address for src load
-        ld1             {v5.s}[0], [x9]             // src[filterPos[i] + 0..3]
-        // load filter
-        ld1             {v6.4h}, [x4], #8           // filter[filterSize * i + 0..3]
-
-        uxtl            v5.8h, v5.8b                // unsigned extend long, convert src data to 16-bit
-        smull           v0.4s, v5.4h, v6.4h         // 4 iterations of src[...] * filter[...]
-        addv            s0, v0.4s                   // add up products of src and filter values
-        sqshrn          h0, s0, #7                  // shift and clip the 2x16-bit final value
-        st1             {v0.h}[0], [x1], #2         // dst[i] = ...
-        sub             w2, w2, #1                  // dstW--
-        cbnz            w2, 2b
-
-        add             sp, sp, #32                 // clean up stack
+        cbz             w2, 3f
+20:
+        ldr             w8, [x5], #4
+        ldr             s5, [x3, w8, uxtw]
+        ldr             d6, [x4], #8
+        uxtl            v5.8h, v5.8b
+        smull           v0.4s, v5.4h, v6.4h
+        addv            s0, v0.4s
+        sqshrn          h0, s0, #7
+        str             h0, [x1], #2
+        subs            w2, w2, #1
+        b.gt            20b
+3:
         ret
 endfunc
 
 function ff_hscale8to19_4_neon, export=1
-        // x0               SwsInternal *c (unused)
-        // x1               int32_t *dst
-        // w2               int dstW
-        // x3               const uint8_t *src // treat it as uint16_t *src
-        // x4               const uint16_t *filter
-        // x5               const int32_t *filterPos
-        // w6               int filterSize
-
-        movi            v18.4s, #1
-        movi            v17.4s, #1
-        shl             v18.4s, v18.4s, #19
-        sub             v18.4s, v18.4s, v17.4s      // max allowed value
+        mov             w7, #0xffff
+        movk            w7, #7, lsl #16             // (1 << 19) - 1
+        dup             v18.4s, w7
 
         cmp             w2, #16
-        b.lt            2f // move to last block
+        b.lt            2f
 
-        ldp             w8, w9, [x5]                // filterPos[0], filterPos[1]
-        ldp             w10, w11, [x5, #8]          // filterPos[2], filterPos[3]
-        ldp             w12, w13, [x5, #16]         // filterPos[4], filterPos[5]
-        ldp             w14, w15, [x5, #24]         // filterPos[6], filterPos[7]
+        ldp             w8,  w9,  [x5]
+        ldp             w10, w11, [x5, #8]
+        ldp             w12, w13, [x5, #16]
+        ldp             w14, w15, [x5, #24]
         add             x5, x5, #32
+        ldp             q28, q29, [x4], #32
+        ldp             q30, q31, [x4], #32
 
-        // load data from
-        ldr             w8, [x3, w8, uxtw]
-        ldr             w9, [x3, w9, uxtw]
-        ldr             w10, [x3, w10, uxtw]
-        ldr             w11, [x3, w11, uxtw]
-        ldr             w12, [x3, w12, uxtw]
-        ldr             w13, [x3, w13, uxtw]
-        ldr             w14, [x3, w14, uxtw]
-        ldr             w15, [x3, w15, uxtw]
-
-        sub             sp, sp, #32
-
-        stp             w8, w9, [sp]
-        stp             w10, w11, [sp, #8]
-        stp             w12, w13, [sp, #16]
-        stp             w14, w15, [sp, #24]
-
+        ldr             s0, [x3, w8,  uxtw]
+        ldr             s1, [x3, w9,  uxtw]
+        ldr             s2, [x3, w10, uxtw]
+        ldr             s3, [x3, w11, uxtw]
+        ldr             s4, [x3, w12, uxtw]
+        ldr             s5, [x3, w13, uxtw]
+        ldr             s6, [x3, w14, uxtw]
+        ldr             s7, [x3, w15, uxtw]
 1:
-        ld4             {v0.8b, v1.8b, v2.8b, v3.8b}, [sp]
-        ld4             {v28.8h, v29.8h, v30.8h, v31.8h}, [x4], #64 // filter[0..7]
-        // load filterPositions into registers for next iteration
-
-        ldp             w8, w9, [x5]                // filterPos[0], filterPos[1]
-        ldp             w10, w11, [x5, #8]          // filterPos[2], filterPos[3]
-        ldp             w12, w13, [x5, #16]         // filterPos[4], filterPos[5]
-        ldp             w14, w15, [x5, #24]         // filterPos[6], filterPos[7]
-        add             x5, x5, #32
+        ins             v0.s[1], v1.s[0]
+        ins             v2.s[1], v3.s[0]
+        ins             v4.s[1], v5.s[0]
+        ins             v6.s[1], v7.s[0]
         uxtl            v0.8h, v0.8b
-        ldr             w8, [x3, w8, uxtw]
-        smull           v5.4s, v0.4h, v28.4h        // multiply first column of src
-        ldr             w9, [x3, w9, uxtw]
-        smull2          v6.4s, v0.8h, v28.8h
-        stp             w8, w9, [sp]
-
-        uxtl            v1.8h, v1.8b
-        ldr             w10, [x3, w10, uxtw]
-        smlal           v5.4s, v1.4h, v29.4h        // multiply second column of src
-        ldr             w11, [x3, w11, uxtw]
-        smlal2          v6.4s, v1.8h, v29.8h
-        stp             w10, w11, [sp, #8]
-
         uxtl            v2.8h, v2.8b
-        ldr             w12, [x3, w12, uxtw]
-        smlal           v5.4s, v2.4h, v30.4h        // multiply third column of src
-        ldr             w13, [x3, w13, uxtw]
-        smlal2          v6.4s, v2.8h, v30.8h
-        stp             w12, w13, [sp, #16]
+        uxtl            v4.8h, v4.8b
+        uxtl            v6.8h, v6.8b
 
-        uxtl            v3.8h, v3.8b
-        ldr             w14, [x3, w14, uxtw]
-        smlal           v5.4s, v3.4h, v31.4h        // multiply fourth column of src
-        ldr             w15, [x3, w15, uxtw]
-        smlal2          v6.4s, v3.8h, v31.8h
-        stp             w14, w15, [sp, #24]
-
+        smull           v20.4s, v0.4h, v28.4h
+        smull2          v21.4s, v0.8h, v28.8h
+        ldp             w8,  w9,  [x5]
+        smull           v22.4s, v2.4h, v29.4h
+        smull2          v23.4s, v2.8h, v29.8h
+        ldp             w10, w11, [x5, #8]
+        smull           v24.4s, v4.4h, v30.4h
+        smull2          v25.4s, v4.8h, v30.8h
+        ldp             w12, w13, [x5, #16]
+        smull           v26.4s, v6.4h, v31.4h
+        smull2          v27.4s, v6.8h, v31.8h
+        ldp             w14, w15, [x5, #24]
         sub             w2, w2, #8
-        sshr            v5.4s, v5.4s, #3
-        sshr            v6.4s, v6.4s, #3
-        smin            v5.4s, v5.4s, v18.4s
-        smin            v6.4s, v6.4s, v18.4s
+        add             x5, x5, #32
 
-        st1             {v5.4s, v6.4s}, [x1], #32
+        ldp             q28, q29, [x4], #32
+        ldp             q30, q31, [x4], #32
+
+        addp            v20.4s, v20.4s, v21.4s
+        ldr             s0, [x3, w8,  uxtw]
+        addp            v22.4s, v22.4s, v23.4s
+        ldr             s1, [x3, w9,  uxtw]
+        addp            v24.4s, v24.4s, v25.4s
+        ldr             s2, [x3, w10, uxtw]
+        addp            v26.4s, v26.4s, v27.4s
+        ldr             s3, [x3, w11, uxtw]
+        addp            v20.4s, v20.4s, v22.4s
+        ldr             s4, [x3, w12, uxtw]
+        addp            v21.4s, v24.4s, v26.4s
+        ldr             s5, [x3, w13, uxtw]
         cmp             w2, #16
+        sshr            v20.4s, v20.4s, #3
+        ldr             s6, [x3, w14, uxtw]
+        sshr            v21.4s, v21.4s, #3
+        ldr             s7, [x3, w15, uxtw]
+        smin            v20.4s, v20.4s, v18.4s
+        smin            v21.4s, v21.4s, v18.4s
+        stp             q20, q21, [x1], #32
         b.ge            1b
 
-        // here we make last iteration, without updating the registers
-        ld4             {v0.8b, v1.8b, v2.8b, v3.8b}, [sp]
-        ld4             {v28.8h, v29.8h, v30.8h, v31.8h}, [x4], #64 // filter[0..7]
-
+        ins             v0.s[1], v1.s[0]
+        ins             v2.s[1], v3.s[0]
+        ins             v4.s[1], v5.s[0]
+        ins             v6.s[1], v7.s[0]
         uxtl            v0.8h, v0.8b
-        uxtl            v1.8h, v1.8b
-        smull           v5.4s, v0.4h, v28.4h
-        smull2          v6.4s, v0.8h, v28.8h
         uxtl            v2.8h, v2.8b
-        smlal           v5.4s, v1.4h, v29.4h
-        smlal2          v6.4s, v1.8h, v29.8h
-        uxtl            v3.8h, v3.8b
-        smlal           v5.4s, v2.4h, v30.4h
-        smlal2          v6.4s, v2.8h, v30.8h
-        smlal           v5.4s, v3.4h, v31.4h
-        smlal2          v6.4s, v3.8h, v31.8h
-
-        sshr            v5.4s, v5.4s, #3
-        sshr            v6.4s, v6.4s, #3
-
-        smin            v5.4s, v5.4s, v18.4s
-        smin            v6.4s, v6.4s, v18.4s
-
-        sub             w2, w2, #8
-        st1             {v5.4s, v6.4s}, [x1], #32
-        add             sp, sp, #32 // restore stack
+        uxtl            v4.8h, v4.8b
+        uxtl            v6.8h, v6.8b
+        smull           v20.4s, v0.4h, v28.4h
+        smull2          v21.4s, v0.8h, v28.8h
+        smull           v22.4s, v2.4h, v29.4h
+        smull2          v23.4s, v2.8h, v29.8h
+        smull           v24.4s, v4.4h, v30.4h
+        smull2          v25.4s, v4.8h, v30.8h
+        smull           v26.4s, v6.4h, v31.4h
+        smull2          v27.4s, v6.8h, v31.8h
+        subs            w2, w2, #8
+        addp            v20.4s, v20.4s, v21.4s
+        addp            v22.4s, v22.4s, v23.4s
+        addp            v24.4s, v24.4s, v25.4s
+        addp            v26.4s, v26.4s, v27.4s
+        addp            v0.4s,  v20.4s, v22.4s
+        addp            v1.4s,  v24.4s, v26.4s
+        sshr            v0.4s,  v0.4s,  #3
+        sshr            v1.4s,  v1.4s,  #3
+        smin            v0.4s,  v0.4s,  v18.4s
+        smin            v1.4s,  v1.4s,  v18.4s
+        stp             q0, q1, [x1], #32
         cbnz            w2, 2f
-
         ret
 
 2:
-        ldr             w8, [x5], #4 // load filterPos
-        add             x9, x3, w8, uxtw // src + filterPos
-        ld1             {v0.s}[0], [x9] // load 4 * uint8_t* into one single
-        ld1             {v31.4h}, [x4], #8
+        cbz             w2, 3f
+20:
+        ldr             w8, [x5], #4
+        ldr             s0, [x3, w8, uxtw]
+        ldr             d31, [x4], #8
         uxtl            v0.8h, v0.8b
         smull           v5.4s, v0.4h, v31.4h
-        saddlv          d0, v5.4s
-        sqshrn          s0, d0, #3
+        addv            s0, v5.4s
+        sshr            v0.4s, v0.4s, #3
         smin            v0.4s, v0.4s, v18.4s
-        st1             {v0.s}[0], [x1], #4
-        sub             w2, w2, #1
-        cbnz            w2, 2b // if iterations remain jump to beginning
-
+        str             s0, [x1], #4
+        subs            w2, w2, #1
+        b.gt            20b
+3:
         ret
 endfunc
 
@@ -2736,3 +2696,555 @@ function ff_hscale16to19_3to2_e9_o9_d2_neon_asm, export=1
 2:
         ret
 endfunc
+
+//-----------------------------------------------------------------------------
+// Deckard AArch64 NEON 8-bit Gather-Free Streaming Horizontal Scalers
+//   1. ff_hscale8to{15,19}_1_id_neon_asm: exact 1:1 identity scale
+//   2. ff_hscale8to{15,19}_{4,8,12}_half_neon_asm: exact 2:1 constant filter (ld2, 16px/iter)
+//   3. ff_hscale8to{15,19}_3to2_{e3_o3_d2,e6_o6_d1,e9_o9_d2,gen14}_neon_asm: streaming ld3 3:2
+//-----------------------------------------------------------------------------
+
+// void ff_hscale8to15_1_id_neon_asm(int16_t *dst, int dstW, const uint8_t *src)
+function ff_hscale8to15_1_id_neon_asm, export=1
+        cmp             w1, #0
+        b.le            4f
+        cmp             w1, #32
+        b.lt            2f
+1:
+        ldp             q0, q1, [x2], #32
+        ushll           v2.8h,  v0.8b,  #7
+        ushll2          v3.8h,  v0.16b, #7
+        ushll           v4.8h,  v1.8b,  #7
+        ushll2          v5.8h,  v1.16b, #7
+        sub             w1, w1, #32
+        stp             q2, q3, [x0], #32
+        stp             q4, q5, [x0], #32
+        cmp             w1, #32
+        b.ge            1b
+2:
+        cmp             w1, #16
+        b.lt            25f
+        ldr             q0, [x2], #16
+        ushll           v2.8h,  v0.8b,  #7
+        ushll2          v3.8h,  v0.16b, #7
+        stp             q2, q3, [x0], #32
+        sub             w1, w1, #16
+25:
+        cmp             w1, #8
+        b.lt            3f
+        ldr             d0, [x2], #8
+        ushll           v2.8h,  v0.8b,  #7
+        str             q2, [x0], #16
+        sub             w1, w1, #8
+3:
+        cbz             w1, 4f
+30:
+        ldrb            w3, [x2], #1
+        lsl             w3, w3, #7
+        strh            w3, [x0], #2
+        subs            w1, w1, #1
+        b.gt            30b
+4:
+        ret
+endfunc
+
+// void ff_hscale8to19_1_id_neon_asm(int32_t *dst, int dstW, const uint8_t *src)
+function ff_hscale8to19_1_id_neon_asm, export=1
+        cmp             w1, #0
+        b.le            4f
+        cmp             w1, #16
+        b.lt            2f
+1:
+        ldr             q0, [x2], #16
+        ushll           v2.8h,  v0.8b,  #7
+        ushll2          v3.8h,  v0.16b, #7
+        ushll           v4.4s,  v2.4h,  #4
+        ushll2          v5.4s,  v2.8h,  #4
+        ushll           v6.4s,  v3.4h,  #4
+        ushll2          v7.4s,  v3.8h,  #4
+        sub             w1, w1, #16
+        stp             q4, q5, [x0], #32
+        stp             q6, q7, [x0], #32
+        cmp             w1, #16
+        b.ge            1b
+2:
+        cmp             w1, #8
+        b.lt            3f
+        ldr             d0, [x2], #8
+        ushll           v2.8h,  v0.8b,  #7
+        ushll           v4.4s,  v2.4h,  #4
+        ushll2          v5.4s,  v2.8h,  #4
+        stp             q4, q5, [x0], #32
+        sub             w1, w1, #8
+3:
+        cbz             w1, 4f
+30:
+        ldrb            w3, [x2], #1
+        lsl             w3, w3, #11
+        str             w3, [x0], #4
+        subs            w1, w1, #1
+        b.gt            30b
+4:
+        ret
+endfunc
+
+.macro HSCALE8_HALF_BODY taps
+        ld2             {v22.16b, v23.16b}, [x2], #32
+        uxtl2           v28.8h, v22.16b
+        uxtl            v22.8h, v22.8b
+        uxtl2           v29.8h, v23.16b
+        uxtl            v23.8h, v23.8b
+
+        smull           v16.4s, v0.4h,  v6.h[0]
+        smull2          v17.4s, v0.8h,  v6.h[0]
+        smull           v18.4s, v2.4h,  v6.h[0]
+        smull2          v19.4s, v2.8h,  v6.h[0]
+        smlal           v16.4s, v1.4h,  v6.h[1]
+        smlal2          v17.4s, v1.8h,  v6.h[1]
+        smlal           v18.4s, v3.4h,  v6.h[1]
+        smlal2          v19.4s, v3.8h,  v6.h[1]
+
+        ext             v4.16b,  v0.16b, v2.16b,  #2
+        ext             v5.16b,  v1.16b, v3.16b,  #2
+        ext             v24.16b, v2.16b, v22.16b, #2
+        ext             v25.16b, v3.16b, v23.16b, #2
+        smlal           v16.4s, v4.4h,  v6.h[2]
+        smlal2          v17.4s, v4.8h,  v6.h[2]
+        smlal           v18.4s, v24.4h, v6.h[2]
+        smlal2          v19.4s, v24.8h, v6.h[2]
+        smlal           v16.4s, v5.4h,  v6.h[3]
+        smlal2          v17.4s, v5.8h,  v6.h[3]
+        smlal           v18.4s, v25.4h, v6.h[3]
+        smlal2          v19.4s, v25.8h, v6.h[3]
+
+    .if \taps >= 8
+        ext             v4.16b,  v0.16b, v2.16b,  #4
+        ext             v5.16b,  v1.16b, v3.16b,  #4
+        ext             v24.16b, v2.16b, v22.16b, #4
+        ext             v25.16b, v3.16b, v23.16b, #4
+        smlal           v16.4s, v4.4h,  v6.h[4]
+        smlal2          v17.4s, v4.8h,  v6.h[4]
+        smlal           v18.4s, v24.4h, v6.h[4]
+        smlal2          v19.4s, v24.8h, v6.h[4]
+        smlal           v16.4s, v5.4h,  v6.h[5]
+        smlal2          v17.4s, v5.8h,  v6.h[5]
+        smlal           v18.4s, v25.4h, v6.h[5]
+        smlal2          v19.4s, v25.8h, v6.h[5]
+
+        ext             v4.16b,  v0.16b, v2.16b,  #6
+        ext             v5.16b,  v1.16b, v3.16b,  #6
+        ext             v24.16b, v2.16b, v22.16b, #6
+        ext             v25.16b, v3.16b, v23.16b, #6
+        smlal           v16.4s, v4.4h,  v6.h[6]
+        smlal2          v17.4s, v4.8h,  v6.h[6]
+        smlal           v18.4s, v24.4h, v6.h[6]
+        smlal2          v19.4s, v24.8h, v6.h[6]
+        smlal           v16.4s, v5.4h,  v6.h[7]
+        smlal2          v17.4s, v5.8h,  v6.h[7]
+        smlal           v18.4s, v25.4h, v6.h[7]
+        smlal2          v19.4s, v25.8h, v6.h[7]
+    .endif
+
+    .if \taps >= 12
+        ext             v4.16b,  v0.16b, v2.16b,  #8
+        ext             v5.16b,  v1.16b, v3.16b,  #8
+        ext             v24.16b, v2.16b, v22.16b, #8
+        ext             v25.16b, v3.16b, v23.16b, #8
+        smlal           v16.4s, v4.4h,  v7.h[0]
+        smlal2          v17.4s, v4.8h,  v7.h[0]
+        smlal           v18.4s, v24.4h, v7.h[0]
+        smlal2          v19.4s, v24.8h, v7.h[0]
+        smlal           v16.4s, v5.4h,  v7.h[1]
+        smlal2          v17.4s, v5.8h,  v7.h[1]
+        smlal           v18.4s, v25.4h, v7.h[1]
+        smlal2          v19.4s, v25.8h, v7.h[1]
+
+        ext             v4.16b,  v0.16b, v2.16b,  #10
+        ext             v5.16b,  v1.16b, v3.16b,  #10
+        ext             v24.16b, v2.16b, v22.16b, #10
+        ext             v25.16b, v3.16b, v23.16b, #10
+        smlal           v16.4s, v4.4h,  v7.h[2]
+        smlal2          v17.4s, v4.8h,  v7.h[2]
+        smlal           v18.4s, v24.4h, v7.h[2]
+        smlal2          v19.4s, v24.8h, v7.h[2]
+        smlal           v16.4s, v5.4h,  v7.h[3]
+        smlal2          v17.4s, v5.8h,  v7.h[3]
+        smlal           v18.4s, v25.4h, v7.h[3]
+        smlal2          v19.4s, v25.8h, v7.h[3]
+    .endif
+
+        mov             v0.16b, v22.16b
+        mov             v1.16b, v23.16b
+        mov             v2.16b, v28.16b
+        mov             v3.16b, v29.16b
+.endm
+
+.macro DEFINE_HSCALE8_HALF taps
+// void ff_hscale8to15_<taps>_half_neon_asm(int16_t *dst, int n16, const uint8_t *src, const int16_t *filter)
+function ff_hscale8to15_\taps\()_half_neon_asm, export=1
+        cmp             w1, #0
+        b.le            2f
+    .if \taps == 4
+        ldr             d6, [x3]
+    .elseif \taps == 8
+        ldr             q6, [x3]
+    .else
+        ldr             q6, [x3]
+        ldr             d7, [x3, #16]
+    .endif
+        ld2             {v0.16b, v1.16b}, [x2], #32
+        uxtl2           v2.8h, v0.16b
+        uxtl            v0.8h, v0.8b
+        uxtl2           v3.8h, v1.16b
+        uxtl            v1.8h, v1.8b
+1:
+        HSCALE8_HALF_BODY \taps
+        sqshrn          v26.4h, v16.4s, #7
+        sqshrn2         v26.8h, v17.4s, #7
+        sqshrn          v27.4h, v18.4s, #7
+        sqshrn2         v27.8h, v19.4s, #7
+        stp             q26, q27, [x0], #32
+        subs            w1, w1, #1
+        b.gt            1b
+2:
+        ret
+endfunc
+
+// void ff_hscale8to19_<taps>_half_neon_asm(int32_t *dst, int n16, const uint8_t *src, const int16_t *filter)
+function ff_hscale8to19_\taps\()_half_neon_asm, export=1
+        cmp             w1, #0
+        b.le            2f
+        mov             w4, #0xffff
+        movk            w4, #7, lsl #16
+        dup             v20.4s, w4
+    .if \taps == 4
+        ldr             d6, [x3]
+    .elseif \taps == 8
+        ldr             q6, [x3]
+    .else
+        ldr             q6, [x3]
+        ldr             d7, [x3, #16]
+    .endif
+        ld2             {v0.16b, v1.16b}, [x2], #32
+        uxtl2           v2.8h, v0.16b
+        uxtl            v0.8h, v0.8b
+        uxtl2           v3.8h, v1.16b
+        uxtl            v1.8h, v1.8b
+1:
+        HSCALE8_HALF_BODY \taps
+        sshr            v16.4s, v16.4s, #3
+        sshr            v17.4s, v17.4s, #3
+        sshr            v18.4s, v18.4s, #3
+        sshr            v19.4s, v19.4s, #3
+        smin            v16.4s, v16.4s, v20.4s
+        smin            v17.4s, v17.4s, v20.4s
+        smin            v18.4s, v18.4s, v20.4s
+        smin            v19.4s, v19.4s, v20.4s
+        stp             q16, q17, [x0], #32
+        stp             q18, q19, [x0], #32
+        subs            w1, w1, #1
+        b.gt            1b
+2:
+        ret
+endfunc
+.endm
+
+DEFINE_HSCALE8_HALF 4
+DEFINE_HSCALE8_HALF 8
+DEFINE_HSCALE8_HALF 12
+
+.macro HSCALE8_3TO2_EPILOGUE outbits
+        mov             v0.16b, v24.16b
+        mov             v1.16b, v25.16b
+        mov             v2.16b, v26.16b
+    .if \outbits == 15
+        sqshrn          v28.4h, v16.4s, #7
+        sqshrn2         v28.8h, v17.4s, #7
+        sqshrn          v29.4h, v18.4s, #7
+        sqshrn2         v29.8h, v19.4s, #7
+        st2             {v28.8h, v29.8h}, [x0], #32
+    .else
+        sshr            v16.4s, v16.4s, #3
+        sshr            v17.4s, v17.4s, #3
+        sshr            v18.4s, v18.4s, #3
+        sshr            v19.4s, v19.4s, #3
+        smin            v16.4s, v16.4s, v21.4s
+        smin            v17.4s, v17.4s, v21.4s
+        smin            v18.4s, v18.4s, v21.4s
+        smin            v19.4s, v19.4s, v21.4s
+        zip1            v28.4s, v16.4s, v18.4s
+        zip2            v29.4s, v16.4s, v18.4s
+        zip1            v30.4s, v17.4s, v19.4s
+        zip2            v31.4s, v17.4s, v19.4s
+        stp             q28, q29, [x0], #32
+        stp             q30, q31, [x0], #32
+    .endif
+.endm
+
+.macro DEFINE_HSCALE8_3TO2 outbits
+// Bilinear 3:2 (eff_e<=3, eff_o<=3, d=2)
+function ff_hscale8to\outbits\()_3to2_e3_o3_d2_neon_asm, export=1
+        cmp             w1, #0
+        b.le            2f
+    .if \outbits == 19
+        mov             w5, #0xffff
+        movk            w5, #7, lsl #16
+        dup             v21.4s, w5
+    .endif
+        ldr             d4, [x3]
+        ldr             d5, [x4]
+        ld3             {v0.8b, v1.8b, v2.8b}, [x2], #24
+        uxtl            v0.8h, v0.8b
+        uxtl            v1.8h, v1.8b
+        uxtl            v2.8h, v2.8b
+1:
+        ld3             {v24.8b, v25.8b, v26.8b}, [x2], #24
+        uxtl            v24.8h, v24.8b
+        uxtl            v25.8h, v25.8b
+        uxtl            v26.8h, v26.8b
+        smull           v16.4s, v0.4h,  v4.h[0]
+        smull2          v17.4s, v0.8h,  v4.h[0]
+        smull           v18.4s, v2.4h,  v5.h[0]
+        smull2          v19.4s, v2.8h,  v5.h[0]
+        smlal           v16.4s, v1.4h,  v4.h[1]
+        smlal2          v17.4s, v1.8h,  v4.h[1]
+        ext             v22.16b, v0.16b, v24.16b, #2
+        ext             v23.16b, v1.16b, v25.16b, #2
+        smlal           v16.4s, v2.4h,  v4.h[2]
+        smlal2          v17.4s, v2.8h,  v4.h[2]
+        smlal           v18.4s, v22.4h, v5.h[1]
+        smlal2          v19.4s, v22.8h, v5.h[1]
+        smlal           v18.4s, v23.4h, v5.h[2]
+        smlal2          v19.4s, v23.8h, v5.h[2]
+        HSCALE8_3TO2_EPILOGUE \outbits
+        subs            w1, w1, #1
+        b.gt            1b
+2:
+        ret
+endfunc
+
+// Bicubic 3:2 (eff_e<=6, eff_o<=6, d=1)
+function ff_hscale8to\outbits\()_3to2_e6_o6_d1_neon_asm, export=1
+        cmp             w1, #0
+        b.le            2f
+    .if \outbits == 19
+        mov             w5, #0xffff
+        movk            w5, #7, lsl #16
+        dup             v21.4s, w5
+    .endif
+        ldr             q4, [x3]
+        ldr             q5, [x4]
+        ld3             {v0.8b, v1.8b, v2.8b}, [x2], #24
+        uxtl            v0.8h, v0.8b
+        uxtl            v1.8h, v1.8b
+        uxtl            v2.8h, v2.8b
+1:
+        ld3             {v24.8b, v25.8b, v26.8b}, [x2], #24
+        uxtl            v24.8h, v24.8b
+        uxtl            v25.8h, v25.8b
+        uxtl            v26.8h, v26.8b
+        smull           v16.4s, v0.4h,  v4.h[0]
+        smull2          v17.4s, v0.8h,  v4.h[0]
+        smull           v18.4s, v1.4h,  v5.h[0]
+        smull2          v19.4s, v1.8h,  v5.h[0]
+        smlal           v16.4s, v1.4h,  v4.h[1]
+        smlal2          v17.4s, v1.8h,  v4.h[1]
+        smlal           v18.4s, v2.4h,  v5.h[1]
+        smlal2          v19.4s, v2.8h,  v5.h[1]
+        smlal           v16.4s, v2.4h,  v4.h[2]
+        smlal2          v17.4s, v2.8h,  v4.h[2]
+        ext             v22.16b, v0.16b, v24.16b, #2
+        ext             v23.16b, v1.16b, v25.16b, #2
+        ext             v27.16b, v2.16b, v26.16b, #2
+        smlal           v16.4s, v22.4h, v4.h[3]
+        smlal2          v17.4s, v22.8h, v4.h[3]
+        smlal           v18.4s, v22.4h, v5.h[2]
+        smlal2          v19.4s, v22.8h, v5.h[2]
+        smlal           v16.4s, v23.4h, v4.h[4]
+        smlal2          v17.4s, v23.8h, v4.h[4]
+        smlal           v18.4s, v23.4h, v5.h[3]
+        smlal2          v19.4s, v23.8h, v5.h[3]
+        ext             v22.16b, v0.16b, v24.16b, #4
+        smlal           v16.4s, v27.4h, v4.h[5]
+        smlal2          v17.4s, v27.8h, v4.h[5]
+        smlal           v18.4s, v27.4h, v5.h[4]
+        smlal2          v19.4s, v27.8h, v5.h[4]
+        smlal           v18.4s, v22.4h, v5.h[5]
+        smlal2          v19.4s, v22.8h, v5.h[5]
+        HSCALE8_3TO2_EPILOGUE \outbits
+        subs            w1, w1, #1
+        b.gt            1b
+2:
+        ret
+endfunc
+
+// Lanczos3 3:2 (eff_e<=9, eff_o<=9, d=2)
+function ff_hscale8to\outbits\()_3to2_e9_o9_d2_neon_asm, export=1
+        cmp             w1, #0
+        b.le            2f
+    .if \outbits == 19
+        mov             w5, #0xffff
+        movk            w5, #7, lsl #16
+        dup             v21.4s, w5
+    .endif
+        ldr             q4, [x3]
+        ldr             h6, [x3, #16]
+        ldr             q5, [x4]
+        ldr             h7, [x4, #16]
+        ld3             {v0.8b, v1.8b, v2.8b}, [x2], #24
+        uxtl            v0.8h, v0.8b
+        uxtl            v1.8h, v1.8b
+        uxtl            v2.8h, v2.8b
+1:
+        ld3             {v24.8b, v25.8b, v26.8b}, [x2], #24
+        uxtl            v24.8h, v24.8b
+        uxtl            v25.8h, v25.8b
+        uxtl            v26.8h, v26.8b
+        smull           v16.4s, v0.4h,  v4.h[0]
+        smull2          v17.4s, v0.8h,  v4.h[0]
+        smull           v18.4s, v2.4h,  v5.h[0]
+        smull2          v19.4s, v2.8h,  v5.h[0]
+        smlal           v16.4s, v1.4h,  v4.h[1]
+        smlal2          v17.4s, v1.8h,  v4.h[1]
+        ext             v22.16b, v0.16b, v24.16b, #2
+        ext             v23.16b, v1.16b, v25.16b, #2
+        ext             v27.16b, v2.16b, v26.16b, #2
+        smlal           v16.4s, v2.4h,  v4.h[2]
+        smlal2          v17.4s, v2.8h,  v4.h[2]
+        smlal           v18.4s, v22.4h, v5.h[1]
+        smlal2          v19.4s, v22.8h, v5.h[1]
+        smlal           v16.4s, v22.4h, v4.h[3]
+        smlal2          v17.4s, v22.8h, v4.h[3]
+        smlal           v18.4s, v23.4h, v5.h[2]
+        smlal2          v19.4s, v23.8h, v5.h[2]
+        smlal           v16.4s, v23.4h, v4.h[4]
+        smlal2          v17.4s, v23.8h, v4.h[4]
+        ext             v22.16b, v0.16b, v24.16b, #4
+        ext             v23.16b, v1.16b, v25.16b, #4
+        smlal           v18.4s, v27.4h, v5.h[3]
+        smlal2          v19.4s, v27.8h, v5.h[3]
+        smlal           v16.4s, v27.4h, v4.h[5]
+        smlal2          v17.4s, v27.8h, v4.h[5]
+        ext             v27.16b, v2.16b, v26.16b, #4
+        smlal           v18.4s, v22.4h, v5.h[4]
+        smlal2          v19.4s, v22.8h, v5.h[4]
+        smlal           v16.4s, v22.4h, v4.h[6]
+        smlal2          v17.4s, v22.8h, v4.h[6]
+        ext             v22.16b, v0.16b, v24.16b, #6
+        smlal           v18.4s, v23.4h, v5.h[5]
+        smlal2          v19.4s, v23.8h, v5.h[5]
+        smlal           v16.4s, v23.4h, v4.h[7]
+        smlal2          v17.4s, v23.8h, v4.h[7]
+        ext             v23.16b, v1.16b, v25.16b, #6
+        smlal           v18.4s, v27.4h, v5.h[6]
+        smlal2          v19.4s, v27.8h, v5.h[6]
+        smlal           v16.4s, v27.4h, v6.h[0]
+        smlal2          v17.4s, v27.8h, v6.h[0]
+        smlal           v18.4s, v22.4h, v5.h[7]
+        smlal2          v19.4s, v22.8h, v5.h[7]
+        smlal           v18.4s, v23.4h, v7.h[0]
+        smlal2          v19.4s, v23.8h, v7.h[0]
+        HSCALE8_3TO2_EPILOGUE \outbits
+        subs            w1, w1, #1
+        b.gt            1b
+2:
+        ret
+endfunc
+
+// General 3:2 (any fs<=12, d in {1,2})
+function ff_hscale8to\outbits\()_3to2_gen14_neon_asm, export=1
+        cmp             w1, #0
+        b.le            2f
+    .if \outbits == 19
+        mov             w5, #0xffff
+        movk            w5, #7, lsl #16
+        dup             v21.4s, w5
+    .endif
+        ldp             q4, q5, [x3]
+        ldp             q6, q7, [x4]
+        ld3             {v0.8b, v1.8b, v2.8b}, [x2], #24
+        uxtl            v0.8h, v0.8b
+        uxtl            v1.8h, v1.8b
+        uxtl            v2.8h, v2.8b
+1:
+        ld3             {v24.8b, v25.8b, v26.8b}, [x2], #24
+        uxtl            v24.8h, v24.8b
+        uxtl            v25.8h, v25.8b
+        uxtl            v26.8h, v26.8b
+        smull           v16.4s, v0.4h,  v4.h[0]
+        smull2          v17.4s, v0.8h,  v4.h[0]
+        smull           v18.4s, v0.4h,  v6.h[0]
+        smull2          v19.4s, v0.8h,  v6.h[0]
+        smlal           v16.4s, v1.4h,  v4.h[1]
+        smlal2          v17.4s, v1.8h,  v4.h[1]
+        smlal           v18.4s, v1.4h,  v6.h[1]
+        smlal2          v19.4s, v1.8h,  v6.h[1]
+        ext             v22.16b, v0.16b, v24.16b, #2
+        ext             v23.16b, v1.16b, v25.16b, #2
+        ext             v27.16b, v2.16b, v26.16b, #2
+        smlal           v16.4s, v2.4h,  v4.h[2]
+        smlal2          v17.4s, v2.8h,  v4.h[2]
+        smlal           v18.4s, v2.4h,  v6.h[2]
+        smlal2          v19.4s, v2.8h,  v6.h[2]
+        smlal           v16.4s, v22.4h, v4.h[3]
+        smlal2          v17.4s, v22.8h, v4.h[3]
+        smlal           v18.4s, v22.4h, v6.h[3]
+        smlal2          v19.4s, v22.8h, v6.h[3]
+        smlal           v16.4s, v23.4h, v4.h[4]
+        smlal2          v17.4s, v23.8h, v4.h[4]
+        smlal           v18.4s, v23.4h, v6.h[4]
+        smlal2          v19.4s, v23.8h, v6.h[4]
+        ext             v22.16b, v0.16b, v24.16b, #4
+        ext             v23.16b, v1.16b, v25.16b, #4
+        smlal           v16.4s, v27.4h, v4.h[5]
+        smlal2          v17.4s, v27.8h, v4.h[5]
+        smlal           v18.4s, v27.4h, v6.h[5]
+        smlal2          v19.4s, v27.8h, v6.h[5]
+        ext             v27.16b, v2.16b, v26.16b, #4
+        smlal           v16.4s, v22.4h, v4.h[6]
+        smlal2          v17.4s, v22.8h, v4.h[6]
+        smlal           v18.4s, v22.4h, v6.h[6]
+        smlal2          v19.4s, v22.8h, v6.h[6]
+        ext             v22.16b, v0.16b, v24.16b, #6
+        smlal           v16.4s, v23.4h, v4.h[7]
+        smlal2          v17.4s, v23.8h, v4.h[7]
+        smlal           v18.4s, v23.4h, v6.h[7]
+        smlal2          v19.4s, v23.8h, v6.h[7]
+        ext             v23.16b, v1.16b, v25.16b, #6
+        smlal           v16.4s, v27.4h, v5.h[0]
+        smlal2          v17.4s, v27.8h, v5.h[0]
+        smlal           v18.4s, v27.4h, v7.h[0]
+        smlal2          v19.4s, v27.8h, v7.h[0]
+        ext             v27.16b, v2.16b, v26.16b, #6
+        smlal           v16.4s, v22.4h, v5.h[1]
+        smlal2          v17.4s, v22.8h, v5.h[1]
+        smlal           v18.4s, v22.4h, v7.h[1]
+        smlal2          v19.4s, v22.8h, v7.h[1]
+        ext             v22.16b, v0.16b, v24.16b, #8
+        smlal           v16.4s, v23.4h, v5.h[2]
+        smlal2          v17.4s, v23.8h, v5.h[2]
+        smlal           v18.4s, v23.4h, v7.h[2]
+        smlal2          v19.4s, v23.8h, v7.h[2]
+        ext             v23.16b, v1.16b, v25.16b, #8
+        smlal           v16.4s, v27.4h, v5.h[3]
+        smlal2          v17.4s, v27.8h, v5.h[3]
+        smlal           v18.4s, v27.4h, v7.h[3]
+        smlal2          v19.4s, v27.8h, v7.h[3]
+        smlal           v16.4s, v22.4h, v5.h[4]
+        smlal2          v17.4s, v22.8h, v5.h[4]
+        smlal           v18.4s, v22.4h, v7.h[4]
+        smlal2          v19.4s, v22.8h, v7.h[4]
+        smlal           v16.4s, v23.4h, v5.h[5]
+        smlal2          v17.4s, v23.8h, v5.h[5]
+        smlal           v18.4s, v23.4h, v7.h[5]
+        smlal2          v19.4s, v23.8h, v7.h[5]
+        HSCALE8_3TO2_EPILOGUE \outbits
+        subs            w1, w1, #1
+        b.gt            1b
+2:
+        ret
+endfunc
+.endm
+
+DEFINE_HSCALE8_3TO2 15
+DEFINE_HSCALE8_3TO2 19

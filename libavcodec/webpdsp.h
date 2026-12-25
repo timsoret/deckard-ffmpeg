@@ -80,5 +80,6 @@ typedef struct WebPDSPContext {
 
 void ff_webpdsp_init(WebPDSPContext *dsp);
 void ff_webpdsp_init_x86(WebPDSPContext *dsp);
+void ff_webpdsp_init_aarch64(WebPDSPContext *dsp);
 
 #endif /* AVCODEC_WEBPDSP_H */

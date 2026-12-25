@@ -30,13 +30,49 @@ void swri_oldapi_conv_flt_to_s16_neon(int16_t *dst, const float *src, int len);
 void swri_oldapi_conv_fltp_to_s16_2ch_neon(int16_t *dst, float *const *src, int len, int channels);
 void swri_oldapi_conv_fltp_to_s16_nch_neon(int16_t *dst, float *const *src, int len, int channels);
 
-static void conv_flt_to_s16_neon(uint8_t **dst, const uint8_t **src, int len){
-    swri_oldapi_conv_flt_to_s16_neon((int16_t*)*dst, (const float*)*src, len);
-}
+void ff_int16_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_int32_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_int16_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_int32_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_float_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_float_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
 
-static void conv_fltp_to_s16_2ch_neon(uint8_t **dst, const uint8_t **src, int len){
-    swri_oldapi_conv_fltp_to_s16_2ch_neon((int16_t*)*dst, (float *const*)src, len, 2);
-}
+void ff_pack_2ch_int32_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_2ch_int32_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_2ch_int16_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_2ch_int16_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_2ch_int16_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_2ch_int16_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_2ch_int32_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_2ch_int32_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_2ch_int32_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_2ch_int32_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_2ch_float_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_2ch_float_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_2ch_int16_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_2ch_int16_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_2ch_float_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_2ch_float_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+
+void ff_pack_6ch_float_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_6ch_int32_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_6ch_float_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_6ch_float_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_6ch_int32_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_6ch_float_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_6ch_int16_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_6ch_int16_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_6ch_float_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+
+void ff_pack_8ch_float_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_8ch_int32_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_8ch_float_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_8ch_float_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_8ch_int32_to_float_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_8ch_float_to_int32_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_8ch_int16_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_unpack_8ch_int16_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
+void ff_pack_8ch_float_to_int16_neon(uint8_t **dst, const uint8_t **src, int len);
 
 static void conv_fltp_to_s16_nch_neon(uint8_t **dst, const uint8_t **src, int len){
     int channels;
@@ -52,16 +88,105 @@ av_cold void swri_audio_convert_init_aarch64(struct AudioConvert *ac,
 {
     int cpu_flags = av_get_cpu_flags();
 
-    ac->simd_f= NULL;
+    if (!have_neon(cpu_flags))
+        return;
 
-    if (have_neon(cpu_flags)) {
-        if(out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_FLT || out_fmt == AV_SAMPLE_FMT_S16P && in_fmt == AV_SAMPLE_FMT_FLTP)
-            ac->simd_f = conv_flt_to_s16_neon;
-        if(out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_FLTP && channels == 2)
-            ac->simd_f = conv_fltp_to_s16_2ch_neon;
-        if(out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_FLTP && channels >  2)
-            ac->simd_f = conv_fltp_to_s16_nch_neon;
-        if(ac->simd_f)
-            ac->in_simd_align_mask = ac->out_simd_align_mask = 15;
+    if ((out_fmt == AV_SAMPLE_FMT_S32 && in_fmt == AV_SAMPLE_FMT_S16) ||
+        (out_fmt == AV_SAMPLE_FMT_S32P && in_fmt == AV_SAMPLE_FMT_S16P))
+        ac->simd_f = ff_int16_to_int32_neon;
+    else if ((out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_S32) ||
+             (out_fmt == AV_SAMPLE_FMT_S16P && in_fmt == AV_SAMPLE_FMT_S32P))
+        ac->simd_f = ff_int32_to_int16_neon;
+    else if ((out_fmt == AV_SAMPLE_FMT_FLT && in_fmt == AV_SAMPLE_FMT_S16) ||
+             (out_fmt == AV_SAMPLE_FMT_FLTP && in_fmt == AV_SAMPLE_FMT_S16P))
+        ac->simd_f = ff_int16_to_float_neon;
+    else if ((out_fmt == AV_SAMPLE_FMT_FLT && in_fmt == AV_SAMPLE_FMT_S32) ||
+             (out_fmt == AV_SAMPLE_FMT_FLTP && in_fmt == AV_SAMPLE_FMT_S32P))
+        ac->simd_f = ff_int32_to_float_neon;
+    else if ((out_fmt == AV_SAMPLE_FMT_S32 && in_fmt == AV_SAMPLE_FMT_FLT) ||
+             (out_fmt == AV_SAMPLE_FMT_S32P && in_fmt == AV_SAMPLE_FMT_FLTP))
+        ac->simd_f = ff_float_to_int32_neon;
+    else if ((out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_FLT) ||
+             (out_fmt == AV_SAMPLE_FMT_S16P && in_fmt == AV_SAMPLE_FMT_FLTP))
+        ac->simd_f = ff_float_to_int16_neon;
+    else if (channels == 2) {
+        if ((out_fmt == AV_SAMPLE_FMT_FLT && in_fmt == AV_SAMPLE_FMT_FLTP) ||
+            (out_fmt == AV_SAMPLE_FMT_S32 && in_fmt == AV_SAMPLE_FMT_S32P))
+            ac->simd_f = ff_pack_2ch_int32_to_int32_neon;
+        else if ((out_fmt == AV_SAMPLE_FMT_FLTP && in_fmt == AV_SAMPLE_FMT_FLT) ||
+                 (out_fmt == AV_SAMPLE_FMT_S32P && in_fmt == AV_SAMPLE_FMT_S32))
+            ac->simd_f = ff_unpack_2ch_int32_to_int32_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_S16P)
+            ac->simd_f = ff_pack_2ch_int16_to_int16_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16P && in_fmt == AV_SAMPLE_FMT_S16)
+            ac->simd_f = ff_unpack_2ch_int16_to_int16_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S32 && in_fmt == AV_SAMPLE_FMT_S16P)
+            ac->simd_f = ff_pack_2ch_int16_to_int32_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S32P && in_fmt == AV_SAMPLE_FMT_S16)
+            ac->simd_f = ff_unpack_2ch_int16_to_int32_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_S32P)
+            ac->simd_f = ff_pack_2ch_int32_to_int16_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16P && in_fmt == AV_SAMPLE_FMT_S32)
+            ac->simd_f = ff_unpack_2ch_int32_to_int16_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_FLT && in_fmt == AV_SAMPLE_FMT_S32P)
+            ac->simd_f = ff_pack_2ch_int32_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_FLTP && in_fmt == AV_SAMPLE_FMT_S32)
+            ac->simd_f = ff_unpack_2ch_int32_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S32 && in_fmt == AV_SAMPLE_FMT_FLTP)
+            ac->simd_f = ff_pack_2ch_float_to_int32_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S32P && in_fmt == AV_SAMPLE_FMT_FLT)
+            ac->simd_f = ff_unpack_2ch_float_to_int32_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_FLT && in_fmt == AV_SAMPLE_FMT_S16P)
+            ac->simd_f = ff_pack_2ch_int16_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_FLTP && in_fmt == AV_SAMPLE_FMT_S16)
+            ac->simd_f = ff_unpack_2ch_int16_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_FLTP)
+            ac->simd_f = ff_pack_2ch_float_to_int16_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16P && in_fmt == AV_SAMPLE_FMT_FLT)
+            ac->simd_f = ff_unpack_2ch_float_to_int16_neon;
+    } else if (channels == 6) {
+        if ((out_fmt == AV_SAMPLE_FMT_FLT && in_fmt == AV_SAMPLE_FMT_FLTP) ||
+            (out_fmt == AV_SAMPLE_FMT_S32 && in_fmt == AV_SAMPLE_FMT_S32P))
+            ac->simd_f = ff_pack_6ch_float_to_float_neon;
+        else if ((out_fmt == AV_SAMPLE_FMT_FLTP && in_fmt == AV_SAMPLE_FMT_FLT) ||
+                 (out_fmt == AV_SAMPLE_FMT_S32P && in_fmt == AV_SAMPLE_FMT_S32))
+            ac->simd_f = ff_unpack_6ch_float_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_FLT && in_fmt == AV_SAMPLE_FMT_S32P)
+            ac->simd_f = ff_pack_6ch_int32_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_FLTP && in_fmt == AV_SAMPLE_FMT_S32)
+            ac->simd_f = ff_unpack_6ch_int32_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S32 && in_fmt == AV_SAMPLE_FMT_FLTP)
+            ac->simd_f = ff_pack_6ch_float_to_int32_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S32P && in_fmt == AV_SAMPLE_FMT_FLT)
+            ac->simd_f = ff_unpack_6ch_float_to_int32_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_S16P)
+            ac->simd_f = ff_pack_6ch_int16_to_int16_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16P && in_fmt == AV_SAMPLE_FMT_S16)
+            ac->simd_f = ff_unpack_6ch_int16_to_int16_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_FLTP)
+            ac->simd_f = ff_pack_6ch_float_to_int16_neon;
+    } else if (channels == 8) {
+        if ((out_fmt == AV_SAMPLE_FMT_FLT && in_fmt == AV_SAMPLE_FMT_FLTP) ||
+            (out_fmt == AV_SAMPLE_FMT_S32 && in_fmt == AV_SAMPLE_FMT_S32P))
+            ac->simd_f = ff_pack_8ch_float_to_float_neon;
+        else if ((out_fmt == AV_SAMPLE_FMT_FLTP && in_fmt == AV_SAMPLE_FMT_FLT) ||
+                 (out_fmt == AV_SAMPLE_FMT_S32P && in_fmt == AV_SAMPLE_FMT_S32))
+            ac->simd_f = ff_unpack_8ch_float_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_FLT && in_fmt == AV_SAMPLE_FMT_S32P)
+            ac->simd_f = ff_pack_8ch_int32_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_FLTP && in_fmt == AV_SAMPLE_FMT_S32)
+            ac->simd_f = ff_unpack_8ch_int32_to_float_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S32 && in_fmt == AV_SAMPLE_FMT_FLTP)
+            ac->simd_f = ff_pack_8ch_float_to_int32_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S32P && in_fmt == AV_SAMPLE_FMT_FLT)
+            ac->simd_f = ff_unpack_8ch_float_to_int32_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_S16P)
+            ac->simd_f = ff_pack_8ch_int16_to_int16_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16P && in_fmt == AV_SAMPLE_FMT_S16)
+            ac->simd_f = ff_unpack_8ch_int16_to_int16_neon;
+        else if (out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_FLTP)
+            ac->simd_f = ff_pack_8ch_float_to_int16_neon;
+    } else if (out_fmt == AV_SAMPLE_FMT_S16 && in_fmt == AV_SAMPLE_FMT_FLTP && channels > 2) {
+        ac->simd_f = conv_fltp_to_s16_nch_neon;
     }
 }

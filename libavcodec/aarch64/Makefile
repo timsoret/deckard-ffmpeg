@@ -39,6 +39,7 @@ OBJS-$(CONFIG_PRORES_RAW_DECODER)       += aarch64/proresdsp_init_aarch64.o
 OBJS-$(CONFIG_RV40_DECODER)             += aarch64/rv40dsp_init_aarch64.o
 OBJS-$(CONFIG_VC1DSP)                   += aarch64/vc1dsp_init_aarch64.o
 OBJS-$(CONFIG_VORBIS_DECODER)           += aarch64/vorbisdsp_init.o
+OBJS-$(CONFIG_WEBP_DECODER)             += aarch64/webpdsp_init_aarch64.o
 OBJS-$(CONFIG_VP9_DECODER)              += aarch64/vp9dsp_init_10bpp_aarch64.o \
                                            aarch64/vp9dsp_init_12bpp_aarch64.o \
                                            aarch64/vp9mc_aarch64.o             \
@@ -93,6 +94,7 @@ NEON-OBJS-$(CONFIG_OPUS_DECODER)        += aarch64/opusdsp_neon.o
 NEON-OBJS-$(CONFIG_PRORES_DECODER)      += aarch64/proresdsp_neon.o
 NEON-OBJS-$(CONFIG_PRORES_RAW_DECODER)  += aarch64/proresdsp_neon.o
 NEON-OBJS-$(CONFIG_VORBIS_DECODER)      += aarch64/vorbisdsp_neon.o
+NEON-OBJS-$(CONFIG_WEBP_DECODER)        += aarch64/webpdsp_neon.o
 NEON-OBJS-$(CONFIG_VP9_DECODER)         += aarch64/vp9ipred_16bpp_neon.o       \
                                            aarch64/vp9ipred_neon.o             \
                                            aarch64/vp9itxfm_16bpp_neon.o       \

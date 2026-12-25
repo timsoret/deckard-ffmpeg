@@ -38,9 +38,17 @@ void ff_resample_common_s16_loop_neon(int16_t *dst, const int16_t *src,
                                       const int16_t *filter_bank, int n,
                                       int state[3], const int params[6]);
 
-#define DEFINE_RESAMPLE_COMMON_NEON(TYPE, ELEM)                                            \
-static int ff_resample_common_##TYPE##_neon(ResampleContext *c, void *dest,                \
-                                            const void *source, int n, int update_ctx)     \
+void ff_resample_linear_float_loop_neon(float *dst, const float *src,
+                                        const float *filter_bank, int n,
+                                        int state[3], const int params[6]);
+
+void ff_resample_linear_s16_loop_neon(int16_t *dst, const int16_t *src,
+                                      const int16_t *filter_bank, int n,
+                                      int state[3], const int params[6]);
+
+#define DEFINE_RESAMPLE_NEON(MODE, TYPE, ELEM)                                             \
+static int ff_resample_##MODE##_##TYPE##_neon(ResampleContext *c, void *dest,              \
+                                              const void *source, int n, int update_ctx)   \
 {                                                                                          \
     ELEM *dst = dest;                                                                      \
     const ELEM *src = source;                                                              \
@@ -65,9 +73,9 @@ static int ff_resample_common_##TYPE##_neon(ResampleContext *c, void *dest,     
     params[4] = c->src_incr;                                                               \
     params[5] = c->phase_count;                                                            \
                                                                                            \
-    ff_resample_common_##TYPE##_loop_neon(dst, src + sample_index,                         \
-                                          (const ELEM *)c->filter_bank, n,                 \
-                                          state, params);                                  \
+    ff_resample_##MODE##_##TYPE##_loop_neon(dst, src + sample_index,                       \
+                                            (const ELEM *)c->filter_bank, n,               \
+                                            state, params);                                \
                                                                                            \
     if (update_ctx) {                                                                      \
         c->index = state[1];                                                               \
@@ -77,8 +85,10 @@ static int ff_resample_common_##TYPE##_neon(ResampleContext *c, void *dest,     
     return state[0];                                                                       \
 }
 
-DEFINE_RESAMPLE_COMMON_NEON(float, float)
-DEFINE_RESAMPLE_COMMON_NEON(s16,   int16_t)
+DEFINE_RESAMPLE_NEON(common, float, float)
+DEFINE_RESAMPLE_NEON(common, s16,   int16_t)
+DEFINE_RESAMPLE_NEON(linear, float, float)
+DEFINE_RESAMPLE_NEON(linear, s16,   int16_t)
 
 av_cold void swri_resample_dsp_aarch64_init(ResampleContext *c)
 {
@@ -90,9 +100,11 @@ av_cold void swri_resample_dsp_aarch64_init(ResampleContext *c)
     switch (c->format) {
     case AV_SAMPLE_FMT_FLTP:
         c->dsp.resample_common = ff_resample_common_float_neon;
+        c->dsp.resample_linear = ff_resample_linear_float_neon;
         break;
     case AV_SAMPLE_FMT_S16P:
         c->dsp.resample_common = ff_resample_common_s16_neon;
+        c->dsp.resample_linear = ff_resample_linear_s16_neon;
         break;
     }
 }

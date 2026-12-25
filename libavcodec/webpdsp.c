@@ -271,5 +271,7 @@ av_cold void ff_webpdsp_init(WebPDSPContext *dsp)
 
 #if ARCH_X86 && HAVE_X86ASM
     ff_webpdsp_init_x86(dsp);
+#elif ARCH_AARCH64
+    ff_webpdsp_init_aarch64(dsp);
 #endif
 }
