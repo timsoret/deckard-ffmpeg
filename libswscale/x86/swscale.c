@@ -486,6 +486,26 @@ INPUT_Y_FUNC(p012LE, avx2);
 INPUT_UV_FUNC(p010LE, avx2);
 INPUT_UV_FUNC(p012LE, avx2);
 INPUT_UV_FUNC(p016LE, avx2);
+#define INPUT_UV_HALF_FUNC(fmt, opt) \
+void ff_ ## fmt ## ToUV_half_ ## opt(uint8_t *dstU, uint8_t *dstV, \
+                                     const uint8_t *unused0, \
+                                     const uint8_t *src1, \
+                                     const uint8_t *src2, \
+                                     int w, uint32_t *unused, void *opq)
+INPUT_UV_HALF_FUNC(rgba,  avx2);
+INPUT_UV_HALF_FUNC(bgra,  avx2);
+INPUT_UV_HALF_FUNC(argb,  avx2);
+INPUT_UV_HALF_FUNC(abgr,  avx2);
+INPUT_UV_HALF_FUNC(rgb24, avx2);
+INPUT_UV_HALF_FUNC(bgr24, avx2);
+#if HAVE_AVX512_EXTERNAL
+INPUT_UV_HALF_FUNC(rgba,  avx512);
+INPUT_UV_HALF_FUNC(bgra,  avx512);
+INPUT_UV_HALF_FUNC(argb,  avx512);
+INPUT_UV_HALF_FUNC(abgr,  avx512);
+INPUT_UV_HALF_FUNC(rgb24, avx512);
+INPUT_UV_HALF_FUNC(bgr24, avx512);
+#endif
 #endif
 
 #if ARCH_X86_64
@@ -1179,12 +1199,28 @@ switch(c->dstBpc){ \
 #endif
         if (ARCH_X86_64)
             switch (c->opts.src_format) {
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+#define case_rgb_avx2(x, X) \
+            case AV_PIX_FMT_ ## X: \
+                c->lumToYV12 = ff_ ## x ## ToY_avx2; \
+                c->chrToYV12 = c->chrSrcHSubSample ? ff_ ## x ## ToUV_half_avx2 \
+                                                   : ff_ ## x ## ToUV_avx2; \
+                break
+            case_rgb_avx2(rgb24, RGB24);
+            case_rgb_avx2(bgr24, BGR24);
+            case_rgb_avx2(bgra,  BGRA);
+            case_rgb_avx2(rgba,  RGBA);
+            case_rgb_avx2(abgr,  ABGR);
+            case_rgb_avx2(argb,  ARGB);
+#undef case_rgb_avx2
+#else
             case_rgb(rgb24, RGB24, avx2);
             case_rgb(bgr24, BGR24, avx2);
             case_rgb(bgra,  BGRA,  avx2);
             case_rgb(rgba,  RGBA,  avx2);
             case_rgb(abgr,  ABGR,  avx2);
             case_rgb(argb,  ARGB,  avx2);
+#endif
 #if HAVE_AVX2_EXTERNAL
             case AV_PIX_FMT_NV12:
                 c->chrToYV12 = ff_nv12ToUV_avx2;
@@ -1267,6 +1303,20 @@ switch(c->dstBpc){ \
 #endif
     }
 
+
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL && HAVE_AVX512_EXTERNAL
+    if (EXTERNAL_AVX512(cpu_flags) && c->chrSrcHSubSample) {
+        switch (c->opts.src_format) {
+        case AV_PIX_FMT_BGRA:  c->chrToYV12 = ff_bgraToUV_half_avx512;  break;
+        case AV_PIX_FMT_RGBA:  c->chrToYV12 = ff_rgbaToUV_half_avx512;  break;
+        case AV_PIX_FMT_ABGR:  c->chrToYV12 = ff_abgrToUV_half_avx512;  break;
+        case AV_PIX_FMT_ARGB:  c->chrToYV12 = ff_argbToUV_half_avx512;  break;
+        case AV_PIX_FMT_RGB24: c->chrToYV12 = ff_rgb24ToUV_half_avx512; break;
+        case AV_PIX_FMT_BGR24: c->chrToYV12 = ff_bgr24ToUV_half_avx512; break;
+        default: break;
+        }
+    }
+#endif
 
 #define INPUT_PLANER_RGB_A_FUNC_CASE_NOBREAK(fmt, name, opt)          \
         case fmt:                                                     \

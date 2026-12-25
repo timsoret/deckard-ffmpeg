@@ -23,7 +23,7 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA 32
+SECTION_RODATA 64
 
 %define RY 0x20DE
 %define GY 0x4087
@@ -1243,10 +1243,699 @@ planar_rgb_uv_all_fn_decl
 planer_rgbxx_a_fn_decl rgbf32, 32, 1
 
 %if HAVE_AVX2_EXTERNAL
-SECTION_RODATA 32
-pb_deint_uv16: times 2 db 0,1, 4,5, 8,9, 12,13, 2,3, 6,7, 10,11, 14,15
-pw_00ff_ymm:   times 16 dw 0x00ff
+SECTION_RODATA 64
+pb_deint_uv16:   times 2 db 0,1, 4,5, 8,9, 12,13, 2,3, 6,7, 10,11, 14,15
+pw_00ff_ymm:     times 16 dw 0x00ff
+ALIGN 64
+pb_ones_zmm:     times 64 db 1
+pd_uvrnd_half:   times 16 dd 0x800200
+shuf_rgba_half:  times 4 db  0, 4,  2, 6,  8, 12, 10, 14,   1, 5, -1, -1,  9, 13, -1, -1
+shuf_argb_half:  times 4 db  1, 5,  3, 7,  9, 13, 11, 15,   2, 6, -1, -1, 10, 14, -1, -1
+shuf_rgb24_half: times 4 db  0, 3,  2, 5,  6,  9,  8, 11,   1, 4, -1, -1,  7, 10, -1, -1
+perm_uvhalf_zmm: dd 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15
+perm_uvhalf_ymm: dd 0, 4, 1, 5, 2, 6, 3, 7
 SECTION .text
+
+;-----------------------------------------------------------------------------
+; Packed RGB32/RGB24 -> UV_half (2x horizontal box sum before matrix)
+; void ff_<fmt>ToUV_half_<opt>(uint8_t *dstU, uint8_t *dstV,
+;                              const uint8_t *unused0, const uint8_t *src1,
+;                              const uint8_t *src2, int w, uint32_t *table, void *opq)
+;-----------------------------------------------------------------------------
+%macro RGB32_TO_UV_HALF_AVX2 3-4 ; %1=name, %2=rb/br, %3=rgba/argb, [%4=body target]
+INIT_YMM avx2
+cglobal %1ToUV_half, 7, 9, 16, dstU, dstV, u1, src, u2, w, table, x, end
+    vbroadcasti128  m8, [rgba_Ucoeff_%2]
+    vbroadcasti128  m9, [rgba_Ucoeff_ga]
+    vbroadcasti128 m10, [rgba_Vcoeff_%2]
+    vbroadcasti128 m11, [rgba_Vcoeff_ga]
+    vmovdqa        m12, [shuf_%3_half]
+%if %0 == 4
+    jmp mangle(private_prefix %+ _ %+ %4 %+ ToUV_half_avx2).body
+%else
+.body:
+    movsxd          wq, wd
+    xor             xq, xq
+    vmovdqa        m13, [pb_ones_zmm]
+    vmovdqa        m14, [pd_uvrnd_half]
+    vmovdqa        m15, [perm_uvhalf_ymm]
+    lea           endq, [wq - 16]
+    cmp             xq, endq
+    jg .tail8
+.loop16:
+    vmovdqu         m0, [srcq +  0]
+    vmovdqu         m1, [srcq + 32]
+    vpshufb         m0, m0, m12
+    vpshufb         m1, m1, m12
+    vpmaddubsw      m0, m0, m13
+    vpmaddubsw      m1, m1, m13
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m0, m0, m1
+    vpmaddwd        m6, m2, m8
+    vpmaddwd        m3, m0, m9
+    vpmaddwd        m7, m2, m10
+    vpmaddwd        m0, m0, m11
+    vpaddd          m6, m6, m14
+    vpaddd          m7, m7, m14
+    vpaddd          m6, m6, m3
+    vpaddd          m7, m7, m0
+    vpsrad          m6, m6, 10
+    vpsrad          m7, m7, 10
+
+    vmovdqu         m0, [srcq + 64]
+    vmovdqu         m1, [srcq + 96]
+    vpshufb         m0, m0, m12
+    vpshufb         m1, m1, m12
+    vpmaddubsw      m0, m0, m13
+    vpmaddubsw      m1, m1, m13
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m0, m0, m1
+    vpmaddwd        m4, m2, m8
+    vpmaddwd        m3, m0, m9
+    vpmaddwd        m5, m2, m10
+    vpmaddwd        m0, m0, m11
+    vpaddd          m4, m4, m14
+    vpaddd          m5, m5, m14
+    vpaddd          m4, m4, m3
+    vpaddd          m5, m5, m0
+    vpsrad          m4, m4, 10
+    vpsrad          m5, m5, 10
+
+    vpackssdw       m6, m6, m4
+    vpackssdw       m7, m7, m5
+    vpermd          m6, m15, m6
+    vpermd          m7, m15, m7
+    vmovdqu [dstUq + xq*2], m6
+    vmovdqu [dstVq + xq*2], m7
+    add           srcq, 128
+    add             xq, 16
+    cmp             xq, endq
+    jle .loop16
+.tail8:
+    lea           endq, [wq - 8]
+    cmp             xq, endq
+    jg .tail4
+    vmovdqu         m0, [srcq +  0]
+    vmovdqu         m1, [srcq + 32]
+    vpshufb         m0, m0, m12
+    vpshufb         m1, m1, m12
+    vpmaddubsw      m0, m0, m13
+    vpmaddubsw      m1, m1, m13
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m0, m0, m1
+    vpmaddwd        m6, m2, m8
+    vpmaddwd        m3, m0, m9
+    vpmaddwd        m7, m2, m10
+    vpmaddwd        m0, m0, m11
+    vpaddd          m6, m6, m14
+    vpaddd          m7, m7, m14
+    vpaddd          m6, m6, m3
+    vpaddd          m7, m7, m0
+    vpsrad          m6, m6, 10
+    vpsrad          m7, m7, 10
+    vpermq          m6, m6, 0xD8
+    vpermq          m7, m7, 0xD8
+    vextracti128   xm4, m6, 1
+    vextracti128   xm5, m7, 1
+    vpackssdw      xm6, xm6, xm4
+    vpackssdw      xm7, xm7, xm5
+    vmovdqu [dstUq + xq*2], xm6
+    vmovdqu [dstVq + xq*2], xm7
+    add           srcq, 64
+    add             xq, 8
+.tail4:
+    lea           endq, [wq - 4]
+    cmp             xq, endq
+    jg .tail1
+    vmovdqu         m0, [srcq]
+    vpshufb         m0, m0, m12
+    vpmaddubsw      m0, m0, m13
+    vextracti128   xm1, m0, 1
+    vpunpcklqdq    xm2, xm0, xm1
+    vpunpckhqdq    xm0, xm0, xm1
+    vpmaddwd       xm6, xm2, xm8
+    vpmaddwd       xm3, xm0, xm9
+    vpmaddwd       xm7, xm2, xm10
+    vpmaddwd       xm0, xm0, xm11
+    vpaddd         xm6, xm6, xm14
+    vpaddd         xm7, xm7, xm14
+    vpaddd         xm6, xm6, xm3
+    vpaddd         xm7, xm7, xm0
+    vpsrad         xm6, xm6, 10
+    vpsrad         xm7, xm7, 10
+    vpackssdw      xm6, xm6, xm6
+    vpackssdw      xm7, xm7, xm7
+    vmovq   [dstUq + xq*2], xm6
+    vmovq   [dstVq + xq*2], xm7
+    add           srcq, 32
+    add             xq, 4
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    vmovq          xm0, [srcq]
+    vpshufb        xm0, xm0, xm12
+    vpmaddubsw     xm0, xm0, xm13
+    vpsrldq        xm1, xm0, 8
+    vpmaddwd       xm6, xm0, xm8
+    vpmaddwd       xm3, xm1, xm9
+    vpmaddwd       xm7, xm0, xm10
+    vpmaddwd       xm1, xm1, xm11
+    vpaddd         xm6, xm6, xm14
+    vpaddd         xm7, xm7, xm14
+    vpaddd         xm6, xm6, xm3
+    vpaddd         xm7, xm7, xm1
+    vpsrad         xm6, xm6, 10
+    vpsrad         xm7, xm7, 10
+    vmovd          u1d, xm6
+    vmovd          u2d, xm7
+    mov [dstUq + xq*2], u1w
+    mov [dstVq + xq*2], u2w
+    add           srcq, 8
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endif
+%endmacro
+
+%macro RGB24_TO_UV_HALF_AVX2 2-3 ; %1=rgb/bgr, %2=rb/br, [%3=body target]
+INIT_YMM avx2
+cglobal %1 %+ 24ToUV_half, 7, 9, 15, dstU, dstV, u1, src, u2, w, table, x, end
+    vbroadcasti128  m8, [rgba_Ucoeff_%2]
+    vbroadcasti128  m9, [rgba_Ucoeff_ga]
+    vbroadcasti128 m10, [rgba_Vcoeff_%2]
+    vbroadcasti128 m11, [rgba_Vcoeff_ga]
+%if %0 == 3
+    jmp mangle(private_prefix %+ _ %+ %3 %+ 24ToUV_half_avx2).body
+%else
+.body:
+    movsxd          wq, wd
+    xor             xq, xq
+    vmovdqa        m12, [shuf_rgb24_half]
+    vmovdqa        m13, [pb_ones_zmm]
+    vmovdqa        m14, [pd_uvrnd_half]
+    lea           endq, [wq - 16]
+    cmp             xq, endq
+    jg .tail4
+.loop16:
+    vmovdqu        xm0, [srcq +  0]
+    vinserti128     m0, m0, [srcq + 48], 1
+    vmovdqu        xm1, [srcq + 12]
+    vinserti128     m1, m1, [srcq + 60], 1
+    vpshufb         m0, m0, m12
+    vpshufb         m1, m1, m12
+    vpmaddubsw      m0, m0, m13
+    vpmaddubsw      m1, m1, m13
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m0, m0, m1
+    vpmaddwd        m6, m2, m8
+    vpmaddwd        m3, m0, m9
+    vpmaddwd        m7, m2, m10
+    vpmaddwd        m0, m0, m11
+    vpaddd          m6, m6, m14
+    vpaddd          m7, m7, m14
+    vpaddd          m6, m6, m3
+    vpaddd          m7, m7, m0
+    vpsrad          m6, m6, 10
+    vpsrad          m7, m7, 10
+
+    vmovdqu        xm0, [srcq + 24]
+    vinserti128     m0, m0, [srcq + 72], 1
+    vmovdqu        xm1, [srcq + 32]
+    vinserti128     m1, m1, [srcq + 80], 1
+    vpsrldq         m1, m1, 4
+    vpshufb         m0, m0, m12
+    vpshufb         m1, m1, m12
+    vpmaddubsw      m0, m0, m13
+    vpmaddubsw      m1, m1, m13
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m0, m0, m1
+    vpmaddwd        m4, m2, m8
+    vpmaddwd        m3, m0, m9
+    vpmaddwd        m5, m2, m10
+    vpmaddwd        m0, m0, m11
+    vpaddd          m4, m4, m14
+    vpaddd          m5, m5, m14
+    vpaddd          m4, m4, m3
+    vpaddd          m5, m5, m0
+    vpsrad          m4, m4, 10
+    vpsrad          m5, m5, 10
+
+    vpackssdw       m6, m6, m4
+    vpackssdw       m7, m7, m5
+    vmovdqu [dstUq + xq*2], m6
+    vmovdqu [dstVq + xq*2], m7
+    add           srcq, 96
+    add             xq, 16
+    cmp             xq, endq
+    jle .loop16
+.tail4:
+    lea           endq, [wq - 4]
+    cmp             xq, endq
+    jg .tail1
+.tail4_loop:
+    vmovdqu        xm0, [srcq + 0]
+    vmovdqu        xm1, [srcq + 8]
+    vpsrldq        xm1, xm1, 4
+    vpshufb        xm0, xm0, xm12
+    vpshufb        xm1, xm1, xm12
+    vpmaddubsw     xm0, xm0, xm13
+    vpmaddubsw     xm1, xm1, xm13
+    vpunpcklqdq    xm2, xm0, xm1
+    vpunpckhqdq    xm0, xm0, xm1
+    vpmaddwd       xm6, xm2, xm8
+    vpmaddwd       xm3, xm0, xm9
+    vpmaddwd       xm7, xm2, xm10
+    vpmaddwd       xm0, xm0, xm11
+    vpaddd         xm6, xm6, xm14
+    vpaddd         xm7, xm7, xm14
+    vpaddd         xm6, xm6, xm3
+    vpaddd         xm7, xm7, xm0
+    vpsrad         xm6, xm6, 10
+    vpsrad         xm7, xm7, 10
+    vpackssdw      xm6, xm6, xm6
+    vpackssdw      xm7, xm7, xm7
+    vmovq   [dstUq + xq*2], xm6
+    vmovq   [dstVq + xq*2], xm7
+    add           srcq, 24
+    add             xq, 4
+    cmp             xq, endq
+    jle .tail4_loop
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    mov            u1d, dword [srcq]
+    movzx          u2d, word [srcq + 4]
+    vmovd          xm0, u1d
+    vpinsrw        xm0, xm0, u2d, 2
+    vpshufb        xm0, xm0, xm12
+    vpmaddubsw     xm0, xm0, xm13
+    vpsrldq        xm1, xm0, 8
+    vpmaddwd       xm6, xm0, xm8
+    vpmaddwd       xm3, xm1, xm9
+    vpmaddwd       xm7, xm0, xm10
+    vpmaddwd       xm1, xm1, xm11
+    vpaddd         xm6, xm6, xm14
+    vpaddd         xm7, xm7, xm14
+    vpaddd         xm6, xm6, xm3
+    vpaddd         xm7, xm7, xm1
+    vpsrad         xm6, xm6, 10
+    vpsrad         xm7, xm7, 10
+    vmovd          u1d, xm6
+    vmovd          u2d, xm7
+    mov [dstUq + xq*2], u1w
+    mov [dstVq + xq*2], u2w
+    add           srcq, 6
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endif
+%endmacro
+
+%if HAVE_AVX512_EXTERNAL
+%macro RGB32_TO_UV_HALF_AVX512 3-4 ; %1=name, %2=rb/br, %3=rgba/argb, [%4=body target]
+INIT_ZMM avx512
+cglobal %1ToUV_half, 7, 9, 16, dstU, dstV, u1, src, u2, w, table, x, end
+    vbroadcasti32x4  m8, [rgba_Ucoeff_%2]
+    vbroadcasti32x4  m9, [rgba_Ucoeff_ga]
+    vbroadcasti32x4 m10, [rgba_Vcoeff_%2]
+    vbroadcasti32x4 m11, [rgba_Vcoeff_ga]
+    vmovdqa64       m12, [shuf_%3_half]
+%if %0 == 4
+    jmp mangle(private_prefix %+ _ %+ %4 %+ ToUV_half_avx512).body
+%else
+.body:
+    movsxd          wq, wd
+    xor             xq, xq
+    vmovdqa64      m13, [pb_ones_zmm]
+    vmovdqa64      m14, [pd_uvrnd_half]
+    vmovdqa64      m15, [perm_uvhalf_zmm]
+    lea           endq, [wq - 32]
+    cmp             xq, endq
+    jg .tail16
+.loop32:
+    vmovdqu8        m0, [srcq +   0]
+    vmovdqu8        m1, [srcq +  64]
+    vpshufb         m0, m0, m12
+    vpshufb         m1, m1, m12
+    vpmaddubsw      m0, m0, m13
+    vpmaddubsw      m1, m1, m13
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m0, m0, m1
+    vpmaddwd        m6, m2, m8
+    vpmaddwd        m3, m0, m9
+    vpmaddwd        m7, m2, m10
+    vpmaddwd        m0, m0, m11
+    vpaddd          m6, m6, m14
+    vpaddd          m7, m7, m14
+    vpaddd          m6, m6, m3
+    vpaddd          m7, m7, m0
+    vpsrad          m6, m6, 10
+    vpsrad          m7, m7, 10
+
+    vmovdqu8        m0, [srcq + 128]
+    vmovdqu8        m1, [srcq + 192]
+    vpshufb         m0, m0, m12
+    vpshufb         m1, m1, m12
+    vpmaddubsw      m0, m0, m13
+    vpmaddubsw      m1, m1, m13
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m0, m0, m1
+    vpmaddwd        m4, m2, m8
+    vpmaddwd        m3, m0, m9
+    vpmaddwd        m5, m2, m10
+    vpmaddwd        m0, m0, m11
+    vpaddd          m4, m4, m14
+    vpaddd          m5, m5, m14
+    vpaddd          m4, m4, m3
+    vpaddd          m5, m5, m0
+    vpsrad          m4, m4, 10
+    vpsrad          m5, m5, 10
+
+    vpackssdw       m6, m6, m4
+    vpackssdw       m7, m7, m5
+    vpermd          m6, m15, m6
+    vpermd          m7, m15, m7
+    vmovdqu16 [dstUq + xq*2], m6
+    vmovdqu16 [dstVq + xq*2], m7
+    add           srcq, 256
+    add             xq, 32
+    cmp             xq, endq
+    jle .loop32
+.tail16:
+    lea           endq, [wq - 16]
+    cmp             xq, endq
+    jg .tail4
+    vmovdqu8       ym0, [srcq +  0]
+    vmovdqu8       ym1, [srcq + 32]
+    vpshufb        ym0, ym0, ym12
+    vpshufb        ym1, ym1, ym12
+    vpmaddubsw     ym0, ym0, ym13
+    vpmaddubsw     ym1, ym1, ym13
+    vpunpcklqdq    ym2, ym0, ym1
+    vpunpckhqdq    ym0, ym0, ym1
+    vpmaddwd       ym6, ym2, ym8
+    vpmaddwd       ym3, ym0, ym9
+    vpmaddwd       ym7, ym2, ym10
+    vpmaddwd       ym0, ym0, ym11
+    vpaddd         ym6, ym6, ym14
+    vpaddd         ym7, ym7, ym14
+    vpaddd         ym6, ym6, ym3
+    vpaddd         ym7, ym7, ym0
+    vpsrad         ym6, ym6, 10
+    vpsrad         ym7, ym7, 10
+
+    vmovdqu8       ym0, [srcq + 64]
+    vmovdqu8       ym1, [srcq + 96]
+    vpshufb        ym0, ym0, ym12
+    vpshufb        ym1, ym1, ym12
+    vpmaddubsw     ym0, ym0, ym13
+    vpmaddubsw     ym1, ym1, ym13
+    vpunpcklqdq    ym2, ym0, ym1
+    vpunpckhqdq    ym0, ym0, ym1
+    vpmaddwd       ym4, ym2, ym8
+    vpmaddwd       ym3, ym0, ym9
+    vpmaddwd       ym5, ym2, ym10
+    vpmaddwd       ym0, ym0, ym11
+    vpaddd         ym4, ym4, ym14
+    vpaddd         ym5, ym5, ym14
+    vpaddd         ym4, ym4, ym3
+    vpaddd         ym5, ym5, ym0
+    vpsrad         ym4, ym4, 10
+    vpsrad         ym5, ym5, 10
+
+    vpackssdw      ym6, ym6, ym4
+    vpackssdw      ym7, ym7, ym5
+    vmovdqa32      ym3, [perm_uvhalf_ymm]
+    vpermd         ym6, ym3, ym6
+    vpermd         ym7, ym3, ym7
+    vmovdqu16 [dstUq + xq*2], ym6
+    vmovdqu16 [dstVq + xq*2], ym7
+    add           srcq, 128
+    add             xq, 16
+.tail4:
+    lea           endq, [wq - 4]
+    cmp             xq, endq
+    jg .tail1
+.tail4_loop:
+    vmovdqu8       ym0, [srcq]
+    vpshufb        ym0, ym0, ym12
+    vpmaddubsw     ym0, ym0, ym13
+    vextracti32x4  xm1, ym0, 1
+    vpunpcklqdq    xm2, xm0, xm1
+    vpunpckhqdq    xm0, xm0, xm1
+    vpmaddwd       xm6, xm2, xm8
+    vpmaddwd       xm3, xm0, xm9
+    vpmaddwd       xm7, xm2, xm10
+    vpmaddwd       xm0, xm0, xm11
+    vpaddd         xm6, xm6, xm14
+    vpaddd         xm7, xm7, xm14
+    vpaddd         xm6, xm6, xm3
+    vpaddd         xm7, xm7, xm0
+    vpsrad         xm6, xm6, 10
+    vpsrad         xm7, xm7, 10
+    vpackssdw      xm6, xm6, xm6
+    vpackssdw      xm7, xm7, xm7
+    vmovq   [dstUq + xq*2], xm6
+    vmovq   [dstVq + xq*2], xm7
+    add           srcq, 32
+    add             xq, 4
+    cmp             xq, endq
+    jle .tail4_loop
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    vmovq          xm0, [srcq]
+    vpshufb        xm0, xm0, xm12
+    vpmaddubsw     xm0, xm0, xm13
+    vpsrldq        xm1, xm0, 8
+    vpmaddwd       xm6, xm0, xm8
+    vpmaddwd       xm3, xm1, xm9
+    vpmaddwd       xm7, xm0, xm10
+    vpmaddwd       xm1, xm1, xm11
+    vpaddd         xm6, xm6, xm14
+    vpaddd         xm7, xm7, xm14
+    vpaddd         xm6, xm6, xm3
+    vpaddd         xm7, xm7, xm1
+    vpsrad         xm6, xm6, 10
+    vpsrad         xm7, xm7, 10
+    vmovd          u1d, xm6
+    vmovd          u2d, xm7
+    mov [dstUq + xq*2], u1w
+    mov [dstVq + xq*2], u2w
+    add           srcq, 8
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endif
+%endmacro
+
+%macro RGB24_TO_UV_HALF_AVX512 2-3 ; %1=rgb/bgr, %2=rb/br, [%3=body target]
+INIT_ZMM avx512
+cglobal %1 %+ 24ToUV_half, 7, 9, 15, dstU, dstV, u1, src, u2, w, table, x, end
+    vbroadcasti32x4  m8, [rgba_Ucoeff_%2]
+    vbroadcasti32x4  m9, [rgba_Ucoeff_ga]
+    vbroadcasti32x4 m10, [rgba_Vcoeff_%2]
+    vbroadcasti32x4 m11, [rgba_Vcoeff_ga]
+%if %0 == 3
+    jmp mangle(private_prefix %+ _ %+ %3 %+ 24ToUV_half_avx512).body
+%else
+.body:
+    movsxd          wq, wd
+    xor             xq, xq
+    vmovdqa64      m12, [shuf_rgb24_half]
+    vmovdqa64      m13, [pb_ones_zmm]
+    vmovdqa64      m14, [pd_uvrnd_half]
+    lea           endq, [wq - 32]
+    cmp             xq, endq
+    jg .tail16
+.loop32:
+    vmovdqu32      xm0, [srcq +   0]
+    vinserti32x4    m0, m0, [srcq +  48], 1
+    vinserti32x4    m0, m0, [srcq +  96], 2
+    vinserti32x4    m0, m0, [srcq + 144], 3
+    vmovdqu32      xm1, [srcq +  12]
+    vinserti32x4    m1, m1, [srcq +  60], 1
+    vinserti32x4    m1, m1, [srcq + 108], 2
+    vinserti32x4    m1, m1, [srcq + 156], 3
+    vpshufb         m0, m0, m12
+    vpshufb         m1, m1, m12
+    vpmaddubsw      m0, m0, m13
+    vpmaddubsw      m1, m1, m13
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m0, m0, m1
+    vpmaddwd        m6, m2, m8
+    vpmaddwd        m3, m0, m9
+    vpmaddwd        m7, m2, m10
+    vpmaddwd        m0, m0, m11
+    vpaddd          m6, m6, m14
+    vpaddd          m7, m7, m14
+    vpaddd          m6, m6, m3
+    vpaddd          m7, m7, m0
+    vpsrad          m6, m6, 10
+    vpsrad          m7, m7, 10
+
+    vmovdqu32      xm0, [srcq +  24]
+    vinserti32x4    m0, m0, [srcq +  72], 1
+    vinserti32x4    m0, m0, [srcq + 120], 2
+    vinserti32x4    m0, m0, [srcq + 168], 3
+    vmovdqu32      xm1, [srcq +  32]
+    vinserti32x4    m1, m1, [srcq +  80], 1
+    vinserti32x4    m1, m1, [srcq + 128], 2
+    vinserti32x4    m1, m1, [srcq + 176], 3
+    vpsrldq         m1, m1, 4
+    vpshufb         m0, m0, m12
+    vpshufb         m1, m1, m12
+    vpmaddubsw      m0, m0, m13
+    vpmaddubsw      m1, m1, m13
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m0, m0, m1
+    vpmaddwd        m4, m2, m8
+    vpmaddwd        m3, m0, m9
+    vpmaddwd        m5, m2, m10
+    vpmaddwd        m0, m0, m11
+    vpaddd          m4, m4, m14
+    vpaddd          m5, m5, m14
+    vpaddd          m4, m4, m3
+    vpaddd          m5, m5, m0
+    vpsrad          m4, m4, 10
+    vpsrad          m5, m5, 10
+
+    vpackssdw       m6, m6, m4
+    vpackssdw       m7, m7, m5
+    vmovdqu16 [dstUq + xq*2], m6
+    vmovdqu16 [dstVq + xq*2], m7
+    add           srcq, 192
+    add             xq, 32
+    cmp             xq, endq
+    jle .loop32
+.tail16:
+    lea           endq, [wq - 16]
+    cmp             xq, endq
+    jg .tail4
+    vmovdqu32      xm0, [srcq +  0]
+    vinserti32x4   ym0, ym0, [srcq + 48], 1
+    vmovdqu32      xm1, [srcq + 12]
+    vinserti32x4   ym1, ym1, [srcq + 60], 1
+    vpshufb        ym0, ym0, ym12
+    vpshufb        ym1, ym1, ym12
+    vpmaddubsw     ym0, ym0, ym13
+    vpmaddubsw     ym1, ym1, ym13
+    vpunpcklqdq    ym2, ym0, ym1
+    vpunpckhqdq    ym0, ym0, ym1
+    vpmaddwd       ym6, ym2, ym8
+    vpmaddwd       ym3, ym0, ym9
+    vpmaddwd       ym7, ym2, ym10
+    vpmaddwd       ym0, ym0, ym11
+    vpaddd         ym6, ym6, ym14
+    vpaddd         ym7, ym7, ym14
+    vpaddd         ym6, ym6, ym3
+    vpaddd         ym7, ym7, ym0
+    vpsrad         ym6, ym6, 10
+    vpsrad         ym7, ym7, 10
+
+    vmovdqu32      xm0, [srcq + 24]
+    vinserti32x4   ym0, ym0, [srcq + 72], 1
+    vmovdqu32      xm1, [srcq + 32]
+    vinserti32x4   ym1, ym1, [srcq + 80], 1
+    vpsrldq        ym1, ym1, 4
+    vpshufb        ym0, ym0, ym12
+    vpshufb        ym1, ym1, ym12
+    vpmaddubsw     ym0, ym0, ym13
+    vpmaddubsw     ym1, ym1, ym13
+    vpunpcklqdq    ym2, ym0, ym1
+    vpunpckhqdq    ym0, ym0, ym1
+    vpmaddwd       ym4, ym2, ym8
+    vpmaddwd       ym3, ym0, ym9
+    vpmaddwd       ym5, ym2, ym10
+    vpmaddwd       ym0, ym0, ym11
+    vpaddd         ym4, ym4, ym14
+    vpaddd         ym5, ym5, ym14
+    vpaddd         ym4, ym4, ym3
+    vpaddd         ym5, ym5, ym0
+    vpsrad         ym4, ym4, 10
+    vpsrad         ym5, ym5, 10
+
+    vpackssdw      ym6, ym6, ym4
+    vpackssdw      ym7, ym7, ym5
+    vmovdqu16 [dstUq + xq*2], ym6
+    vmovdqu16 [dstVq + xq*2], ym7
+    add           srcq, 96
+    add             xq, 16
+.tail4:
+    lea           endq, [wq - 4]
+    cmp             xq, endq
+    jg .tail1
+.tail4_loop:
+    vmovdqu32      xm0, [srcq + 0]
+    vmovdqu32      xm1, [srcq + 8]
+    vpsrldq        xm1, xm1, 4
+    vpshufb        xm0, xm0, xm12
+    vpshufb        xm1, xm1, xm12
+    vpmaddubsw     xm0, xm0, xm13
+    vpmaddubsw     xm1, xm1, xm13
+    vpunpcklqdq    xm2, xm0, xm1
+    vpunpckhqdq    xm0, xm0, xm1
+    vpmaddwd       xm6, xm2, xm8
+    vpmaddwd       xm3, xm0, xm9
+    vpmaddwd       xm7, xm2, xm10
+    vpmaddwd       xm0, xm0, xm11
+    vpaddd         xm6, xm6, xm14
+    vpaddd         xm7, xm7, xm14
+    vpaddd         xm6, xm6, xm3
+    vpaddd         xm7, xm7, xm0
+    vpsrad         xm6, xm6, 10
+    vpsrad         xm7, xm7, 10
+    vpackssdw      xm6, xm6, xm6
+    vpackssdw      xm7, xm7, xm7
+    vmovq   [dstUq + xq*2], xm6
+    vmovq   [dstVq + xq*2], xm7
+    add           srcq, 24
+    add             xq, 4
+    cmp             xq, endq
+    jle .tail4_loop
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    mov            u1d, dword [srcq]
+    movzx          u2d, word [srcq + 4]
+    vmovd          xm0, u1d
+    vpinsrw        xm0, xm0, u2d, 2
+    vpshufb        xm0, xm0, xm12
+    vpmaddubsw     xm0, xm0, xm13
+    vpsrldq        xm1, xm0, 8
+    vpmaddwd       xm6, xm0, xm8
+    vpmaddwd       xm3, xm1, xm9
+    vpmaddwd       xm7, xm0, xm10
+    vpmaddwd       xm1, xm1, xm11
+    vpaddd         xm6, xm6, xm14
+    vpaddd         xm7, xm7, xm14
+    vpaddd         xm6, xm6, xm3
+    vpaddd         xm7, xm7, xm1
+    vpsrad         xm6, xm6, 10
+    vpsrad         xm7, xm7, 10
+    vmovd          u1d, xm6
+    vmovd          u2d, xm7
+    mov [dstUq + xq*2], u1w
+    mov [dstVq + xq*2], u2w
+    add           srcq, 6
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endif
+%endmacro
+%endif
 
 %macro NVXX_TO_UV_AVX2 1 ; %1 = nv12 or nv21
 INIT_YMM avx2
@@ -1428,6 +2117,20 @@ P01X_TO_Y_AVX2  p012, 4
 P01X_TO_UV_AVX2 p010, 6
 P01X_TO_UV_AVX2 p012, 4
 P01X_TO_UV_AVX2 p016, 0
+RGB32_TO_UV_HALF_AVX2 rgba, rb, rgba
+RGB32_TO_UV_HALF_AVX2 bgra, br, rgba, rgba
+RGB32_TO_UV_HALF_AVX2 argb, rb, argb, rgba
+RGB32_TO_UV_HALF_AVX2 abgr, br, argb, rgba
+RGB24_TO_UV_HALF_AVX2 rgb,  rb
+RGB24_TO_UV_HALF_AVX2 bgr,  br, rgb
+%if HAVE_AVX512_EXTERNAL
+RGB32_TO_UV_HALF_AVX512 rgba, rb, rgba
+RGB32_TO_UV_HALF_AVX512 bgra, br, rgba, rgba
+RGB32_TO_UV_HALF_AVX512 argb, rb, argb, rgba
+RGB32_TO_UV_HALF_AVX512 abgr, br, argb, rgba
+RGB24_TO_UV_HALF_AVX512 rgb,  rb
+RGB24_TO_UV_HALF_AVX512 bgr,  br, rgb
+%endif
 %endif
 
 %endif ; ARCH_X86_64

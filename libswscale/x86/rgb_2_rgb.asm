@@ -23,7 +23,7 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA
+SECTION_RODATA 64
 
 pb_shuffle2103: db 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
 pb_shuffle0321: db 0, 3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12, 15, 14, 13
@@ -53,6 +53,11 @@ shuf_perm2b: db  1,  3,   5,   7,   9,  11,  13,  15,  17,  19,  21,  23,  25,  
 ; shuffle vector to rearrange packuswb result to be linear
 shuf_packus_avx2: db  0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0,\
                       2, 0, 0, 0, 6, 0, 0, 0, 3, 0, 0, 0, 7, 0, 0, 0,
+%endif
+
+%if HAVE_AVX512_EXTERNAL
+ALIGN 64
+perm_deint_zmm: dq 0, 2, 4, 6, 1, 3, 5, 7
 %endif
 
 SECTION .text
@@ -626,5 +631,422 @@ INTERLEAVE_BYTES
 %if HAVE_AVX2_EXTERNAL
 INIT_YMM avx2
 INTERLEAVE_BYTES
+%endif
+
+;------------------------------------------------------------------------------
+; deinterleave_bytes(const uint8_t *src, uint8_t *dst1, uint8_t *dst2,
+;                    int width, int height, int srcStride,
+;                    int dst1Stride, int dst2Stride)
+;------------------------------------------------------------------------------
+%if HAVE_AVX2_EXTERNAL
+INIT_YMM avx2
+cglobal deinterleave_bytes, 8, 12, 9, src, dst1, dst2, w, h, src_stride, \
+                                      dst1_stride, dst2_stride, cnt, n64, rem, tmp
+    test                 wd, wd
+    jle .ret
+    test                 hd, hd
+    jle .ret
+
+    movsxdifnidn         wq, wd
+    movsxdifnidn src_strideq, src_strided
+    movsxdifnidn dst1_strideq, dst1_strided
+    movsxdifnidn dst2_strideq, dst2_strided
+
+    vpcmpeqb             m4, m4, m4
+    vpsrlw               m4, m4, 8
+
+    cmp                  wq, 64
+    jge .row_ge64
+    cmp                  wq, 32
+    jge .row_ge32
+    cmp                  wq, 16
+    jge .row_ge16
+    cmp                  wq, 8
+    jge .row_ge8
+    cmp                  wq, 4
+    jge .row_ge4
+
+.row_lt4:
+    xor                cntq, cntq
+.loop_scalar:
+    mov                tmpb, [srcq + 2*cntq]
+    mov       [dst1q + cntq], tmpb
+    mov                tmpb, [srcq + 2*cntq + 1]
+    mov       [dst2q + cntq], tmpb
+    inc                cntq
+    cmp                cntq, wq
+    jl .loop_scalar
+    add                srcq, src_strideq
+    add               dst1q, dst1_strideq
+    add               dst2q, dst2_strideq
+    dec                  hd
+    jg .row_lt4
+    RET
+
+.row_ge4:
+    lea                remq, [wq - 4]
+.loop_ge4:
+    vmovq               xm0, [srcq]
+    vpand               xm1, xm0, xm4
+    vpsrlw              xm0, xm0, 8
+    vpackuswb           xm1, xm1, xm0
+    vmovd           [dst1q], xm1
+    vpextrd         [dst2q], xm1, 2
+    test               remq, remq
+    jz .next_ge4
+    vmovq               xm0, [srcq + 2*remq]
+    vpand               xm1, xm0, xm4
+    vpsrlw              xm0, xm0, 8
+    vpackuswb           xm1, xm1, xm0
+    vmovd    [dst1q + remq], xm1
+    vpextrd  [dst2q + remq], xm1, 2
+.next_ge4:
+    add                srcq, src_strideq
+    add               dst1q, dst1_strideq
+    add               dst2q, dst2_strideq
+    dec                  hd
+    jg .loop_ge4
+    RET
+
+.row_ge8:
+    lea                remq, [wq - 8]
+.loop_ge8:
+    vmovdqu             xm0, [srcq]
+    vpand               xm1, xm0, xm4
+    vpsrlw              xm0, xm0, 8
+    vpackuswb           xm1, xm1, xm0
+    vmovq           [dst1q], xm1
+    vmovhps         [dst2q], xm1
+    test               remq, remq
+    jz .next_ge8
+    vmovdqu             xm0, [srcq + 2*remq]
+    vpand               xm1, xm0, xm4
+    vpsrlw              xm0, xm0, 8
+    vpackuswb           xm1, xm1, xm0
+    vmovq    [dst1q + remq], xm1
+    vmovhps  [dst2q + remq], xm1
+.next_ge8:
+    add                srcq, src_strideq
+    add               dst1q, dst1_strideq
+    add               dst2q, dst2_strideq
+    dec                  hd
+    jg .loop_ge8
+    RET
+
+.row_ge16:
+    lea                remq, [wq - 16]
+.loop_ge16:
+    vmovdqu              m0, [srcq]
+    vpand                m1, m0, m4
+    vpsrlw               m0, m0, 8
+    vpackuswb            m1, m1, m0
+    vpermq               m1, m1, 0xD8
+    vmovdqu         [dst1q], xm1
+    vextracti128    [dst2q], m1, 1
+    test               remq, remq
+    jz .next_ge16
+    vmovdqu              m0, [srcq + 2*remq]
+    vpand                m1, m0, m4
+    vpsrlw               m0, m0, 8
+    vpackuswb            m1, m1, m0
+    vpermq               m1, m1, 0xD8
+    vmovdqu  [dst1q + remq], xm1
+    vextracti128 [dst2q + remq], m1, 1
+.next_ge16:
+    add                srcq, src_strideq
+    add               dst1q, dst1_strideq
+    add               dst2q, dst2_strideq
+    dec                  hd
+    jg .loop_ge16
+    RET
+
+.row_ge32:
+    lea                remq, [wq - 32]
+.loop_ge32:
+    vmovdqu              m0, [srcq]
+    vmovdqu              m1, [srcq + 32]
+    vpand                m2, m0, m4
+    vpand                m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpermq               m2, m2, 0xD8
+    vpermq               m0, m0, 0xD8
+    vmovdqu         [dst1q], m2
+    vmovdqu         [dst2q], m0
+    test               remq, remq
+    jz .next_ge32
+    vmovdqu              m0, [srcq + 2*remq]
+    vmovdqu              m1, [srcq + 2*remq + 32]
+    vpand                m2, m0, m4
+    vpand                m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpermq               m2, m2, 0xD8
+    vpermq               m0, m0, 0xD8
+    vmovdqu  [dst1q + remq], m2
+    vmovdqu  [dst2q + remq], m0
+.next_ge32:
+    add                srcq, src_strideq
+    add               dst1q, dst1_strideq
+    add               dst2q, dst2_strideq
+    dec                  hd
+    jg .loop_ge32
+    RET
+
+.row_ge64:
+    mov                n64q, wq
+    and                n64q, -64
+    mov                remq, wq
+    and                remq, 63
+    sub         src_strideq, n64q
+    sub         src_strideq, n64q
+    sub        dst1_strideq, n64q
+    sub        dst2_strideq, n64q
+    lea                tmpq, [remq - 32]
+.loop_ge64_row:
+    mov                cntq, n64q
+.loop_ge64:
+    vmovdqu              m0, [srcq]
+    vmovdqu              m1, [srcq + 32]
+    vmovdqu              m5, [srcq + 64]
+    vmovdqu              m6, [srcq + 96]
+    vpand                m2, m0, m4
+    vpand                m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpand                m7, m5, m4
+    vpand                m8, m6, m4
+    vpsrlw               m5, m5, 8
+    vpsrlw               m6, m6, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpackuswb            m7, m7, m8
+    vpackuswb            m5, m5, m6
+    vpermq               m2, m2, 0xD8
+    vpermq               m0, m0, 0xD8
+    vpermq               m7, m7, 0xD8
+    vpermq               m5, m5, 0xD8
+    vmovdqu         [dst1q], m2
+    vmovdqu         [dst2q], m0
+    vmovdqu    [dst1q + 32], m7
+    vmovdqu    [dst2q + 32], m5
+    add                srcq, 128
+    add               dst1q, 64
+    add               dst2q, 64
+    sub                cntq, 64
+    jg .loop_ge64
+    test               remq, remq
+    jz .next_ge64
+    cmp                remq, 32
+    jl .tail_overlap_ge64
+    vmovdqu              m0, [srcq]
+    vmovdqu              m1, [srcq + 32]
+    vpand                m2, m0, m4
+    vpand                m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpermq               m2, m2, 0xD8
+    vpermq               m0, m0, 0xD8
+    vmovdqu         [dst1q], m2
+    vmovdqu         [dst2q], m0
+    test               tmpq, tmpq
+    jz .next_ge64
+.tail_overlap_ge64:
+    vmovdqu              m0, [srcq + 2*tmpq]
+    vmovdqu              m1, [srcq + 2*tmpq + 32]
+    vpand                m2, m0, m4
+    vpand                m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpermq               m2, m2, 0xD8
+    vpermq               m0, m0, 0xD8
+    vmovdqu  [dst1q + tmpq], m2
+    vmovdqu  [dst2q + tmpq], m0
+.next_ge64:
+    add                srcq, src_strideq
+    add               dst1q, dst1_strideq
+    add               dst2q, dst2_strideq
+    dec                  hd
+    jg .loop_ge64_row
+.ret:
+    RET
+%endif
+
+%if HAVE_AVX512_EXTERNAL
+INIT_ZMM avx512
+cglobal deinterleave_bytes, 8, 12, 10, src, dst1, dst2, w, h, src_stride, \
+                                       dst1_stride, dst2_stride, cnt, n128, rem, tmp
+    test                 wd, wd
+    jle .ret
+    test                 hd, hd
+    jle .ret
+
+    movsxdifnidn         wq, wd
+    movsxdifnidn src_strideq, src_strided
+    movsxdifnidn dst1_strideq, dst1_strided
+    movsxdifnidn dst2_strideq, dst2_strided
+
+    vpternlogd           m4, m4, m4, 0xff
+    vpsrlw               m4, m4, 8
+    vmovdqa64            m5, [perm_deint_zmm]
+
+    cmp                  wq, 128
+    jge .row_ge128
+    cmp                  wq, 64
+    jge .row_ge64
+
+    mov                tmpq, -1
+    shlx               tmpq, tmpq, wq
+    not                tmpq
+    kmovq                k1, tmpq
+    kmovd                k2, tmpd
+    shr                tmpq, 32
+    kmovd                k3, tmpd
+.row_lt64:
+    vmovdqu16     m0{k2}{z}, [srcq]
+    vmovdqu16     m1{k3}{z}, [srcq + 64]
+    vpandq               m2, m0, m4
+    vpandq               m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpermq               m2, m5, m2
+    vpermq               m0, m5, m0
+    vmovdqu8    [dst1q]{k1}, m2
+    vmovdqu8    [dst2q]{k1}, m0
+    add                srcq, src_strideq
+    add               dst1q, dst1_strideq
+    add               dst2q, dst2_strideq
+    dec                  hd
+    jg .row_lt64
+    RET
+
+.row_ge64:
+    lea                remq, [wq - 64]
+.loop_ge64:
+    vmovdqu8             m0, [srcq]
+    vmovdqu8             m1, [srcq + 64]
+    vpandq               m2, m0, m4
+    vpandq               m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpermq               m2, m5, m2
+    vpermq               m0, m5, m0
+    vmovdqu8        [dst1q], m2
+    vmovdqu8        [dst2q], m0
+    test               remq, remq
+    jz .next_ge64
+    vmovdqu8             m0, [srcq + 2*remq]
+    vmovdqu8             m1, [srcq + 2*remq + 64]
+    vpandq               m2, m0, m4
+    vpandq               m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpermq               m2, m5, m2
+    vpermq               m0, m5, m0
+    vmovdqu8 [dst1q + remq], m2
+    vmovdqu8 [dst2q + remq], m0
+.next_ge64:
+    add                srcq, src_strideq
+    add               dst1q, dst1_strideq
+    add               dst2q, dst2_strideq
+    dec                  hd
+    jg .loop_ge64
+    RET
+
+.row_ge128:
+    mov               n128q, wq
+    and               n128q, -128
+    mov                remq, wq
+    and                remq, 127
+    sub         src_strideq, n128q
+    sub         src_strideq, n128q
+    sub        dst1_strideq, n128q
+    sub        dst2_strideq, n128q
+    lea                tmpq, [remq - 64]
+.loop_ge128_row:
+    mov                cntq, n128q
+.loop_ge128:
+    vmovdqu8             m0, [srcq]
+    vmovdqu8             m1, [srcq + 64]
+    vmovdqu8             m6, [srcq + 128]
+    vmovdqu8             m7, [srcq + 192]
+    vpandq               m2, m0, m4
+    vpandq               m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpandq               m8, m6, m4
+    vpandq               m9, m7, m4
+    vpsrlw               m6, m6, 8
+    vpsrlw               m7, m7, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpackuswb            m8, m8, m9
+    vpackuswb            m6, m6, m7
+    vpermq               m2, m5, m2
+    vpermq               m0, m5, m0
+    vpermq               m8, m5, m8
+    vpermq               m6, m5, m6
+    vmovdqu8        [dst1q], m2
+    vmovdqu8        [dst2q], m0
+    vmovdqu8   [dst1q + 64], m8
+    vmovdqu8   [dst2q + 64], m6
+    add                srcq, 256
+    add               dst1q, 128
+    add               dst2q, 128
+    sub                cntq, 128
+    jg .loop_ge128
+    test               remq, remq
+    jz .next_ge128
+    cmp                remq, 64
+    jl .tail_overlap_ge128
+    vmovdqu8             m0, [srcq]
+    vmovdqu8             m1, [srcq + 64]
+    vpandq               m2, m0, m4
+    vpandq               m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpermq               m2, m5, m2
+    vpermq               m0, m5, m0
+    vmovdqu8        [dst1q], m2
+    vmovdqu8        [dst2q], m0
+    test               tmpq, tmpq
+    jz .next_ge128
+.tail_overlap_ge128:
+    vmovdqu8             m0, [srcq + 2*tmpq]
+    vmovdqu8             m1, [srcq + 2*tmpq + 64]
+    vpandq               m2, m0, m4
+    vpandq               m3, m1, m4
+    vpsrlw               m0, m0, 8
+    vpsrlw               m1, m1, 8
+    vpackuswb            m2, m2, m3
+    vpackuswb            m0, m0, m1
+    vpermq               m2, m5, m2
+    vpermq               m0, m5, m0
+    vmovdqu8 [dst1q + tmpq], m2
+    vmovdqu8 [dst2q + tmpq], m0
+.next_ge128:
+    add                srcq, src_strideq
+    add               dst1q, dst1_strideq
+    add               dst2q, dst2_strideq
+    dec                  hd
+    jg .loop_ge128_row
+.ret:
+    RET
 %endif
 %endif

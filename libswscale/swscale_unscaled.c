@@ -2482,6 +2482,17 @@ void ff_get_unscaled_swscale(SwsInternal *c)
         c->convert_unscaled = ff_yuv2rgb_get_func_ptr(c);
         c->dst_slice_align = 2;
     }
+#if ARCH_X86
+    if ((srcFormat == AV_PIX_FMT_NV12 || srcFormat == AV_PIX_FMT_NV21) &&
+        isAnyRGB(dstFormat) &&
+        !(flags & (SWS_ACCURATE_RND | SWS_BITEXACT)) &&
+        (c->opts.dither == SWS_DITHER_BAYER || c->opts.dither == SWS_DITHER_AUTO) &&
+        !(dstH & 1)) {
+        c->convert_unscaled = ff_yuv2rgb_init_x86(c);
+        if (c->convert_unscaled)
+            c->dst_slice_align = 2;
+    }
+#endif
     /* yuv420p1x_to_p01x */
     if ((srcFormat == AV_PIX_FMT_YUV420P10 || srcFormat == AV_PIX_FMT_YUVA420P10 ||
          srcFormat == AV_PIX_FMT_YUV420P12 ||
