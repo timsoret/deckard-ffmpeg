@@ -324,9 +324,9 @@ Cflags: -I`${includedir}
 
     $decoders = "h264,hevc,vvc,vp8,vp9,av1,libdav1d,libdav2d,prores,prores_raw,apv,bitpacked,dnxhd,mjpeg,mpeg4,mpeg2video,vc1,wmv1,wmv2,wmv3,flv,vp6,vp6f,vp6a,flashsv,flashsv2,gif,apng,png,exr,dpx,tiff,targa,webp,bmp,ppm,rawvideo,v210,ffv1,cfhd,utvideo,jpeg2000,aac,aac_latm,mp3,mp2,opus,vorbis,flac,alac,wavpack,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,ac3,eac3,dca,truehd,mlp,nellymoser,adpcm_swf,wmav1,wmav2,wmapro,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,subrip,srt,ass,ssa,webvtt,movtext,dvdsub,pgssub,text"
     $hwaccels = "h264_d3d11va,h264_d3d11va2,h264_d3d12va,h264_dxva2,hevc_d3d11va,hevc_d3d11va2,hevc_d3d12va,hevc_dxva2,vp9_d3d11va,vp9_d3d11va2,vp9_d3d12va,vp9_dxva2,av1_d3d11va,av1_d3d11va2,av1_d3d12va,av1_dxva2,mpeg2_d3d11va,mpeg2_d3d11va2,mpeg2_d3d12va,mpeg2_dxva2,vc1_d3d11va,vc1_d3d11va2,vc1_d3d12va,vc1_dxva2,wmv3_d3d11va,wmv3_d3d11va2,wmv3_d3d12va,wmv3_dxva2"
-    $encoders = "h264_mf,hevc_mf,aac_mf,gif,rawvideo,pcm_s16le,movtext"
+    $encoders = "h264_mf,hevc_mf,aac_mf,gif,prores_ks,prores_aw,dnxhd,png,exr,ffv1,flac,alac,rawvideo,pcm_s16le,movtext"
     $demuxers = "mov,matroska,avi,asf,flv,mpegts,mpegps,mxf,ogg,wav,flac,mp3,aac,aiff,dsf,iff,wv,gif,image2,image2pipe,rawvideo,srt,ass,webvtt,apng,webp,png_pipe,exr_pipe,dpx_pipe,tiff_pipe,jpeg_pipe,bmp_pipe,ppm_pipe,image_j2k_pipe,concat,vvc,apv,bitpacked,av2,ivf"
-    $muxers   = "mp4,mov,matroska,webm,gif,rawvideo,wav,null,ivf"
+    $muxers   = "mp4,mov,ipod,matroska,webm,gif,flac,image2,rawvideo,wav,null,ivf"
     $parsers  = "h264,hevc,vvc,vp8,vp9,av1,prores_raw,apv,mpeg4video,mpegvideo,vc1,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3,dca,mjpeg,png,webp,bmp,gif,jpeg2000"
     $filters  = "scale,fps,trim,setpts,split,palettegen,paletteuse,format,aformat,anull,null,buffer,buffersink,abuffer,abuffersink,crop,aresample"
 
@@ -352,9 +352,9 @@ Cflags: -I`${includedir}
         $nvccVerify = $nvccBin
         $decoders += ",h264_cuvid,hevc_cuvid,av1_cuvid,vp9_cuvid,mpeg2_cuvid,vc1_cuvid,wmv1,wmv2,wmav1,wmav2,wmapro,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar"
         $hwaccels += ",h264_nvdec,hevc_nvdec,av1_nvdec,vp9_nvdec,mpeg2_nvdec,vc1_nvdec"
-        $encoders += ",h264_nvenc,hevc_nvenc,av1_nvenc,aac,prores_ks,pcm_s24le,pcm_f32le"
+        $encoders += ",h264_nvenc,hevc_nvenc,av1_nvenc,aac,pcm_s24le,pcm_f32le"
         $demuxers += ",asf,dsf,iff"
-        $muxers   += ",mpegts,image2,md5,framemd5"
+        $muxers   += ",mpegts,md5,framemd5"
         $filters  += ",scale_cuda,transpose_cuda,hwupload_cuda,hwdownload,hwupload,hwmap,colorspace_cuda,yadif_cuda,bwdif_cuda,overlay_cuda,pad_cuda,bilateral_cuda,chromakey_cuda,thumbnail_cuda,transpose,hflip,vflip,pad,setsar,setdar,gblur,blend"
         $nvCfgArgs = @(
             "--enable-ffnvcodec",

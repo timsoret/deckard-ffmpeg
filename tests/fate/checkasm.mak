@@ -5,6 +5,7 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-aes                                       \
                 fate-checkasm-af_afir                                   \
                 fate-checkasm-alacdsp                                   \
+                fate-checkasm-alacencdsp                                \
                 fate-checkasm-apv_dsp                                   \
                 fate-checkasm-audiodsp                                  \
                 fate-checkasm-av_tx                                     \
@@ -16,10 +17,13 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-crc                                       \
                 fate-checkasm-dcadsp                                    \
                 fate-checkasm-diracdsp                                  \
+                fate-checkasm-dnxhdenc                                  \
                 fate-checkasm-exrdsp                                    \
                 fate-checkasm-fdctdsp                                   \
+                fate-checkasm-ffv1encdsp                                \
                 fate-checkasm-fixed_dsp                                 \
                 fate-checkasm-flacdsp                                   \
+                fate-checkasm-flacencdsp                                \
                 fate-checkasm-float_dsp                                 \
                 fate-checkasm-g722dsp                                   \
                 fate-checkasm-gifdsp                                    \
@@ -54,6 +58,7 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-pixelutils                                \
                 fate-checkasm-png                                       \
                 fate-checkasm-proresdsp                                 \
+                fate-checkasm-proresencdsp                              \
                 fate-checkasm-qpeldsp                                   \
                 fate-checkasm-sbrdsp                                    \
                 fate-checkasm-rv34dsp                                   \

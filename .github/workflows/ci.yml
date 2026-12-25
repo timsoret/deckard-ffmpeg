@@ -47,10 +47,10 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,gif,webp,exr,png,jpeg2000,aac,mp3,opus,vorbis,flac,alac,pcm_s16le \
-            --enable-encoder=rawvideo,prores_ks,v210,gif,pcm_s16le \
-            --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav,av2,ivf,gif,webp_pipe \
-            --enable-muxer=mp4,mov,matroska,rawvideo,null,ivf,gif \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,gif,webp,exr,png,ffv1,utvideo,jpeg2000,aac,mp3,opus,vorbis,flac,alac,pcm_s16le \
+            --enable-encoder=rawvideo,prores_ks,prores_aw,dnxhd,v210,gif,png,exr,ffv1,utvideo,flac,alac,pcm_s16le \
+            --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav,av2,ivf,gif,webp_pipe,flac \
+            --enable-muxer=mp4,mov,ipod,matroska,avi,image2,rawvideo,null,ivf,gif,flac \
             --enable-parser=h264,hevc,vvc,vp9,av1,gif,webp,jpeg2000,aac,opus \
             --enable-filter=scale,format,null,anull,gblur,blend,colorspace,yadif,nlmeans
       - name: Build FFmpeg & checkasm
@@ -128,6 +128,24 @@ jobs:
           W7_H264C=$(./build/tests/checkasm/checkasm --test=h264chroma --bench 2>&1)
           echo "$W7_H264C"
           echo "::notice title=Wave 7 x86_64 H.264 Chroma MC AVX2 Bench::$(echo "$W7_H264C" | grep -E 'put_h264_chroma_mc(4|8)_(8|10)bpp_' | tr '\n' ' ' || true)"
+          W8_PRORES=$(./build/tests/checkasm/checkasm --test=proresencdsp --bench 2>&1)
+          echo "$W8_PRORES"
+          echo "::notice title=Wave 8 x86_64 ProRes Encoder AVX2 Bench::$(echo "$W8_PRORES" | grep -E '(prores_fdct_get2|prores_transpose_scan_b32|prores_quant_enc_acs_b32|prores_alpha_scan_run)_' | tr '\n' ' ' || true)"
+          W8_DNX=$(./build/tests/checkasm/checkasm --test=dnxhdenc --bench 2>&1)
+          echo "$W8_DNX"
+          echo "::notice title=Wave 8 x86_64 DNxHR Encoder AVX2/AVX-512 Bench::$(echo "$W8_DNX" | grep -E '(quantize_10bit_zz|quantize_10bit_444_zz_bias0|quantize_8bit_zz_bias0|dct_quantize_8bit_intra_transpose)_' | tr '\n' ' ' || true)"
+          W8_EXR=$(./build/tests/checkasm/checkasm --test=exrdsp --bench 2>&1)
+          echo "$W8_EXR"
+          echo "::notice title=Wave 8 x86_64 OpenEXR Encoder F16C/AVX2/AVX-512 Bench::$(echo "$W8_EXR" | grep -E '(float_to_half|reorder_and_predict|rle_compress)_' | tr '\n' ' ' || true)"
+          W8_PNG=$(./build/tests/checkasm/checkasm --test=png --bench 2>&1)
+          echo "$W8_PNG"
+          echo "::notice title=Wave 8 x86_64 PNG Encoder AVX2/AVX-512 Bench::$(echo "$W8_PNG" | grep -E '(eval_mixed_costs_3|sub_paeth_prediction_3|sub_avg_prediction_3|filter_cost)_' | tr '\n' ' ' || true)"
+          W8_FFV1=$(./build/tests/checkasm/checkasm --test=ffv1encdsp --bench 2>&1)
+          echo "$W8_FFV1"
+          echo "::notice title=Wave 8 x86_64 FFV1 Encoder AVX2/AVX-512 Bench::$(echo "$W8_FFV1" | grep -E '(row_pred_ctx_16_m0|rgb_rct_bgr0_16|encode_line_ac_16)_' | tr '\n' ' ' || true)"
+          W8_AUDIO=$(./build/tests/checkasm/checkasm --test=lpc --bench 2>&1; ./build/tests/checkasm/checkasm --test=flacencdsp --bench 2>&1; ./build/tests/checkasm/checkasm --test=alacencdsp --bench 2>&1)
+          echo "$W8_AUDIO"
+          echo "::notice title=Wave 8 x86_64 LGPL FLAC/ALAC/LPC Encoder AVX2/AVX-512::$(echo "$W8_AUDIO" | grep -E '(lpc_compute_autocorr_12_|flac_lpc16_encode_12_|flac_lpc32_encode_12_|alac_enc_lpc_prediction_6_)' | tr '\n' ' ' || true)"
           # Zero-PGO identical-binary real 4K60 H.264 8-bit benchmark on Linux GCC (interleaved 5-run median)
           curl -fsSL -o /tmp/jf_4k_avc_40m.mp4 "https://repo.jellyfin.org/test-videos/SDR/AVC/Test%20Jellyfin%204K%20AVC%2040M.mp4"
           CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
@@ -159,7 +177,7 @@ jobs:
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
               --enable-decoder=h264,hevc,vvc,vp9,apv,bitpacked,vc1,opus \
-              --enable-encoder=rawvideo,v210 \
+              --enable-encoder=rawvideo,v210,png,utvideo,prores_ks,dnxhd,exr,ffv1,flac,alac \
               --enable-demuxer=mov,matroska \
               --enable-muxer=rawvideo,null \
               --enable-parser=h264,hevc,vvc,vp9,opus \
@@ -429,10 +447,10 @@ jobs:
               --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vp9,mpeg4,prores,dnxhd,rawvideo,pcm_s16le,pcm_s24le,flac,alac,libdav2d,gif \
-              --enable-encoder=rawvideo,prores_ks,dnxhd,flac,alac,gif,pcm_s16le \
-              --enable-demuxer=mov,matroska,rawvideo,wav,dsf,iff,av2,ivf,gif,flac \
-              --enable-muxer=mp4,mov,ipod,matroska,rawvideo,null,ivf,gif,flac \
+              --enable-decoder=h264,hevc,vp9,mpeg4,prores,dnxhd,png,exr,ffv1,utvideo,rawvideo,pcm_s16le,pcm_s24le,flac,alac,libdav2d,gif \
+              --enable-encoder=rawvideo,prores_ks,prores_aw,dnxhd,png,exr,ffv1,utvideo,flac,alac,gif,pcm_s16le \
+              --enable-demuxer=mov,matroska,avi,rawvideo,wav,dsf,iff,av2,ivf,gif,flac \
+              --enable-muxer=mp4,mov,ipod,matroska,avi,image2,rawvideo,null,ivf,gif,flac \
               --enable-parser=gif,flac \
               --enable-filter=scale,format,aformat,aresample,null,anull,v360,blend \
               --extra-cflags="-fno-sanitize=alignment,shift-base -fno-sanitize-recover=all"
@@ -636,7 +654,7 @@ jobs:
         run: |
           git fetch --depth=1 origin release/9.1
           git worktree add --detach /tmp/upstream-9.1 FETCH_HEAD
-          CFG_FLAGS="--enable-shared --disable-static --disable-debug --disable-doc --disable-avdevice --disable-network --disable-everything --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample --enable-avfilter --enable-zlib --enable-libdav1d --enable-protocol=file,pipe --enable-decoder=h264,hevc,vp9,libdav1d,prores,dnxhd,gif,rawvideo,aac,opus,vorbis,flac,alac,pcm_s16le,pcm_s24le --enable-encoder=rawvideo,prores_ks,dnxhd,gif,flac,alac,pcm_s16le,pcm_s24le --enable-demuxer=mov,matroska,gif,flac,wav,rawvideo --enable-muxer=mov,mp4,ipod,matroska,gif,flac,rawvideo,null --enable-parser=h264,hevc,vp9,av1,gif,aac,opus,flac --enable-filter=scale,format,aformat,aresample,null,anull,fps,split,palettegen,paletteuse"
+          CFG_FLAGS="--enable-shared --disable-static --disable-debug --disable-doc --disable-avdevice --disable-network --disable-everything --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample --enable-avfilter --enable-zlib --enable-libdav1d --enable-protocol=file,pipe --enable-decoder=h264,hevc,vp9,libdav1d,prores,dnxhd,png,exr,ffv1,utvideo,gif,rawvideo,aac,opus,vorbis,flac,alac,pcm_s16le,pcm_s24le --enable-encoder=rawvideo,prores_ks,prores_aw,dnxhd,png,exr,ffv1,utvideo,gif,flac,alac,pcm_s16le,pcm_s24le --enable-demuxer=mov,matroska,avi,gif,flac,wav,rawvideo --enable-muxer=mov,mp4,ipod,matroska,avi,image2,gif,flac,rawvideo,null --enable-parser=h264,hevc,vp9,av1,gif,aac,opus,flac --enable-filter=scale,format,aformat,aresample,null,anull,fps,split,palettegen,paletteuse"
           mkdir -p /tmp/upstream-9.1/build && (
             cd /tmp/upstream-9.1/build
             PKG_CONFIG_PATH=/tmp/dav1d-up-prefix/lib/pkgconfig ../configure $CFG_FLAGS
@@ -952,10 +970,10 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,webp,exr,png,jpeg2000,rawvideo,aac,opus,flac,alac,truehd,mlp,ac3,eac3,pcm_s16le,pcm_s24le \
-            --enable-encoder=rawvideo,prores_ks,dnxhd,gif,flac,alac \
-            --enable-demuxer=mov,matroska,rawvideo,wav,av2,ivf,gif,webp_pipe,flac,truehd,mlp,ac3,eac3 \
-            --enable-muxer=mp4,mov,ipod,matroska,rawvideo,null,ivf,gif,flac \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,webp,exr,png,ffv1,utvideo,v210,jpeg2000,rawvideo,aac,opus,flac,alac,truehd,mlp,ac3,eac3,pcm_s16le,pcm_s24le \
+            --enable-encoder=rawvideo,prores_ks,prores_aw,dnxhd,v210,gif,png,exr,ffv1,utvideo,flac,alac \
+            --enable-demuxer=mov,matroska,avi,rawvideo,wav,av2,ivf,gif,webp_pipe,flac,truehd,mlp,ac3,eac3 \
+            --enable-muxer=mp4,mov,ipod,matroska,avi,image2,rawvideo,null,ivf,gif,flac \
             --enable-parser=h264,hevc,vvc,vp9,av1,gif,webp,jpeg2000,aac,flac,mlp,ac3 \
             --enable-filter=scale,format,aformat,aresample,null,anull,nlmeans,fps,split,palettegen,paletteuse
       - name: Build FFmpeg & checkasm on ARM64
@@ -1030,6 +1048,9 @@ jobs:
           I1_RGB_ARM=$(./build/tests/checkasm/checkasm --test=sw_rgb --function='(rgb24_to_y_1920|bgr24_to_y_1920|shuffle_bytes_3210|interleave_bytes$)' --bench 2>&1)
           echo "$I1_RGB_ARM"
           echo "::notice title=Apple Silicon sw_rgb NEON+DOTPROD Bench::$(echo "$I1_RGB_ARM" | grep -E '(to_y_1920|shuffle_bytes|interleave_bytes)' | tr '\n' ' ' || true)"
+          W8_ENC_ARM=$(./build/tests/checkasm/checkasm --test=proresencdsp --bench 2>&1; ./build/tests/checkasm/checkasm --test=dnxhdenc --bench 2>&1; ./build/tests/checkasm/checkasm --test=v210enc --bench 2>&1; ./build/tests/checkasm/checkasm --test=llvidencdsp --bench 2>&1; ./build/tests/checkasm/checkasm --test=png --bench 2>&1; ./build/tests/checkasm/checkasm --test=ffv1encdsp --bench 2>&1; ./build/tests/checkasm/checkasm --test=lpc --bench 2>&1; ./build/tests/checkasm/checkasm --test=flacencdsp --bench 2>&1; ./build/tests/checkasm/checkasm --test=alacencdsp --bench 2>&1)
+          echo "$W8_ENC_ARM"
+          echo "::notice title=Wave 8 Apple Silicon Pro/Studio Encoders NEON Bench::$(echo "$W8_ENC_ARM" | grep -E '(prores_transpose_scan_b32|quantize_10bit_zz|v210_planar_pack_|sub_left_predict|eval_mixed_costs_3|encode_line_ac_16|lpc_compute_autocorr_12_|flac_lpc16_encode_12_|alac_enc_estimate_stereo_sums)_' | tr '\n' ' ' || true)"
           DYLD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
           python3 -c '
           import subprocess, hashlib
@@ -1073,9 +1094,10 @@ jobs:
               --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vvc,vp8,vp9,prores,dnxhd,gif,rawvideo,flac,alac,aac,truehd,mlp,ac3,eac3,pcm_s16le,pcm_s24le \
-              --enable-demuxer=mov,matroska,gif,flac,wav,rawvideo,truehd,mlp,ac3,eac3 \
-              --enable-muxer=mov,mp4,flac,rawvideo,null \
+              --enable-decoder=h264,hevc,vvc,vp8,vp9,prores,dnxhd,gif,png,exr,ffv1,utvideo,rawvideo,flac,alac,aac,truehd,mlp,ac3,eac3,pcm_s16le,pcm_s24le \
+              --enable-encoder=rawvideo,prores_ks,prores_aw,dnxhd,v210,png,exr,ffv1,utvideo,flac,alac \
+              --enable-demuxer=mov,matroska,avi,gif,flac,wav,rawvideo,truehd,mlp,ac3,eac3 \
+              --enable-muxer=mov,mp4,ipod,matroska,avi,image2,flac,rawvideo,null \
               --enable-parser=gif,flac,aac,mlp,ac3 \
               --enable-filter=scale,format,aformat,aresample,null,anull,nlmeans
             make -j$(sysctl -n hw.ncpu) ffmpeg tests/checkasm/checkasm

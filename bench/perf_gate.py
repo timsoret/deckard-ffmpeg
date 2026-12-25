@@ -55,6 +55,8 @@ FFMPEG_X86_SUITES = [
     ("opusdsp",      None,                   r"(postfilter_(15|512|1022)|deemphasis)_fma3$"),
     # Wave 7 Same-ISA AVX2-vs-AVX2 Flagships (hevc_pel/vvc_alf/vp9dsp already above; add vf_nlmeans weights)
     ("vf_nlmeans",   "compute_weights_line*", r"compute_weights_line_avx2$"),
+    # Wave 8 Same-ISA AVX2-vs-AVX2 Encoder Flagship
+    ("llvidencdsp",  "diff_bytes",           r"diff_bytes_avx2$"),
 ]
 
 DAV1D_X86_SUITES = [
