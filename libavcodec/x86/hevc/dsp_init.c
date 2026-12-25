@@ -51,6 +51,9 @@ LFC_FUNCS(uint8_t,  12, sse2)
 LFC_FUNCS(uint8_t,   8, avx)
 LFC_FUNCS(uint8_t,  10, avx)
 LFC_FUNCS(uint8_t,  12, avx)
+LFC_FUNCS(uint8_t,   8, avx2)
+LFC_FUNCS(uint8_t,  10, avx2)
+LFC_FUNCS(uint8_t,  12, avx2)
 LFL_FUNCS(uint8_t,   8, sse2)
 LFL_FUNCS(uint8_t,  10, sse2)
 LFL_FUNCS(uint8_t,  12, sse2)
@@ -60,6 +63,9 @@ LFL_FUNCS(uint8_t,  12, ssse3)
 LFL_FUNCS(uint8_t,   8, avx)
 LFL_FUNCS(uint8_t,  10, avx)
 LFL_FUNCS(uint8_t,  12, avx)
+LFL_FUNCS(uint8_t,   8, avx2)
+LFL_FUNCS(uint8_t,  10, avx2)
+LFL_FUNCS(uint8_t,  12, avx2)
 
 #define IDCT_DC_FUNCS(W, opt) \
 void ff_hevc_idct_ ## W ## _dc_8_ ## opt(int16_t *coeffs); \
@@ -195,7 +201,15 @@ FW_EPEL_HV(16, 10, avx2)
 FW_QPEL(32,  8, avx2)
 FW_QPEL(16, 10, avx2)
 
+FW_QPEL_HV(16,  8, avx2)
+FW_QPEL_HV(32,  8, avx2)
+FW_QPEL_HV(64,  8, avx2)
 FW_QPEL_HV(16, 10, avx2)
+
+BI_PEL_PROTOTYPE(qpel_hv, 16, 8, avx2);
+BI_PEL_PROTOTYPE(qpel_hv, 32, 8, avx2);
+BI_PEL_PROTOTYPE(qpel_hv, 48, 8, avx2);
+BI_PEL_PROTOTYPE(qpel_hv, 64, 8, avx2);
 
 #endif
 #endif
@@ -413,6 +427,10 @@ mc_rep_mixs_8(qpel_h ,  48, 32, 16, avx2, sse4)
 
 mc_rep_funcs(qpel_v, 8, 32, 64, avx2)
 mc_rep_mixs_8(qpel_v,  48, 32, 16, avx2, sse4)
+
+mc_rep_mixs_8(qpel_hv, 24, 16,  8, avx2, sse4)
+mc_rep_mix_8(qpel_hv,  48, 32, 16, avx2, avx2)
+mc_uni_rep_mix_8(qpel_hv, 48, 32, 16, avx2, avx2)
 
 mc_rep_funcs(qpel_h, 10, 16, 32, avx2)
 mc_rep_funcs(qpel_h, 10, 16, 48, avx2)
@@ -901,6 +919,11 @@ void ff_hevc_dsp_init_x86(HEVCDSPContext *c, const int bit_depth)
             c->idct_dc[3] = ff_hevc_idct_32x32_dc_8_avx2;
 
 #if ARCH_X86_64
+            c->hevc_v_loop_filter_chroma = ff_hevc_v_loop_filter_chroma_8_avx2;
+            c->hevc_h_loop_filter_chroma = ff_hevc_h_loop_filter_chroma_8_avx2;
+            c->hevc_v_loop_filter_luma   = ff_hevc_v_loop_filter_luma_8_avx2;
+            c->hevc_h_loop_filter_luma   = ff_hevc_h_loop_filter_luma_8_avx2;
+
             c->idct[2] = ff_hevc_idct_16x16_8_avx2;
             c->idct[3] = ff_hevc_idct_32x32_8_avx2;
             c->put_hevc_epel[7][0][0] = hevc_put_pel_pixels32_8_avx2;
@@ -986,6 +1009,24 @@ void ff_hevc_dsp_init_x86(HEVCDSPContext *c, const int bit_depth)
             c->put_hevc_qpel_bi[7][1][0] = ff_hevc_put_bi_qpel_v32_8_avx2;
             c->put_hevc_qpel_bi[8][1][0] = ff_hevc_put_bi_qpel_v48_8_avx2;
             c->put_hevc_qpel_bi[9][1][0] = ff_hevc_put_bi_qpel_v64_8_avx2;
+
+            c->put_hevc_qpel[5][1][1] = hevc_put_qpel_hv16_8_avx2;
+            c->put_hevc_qpel[6][1][1] = hevc_put_qpel_hv24_8_avx2;
+            c->put_hevc_qpel[7][1][1] = hevc_put_qpel_hv32_8_avx2;
+            c->put_hevc_qpel[8][1][1] = hevc_put_qpel_hv48_8_avx2;
+            c->put_hevc_qpel[9][1][1] = hevc_put_qpel_hv64_8_avx2;
+
+            c->put_hevc_qpel_uni[5][1][1] = hevc_put_uni_qpel_hv16_8_avx2;
+            c->put_hevc_qpel_uni[6][1][1] = hevc_put_uni_qpel_hv24_8_avx2;
+            c->put_hevc_qpel_uni[7][1][1] = hevc_put_uni_qpel_hv32_8_avx2;
+            c->put_hevc_qpel_uni[8][1][1] = hevc_put_uni_qpel_hv48_8_avx2;
+            c->put_hevc_qpel_uni[9][1][1] = hevc_put_uni_qpel_hv64_8_avx2;
+
+            c->put_hevc_qpel_bi[5][1][1] = ff_hevc_put_bi_qpel_hv16_8_avx2;
+            c->put_hevc_qpel_bi[6][1][1] = ff_hevc_put_bi_qpel_hv24_8_avx2;
+            c->put_hevc_qpel_bi[7][1][1] = ff_hevc_put_bi_qpel_hv32_8_avx2;
+            c->put_hevc_qpel_bi[8][1][1] = ff_hevc_put_bi_qpel_hv48_8_avx2;
+            c->put_hevc_qpel_bi[9][1][1] = ff_hevc_put_bi_qpel_hv64_8_avx2;
 #endif /* ARCH_X86_64 */
 
             SAO_BAND_INIT(8, avx2);
@@ -1080,6 +1121,11 @@ void ff_hevc_dsp_init_x86(HEVCDSPContext *c, const int bit_depth)
             c->idct_dc[3] = ff_hevc_idct_32x32_dc_10_avx2;
 
 #if ARCH_X86_64
+            c->hevc_v_loop_filter_chroma = ff_hevc_v_loop_filter_chroma_10_avx2;
+            c->hevc_h_loop_filter_chroma = ff_hevc_h_loop_filter_chroma_10_avx2;
+            c->hevc_v_loop_filter_luma   = ff_hevc_v_loop_filter_luma_10_avx2;
+            c->hevc_h_loop_filter_luma   = ff_hevc_h_loop_filter_luma_10_avx2;
+
             c->idct[2] = ff_hevc_idct_16x16_10_avx2;
             c->idct[3] = ff_hevc_idct_32x32_10_avx2;
             c->put_hevc_epel[5][0][0] = hevc_put_pel_pixels16_10_avx2;
@@ -1281,6 +1327,12 @@ void ff_hevc_dsp_init_x86(HEVCDSPContext *c, const int bit_depth)
             c->sao_band_filter[0] = ff_hevc_sao_band_filter_8_12_avx2;
         }
         if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+#if HAVE_AVX2_EXTERNAL && ARCH_X86_64
+            c->hevc_v_loop_filter_chroma = ff_hevc_v_loop_filter_chroma_12_avx2;
+            c->hevc_h_loop_filter_chroma = ff_hevc_h_loop_filter_chroma_12_avx2;
+            c->hevc_v_loop_filter_luma   = ff_hevc_v_loop_filter_luma_12_avx2;
+            c->hevc_h_loop_filter_luma   = ff_hevc_h_loop_filter_luma_12_avx2;
+#endif
             c->idct_dc[2] = ff_hevc_idct_16x16_dc_12_avx2;
             c->idct_dc[3] = ff_hevc_idct_32x32_dc_12_avx2;
 

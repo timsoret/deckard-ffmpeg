@@ -125,6 +125,10 @@ FW_PUT_SSE4(12)
     FW_PUT_TAP_AVX2(8, bitd)      \
 
 FW_PUT_AVX2( 8)
+FW_PUT(8tap_hv16,   8, avx2)
+FW_PUT(8tap_hv32,   8, avx2)
+FW_PUT(8tap_hv64,   8, avx2)
+FW_PUT(8tap_hv128,  8, avx2)
 FW_PUT_AVX2(10)
 FW_PUT_AVX2(12)
 
@@ -354,6 +358,10 @@ av_cold void ff_vvc_dsp_init_x86(VVCDSPContext *const c, const int bd)
             AVG_INIT(8, avx2);
             DMVR_INIT(8);
             MC_LINKS_AVX2(8);
+            PEL_LINK(c->inter.put, LUMA, 3, 1, 1, 8tap_hv16,  8, avx2);
+            PEL_LINK(c->inter.put, LUMA, 4, 1, 1, 8tap_hv32,  8, avx2);
+            PEL_LINK(c->inter.put, LUMA, 5, 1, 1, 8tap_hv64,  8, avx2);
+            PEL_LINK(c->inter.put, LUMA, 6, 1, 1, 8tap_hv128, 8, avx2);
             OF_INIT(8, avx2);
             SAD_INIT();
 

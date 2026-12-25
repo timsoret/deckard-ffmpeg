@@ -639,6 +639,165 @@ cglobal %1_put_uni_pixels%2_%3, 5, 5, 2, dst, dststride, src, srcstride, height
 %endif
 %endmacro
 
+; Even/odd 8-bit 8-tap horizontal AVX2 helper for HV (16px: low lane=even, high lane=odd)
+; Reads exact [srcq - 3 .. srcq + 19] (zero overread). Clobbers m0, m1, %1.
+%macro MC_8TAP_HV_H_EO8_AVX2 2 ; dst_reg_idx, h_filter_ptr
+    vmovdqu          xm%1, [srcq - 3]
+    vinserti128       m%1, m%1, [srcq - 2], 1
+    vpmaddubsw        m%1, m%1, [%2 + 0*32]
+    vmovdqu           xm0, [srcq - 1]
+    vinserti128        m0, m0, [srcq + 0], 1
+    vpmaddubsw         m0, m0, [%2 + 1*32]
+    vmovdqu           xm1, [srcq + 1]
+    vinserti128        m1, m1, [srcq + 2], 1
+    vpmaddubsw         m1, m1, [%2 + 2*32]
+    vpaddw            m%1, m%1, m0
+    vmovdqu           xm0, [srcq + 3]
+    vinserti128        m0, m0, [srcq + 4], 1
+    vpmaddubsw         m0, m0, [%2 + 3*32]
+    vpaddw             m1, m1, m0
+    vpaddw            m%1, m%1, m1
+%endmacro
+
+; 2-row sliding-window pair-interleaved vertical 8-tap 8-bit HV row helper
+%macro MC_8TAP_HV_V_ROW_8_AVX2 8 ; p0l, p0h, p1l, p1h, p2l, p2h, is_uni, dst_off
+    MC_8TAP_HV_H_EO8_AVX2 2, hfq
+    vpmaddwd           m0, %1, [vfq + 0*32]
+    vpmaddwd           m1, %2, [vfq + 0*32]
+    vpunpcklwd         %1, m3, m2
+    vpunpckhwd         %2, m3, m2
+    vmovdqa            m3, m2
+    vpmaddwd           m2, %3, [vfq + 1*32]
+    vpaddd             m0, m0, m2
+    vpmaddwd           m2, %4, [vfq + 1*32]
+    vpaddd             m1, m1, m2
+    vpmaddwd           m2, %5, [vfq + 2*32]
+    vpaddd             m0, m0, m2
+    vpmaddwd           m2, %6, [vfq + 2*32]
+    vpaddd             m1, m1, m2
+    vpmaddwd           m2, %1, [vfq + 3*32]
+    vpaddd             m0, m0, m2
+    vpmaddwd           m2, %2, [vfq + 3*32]
+    vpaddd             m1, m1, m2
+    vpsrad             m0, m0, 6
+    vpsrad             m1, m1, 6
+    vpackssdw          m0, m0, m1
+%if %7 == 0
+    vpermq             m0, m0, 0xD8
+    vpshufb            m0, m0, [pb_interleave_eo16]
+    vmovdqu   [dstq + %8], m0
+%else
+    vpmulhrsw          m0, m0, [scale_8]
+    vextracti128      xm1, m0, 1
+    vpackuswb         xm0, xm0, xm1
+    vpshufb           xm0, xm0, [pb_interleave_eo8]
+    vmovdqu   [dstq + %8], xm0
+%endif
+    vmovdqa            m0, %1
+    vmovdqa            m1, %2
+    vmovdqa            %1, %3
+    vmovdqa            %2, %4
+    vmovdqa            %3, %5
+    vmovdqa            %4, %6
+    vmovdqa            %5, m0
+    vmovdqa            %6, m1
+%endmacro
+
+%macro PUT_8TAP_HV_8_AVX2_FUNC 3 ; prefix, width (16/32/64/128), is_uni (0 or 1)
+%if %3 == 0
+%define %%fn %1_put_8tap_hv%2_8
+%assign %%dst_step 32
+%else
+%define %%fn %1_put_uni_8tap_hv%2_8
+%assign %%dst_step 16
+%endif
+%if %2 > 16
+cglobal %%fn, 7, 8, 16, 0 - (mmsize*8 + 32), dst, dststride, src, srcstride, height, hf, vf, r3src
+%else
+cglobal %%fn, 7, 8, 16, 0 - mmsize*8, dst, dststride, src, srcstride, height, hf, vf, r3src
+%endif
+    MC_8TAP_FILTER            8, hf, 0
+    lea                     hfq, [rsp]
+    MC_8TAP_FILTER           14, vf, 4*mmsize
+    lea                     vfq, [rsp + 4*mmsize]
+    lea                  r3srcq, [srcstrideq*3]
+    sub                    srcq, r3srcq
+%if %2 > 16
+    mov      [rsp + 8*32 +  0], dstq
+    mov      [rsp + 8*32 +  8], srcq
+    mov      [rsp + 8*32 + 16], heightd
+    mov dword [rsp + 8*32 + 24], %2 / 16
+.strip_loop:
+%endif
+    MC_8TAP_HV_H_EO8_AVX2     3, hfq
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO8_AVX2     2, hfq
+    add                    srcq, srcstrideq
+    vpunpcklwd               m4, m3, m2
+    vpunpckhwd               m5, m3, m2
+    vmovdqa                  m3, m2
+    MC_8TAP_HV_H_EO8_AVX2     2, hfq
+    add                    srcq, srcstrideq
+    vpunpcklwd              m10, m3, m2
+    vpunpckhwd              m11, m3, m2
+    vmovdqa                  m3, m2
+    MC_8TAP_HV_H_EO8_AVX2     2, hfq
+    add                    srcq, srcstrideq
+    vpunpcklwd               m6, m3, m2
+    vpunpckhwd               m7, m3, m2
+    vmovdqa                  m3, m2
+    MC_8TAP_HV_H_EO8_AVX2     2, hfq
+    add                    srcq, srcstrideq
+    vpunpcklwd              m12, m3, m2
+    vpunpckhwd              m13, m3, m2
+    vmovdqa                  m3, m2
+    MC_8TAP_HV_H_EO8_AVX2     2, hfq
+    add                    srcq, srcstrideq
+    vpunpcklwd               m8, m3, m2
+    vpunpckhwd               m9, m3, m2
+    vmovdqa                  m3, m2
+    MC_8TAP_HV_H_EO8_AVX2     2, hfq
+    add                    srcq, srcstrideq
+    vpunpcklwd              m14, m3, m2
+    vpunpckhwd              m15, m3, m2
+    vmovdqa                  m3, m2
+    sub                 heightd, 2
+    jl .tail
+ALIGN 32
+.loop:
+    MC_8TAP_HV_V_ROW_8_AVX2  m4, m5, m6, m7, m8, m9, %3, 0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_V_ROW_8_AVX2 m10, m11, m12, m13, m14, m15, %3, dststrideq
+    add                    srcq, srcstrideq
+    lea                    dstq, [dstq + dststrideq*2]
+    sub                 heightd, 2
+    jge .loop
+.tail:
+    test                heightd, 1
+    jz .strip_done
+    MC_8TAP_HV_V_ROW_8_AVX2  m4, m5, m6, m7, m8, m9, %3, 0
+.strip_done:
+%if %2 > 16
+    dec dword [rsp + 8*32 + 24]
+    jz .done
+    mov                    dstq, [rsp + 8*32 +  0]
+    add                    dstq, %%dst_step
+    mov       [rsp + 8*32 +  0], dstq
+    mov                    srcq, [rsp + 8*32 +  8]
+    add                    srcq, 16
+    mov       [rsp + 8*32 +  8], srcq
+    mov                 heightd, [rsp + 8*32 + 16]
+    jmp .strip_loop
+.done:
+%endif
+    RET
+%endmacro
+
+%macro H2656PUT_8TAP_HV_8_AVX2 1
+    PUT_8TAP_HV_8_AVX2_FUNC h2656, %1, 0
+    PUT_8TAP_HV_8_AVX2_FUNC h2656, %1, 1
+%endmacro
+
 ; Even/odd folded-load horizontal 8-tap AVX2 helper for HV (filters on stack at [hfq])
 %macro MC_8TAP_HV_H_EO_AVX2 1 ; bitdepth (>8) -> outputs m0 (packed eo words), clobbers m0..m7
     mova              m4, [hfq + 0*32]
@@ -1658,6 +1817,10 @@ H2656PUT_8TAP 32,  8
 H2656PUT_8TAP 16, 10
 H2656PUT_8TAP 16, 12
 
+H2656PUT_8TAP_HV_8_AVX2  16
+H2656PUT_8TAP_HV_8_AVX2  32
+H2656PUT_8TAP_HV_8_AVX2  64
+H2656PUT_8TAP_HV_8_AVX2 128
 H2656PUT_8TAP_HV 16, 10
 H2656PUT_8TAP_HV 16, 12
 
