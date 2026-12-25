@@ -223,7 +223,11 @@ static enum AVChannel thd_channel_layout_extract_channel(uint64_t channel_layout
 
 static VLC huff_vlc[3];
 #if VLC_BITS == 9
+#if ARCH_AARCH64
+static uint8_t huff_vlc_lut[3][2][512];
+#else
 static uint8_t huff_vlc_lut[3][512][2];
+#endif
 #endif
 
 /** Initialize static data, constant between all invocations of the codec. */
@@ -239,13 +243,16 @@ static av_cold void init_static(void)
                  &ff_mlp_huffman_tables[i][0][0], 2, 1, VLC_INIT_USE_STATIC);
 #if VLC_BITS == 9
         for (int j = 0; j < 512; j++) {
-            if (huff_vlc[i].table[j].len > 0) {
-                huff_vlc_lut[i][j][0] = (uint8_t)huff_vlc[i].table[j].len;
-                huff_vlc_lut[i][j][1] = (uint8_t)(int8_t)huff_vlc[i].table[j].sym;
-            } else {
-                huff_vlc_lut[i][j][0] = 0;
-                huff_vlc_lut[i][j][1] = (uint8_t)(int8_t)-1;
-            }
+            uint8_t len = (huff_vlc[i].table[j].len > 0) ? (uint8_t)huff_vlc[i].table[j].len : 0;
+            uint8_t sym = (huff_vlc[i].table[j].len > 0) ? (uint8_t)(int8_t)huff_vlc[i].table[j].sym
+                                                         : (uint8_t)(int8_t)-1;
+#if ARCH_AARCH64
+            huff_vlc_lut[i][0][j] = len;
+            huff_vlc_lut[i][1][j] = sym;
+#else
+            huff_vlc_lut[i][j][0] = len;
+            huff_vlc_lut[i][j][1] = sym;
+#endif
         }
 #endif
     }
@@ -1139,7 +1146,13 @@ static int read_block_data(MLPDecodeContext *m, GetBitContext *gbp,
                 max_sample_bits              += (cp->codebook ? 9 : 0) + lsb_bits;
             }
             int bitpos = gbp->index;
+#if ARCH_AARCH64
+            int safe_bit_limit = (max_sample_bits <= (AV_INPUT_BUFFER_PADDING_SIZE - 8) * 8)
+                               ? gbp->size_in_bits
+                               : gbp->size_in_bits - max_sample_bits - 64;
+#else
             int safe_bit_limit = gbp->size_in_bits - max_sample_bits - 64;
+#endif
             int decoded = m->dsp.mlp_read_huff_channels(gbp->buffer, &bitpos,
                                                         safe_bit_limit,
                                                         ch_params, nch,
