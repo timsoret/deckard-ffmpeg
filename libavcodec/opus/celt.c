@@ -134,7 +134,8 @@ void ff_celt_quant_bands(CeltFrame *f, OpusRangeCoder *rc)
 
 #define NORMC(bits) ((bits) << (f->channels - 1) << f->size >> 2)
 
-void ff_celt_bitalloc(CeltFrame *f, OpusRangeCoder *rc, int encode)
+static av_always_inline void celt_bitalloc_prefix(CeltFrame *f, OpusRangeCoder *rc,
+                                                  int encode, CeltBitallocState *st)
 {
     int i, j, low, high, total, done, bandbits, remaining, tbits_8ths;
     int skip_startband      = f->start_band;
@@ -142,7 +143,6 @@ void ff_celt_bitalloc(CeltFrame *f, OpusRangeCoder *rc, int encode)
     int intensitystereo_bit = 0;
     int dualstereo_bit      = 0;
     int dynalloc            = 6;
-    int extrabits           = 0;
 
     int boost[CELT_MAX_BANDS] = { 0 };
     int trim_offset[CELT_MAX_BANDS];
@@ -381,6 +381,22 @@ void ff_celt_bitalloc(CeltFrame *f, OpusRangeCoder *rc, int encode)
         total += f->pulses[j] = (allocation >= f->channels << 3) ? f->channels << 3 : 0;
     }
 
+    st->tbits_8ths          = tbits_8ths;
+    st->total               = total;
+    st->intensitystereo_bit = intensitystereo_bit;
+    st->dualstereo_bit      = dualstereo_bit;
+}
+
+static av_always_inline void celt_bitalloc_suffix(CeltFrame *f, OpusRangeCoder *rc,
+                                                  int encode, const CeltBitallocState *st)
+{
+    int i, bandbits, remaining;
+    int tbits_8ths          = st->tbits_8ths;
+    int total               = st->total;
+    int intensitystereo_bit = st->intensitystereo_bit;
+    int dualstereo_bit      = st->dualstereo_bit;
+    int extrabits           = 0;
+
     /* IS start band */
     if (encode) {
         if (intensitystereo_bit) {
@@ -481,4 +497,27 @@ void ff_celt_bitalloc(CeltFrame *f, OpusRangeCoder *rc, int encode)
         f->pulses[i]        = 0;
         f->fine_priority[i] = f->fine_bits[i] < 1;
     }
+}
+
+void ff_celt_bitalloc(CeltFrame *f, OpusRangeCoder *rc, int encode)
+{
+    CeltBitallocState st;
+    celt_bitalloc_prefix(f, rc, encode, &st);
+    celt_bitalloc_suffix(f, rc, encode, &st);
+}
+
+void ff_celt_bitalloc_prepare(CeltFrame *f, OpusRangeCoder *rc,
+                              CeltBitallocState *st)
+{
+    celt_bitalloc_prefix(f, rc, 1, st);
+    opus_rc_state_save(&st->rc_state, rc);
+    memcpy(st->pulses, f->pulses, sizeof(st->pulses));
+}
+
+void ff_celt_bitalloc_finish(CeltFrame *f, OpusRangeCoder *rc,
+                             const CeltBitallocState *st)
+{
+    opus_rc_state_restore(rc, &st->rc_state);
+    memcpy(f->pulses, st->pulses, sizeof(f->pulses));
+    celt_bitalloc_suffix(f, rc, 1, st);
 }

@@ -38,6 +38,7 @@ TX_DECL_FN(fft_sr_ns, neon)
 TX_DECL_FN(fft_pfa_15xM, neon)
 TX_DECL_FN(fft_pfa_15xM_ns, neon)
 TX_DECL_FN(mdct_inv, neon)
+TX_DECL_FN(mdct_fwd, neon)
 
 static av_cold int neon_init(AVTXContext *s, const FFTXCodelet *cd,
                              uint64_t flags, FFTXCodeletOptions *opts,
@@ -173,6 +174,47 @@ static av_cold int mdct_inv_init(AVTXContext *s, const FFTXCodelet *cd,
     return 0;
 }
 
+/* Forward MDCT: folded pre-rotation, in-place len/2 complex FFT, and
+ * post-rotation. Handles both power-of-two (AAC) and 15x2^k (Opus) sizes. */
+static av_cold int mdct_fwd_init(AVTXContext *s, const FFTXCodelet *cd,
+                                 uint64_t flags, FFTXCodeletOptions *opts,
+                                 int len, int inv, const void *scale)
+{
+    int ret;
+    FFTXCodeletOptions sub_opts = { .map_dir = FF_TX_MAP_GATHER };
+
+    if (len & 7)
+        return AVERROR(ENOSYS);
+
+    s->scale_d = *((const float *)scale);
+    s->scale_f = s->scale_d;
+
+    flags &= ~FF_TX_OUT_OF_PLACE; /* The subtransform is in-place */
+    flags |=  AV_TX_INPLACE;
+    flags |=  FF_TX_PRESHUFFLE;   /* This function handles the permute step */
+
+    if ((ret = ff_tx_init_subtx(s, TX_TYPE(FFT), flags, &sub_opts, len >> 1,
+                                inv, scale)))
+        return ret;
+
+    s->map = av_malloc((len >> 1)*sizeof(*s->map));
+    if (!s->map)
+        return AVERROR(ENOMEM);
+
+    /* Invert subtransform's gather map into scatter map for pre-rotation. */
+    for (int i = 0; i < (len >> 1); i++)
+        s->map[s->sub->map[i]] = i;
+
+    if ((ret = ff_tx_mdct_gen_exp_float(s, NULL)))
+        return ret;
+
+    /* Scratch buffer used when output stride != sizeof(float). */
+    if (!(s->tmp = av_malloc((len >> 1)*sizeof(*s->tmp))))
+        return AVERROR(ENOMEM);
+
+    return 0;
+}
+
 const FFTXCodelet * const ff_tx_codelet_list_float_aarch64[] = {
     TX_DEF(fft2,      FFT,  2,  2, 2, 0, 128, NULL,      neon, NEON, AV_TX_INPLACE, 0),
     TX_DEF(fft2,      FFT,  2,  2, 2, 0, 192, neon_init, neon, NEON, AV_TX_INPLACE | FF_TX_PRESHUFFLE, 0),
@@ -195,6 +237,7 @@ const FFTXCodelet * const ff_tx_codelet_list_float_aarch64[] = {
     TX_DEF(fft_pfa_15xM_ns, FFT, 60, TX_LEN_UNLIMITED, 15, 2, 192, fft_pfa_init, neon, NEON, AV_TX_INPLACE | FF_TX_PRESHUFFLE, 0),
 
     TX_DEF(mdct_inv, MDCT, 16, TX_LEN_UNLIMITED, 2, TX_FACTOR_ANY, 256, mdct_inv_init, neon, NEON, FF_TX_INVERSE_ONLY, 0),
+    TX_DEF(mdct_fwd, MDCT, 16, TX_LEN_UNLIMITED, 2, TX_FACTOR_ANY, 256, mdct_fwd_init, neon, NEON, FF_TX_FORWARD_ONLY, 0),
 
     NULL,
 };

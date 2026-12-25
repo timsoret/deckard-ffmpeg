@@ -202,6 +202,9 @@ static const CheckasmTest tests[] = {
     #if CONFIG_OPUS_DECODER
         { "opusdsp", checkasm_check_opusdsp },
     #endif
+    #if CONFIG_OPUS_ENCODER
+        { "celt_pvq", checkasm_check_celt_pvq },
+    #endif
     #if CONFIG_PIXBLOCKDSP
         { "pixblockdsp", checkasm_check_pixblockdsp },
     #endif

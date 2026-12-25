@@ -14,6 +14,7 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-blockdsp                                  \
                 fate-checkasm-bswapdsp                                  \
                 fate-checkasm-cavsdsp                                   \
+                fate-checkasm-celt_pvq                                  \
                 fate-checkasm-cfhddsp                                   \
                 fate-checkasm-cfhdencdsp                                \
                 fate-checkasm-crc                                       \

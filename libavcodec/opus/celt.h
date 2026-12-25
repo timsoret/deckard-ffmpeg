@@ -178,7 +178,23 @@ int ff_celt_decode_frame(CeltFrame *f, OpusRangeCoder *rc, float **output,
 /* Encode or decode CELT bands */
 void ff_celt_quant_bands(CeltFrame *f, OpusRangeCoder *rc);
 
+typedef struct CeltBitallocState {
+    OpusRangeCoderState rc_state;
+    int pulses[CELT_MAX_BANDS];
+    int tbits_8ths;
+    int total;
+    int intensitystereo_bit;
+    int dualstereo_bit;
+} CeltBitallocState;
+
 /* Encode or decode CELT bitallocation */
 void ff_celt_bitalloc(CeltFrame *f, OpusRangeCoder *rc, int encode);
+
+/* Split encoder bitallocation: prepare runs the IS/DS-independent prefix once
+ * per frame; finish runs only the IS/DS-dependent suffix for each candidate. */
+void ff_celt_bitalloc_prepare(CeltFrame *f, OpusRangeCoder *rc,
+                              CeltBitallocState *st);
+void ff_celt_bitalloc_finish(CeltFrame *f, OpusRangeCoder *rc,
+                             const CeltBitallocState *st);
 
 #endif /* AVCODEC_OPUS_CELT_H */

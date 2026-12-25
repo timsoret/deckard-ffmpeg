@@ -944,6 +944,204 @@ function ff_tx_mdct_inv_float_neon, export=1
         ret
 endfunc
 
+// Forward MDCT (see ff_tx_mdct_fwd): folded pre-rotation, in-place N/2pt FFT,
+// post-rotation. Handles N % 8 == 0 (including AAC 128/1024 and Opus 120..960).
+// When stride == 4, runs in-place in user out; when stride != 4, runs in s->tmp
+// so strided output never clobbers interleaved blocks or unread FFT bins.
+// AVTXContext offsets: len=0, map=8, exp=16, tmp=24, sub=32, fn=40.
+function ff_tx_mdct_fwd_float_neon, export=1
+        AARCH64_SIGN_LINK_REGISTER
+        stp             x29, x30, [sp, #-64]!
+        mov             x29, sp
+        stp             x19, x20, [sp, #16]
+        stp             x21, x22, [sp, #32]
+        stp             x23, x24, [sp, #48]
+
+        mov             x20, x0                     // ctx
+        mov             x23, x1                     // user out
+        mov             x24, x3                     // user stride (bytes)
+        cmp             x3,  #4
+        b.eq            10f
+        ldr             x19, [x0, #24]              // z = s->tmp (strided output)
+        b               11f
+10:
+        mov             x19, x1                     // z = user out (contiguous)
+11:
+        ldr             w21, [x0, #0]               // N
+        ldr             x22, [x0, #16]              // exp
+        ldr             x4,  [x0, #8]               // map_lo (scatter)
+
+        // Pre-rotation pointers around len2 (in + 2*N) and 3*len2 (in + 6*N)
+        add             x6,  x2,  x21, lsl #1       // pB: ascending from len2
+        sub             x5,  x6,  #16               // pA: descending from len2
+        add             x8,  x6,  x21, lsl #2       // pD: ascending from 3*len2
+        sub             x7,  x8,  #16               // pC: descending from 3*len2
+
+        mov             x9,  x22                    // exp_lo: ascending from exp[0]
+        add             x10, x22, x21, lsl #2
+        sub             x10, x10, #16               // exp_hi: descending from exp[len2-2]
+        add             x11, x4,  x21, lsl #1
+        sub             x11, x11, #8                // map_hi: descending from map[len2-2]
+
+        lsr             w12, w21, #3                // len4 / 2 iterations (>= 2)
+1:
+        ld2             { v0.2s, v1.2s }, [x5]      // A: e=[e1,e0], o=[o1,o0]
+        sub             x5,  x5,  #16
+        ld2             { v2.2s, v3.2s }, [x6], #16 // B: E=[E0,E1], O=[O0,O1]
+        ld2             { v4.2s, v5.2s }, [x7]      // C: ce=[ce1,ce0], co=[co1,co0]
+        sub             x7,  x7,  #16
+        ld2             { v6.2s, v7.2s }, [x8], #16 // D: DE=[DE0,DE1], DO=[DO0,DO1]
+
+        rev64           v1.2s,  v1.2s               // [o0, o1]
+        rev64           v3.2s,  v3.2s               // [O1, O0]
+        rev64           v5.2s,  v5.2s               // [co0, co1]
+        rev64           v7.2s,  v7.2s               // [DO1, DO0]
+
+        fsub            v16.2s, v1.2s,  v2.2s       // re_lo  = [o0-E0, o1-E1]
+        fsub            v17.2s, v0.2s,  v3.2s       // im_hi  = [e1-O1, e0-O0] (asc i_hi)
+        fadd            v18.2s, v6.2s,  v5.2s       // pim_lo = [DE0+co0, DE1+co1] = -im_lo
+        fadd            v19.2s, v4.2s,  v7.2s       // pre_hi = [ce1+DO1, ce0+DO0] = -re_hi (asc i_hi)
+
+        ld2             { v20.2s, v21.2s }, [x9], #16 // exp_lo: er, ei
+        ld2             { v22.2s, v23.2s }, [x10]     // exp_hi: er, ei (asc i_hi)
+        sub             x10, x10, #16
+
+        fmul            v24.2s, v16.2s, v21.2s      // re_lo * ei
+        fmul            v25.2s, v16.2s, v20.2s      // re_lo * er
+        fmul            v26.2s, v17.2s, v22.2s      // im_hi * er
+        fmul            v27.2s, v19.2s, v22.2s      // pre_hi * er
+        fmls            v24.2s, v18.2s, v20.2s      // z_lo.re = re_lo*ei - pim_lo*er
+        fmla            v25.2s, v18.2s, v21.2s      // z_lo.im = re_lo*er + pim_lo*ei
+        fmls            v26.2s, v19.2s, v23.2s      // z_hi.re = im_hi*er - pre_hi*ei
+        fmla            v27.2s, v17.2s, v23.2s      // pre_hi*er + im_hi*ei
+        fneg            v27.2s, v27.2s              // z_hi.im = -(pre_hi*er + im_hi*ei)
+
+        ldp             w13, w14, [x4], #8          // map_lo[m, m+1]
+        zip1            v0.2s,  v24.2s, v25.2s      // z_lo[0]
+        zip2            v1.2s,  v24.2s, v25.2s      // z_lo[1]
+        str             d0,  [x19, w13, uxtw #3]
+        str             d1,  [x19, w14, uxtw #3]
+
+        ldp             w15, w16, [x11]             // map_hi[i_hi, i_hi+1]
+        sub             x11, x11, #8
+        zip1            v2.2s,  v26.2s, v27.2s      // z_hi[0] (i_hi)
+        zip2            v3.2s,  v26.2s, v27.2s      // z_hi[1] (i_hi+1)
+        str             d2,  [x19, w15, uxtw #3]
+        str             d3,  [x19, w16, uxtw #3]
+
+        subs            w12, w12, #1
+        b.gt            1b
+
+        // In-place N/2pt complex FFT on z (x19)
+        ldr             x5,  [x20, #40]             // fn[0]
+        ldr             x0,  [x20, #32]             // sub[0]
+        mov             x1,  x19
+        mov             x2,  x19
+        mov             x3,  #8
+        blr             x5
+
+        // Post-rotation over symmetric pairs (i0 = len4+i, i1 = len4-1-i),
+        // 2 pairs/iter (len4 is always even since N % 8 == 0).
+        add             x8,  x19, x21, lsl #1       // p_i0 = z + len4
+        sub             x9,  x8,  #16               // p_i1 = z + len4 - 2
+        add             x10, x22, x21, lsl #1       // e_i0 = exp + len4
+        sub             x11, x10, #16               // e_i1 = exp + len4 - 2
+        lsr             w12, w21, #3                // len4 / 2 pairs of pairs
+
+        cmp             x24, #4
+        b.ne            3f
+
+        // Contiguous output (stride == 4, x19 == user out)
+2:
+        ld2             { v0.2s, v1.2s }, [x8]      // z_i0: re, im
+        ld2             { v2.2s, v3.2s }, [x9]      // z_i1: re, im
+        ld2             { v4.2s, v5.2s }, [x10], #16 // e_i0: er, ei
+        ld2             { v6.2s, v7.2s }, [x11]     // e_i1: er, ei
+        sub             x11, x11, #16
+
+        fmul            v16.2s, v0.2s, v4.2s        // A0: r0*er0
+        fmul            v17.2s, v0.2s, v5.2s        // B0: r0*ei0
+        fmul            v18.2s, v2.2s, v6.2s        // A1: r1*er1
+        fmul            v19.2s, v2.2s, v7.2s        // B1: r1*ei1
+        fmla            v16.2s, v1.2s, v5.2s        // A0 = r0*er0 + i0*ei0
+        fmls            v17.2s, v1.2s, v4.2s        // B0 = r0*ei0 - i0*er0
+        fmla            v18.2s, v3.2s, v7.2s        // A1 = r1*er1 + i1*ei1
+        fmls            v19.2s, v3.2s, v6.2s        // B1 = r1*ei1 - i1*er1
+
+        rev64           v19.2s, v19.2s              // [B1(i1), B1(i1-1)]
+        rev64           v17.2s, v17.2s              // [B0(i0+1), B0(i0)]
+        zip1            v0.4s,  v16.4s, v19.4s      // dst[2*i0 .. 2*i0+3]
+        zip1            v2.4s,  v18.4s, v17.4s      // dst[2*(i1-1) .. 2*i1+1]
+
+        st1             { v0.4s }, [x8], #16
+        st1             { v2.4s }, [x9]
+        sub             x9,  x9,  #16
+
+        subs            w12, w12, #1
+        b.gt            2b
+        b               9f
+
+        // Strided output (stride != 4): read from z (x19), store strided to x23
+3:
+        lsr             w13, w21, #1                // len2 = 2*len4
+        madd            x14, x13, x24, x23          // d_i0 = user_out + len2*stride
+        sub             x15, x14, x24, lsl #2       // d_i1 = user_out + (len2 - 4)*stride
+        lsl             x16, x24, #1                // 2*stride
+        add             x17, x24, x16               // 3*stride
+4:
+        ld2             { v0.2s, v1.2s }, [x8], #16
+        ld2             { v2.2s, v3.2s }, [x9]
+        sub             x9,  x9,  #16
+        ld2             { v4.2s, v5.2s }, [x10], #16
+        ld2             { v6.2s, v7.2s }, [x11]
+        sub             x11, x11, #16
+
+        fmul            v16.2s, v0.2s, v4.2s
+        fmul            v17.2s, v0.2s, v5.2s
+        fmul            v18.2s, v2.2s, v6.2s
+        fmul            v19.2s, v2.2s, v7.2s
+        fmla            v16.2s, v1.2s, v5.2s
+        fmls            v17.2s, v1.2s, v4.2s
+        fmla            v18.2s, v3.2s, v7.2s
+        fmls            v19.2s, v3.2s, v6.2s
+
+        rev64           v19.2s, v19.2s
+        rev64           v17.2s, v17.2s
+        zip1            v0.4s,  v16.4s, v19.4s
+        zip1            v2.4s,  v18.4s, v17.4s
+
+        mov             w4,  v0.s[0]
+        mov             w5,  v0.s[1]
+        mov             w6,  v0.s[2]
+        mov             w7,  v0.s[3]
+        str             w4,  [x14]
+        str             w5,  [x14, x24]
+        str             w6,  [x14, x16]
+        str             w7,  [x14, x17]
+        add             x14, x14, x24, lsl #2
+
+        mov             w4,  v2.s[0]
+        mov             w5,  v2.s[1]
+        mov             w6,  v2.s[2]
+        mov             w7,  v2.s[3]
+        str             w4,  [x15]
+        str             w5,  [x15, x24]
+        str             w6,  [x15, x16]
+        str             w7,  [x15, x17]
+        sub             x15, x15, x24, lsl #2
+
+        subs            w12, w12, #1
+        b.gt            4b
+
+9:
+        ldp             x19, x20, [sp, #16]
+        ldp             x21, x22, [sp, #32]
+        ldp             x23, x24, [sp, #48]
+        ldp             x29, x30, [sp], #64
+        AARCH64_VALIDATE_LINK_REGISTER
+        ret
+endfunc
+
 .macro SETUP_SR_RECOMB len, re, im, dec
         ldr             w5, =(\len - 4*7)
         movrel          \re, X(ff_tx_tab_\len\()_float)

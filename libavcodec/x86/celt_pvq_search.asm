@@ -40,6 +40,17 @@ const_int32_offsets:
                         %rep 8
                                 dd $-const_int32_offsets
                         %endrep
+
+const_float_abs_mask_16:  times 16 dd 0x7fffffff
+const_float_0_5_16:       times 16 dd 0.5
+const_float_1_16:         times 16 dd 1.0
+const_float_sign_mask_16: times 16 dd 0x80000000
+const_load_mask_16:       times 16 dd 0xffffffff
+                          times 16 dd 0x00000000
+const_idx_0_15:           dd 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+const_byte_offsets_16:    dd 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60
+const_k16_mask:           dw 0x0000, 0x0001, 0x0003, 0x0007, 0x000f, 0x001f, 0x003f, 0x007f
+                          dw 0x00ff, 0x01ff, 0x03ff, 0x07ff, 0x0fff, 0x1fff, 0x3fff, 0x7fff, 0xffff
 SECTION .text
 
 ;
@@ -382,3 +393,1221 @@ PVQ_FAST_SEARCH _approx
 
 INIT_XMM avx
 PVQ_FAST_SEARCH _exact
+
+; =============================================================================
+; x86-64 AVX2+FMA3 PVQ search:
+;   - N <= 4: register-resident XMM fast path (zero memory access in search)
+;   - 4 < N <= 8: register-resident YMM fast path (8/21 CELT bands, zero spills)
+;   - N > 8: 256-bit 8f/iter with vfmadd231ps, vmaskmovps tail (zero overread)
+; =============================================================================
+%if ARCH_X86_64
+
+; Horizontal sum of YMM float register into all lanes of dst (broadcast).
+%macro HSUMPS_YMM_BCAST 2 ; dst, tmp
+    vextractf128 xm%2, m%1, 1
+    vaddps       xm%1, xm%1, xm%2
+    vmovhlps     xm%2, xm%1, xm%1
+    vaddps       xm%1, xm%1, xm%2
+    vshufps      xm%2, xm%1, xm%1, 1
+    vaddss       xm%1, xm%1, xm%2
+    vbroadcastss m%1,  xm%1
+%endmacro
+
+%macro HSUMPS_XMM_BCAST 2 ; dst, tmp
+    vmovhlps     xm%2, xm%1, xm%1
+    vaddps       xm%1, xm%1, xm%2
+    vshufps      xm%2, xm%1, xm%1, 1
+    vaddss       xm%1, xm%1, xm%2
+    vbroadcastss xm%1, xm%1
+%endmacro
+
+%macro HADDD_YMM 2 ; dst, tmp
+    vextracti128 xm%2, m%1, 1
+    vpaddd       xm%1, xm%1, xm%2
+    vpshufd      xm%2, xm%1, q1032
+    vpaddd       xm%1, xm%1, xm%2
+    vpshufd      xm%2, xm%1, q0101
+    vpaddd       xm%1, xm%1, xm%2
+%endmacro
+
+%macro HADDD_XMM 2 ; dst, tmp
+    vpshufd      xm%2, xm%1, q1032
+    vpaddd       xm%1, xm%1, xm%2
+    vpshufd      xm%2, xm%1, q0101
+    vpaddd       xm%1, xm%1, xm%2
+%endmacro
+
+%macro AVX2_GEN_PULSES_SEARCH 1 ; add or sub
+    vaddps       m6, m6, m8             ; Syy_half += 0.5
+    vpxor        m1, m1, m1             ; max_idx (byte offset)
+    vxorps       m3, m3, m3             ; p_max
+    xor          r4d, r4d
+align 16
+%%dist_loop:
+    vmovd        xm2, r4d
+    vpbroadcastd m2, xm2
+%ifidn %1, add
+    vmovups      m4, [outYq + r4]       ; Y[i]
+    vmovaps      m5, [rsp + r4]         ; tmpX[i]
+    vaddps       m4, m4, m6
+    vaddps       m5, m5, m7
+%else
+    vmovups      m5, [outYq + r4]       ; Y[i]
+    vxorps       m0, m0, m0
+    vcmpps       m0, m0, m5, 1          ; 0 < Y
+    vsubps       m4, m6, m5
+    vsubps       m5, m7, [rsp + r4]
+    vandps       m5, m5, m0
+%endif
+    vmulps       m5, m5, m5
+    vdivps       m5, m5, m4
+    vcmpps       m0, m3, m5, 1          ; p_max < p
+    vmaxps       m3, m3, m5
+    vpand        m2, m2, m0
+    vpmaxsd      m1, m1, m2
+
+    add          r4d, 32
+    cmp          r4d, r5d               ; r5d = Nd - 32 (tail chunk offset)
+    jb           %%dist_loop
+
+    ; Peeled tail chunk at r4d == Nd - 32
+    vmovd        xm2, r4d
+    vpbroadcastd m2, xm2
+%ifidn %1, add
+    vmovups      m4, [outYq + r4]
+    vmovaps      m5, [rsp + r4]
+    vaddps       m4, m4, m6
+    vaddps       m5, m5, m7
+    vmulps       m5, m5, m5
+    vdivps       m5, m5, m4
+    vandps       m5, m5, m11            ; zero padding lanes
+%else
+    vmovups      m5, [outYq + r4]
+    vxorps       m0, m0, m0
+    vcmpps       m0, m0, m5, 1
+    vsubps       m4, m6, m5
+    vsubps       m5, m7, [rsp + r4]
+    vandps       m5, m5, m0
+    vmulps       m5, m5, m5
+    vdivps       m5, m5, m4
+%endif
+    vcmpps       m0, m3, m5, 1
+    vmaxps       m3, m3, m5
+    vpand        m2, m2, m0
+    vpmaxsd      m1, m1, m2
+
+    vpor         m1, m1, m10            ; add per-lane byte offsets 0..28
+    vmovdqa      m4, m1
+
+    ; 8 -> 4
+    vextractf128 xm5, m3, 1
+    vextracti128 xm2, m1, 1
+    vcmpltps     xm0, xm3, xm5
+    vblendvps    xm3, xm3, xm5, xm0
+    vblendvps    xm1, xm1, xm2, xm0
+    ; 4 -> 2
+    vmovhlps     xm5, xm3, xm3
+    vpshufd      xm2, xm1, q3232
+    vcmpltps     xm0, xm3, xm5
+    vblendvps    xm3, xm3, xm5, xm0
+    vblendvps    xm1, xm1, xm2, xm0
+    ; 2 -> 1
+    vshufps      xm0, xm3, xm3, q1111
+    vpshufd      xm2, xm1, q1111
+    vcmpltss     xm5, xm3, xm0
+    vblendvps    xm1, xm1, xm2, xm5
+
+    vmovd        r4d, xm1               ; winning byte offset (zero-extended)
+    vbroadcastss m3, [rsp + r4]
+    v%{1}ps      m7, m7, m3             ; Sxy +/-= tmpX[max_idx]
+    vbroadcastss m5, [outYq + r4]
+    v%{1}ps      m6, m6, m5             ; Syy_half +/-= tmpY[max_idx]
+
+    vpbroadcastd m1, xm1
+    vpcmpeqd     m1, m1, m4             ; 1-hot matching lane
+    and          r4d, ~31
+    vmovups      m5, [outYq + r4]
+    vandps       m1, m1, m9             ; 1.0 in winning lane
+    v%{1}ps      m5, m5, m1
+    vmovups      [outYq + r4], m5
+%endmacro
+
+INIT_YMM avx2
+cglobal pvq_search_exact, 4, 7, 13, -256*4, inX, outY, K, N
+    cmp          Nd, 8
+    jg           .general
+    cmp          Nd, 4
+    jle          .n4
+
+; --- Register-resident 5 <= N <= 8 (single YMM, zero mem traffic in search) ---
+.n8:
+    mov          r4d, Nd
+    shl          r4d, 2
+    lea          r5, [const_load_mask_16 + 64]
+    sub          r5, r4
+    vmovdqu      m10, [r5]              ; active lane mask (kept in m10 until search, then m11=absX, m12=Y)
+    vmaskmovps   m1, m10, [inXq]        ; origX (lanes >= N zeroed)
+    vandps       m11, m1, [const_float_abs_mask_16] ; absX
+
+    vextractf128 xm0, m11, 1
+    vaddps       xm1, xm11, xm0
+    vmovhlps     xm0, xm1, xm1
+    vaddps       xm1, xm1, xm0
+    vshufps      xm0, xm1, xm1, 1
+    vaddss       xm1, xm1, xm0          ; Sx
+    vxorps       xm0, xm0, xm0
+    vcomiss      xm0, xm1
+    jz           .zero_n8
+
+    vcvtsi2ss    xm0, xm0, Kd
+    vdivss       xm0, xm0, xm1
+    vbroadcastss m0, xm0                ; res
+
+    vmulps       m12, m0, m11
+    vcvtps2dq    m5, m12                ; int y
+    vcvtdq2ps    m12, m5                ; float Y
+    vmulps       m6, m12, m12           ; Y*Y
+    HSUMPS_YMM_BCAST 6, 1               ; Syy
+    HADDD_YMM    5, 4                   ; Sy
+    vmovd        r4d, xm5
+    sub          Kd, r4d
+    jz           .n8_finish
+
+    vmulps       m7, m11, m12           ; absX*Y
+    HSUMPS_YMM_BCAST 7, 0               ; Sxy
+    vmovaps      m8, [const_float_0_5_16]
+    vmovaps      m9, [const_float_1_16]
+    vmovaps      [rsp], m10             ; stash active mask only if loop runs
+    vmovdqa      m10, [const_idx_0_15]
+    vmulps       m6, m6, m8             ; Syy_half
+    jc           .n8_sub_loop
+
+align 16
+.n8_add_loop:
+    vaddps       m6, m6, m8
+    vaddps       m4, m6, m12
+    vaddps       m5, m7, m11
+    vmulps       m5, m5, m5
+    vdivps       m5, m5, m4
+    vandps       m5, m5, [rsp]
+
+    vextractf128 xm0, m5, 1
+    vextracti128 xm2, m10, 1
+    vcmpltps     xm1, xm5, xm0
+    vblendvps    xm3, xm5, xm0, xm1
+    vblendvps    xm2, xm10, xm2, xm1
+
+    vmovhlps     xm0, xm3, xm3
+    vpshufd      xm4, xm2, q3232
+    vcmpltps     xm1, xm3, xm0
+    vblendvps    xm3, xm3, xm0, xm1
+    vblendvps    xm2, xm2, xm4, xm1
+
+    vshufps      xm0, xm3, xm3, q1111
+    vpshufd      xm4, xm2, q1111
+    vcmpltss     xm1, xm3, xm0
+    vblendvps    xm2, xm2, xm4, xm1
+
+    vpbroadcastd m2, xm2
+    vpermps      m3, m2, m11
+    vpermps      m4, m2, m12
+    vaddps       m7, m7, m3
+    vaddps       m6, m6, m4
+    vpcmpeqd     m1, m2, m10
+    vandps       m1, m1, m9
+    vaddps       m12, m12, m1
+
+    sub          Kd, 1
+    jnz          .n8_add_loop
+    vaddps       m6, m6, m6
+    vmovaps      m10, [rsp]
+    jmp          .n8_finish
+
+align 16
+.n8_sub_loop:
+    vaddps       m6, m6, m8
+    vsubps       m4, m6, m12
+    vsubps       m5, m7, m11
+    vxorps       m0, m0, m0
+    vcmpltps     m0, m0, m12
+    vandps       m5, m5, m0
+    vmulps       m5, m5, m5
+    vdivps       m5, m5, m4
+
+    vextractf128 xm0, m5, 1
+    vextracti128 xm2, m10, 1
+    vcmpltps     xm1, xm5, xm0
+    vblendvps    xm3, xm5, xm0, xm1
+    vblendvps    xm2, xm10, xm2, xm1
+
+    vmovhlps     xm0, xm3, xm3
+    vpshufd      xm4, xm2, q3232
+    vcmpltps     xm1, xm3, xm0
+    vblendvps    xm3, xm3, xm0, xm1
+    vblendvps    xm2, xm2, xm4, xm1
+
+    vshufps      xm0, xm3, xm3, q1111
+    vpshufd      xm4, xm2, q1111
+    vcmpltss     xm1, xm3, xm0
+    vblendvps    xm2, xm2, xm4, xm1
+
+    vpbroadcastd m2, xm2
+    vpermps      m3, m2, m11
+    vpermps      m4, m2, m12
+    vsubps       m7, m7, m3
+    vsubps       m6, m6, m4
+    vpcmpeqd     m1, m2, m10
+    vandps       m1, m1, m9
+    vsubps       m12, m12, m1
+
+    add          Kd, 1
+    jnz          .n8_sub_loop
+    vaddps       m6, m6, m6
+    vmovaps      m10, [rsp]
+
+.n8_finish:
+    vmaskmovps   m1, m10, [inXq]
+    vandps       m1, m1, [const_float_sign_mask_16]
+    vorps        m12, m12, m1
+    vcvtps2dq    m12, m12
+    vmovups      [outYq], m12
+    vmovaps      xm0, xm6
+    RET
+
+.zero_n8:
+    vxorps       m0, m0, m0
+    vmovups      [outYq], m0
+    vmovss       xm0, [const_float_1_16]
+    RET
+
+; --- Register-resident 1 <= N <= 4 (single XMM, zero mem traffic in search) ---
+align 16
+.n4:
+    mov          r4d, Nd
+    shl          r4d, 2
+    lea          r5, [const_load_mask_16 + 64]
+    sub          r5, r4
+    vmovdqu      xm10, [r5]
+    vmaskmovps   xm1, xm10, [inXq]
+    vandps       xm11, xm1, [const_float_abs_mask_16]
+
+    vmovhlps     xm0, xm11, xm11
+    vaddps       xm1, xm11, xm0
+    vshufps      xm0, xm1, xm1, 1
+    vaddss       xm1, xm1, xm0
+    vxorps       xm0, xm0, xm0
+    vcomiss      xm0, xm1
+    jz           .zero_n4
+
+    vcvtsi2ss    xm0, xm0, Kd
+    vdivss       xm0, xm0, xm1
+    vbroadcastss xm0, xm0
+
+    vmulps       xm12, xm0, xm11
+    vcvtps2dq    xm5, xm12
+    vcvtdq2ps    xm12, xm5
+    vmulps       xm6, xm12, xm12
+    HSUMPS_XMM_BCAST 6, 1
+    HADDD_XMM    5, 4
+    vmovd        r4d, xm5
+    sub          Kd, r4d
+    jz           .n4_finish
+
+    vmulps       xm7, xm11, xm12
+    HSUMPS_XMM_BCAST 7, 0
+    vmovaps      xm8, [const_float_0_5_16]
+    vmovaps      xm9, [const_float_1_16]
+    vmovaps      [rsp], xm10
+    vmovdqa      xm10, [const_idx_0_15]
+    vmulps       xm6, xm6, xm8
+    jc           .n4_sub_loop
+
+align 16
+.n4_add_loop:
+    vaddps       xm6, xm6, xm8
+    vaddps       xm4, xm6, xm12
+    vaddps       xm5, xm7, xm11
+    vmulps       xm5, xm5, xm5
+    vdivps       xm5, xm5, xm4
+    vandps       xm5, xm5, [rsp]
+
+    vmovhlps     xm0, xm5, xm5
+    vpshufd      xm2, xm10, q3232
+    vcmpltps     xm1, xm5, xm0
+    vblendvps    xm3, xm5, xm0, xm1
+    vblendvps    xm2, xm10, xm2, xm1
+
+    vshufps      xm0, xm3, xm3, q1111
+    vpshufd      xm4, xm2, q1111
+    vcmpltss     xm1, xm3, xm0
+    vblendvps    xm2, xm2, xm4, xm1
+
+    vpbroadcastd xm2, xm2
+    vpermilps    xm3, xm11, xm2
+    vpermilps    xm4, xm12, xm2
+    vaddps       xm7, xm7, xm3
+    vaddps       xm6, xm6, xm4
+    vpcmpeqd     xm1, xm2, xm10
+    vandps       xm1, xm1, xm9
+    vaddps       xm12, xm12, xm1
+
+    sub          Kd, 1
+    jnz          .n4_add_loop
+    vaddps       xm6, xm6, xm6
+    vmovaps      xm10, [rsp]
+    jmp          .n4_finish
+
+align 16
+.n4_sub_loop:
+    vaddps       xm6, xm6, xm8
+    vsubps       xm4, xm6, xm12
+    vsubps       xm5, xm7, xm11
+    vxorps       xm0, xm0, xm0
+    vcmpltps     xm0, xm0, xm12
+    vandps       xm5, xm5, xm0
+    vmulps       xm5, xm5, xm5
+    vdivps       xm5, xm5, xm4
+
+    vmovhlps     xm0, xm5, xm5
+    vpshufd      xm2, xm10, q3232
+    vcmpltps     xm1, xm5, xm0
+    vblendvps    xm3, xm5, xm0, xm1
+    vblendvps    xm2, xm10, xm2, xm1
+
+    vshufps      xm0, xm3, xm3, q1111
+    vpshufd      xm4, xm2, q1111
+    vcmpltss     xm1, xm3, xm0
+    vblendvps    xm2, xm2, xm4, xm1
+
+    vpbroadcastd xm2, xm2
+    vpermilps    xm3, xm11, xm2
+    vpermilps    xm4, xm12, xm2
+    vsubps       xm7, xm7, xm3
+    vsubps       xm6, xm6, xm4
+    vpcmpeqd     xm1, xm2, xm10
+    vandps       xm1, xm1, xm9
+    vsubps       xm12, xm12, xm1
+
+    add          Kd, 1
+    jnz          .n4_sub_loop
+    vaddps       xm6, xm6, xm6
+    vmovaps      xm10, [rsp]
+
+.n4_finish:
+    vmaskmovps   xm1, xm10, [inXq]
+    vandps       xm1, xm1, [const_float_sign_mask_16]
+    vorps        xm12, xm12, xm1
+    vcvtps2dq    xm12, xm12
+    vmovups      [outYq], xm12
+    vmovaps      xm0, xm6
+    RET
+
+.zero_n4:
+    vxorps       xm0, xm0, xm0
+    vmovups      [outYq], xm0
+    vmovss       xm0, [const_float_1_16]
+    RET
+
+; --- General path: N > 8 (8f/iter, FMA3, zero overread) ---
+align 16
+.general:
+    ; Compute tail count in 1..8 -> m11 tail mask
+    lea          r4d, [Nd - 1]
+    and          r4d, 7
+    add          r4d, 1                 ; tail_count in 1..8
+    shl          r4d, 2                 ; tail_bytes in 4..32
+    lea          r5, [const_load_mask_16 + 64]
+    sub          r5, r4
+    vmovdqu      m11, [r5]
+
+    add          Nd, 7
+    and          Nd, ~7
+    shl          Nd, 2                  ; Nd = aligned byte length (>= 64)
+    lea          r5d, [Nd - 32]         ; tail chunk byte offset (>= 32)
+
+    vmovaps      m0, [const_float_abs_mask_16]
+    mov          r4d, r5d
+    vmaskmovps   m1, m11, [inXq + r4]
+    vandps       m1, m1, m0
+    vmovaps      [rsp + r4], m1
+align 16
+.gen_abs_loop:
+    sub          r4d, 32
+    jc           .gen_abs_done
+    vmovups      m2, [inXq + r4]
+    vandps       m2, m2, m0
+    vmovaps      [rsp + r4], m2
+    vaddps       m1, m1, m2
+    jmp          .gen_abs_loop
+
+.gen_abs_done:
+    vextractf128 xm0, m1, 1
+    vaddps       xm1, xm1, xm0
+    vmovhlps     xm0, xm1, xm1
+    vaddps       xm1, xm1, xm0
+    vshufps      xm0, xm1, xm1, 1
+    vaddss       xm1, xm1, xm0
+    vxorps       xm0, xm0, xm0
+    vcomiss      xm0, xm1
+    jz           .gen_zero
+
+    vcvtsi2ss    xm0, xm0, Kd
+    vdivss       xm0, xm0, xm1
+    vbroadcastss m0, xm0
+
+    mov          r4d, r5d
+    vpxor        m5, m5, m5             ; Sy
+    vxorps       m6, m6, m6             ; Syy
+    vxorps       m7, m7, m7             ; Sxy
+align 16
+.gen_guess_loop:
+    vmovaps      m1, [rsp + r4]
+    vmulps       m2, m0, m1
+    vcvtps2dq    m2, m2
+    vpaddd       m5, m5, m2
+    vcvtdq2ps    m2, m2
+    vmovups      [outYq + r4], m2
+    vfmadd231ps  m7, m1, m2             ; Sxy += absX * Y
+    vfmadd231ps  m6, m2, m2             ; Syy += Y * Y
+    sub          r4d, 32
+    jnc          .gen_guess_loop
+
+    HSUMPS_YMM_BCAST 6, 1
+    HADDD_YMM    5, 4
+    vmovd        r4d, xm5
+    sub          Kd, r4d
+    jz           .gen_finish
+
+    vmovaps      m8, [const_float_0_5_16]
+    vmovaps      m9, [const_float_1_16]
+    vmovdqa      m10, [const_byte_offsets_16]
+    HSUMPS_YMM_BCAST 7, 0
+    vmulps       m6, m6, m8
+    jc           .gen_sub_loop
+
+align 16
+.gen_add_loop:
+    AVX2_GEN_PULSES_SEARCH add
+    sub          Kd, 1
+    jnz          .gen_add_loop
+    vaddps       m6, m6, m6
+    jmp          .gen_finish
+
+align 16
+.gen_sub_loop:
+    AVX2_GEN_PULSES_SEARCH sub
+    add          Kd, 1
+    jnz          .gen_sub_loop
+    vaddps       m6, m6, m6
+
+.gen_finish:
+    vmovaps      m2, [const_float_sign_mask_16]
+    mov          r4d, r5d
+    vmovups      m0, [outYq + r4]
+    vmaskmovps   m1, m11, [inXq + r4]
+    vandps       m1, m1, m2
+    vorps        m0, m0, m1
+    vcvtps2dq    m3, m0
+    vmovups      [outYq + r4], m3
+align 16
+.gen_sign_loop:
+    sub          r4d, 32
+    jc           .gen_ret
+    vmovups      m0, [outYq + r4]
+    vmovups      m1, [inXq + r4]
+    vandps       m1, m1, m2
+    vorps        m0, m0, m1
+    vcvtps2dq    m3, m0
+    vmovups      [outYq + r4], m3
+    jmp          .gen_sign_loop
+
+.gen_ret:
+    vmovaps      xm0, xm6
+    RET
+
+.gen_zero:
+    vxorps       m0, m0, m0
+    mov          r4d, r5d
+.gen_zero_loop:
+    vmovups      [outYq + r4], m0
+    sub          r4d, 32
+    jnc          .gen_zero_loop
+    vmovss       xm0, [const_float_1_16]
+    RET
+
+; =============================================================================
+; x86-64 AVX-512 PVQ search (F+CD+BW+DQ+VL):
+;   - Uses zmm16..zmm30 via INIT_ZMM avx512 -> ZERO Win64 XMM6..15 spills!
+;   - k-masked loads/stores -> ZERO overread / ZERO overwrite past N!
+;   - N <= 4:  register-resident XMM + k1 mask
+;   - N <= 8:  register-resident YMM + k1 mask
+;   - N <= 16: register-resident ZMM + k1 mask (12/21 CELT bands!)
+;   - N > 16:  16f/iter ZMM loop, vmovups/vmovdqu32 for 32B-aligned qcoeff[256]
+; =============================================================================
+%if HAVE_AVX512_EXTERNAL
+
+%macro HSUMPS_ZMM_BCAST 2 ; dst, tmp
+    vextractf32x8 ym%2, m%1, 1
+    vaddps        ym%1, ym%1, ym%2
+    vextractf32x4 xm%2, ym%1, 1
+    vaddps        xm%1, xm%1, xm%2
+    vmovhlps      xm%2, xm%1, xm%1
+    vaddps        xm%1, xm%1, xm%2
+    vshufps       xm%2, xm%1, xm%1, 1
+    vaddss        xm%1, xm%1, xm%2
+    vbroadcastss  m%1,  xm%1
+%endmacro
+
+%macro HADDD_ZMM 2 ; dst, tmp
+    vextracti32x8 ym%2, m%1, 1
+    vpaddd        ym%1, ym%1, ym%2
+    vextracti32x4 xm%2, ym%1, 1
+    vpaddd        xm%1, xm%1, xm%2
+    vpshufd       xm%2, xm%1, q1032
+    vpaddd        xm%1, xm%1, xm%2
+    vpshufd       xm%2, xm%1, q0101
+    vpaddd        xm%1, xm%1, xm%2
+%endmacro
+
+%macro AVX512_GEN_PULSES_SEARCH 1 ; add or sub
+    vaddps        m6, m6, m8            ; Syy_half += 0.5
+    vpxord        m1, m1, m1            ; max_idx (byte offset)
+    vpxord        m3, m3, m3            ; p_max
+    xor           r4d, r4d
+align 16
+%%dist_loop:
+    vpbroadcastd  m2, r4d
+%ifidn %1, add
+    vmovups       m4, [outYq + r4]
+    vmovaps       m5, [rsp + r4]
+    vaddps        m4, m4, m6
+    vaddps        m5, m5, m7
+    vmulps        m5, m5, m5
+    vdivps        m5, m5, m4
+%else
+    vmovups       m5, [outYq + r4]
+    vcmpps        k2, m14, m5, 1        ; 0 < Y (m14 == 0)
+    vsubps        m4, m6, m5
+    vsubps        m5, m7, [rsp + r4]
+    vmulps        m5, m5, m5
+    vdivps        m5{k2}{z}, m5, m4
+%endif
+    vcmpps        k2, m3, m5, 1         ; p_max < p
+    vmovaps       m3{k2}, m5
+    vmovdqa32     m1{k2}, m2
+
+    add           r4d, 64
+    cmp           r4d, r5d
+    jb            %%dist_loop
+
+    ; Peeled tail chunk at r4d == Nd - 64 with k1 mask
+    vpbroadcastd  m2, r4d
+%ifidn %1, add
+    vmovups       m4, [outYq + r4]
+    vmovaps       m5, [rsp + r4]
+    vaddps        m4, m4, m6
+    vaddps        m5, m5, m7
+    vmulps        m5, m5, m5
+    vdivps        m5{k1}{z}, m5, m4     ; zero padding lanes
+%else
+    vmovups       m5, [outYq + r4]
+    vcmpps        k2{k1}, m14, m5, 1
+    vsubps        m4, m6, m5
+    vsubps        m5, m7, [rsp + r4]
+    vmulps        m5, m5, m5
+    vdivps        m5{k2}{z}, m5, m4
+%endif
+    vcmpps        k2, m3, m5, 1
+    vmovaps       m3{k2}, m5
+    vmovdqa32     m1{k2}, m2
+
+    vpord         m1, m1, m10           ; add per-lane byte offsets 0..60
+    vmovdqa32     m4, m1
+
+    ; 16 -> 8
+    vextractf32x8 ym5, m3, 1
+    vextracti32x8 ym2, m1, 1
+    vcmpps        k2, ym3, ym5, 1
+    vblendmps     ym3{k2}, ym3, ym5
+    vpblendmd     ym1{k2}, ym1, ym2
+    ; 8 -> 4
+    vextractf32x4 xm5, ym3, 1
+    vextracti32x4 xm2, ym1, 1
+    vcmpps        k2, xm3, xm5, 1
+    vblendmps     xm3{k2}, xm3, xm5
+    vpblendmd     xm1{k2}, xm1, xm2
+    ; 4 -> 2
+    vmovhlps      xm5, xm3, xm3
+    vpshufd       xm2, xm1, q3232
+    vcmpps        k2, xm3, xm5, 1
+    vblendmps     xm3{k2}, xm3, xm5
+    vpblendmd     xm1{k2}, xm1, xm2
+    ; 2 -> 1
+    vshufps       xm0, xm3, xm3, q1111
+    vpshufd       xm2, xm1, q1111
+    vcmpss        k2, xm3, xm0, 1
+    vpblendmd     xm1{k2}, xm1, xm2
+
+    vmovd         r4d, xm1              ; winning byte offset
+    vbroadcastss  m3, [rsp + r4]
+    v%{1}ps       m7, m7, m3
+    vbroadcastss  m5, [outYq + r4]
+    v%{1}ps       m6, m6, m5
+
+    vpbroadcastd  m1, xm1
+    vpcmpeqd      k2, m1, m4            ; single bit set for winning lane
+    and           r4d, ~63
+    vmovups       m5, [outYq + r4]
+    v%{1}ps       m5{k2}, m5, m9        ; merge-masked Y[max_idx] +/-= 1.0
+    vmovups       [outYq + r4], m5
+%endmacro
+
+INIT_ZMM avx512
+cglobal pvq_search_exact, 4, 7, 15, -256*4, inX, outY, K, N
+    cmp           Nd, 16
+    jg            .general
+    mov           Nd, Nd                ; zero-extend N to 64-bit
+    lea           r5, [const_k16_mask]
+    kmovw         k1, [r5 + Nq*2]       ; exact active-lane mask for 1..16
+    cmp           Nd, 8
+    jle           .n8_or_n4
+
+; --- Register-resident 9 <= N <= 16 (single ZMM, 12/21 CELT bands!) ---
+.n16:
+    vmovups       m13{k1}{z}, [inXq]    ; origX (zero overread, padded with 0)
+    vpandd        m11, m13, [const_float_abs_mask_16]{1to16} ; absX
+
+    vextractf32x8 ym0, m11, 1
+    vaddps        ym1, ym11, ym0
+    vextractf32x4 xm0, ym1, 1
+    vaddps        xm1, xm1, xm0
+    vmovhlps      xm0, xm1, xm1
+    vaddps        xm1, xm1, xm0
+    vshufps       xm0, xm1, xm1, 1
+    vaddss        xm1, xm1, xm0         ; Sx
+    vpxord        xm0, xm0, xm0
+    vcomiss       xm0, xm1
+    jz            .zero_n16
+
+    vcvtsi2ss     xm0, xm0, Kd
+    vdivss        xm0, xm0, xm1
+    vbroadcastss  m0, xm0
+
+    vmulps        m12, m0, m11
+    vcvtps2dq     m5, m12
+    vcvtdq2ps     m12, m5               ; float Y
+    vmulps        m6, m12, m12
+    HSUMPS_ZMM_BCAST 6, 1
+    HADDD_ZMM     5, 4
+    vmovd         r4d, xm5
+    sub           Kd, r4d
+    jz            .n16_finish
+
+    vmulps        m7, m11, m12
+    HSUMPS_ZMM_BCAST 7, 0
+    vmovaps       m8, [const_float_0_5_16]
+    vmovaps       m9, [const_float_1_16]
+    vmovdqa32     m10, [const_idx_0_15]
+    vpxord        m14, m14, m14
+    vmulps        m6, m6, m8
+    jc            .n16_sub_loop
+
+align 16
+.n16_add_loop:
+    vaddps        m6, m6, m8
+    vaddps        m4, m6, m12
+    vaddps        m5, m7, m11
+    vmulps        m5, m5, m5
+    vdivps        m5{k1}{z}, m5, m4     ; zero-masked divide!
+
+    vextractf32x8 ym0, m5, 1
+    vextracti32x8 ym1, m10, 1
+    vcmpps        k2, ym5, ym0, 1
+    vblendmps     ym3{k2}, ym5, ym0
+    vpblendmd     ym2{k2}, ym10, ym1
+
+    vextractf32x4 xm0, ym3, 1
+    vextracti32x4 xm1, ym2, 1
+    vcmpps        k2, xm3, xm0, 1
+    vblendmps     xm3{k2}, xm3, xm0
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vmovhlps      xm0, xm3, xm3
+    vpshufd       xm1, xm2, q3232
+    vcmpps        k2, xm3, xm0, 1
+    vblendmps     xm3{k2}, xm3, xm0
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vshufps       xm0, xm3, xm3, q1111
+    vpshufd       xm1, xm2, q1111
+    vcmpss        k2, xm3, xm0, 1
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vpbroadcastd  m2, xm2
+    vpermps       m3, m2, m11
+    vpermps       m4, m2, m12
+    vaddps        m7, m7, m3
+    vaddps        m6, m6, m4
+    vpcmpeqd      k2, m2, m10
+    vaddps        m12{k2}, m12, m9
+
+    sub           Kd, 1
+    jnz           .n16_add_loop
+    vaddps        m6, m6, m6
+    jmp           .n16_finish
+
+align 16
+.n16_sub_loop:
+    vaddps        m6, m6, m8
+    vsubps        m4, m6, m12
+    vsubps        m5, m7, m11
+    vcmpps        k2{k1}, m14, m12, 1   ; 0 < Y && lane < N
+    vmulps        m5, m5, m5
+    vdivps        m5{k2}{z}, m5, m4
+
+    vextractf32x8 ym0, m5, 1
+    vextracti32x8 ym1, m10, 1
+    vcmpps        k2, ym5, ym0, 1
+    vblendmps     ym3{k2}, ym5, ym0
+    vpblendmd     ym2{k2}, ym10, ym1
+
+    vextractf32x4 xm0, ym3, 1
+    vextracti32x4 xm1, ym2, 1
+    vcmpps        k2, xm3, xm0, 1
+    vblendmps     xm3{k2}, xm3, xm0
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vmovhlps      xm0, xm3, xm3
+    vpshufd       xm1, xm2, q3232
+    vcmpps        k2, xm3, xm0, 1
+    vblendmps     xm3{k2}, xm3, xm0
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vshufps       xm0, xm3, xm3, q1111
+    vpshufd       xm1, xm2, q1111
+    vcmpss        k2, xm3, xm0, 1
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vpbroadcastd  m2, xm2
+    vpermps       m3, m2, m11
+    vpermps       m4, m2, m12
+    vsubps        m7, m7, m3
+    vsubps        m6, m6, m4
+    vpcmpeqd      k2, m2, m10
+    vsubps        m12{k2}, m12, m9
+
+    add           Kd, 1
+    jnz           .n16_sub_loop
+    vaddps        m6, m6, m6
+
+.n16_finish:
+    vpandd        m1, m13, [const_float_sign_mask_16]{1to16}
+    vpord         m12, m12, m1
+    vcvtps2dq     m12, m12
+    vmovdqu32     [outYq]{k1}, m12
+    vmovaps       xmm0, xm6             ; MUST return in xmm0 (xm0 is xmm16!)
+    RET
+
+.zero_n16:
+    vpxord        m0, m0, m0
+    vmovdqu32     [outYq]{k1}, m0
+    vmovss        xmm0, [const_float_1_16]
+    RET
+
+; --- Register-resident N <= 8 (YMM) and N <= 4 (XMM) with AVX-512VL k1 mask ---
+.n8_or_n4:
+    cmp           Nd, 4
+    jle           .n4
+
+.n8:
+    vmovups       ym13{k1}{z}, [inXq]
+    vpandd        ym11, ym13, [const_float_abs_mask_16]{1to8}
+
+    vextractf32x4 xm0, ym11, 1
+    vaddps        xm1, xm11, xm0
+    vmovhlps      xm0, xm1, xm1
+    vaddps        xm1, xm1, xm0
+    vshufps       xm0, xm1, xm1, 1
+    vaddss        xm1, xm1, xm0
+    vpxord        xm0, xm0, xm0
+    vcomiss       xm0, xm1
+    jz            .zero_n8
+
+    vcvtsi2ss     xm0, xm0, Kd
+    vdivss        xm0, xm0, xm1
+    vbroadcastss  ym0, xm0
+
+    vmulps        ym12, ym0, ym11
+    vcvtps2dq     ym5, ym12
+    vcvtdq2ps     ym12, ym5
+    vmulps        ym6, ym12, ym12
+    vextractf32x4 xm1, ym6, 1
+    vaddps        xm6, xm6, xm1
+    vmovhlps      xm1, xm6, xm6
+    vaddps        xm6, xm6, xm1
+    vshufps       xm1, xm6, xm6, 1
+    vaddss        xm6, xm6, xm1
+    vbroadcastss  ym6, xm6
+
+    vextracti32x4 xm4, ym5, 1
+    vpaddd        xm5, xm5, xm4
+    vpshufd       xm4, xm5, q1032
+    vpaddd        xm5, xm5, xm4
+    vpshufd       xm4, xm5, q0101
+    vpaddd        xm5, xm5, xm4
+    vmovd         r4d, xm5
+    sub           Kd, r4d
+    jz            .n8_finish
+
+    vmulps        ym7, ym11, ym12
+    vextractf32x4 xm0, ym7, 1
+    vaddps        xm7, xm7, xm0
+    vmovhlps      xm0, xm7, xm7
+    vaddps        xm7, xm7, xm0
+    vshufps       xm0, xm7, xm7, 1
+    vaddss        xm7, xm7, xm0
+    vbroadcastss  ym7, xm7
+
+    vmovaps       ym8, [const_float_0_5_16]
+    vmovaps       ym9, [const_float_1_16]
+    vmovdqa32     ym10, [const_idx_0_15]
+    vpxord        ym14, ym14, ym14
+    vmulps        ym6, ym6, ym8
+    jc            .n8_sub_loop
+
+align 16
+.n8_add_loop:
+    vaddps        ym6, ym6, ym8
+    vaddps        ym4, ym6, ym12
+    vaddps        ym5, ym7, ym11
+    vmulps        ym5, ym5, ym5
+    vdivps        ym5{k1}{z}, ym5, ym4
+
+    vextractf32x4 xm0, ym5, 1
+    vextracti32x4 xm1, ym10, 1
+    vcmpps        k2, xm5, xm0, 1
+    vblendmps     xm3{k2}, xm5, xm0
+    vpblendmd     xm2{k2}, xm10, xm1
+
+    vmovhlps      xm0, xm3, xm3
+    vpshufd       xm1, xm2, q3232
+    vcmpps        k2, xm3, xm0, 1
+    vblendmps     xm3{k2}, xm3, xm0
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vshufps       xm0, xm3, xm3, q1111
+    vpshufd       xm1, xm2, q1111
+    vcmpss        k2, xm3, xm0, 1
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vpbroadcastd  ym2, xm2
+    vpermps       ym3, ym2, ym11
+    vpermps       ym4, ym2, ym12
+    vaddps        ym7, ym7, ym3
+    vaddps        ym6, ym6, ym4
+    vpcmpeqd      k2, ym2, ym10
+    vaddps        ym12{k2}, ym12, ym9
+
+    sub           Kd, 1
+    jnz           .n8_add_loop
+    vaddps        ym6, ym6, ym6
+    jmp           .n8_finish
+
+align 16
+.n8_sub_loop:
+    vaddps        ym6, ym6, ym8
+    vsubps        ym4, ym6, ym12
+    vsubps        ym5, ym7, ym11
+    vcmpps        k2{k1}, ym14, ym12, 1
+    vmulps        ym5, ym5, ym5
+    vdivps        ym5{k2}{z}, ym5, ym4
+
+    vextractf32x4 xm0, ym5, 1
+    vextracti32x4 xm1, ym10, 1
+    vcmpps        k2, xm5, xm0, 1
+    vblendmps     xm3{k2}, xm5, xm0
+    vpblendmd     xm2{k2}, xm10, xm1
+
+    vmovhlps      xm0, xm3, xm3
+    vpshufd       xm1, xm2, q3232
+    vcmpps        k2, xm3, xm0, 1
+    vblendmps     xm3{k2}, xm3, xm0
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vshufps       xm0, xm3, xm3, q1111
+    vpshufd       xm1, xm2, q1111
+    vcmpss        k2, xm3, xm0, 1
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vpbroadcastd  ym2, xm2
+    vpermps       ym3, ym2, ym11
+    vpermps       ym4, ym2, ym12
+    vsubps        ym7, ym7, ym3
+    vsubps        ym6, ym6, ym4
+    vpcmpeqd      k2, ym2, ym10
+    vsubps        ym12{k2}, ym12, ym9
+
+    add           Kd, 1
+    jnz           .n8_sub_loop
+    vaddps        ym6, ym6, ym6
+
+.n8_finish:
+    vpandd        ym1, ym13, [const_float_sign_mask_16]{1to8}
+    vpord         ym12, ym12, ym1
+    vcvtps2dq     ym12, ym12
+    vmovdqu32     [outYq]{k1}, ym12
+    vmovaps       xmm0, xm6
+    RET
+
+.zero_n8:
+    vpxord        ym0, ym0, ym0
+    vmovdqu32     [outYq]{k1}, ym0
+    vmovss        xmm0, [const_float_1_16]
+    RET
+
+align 16
+.n4:
+    vmovups       xm13{k1}{z}, [inXq]
+    vpandd        xm11, xm13, [const_float_abs_mask_16]{1to4}
+
+    vmovhlps      xm0, xm11, xm11
+    vaddps        xm1, xm11, xm0
+    vshufps       xm0, xm1, xm1, 1
+    vaddss        xm1, xm1, xm0
+    vpxord        xm0, xm0, xm0
+    vcomiss       xm0, xm1
+    jz            .zero_n4
+
+    vcvtsi2ss     xm0, xm0, Kd
+    vdivss        xm0, xm0, xm1
+    vbroadcastss  xm0, xm0
+
+    vmulps        xm12, xm0, xm11
+    vcvtps2dq     xm5, xm12
+    vcvtdq2ps     xm12, xm5
+    vmulps        xm6, xm12, xm12
+    HSUMPS_XMM_BCAST 6, 1
+    HADDD_XMM     5, 4
+    vmovd         r4d, xm5
+    sub           Kd, r4d
+    jz            .n4_finish
+
+    vmulps        xm7, xm11, xm12
+    HSUMPS_XMM_BCAST 7, 0
+    vmovaps       xm8, [const_float_0_5_16]
+    vmovaps       xm9, [const_float_1_16]
+    vmovdqa32     xm10, [const_idx_0_15]
+    vpxord        xm14, xm14, xm14
+    vmulps        xm6, xm6, xm8
+    jc            .n4_sub_loop
+
+align 16
+.n4_add_loop:
+    vaddps        xm6, xm6, xm8
+    vaddps        xm4, xm6, xm12
+    vaddps        xm5, xm7, xm11
+    vmulps        xm5, xm5, xm5
+    vdivps        xm5{k1}{z}, xm5, xm4
+
+    vmovhlps      xm0, xm5, xm5
+    vpshufd       xm1, xm10, q3232
+    vcmpps        k2, xm5, xm0, 1
+    vblendmps     xm3{k2}, xm5, xm0
+    vpblendmd     xm2{k2}, xm10, xm1
+
+    vshufps       xm0, xm3, xm3, q1111
+    vpshufd       xm1, xm2, q1111
+    vcmpss        k2, xm3, xm0, 1
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vpbroadcastd  xm2, xm2
+    vpermilps     xm3, xm11, xm2
+    vpermilps     xm4, xm12, xm2
+    vaddps        xm7, xm7, xm3
+    vaddps        xm6, xm6, xm4
+    vpcmpeqd      k2, xm2, xm10
+    vaddps        xm12{k2}, xm12, xm9
+
+    sub           Kd, 1
+    jnz           .n4_add_loop
+    vaddps        xm6, xm6, xm6
+    jmp           .n4_finish
+
+align 16
+.n4_sub_loop:
+    vaddps        xm6, xm6, xm8
+    vsubps        xm4, xm6, xm12
+    vsubps        xm5, xm7, xm11
+    vcmpps        k2{k1}, xm14, xm12, 1
+    vmulps        xm5, xm5, xm5
+    vdivps        xm5{k2}{z}, xm5, xm4
+
+    vmovhlps      xm0, xm5, xm5
+    vpshufd       xm1, xm10, q3232
+    vcmpps        k2, xm5, xm0, 1
+    vblendmps     xm3{k2}, xm5, xm0
+    vpblendmd     xm2{k2}, xm10, xm1
+
+    vshufps       xm0, xm3, xm3, q1111
+    vpshufd       xm1, xm2, q1111
+    vcmpss        k2, xm3, xm0, 1
+    vpblendmd     xm2{k2}, xm2, xm1
+
+    vpbroadcastd  xm2, xm2
+    vpermilps     xm3, xm11, xm2
+    vpermilps     xm4, xm12, xm2
+    vsubps        xm7, xm7, xm3
+    vsubps        xm6, xm6, xm4
+    vpcmpeqd      k2, xm2, xm10
+    vsubps        xm12{k2}, xm12, xm9
+
+    add           Kd, 1
+    jnz           .n4_sub_loop
+    vaddps        xm6, xm6, xm6
+
+.n4_finish:
+    vpandd        xm1, xm13, [const_float_sign_mask_16]{1to4}
+    vpord         xm12, xm12, xm1
+    vcvtps2dq     xm12, xm12
+    vmovdqu32     [outYq]{k1}, xm12
+    vmovaps       xmm0, xm6
+    RET
+
+.zero_n4:
+    vpxord        xm0, xm0, xm0
+    vmovdqu32     [outYq]{k1}, xm0
+    vmovss        xmm0, [const_float_1_16]
+    RET
+
+; --- General path: N > 16 (16f/iter ZMM, k1 tail mask, vmovups for outY) ---
+align 16
+.general:
+    lea           r4d, [Nd - 1]
+    and           r4d, 15
+    add           r4d, 1                ; tail_count in 1..16
+    lea           r5, [const_k16_mask]
+    kmovw         k1, [r5 + r4*2]
+
+    add           Nd, 15
+    and           Nd, ~15
+    shl           Nd, 2                 ; aligned byte length (>= 128)
+    lea           r5d, [Nd - 64]        ; tail chunk byte offset (>= 64)
+
+    vmovaps       m0, [const_float_abs_mask_16]
+    mov           r4d, r5d
+    vmovups       m1{k1}{z}, [inXq + r4]
+    vpandd        m1, m1, m0
+    vmovaps       [rsp + r4], m1
+align 16
+.gen_abs_loop:
+    sub           r4d, 64
+    jc            .gen_abs_done
+    vmovups       m2, [inXq + r4]
+    vpandd        m2, m2, m0
+    vmovaps       [rsp + r4], m2
+    vaddps        m1, m1, m2
+    jmp           .gen_abs_loop
+
+.gen_abs_done:
+    vextractf32x8 ym0, m1, 1
+    vaddps        ym1, ym1, ym0
+    vextractf32x4 xm0, ym1, 1
+    vaddps        xm1, xm1, xm0
+    vmovhlps      xm0, xm1, xm1
+    vaddps        xm1, xm1, xm0
+    vshufps       xm0, xm1, xm1, 1
+    vaddss        xm1, xm1, xm0
+    vpxord        xm0, xm0, xm0
+    vcomiss       xm0, xm1
+    jz            .gen_zero
+
+    vcvtsi2ss     xm0, xm0, Kd
+    vdivss        xm0, xm0, xm1
+    vbroadcastss  m0, xm0
+
+    mov           r4d, r5d
+    vpxord        m5, m5, m5
+    vpxord        m6, m6, m6
+    vpxord        m7, m7, m7
+align 16
+.gen_guess_loop:
+    vmovaps       m1, [rsp + r4]
+    vmulps        m2, m0, m1
+    vcvtps2dq     m2, m2
+    vpaddd        m5, m5, m2
+    vcvtdq2ps     m2, m2
+    vmovups       [outYq + r4], m2
+    vfmadd231ps   m7, m1, m2
+    vfmadd231ps   m6, m2, m2
+    sub           r4d, 64
+    jnc           .gen_guess_loop
+
+    HSUMPS_ZMM_BCAST 6, 1
+    HADDD_ZMM     5, 4
+    vmovd         r4d, xm5
+    sub           Kd, r4d
+    jz            .gen_finish
+
+    vmovaps       m8, [const_float_0_5_16]
+    vmovaps       m9, [const_float_1_16]
+    vmovdqa32     m10, [const_byte_offsets_16]
+    vpxord        m14, m14, m14
+    HSUMPS_ZMM_BCAST 7, 0
+    vmulps        m6, m6, m8
+    jc            .gen_sub_loop
+
+align 16
+.gen_add_loop:
+    AVX512_GEN_PULSES_SEARCH add
+    sub           Kd, 1
+    jnz           .gen_add_loop
+    vaddps        m6, m6, m6
+    jmp           .gen_finish
+
+align 16
+.gen_sub_loop:
+    AVX512_GEN_PULSES_SEARCH sub
+    add           Kd, 1
+    jnz           .gen_sub_loop
+    vaddps        m6, m6, m6
+
+.gen_finish:
+    vmovaps       m2, [const_float_sign_mask_16]
+    mov           r4d, r5d
+    vmovups       m0, [outYq + r4]
+    vmovups       m1{k1}{z}, [inXq + r4]
+    vpandd        m1, m1, m2
+    vpord         m0, m0, m1
+    vcvtps2dq     m3, m0
+    vmovdqu32     [outYq + r4]{k1}, m3
+align 16
+.gen_sign_loop:
+    sub           r4d, 64
+    jc            .gen_ret
+    vmovups       m0, [outYq + r4]
+    vmovups       m1, [inXq + r4]
+    vpandd        m1, m1, m2
+    vpord         m0, m0, m1
+    vcvtps2dq     m3, m0
+    vmovdqu32     [outYq + r4], m3
+    jmp           .gen_sign_loop
+
+.gen_ret:
+    vmovaps       xmm0, xm6
+    RET
+
+.gen_zero:
+    vpxord        m0, m0, m0
+    mov           r4d, r5d
+    vmovdqu32     [outYq + r4]{k1}, m0
+.gen_zero_loop:
+    sub           r4d, 64
+    jc            .gen_zero_ret
+    vmovdqu32     [outYq + r4], m0
+    jmp           .gen_zero_loop
+.gen_zero_ret:
+    vmovss        xmm0, [const_float_1_16]
+    RET
+
+%endif ; HAVE_AVX512_EXTERNAL
+%endif ; ARCH_X86_64

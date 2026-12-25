@@ -1965,6 +1965,271 @@ cglobal %3, 4, 14, 16, 320, ctx, out, in, stride, len, lut, exp, t1, t2, t3, \
 %if ARCH_X86_64
 IMDCT_FN avx2, 1, mdct_inv_float
 IMDCT_FN avx2, 0, mdct_inv_nogather_float
+
+INIT_YMM avx2
+cglobal mdct_fwd_float, 4, 14, 16, 320, ctx, out, in, stride, len, lut, exp, \
+                                        t1, t2, t3, t4, t5, btmp, ostr
+    mov          t4q, ctxq                  ; backup original context (preserved across FFT)
+    mov          btmpq, outq                ; backup user out (preserved across FFT)
+    mov          ostrq, strideq             ; backup user stride (preserved across FFT)
+
+    cmp          strideq, 4
+    je           .use_out_buf
+    mov          outq, [ctxq + AVTXContext.tmp] ; strided: use scratch buffer so user dst isn't clobbered
+.use_out_buf:
+    movsxd       lenq, dword [ctxq + AVTXContext.len]
+    mov          lutq, [ctxq + AVTXContext.map]
+    mov          expq, [ctxq + AVTXContext.exp]
+
+    ; Pre-rotation pointers around reflection centers len2 (in + 2*len) and 3*len2 (in + 6*len)
+    lea          t1q, [inq + lenq*2]        ; pB: ascending from len2
+    lea          inq, [t1q - 32]            ; pA: descending from len2
+    lea          t3q, [t1q + lenq*4]        ; pD: ascending from 3*len2
+    lea          t2q, [t3q - 32]            ; pC: descending from 3*len2
+
+    lea          t5q, [expq + lenq*4 - 32]  ; exp_hi: descending from exp[len2]
+    lea          strideq, [lutq + lenq*2 - 16] ; lut_hi: descending from lut[len2]
+    movaps       m15, [mask_pmpmpmpm]
+
+    shr          lenq, 2                    ; len4 pairs (even, >= 4)
+    cmp          lenq, 4
+    jl           .pre_tail2
+
+align 16
+.pre_loop:
+    vmovups      m0, [inq]                  ; A [e3,o3, e2,o2, e1,o1, e0,o0]
+    vmovups      m1, [t1q]                  ; B [E0,O0, E1,O1, E2,O2, E3,O3]
+    vmovups      m2, [t2q]                  ; C [ce3,co3, ..., ce0,co0]
+    vmovups      m3, [t3q]                  ; D [DE0,DO0, ..., DE3,DO3]
+
+    vpermpd      m0, m0, q0123              ; [e0,o0, e1,o1, e2,o2, e3,o3]
+    vshufps      m1, m1, m1, q2301          ; [O0,E0, O1,E1, O2,E2, O3,E3]
+    vpermpd      m2, m2, q0123              ; [ce0,co0, ..., ce3,co3]
+    vshufps      m3, m3, m3, q2301          ; [DO0,DE0, ..., DO3,DE3]
+
+    vsubps       m0, m0, m1                 ; [im_hi0, re_lo0, ..., im_hi3, re_lo3]
+    vaddps       m2, m2, m3                 ; [pre_hi0, pim_lo0, ..., pre_hi3, pim_lo3]
+
+    vmovshdup    m4, m0                     ; re_lo dup
+    vmovsldup    m5, m0                     ; im_hi dup
+    vmovshdup    m6, m2                     ; pim_lo = -im_lo dup
+    vmovsldup    m7, m2                     ; pre_hi = -re_hi dup
+
+    vmovaps      m8, [expq]                 ; exp_lo [er, ei]
+    vpermpd      m9, [t5q], q0123           ; exp_hi_rev [er(hi0), ei(hi0), ...]
+
+    vshufps      m10, m8, m8, q2301         ; exp_lo_swp [ei, er]
+    vshufps      m11, m9, m9, q2301         ; exp_hi_swp [ei, er]
+    vxorps       m12, m9, m15               ; exp_hi_pm  [er, -ei]
+
+    vmulps       m6, m6, m8                 ; pim_lo * [er, ei]
+    vmulps       m7, m7, m11                ; pre_hi * [ei, er]
+
+    vfmaddsub231ps m6, m4, m10              ; z_lo = [re_lo*ei - pim_lo*er, re_lo*er + pim_lo*ei]
+    vfmsub231ps    m7, m5, m12              ; z_hi = [im_hi*er - pre_hi*ei, -im_hi*ei - pre_hi*er]
+
+    vextractf128 xm4, m6, 1
+    vextractf128 xm5, m7, 1
+
+    ; Scatter z_lo (m = 0..3)
+    mov          ctxd, [lutq + 0*4]
+    movlps       [outq + ctxq*8], xm6
+    mov          ctxd, [lutq + 1*4]
+    movhps       [outq + ctxq*8], xm6
+    mov          ctxd, [lutq + 2*4]
+    movlps       [outq + ctxq*8], xm4
+    mov          ctxd, [lutq + 3*4]
+    movhps       [outq + ctxq*8], xm4
+
+    ; Scatter z_hi (hi0..hi3 = len2-1-m .. len2-4-m)
+    mov          ctxd, [strideq + 3*4]
+    movlps       [outq + ctxq*8], xm7
+    mov          ctxd, [strideq + 2*4]
+    movhps       [outq + ctxq*8], xm7
+    mov          ctxd, [strideq + 1*4]
+    movlps       [outq + ctxq*8], xm5
+    mov          ctxd, [strideq + 0*4]
+    movhps       [outq + ctxq*8], xm5
+
+    sub          inq, 32
+    add          t1q, 32
+    sub          t2q, 32
+    add          t3q, 32
+    add          expq, 32
+    sub          t5q, 32
+    add          lutq, 16
+    sub          strideq, 16
+    sub          lenq, 4
+    cmp          lenq, 4
+    jge          .pre_loop
+
+    test         lenq, lenq
+    jz           .transform
+
+; 2-pair XMM tail for len % 16 == 8 (e.g., len = 120 -> len4 = 30)
+.pre_tail2:
+    vmovups      xm0, [inq + 16]            ; A [e1,o1, e0,o0]
+    vmovups      xm1, [t1q]                 ; B [E0,O0, E1,O1]
+    vmovups      xm2, [t2q + 16]            ; C [ce1,co1, ce0,co0]
+    vmovups      xm3, [t3q]                 ; D [DE0,DO0, DE1,DO1]
+
+    vshufpd      xm0, xm0, xm0, 1           ; [e0,o0, e1,o1]
+    vshufps      xm1, xm1, xm1, q2301       ; [O0,E0, O1,E1]
+    vshufpd      xm2, xm2, xm2, 1           ; [ce0,co0, ce1,co1]
+    vshufps      xm3, xm3, xm3, q2301       ; [DO0,DE0, DO1,DE1]
+
+    vsubps       xm0, xm0, xm1
+    vaddps       xm2, xm2, xm3
+
+    vmovshdup    xm4, xm0
+    vmovsldup    xm5, xm0
+    vmovshdup    xm6, xm2
+    vmovsldup    xm7, xm2
+
+    vmovaps      xm8, [expq]                ; exp[len4-2 .. len4-1]
+    vmovaps      xm9, [t5q + 16]            ; exp[len4 .. len4+1]
+    vshufpd      xm9, xm9, xm9, 1           ; [exp(len4+1), exp(len4)]
+
+    vshufps      xm10, xm8, xm8, q2301
+    vshufps      xm11, xm9, xm9, q2301
+    vxorps       xm12, xm9, xm15
+
+    vmulps       xm6, xm6, xm8
+    vmulps       xm7, xm7, xm11
+
+    vfmaddsub231ps xm6, xm4, xm10
+    vfmsub231ps    xm7, xm5, xm12
+
+    mov          ctxd, [lutq + 0*4]
+    movlps       [outq + ctxq*8], xm6
+    mov          ctxd, [lutq + 1*4]
+    movhps       [outq + ctxq*8], xm6
+    mov          ctxd, [strideq + 3*4]
+    movlps       [outq + ctxq*8], xm7
+    mov          ctxd, [strideq + 2*4]
+    movhps       [outq + ctxq*8], xm7
+
+.transform:
+    mov          strideq, 8
+    mov          t5q,  [t4q + AVTXContext.fn]
+    mov          ctxq, [t4q + AVTXContext.sub]
+    mov          lutq, [ctxq + AVTXContext.map]
+    movsxd       lenq, dword [ctxq + AVTXContext.len]
+    mov          inq, outq
+    call         t5q
+
+    movsxd       lenq, dword [t4q + AVTXContext.len]
+    mov          expq, [t4q + AVTXContext.exp]
+
+    xor          t1q, t1q                   ; low complex byte offset (0)
+    lea          t2q, [lenq*4 - 32]         ; high complex byte offset (len2*8 - 32)
+
+    cmp          ostrq, 4
+    jne          .post_strided
+
+align 16
+.post_s4:
+    vmovups      m0, [outq + t2q]           ; z_hi
+    vmovups      m1, [outq + t1q]           ; z_lo
+    vmovaps      m2, [expq + t2q]           ; e_hi
+    vmovaps      m3, [expq + t1q]           ; e_lo
+
+    vmovsldup    m4, m0
+    vmovshdup    m5, m0
+    vmovsldup    m6, m1
+    vmovshdup    m7, m1
+
+    vshufps      m8, m2, m2, q2301
+    vshufps      m9, m3, m3, q2301
+
+    vmulps       m5, m5, m8
+    vmulps       m7, m7, m9
+
+    vfmsubadd231ps m5, m4, m2               ; R_hi = [A_hi, B_hi]
+    vfmsubadd231ps m7, m6, m3               ; R_lo = [A_lo, B_lo]
+
+    vpermpd      m4, m7, q0123              ; R_lo rev
+    vpermpd      m6, m5, q0123              ; R_hi rev
+
+    vblendps     m0, m5, m4, 10101010b      ; out_hi
+    vblendps     m1, m7, m6, 10101010b      ; out_lo
+
+    vmovups      [outq + t2q], m0
+    vmovups      [outq + t1q], m1
+
+    add          t1q, 32
+    sub          t2q, 32
+    sub          lenq, 16
+    jg           .post_s4
+    RET
+
+.post_strided:
+    ; outq = z (s->tmp), btmpq = dst_lo, ostrq = stride (bytes)
+    lea          t3q, [lenq - 8]
+    imul         t3q, ostrq
+    add          t3q, btmpq                 ; dst_hi = user_out + (len - 8)*stride
+    lea          lutq, [ostrq + ostrq*2]    ; 3*stride
+    lea          t5q, [ostrq*8]             ; 8*stride
+    lea          inq, [ostrq*4]             ; 4*stride
+
+align 16
+.post_sx_loop:
+    vmovups      m0, [outq + t2q]
+    vmovups      m1, [outq + t1q]
+    vmovaps      m2, [expq + t2q]
+    vmovaps      m3, [expq + t1q]
+
+    vmovsldup    m4, m0
+    vmovshdup    m5, m0
+    vmovsldup    m6, m1
+    vmovshdup    m7, m1
+
+    vshufps      m8, m2, m2, q2301
+    vshufps      m9, m3, m3, q2301
+
+    vmulps       m5, m5, m8
+    vmulps       m7, m7, m9
+
+    vfmsubadd231ps m5, m4, m2
+    vfmsubadd231ps m7, m6, m3
+
+    vpermpd      m4, m7, q0123
+    vpermpd      m6, m5, q0123
+
+    vblendps     m0, m5, m4, 10101010b      ; out_hi (8 floats)
+    vblendps     m1, m7, m6, 10101010b      ; out_lo (8 floats)
+
+    ; Store out_lo (8 strided floats at btmpq)
+    vextractf128 xm2, m1, 1
+    vmovss       [btmpq], xm1
+    vextractps   [btmpq + ostrq], xm1, 1
+    vextractps   [btmpq + ostrq*2], xm1, 2
+    vextractps   [btmpq + lutq], xm1, 3
+    lea          ctxq, [btmpq + inq]
+    vmovss       [ctxq], xm2
+    vextractps   [ctxq + ostrq], xm2, 1
+    vextractps   [ctxq + ostrq*2], xm2, 2
+    vextractps   [ctxq + lutq], xm2, 3
+
+    ; Store out_hi (8 strided floats at t3q)
+    vextractf128 xm3, m0, 1
+    vmovss       [t3q], xm0
+    vextractps   [t3q + ostrq], xm0, 1
+    vextractps   [t3q + ostrq*2], xm0, 2
+    vextractps   [t3q + lutq], xm0, 3
+    lea          ctxq, [t3q + inq]
+    vmovss       [ctxq], xm3
+    vextractps   [ctxq + ostrq], xm3, 1
+    vextractps   [ctxq + ostrq*2], xm3, 2
+    vextractps   [ctxq + lutq], xm3, 3
+
+    add          btmpq, t5q
+    sub          t3q, t5q
+    add          t1q, 32
+    sub          t2q, 32
+    sub          lenq, 16
+    jg           .post_sx_loop
+    RET
 %endif
 
 %macro PFA_15_FN 5

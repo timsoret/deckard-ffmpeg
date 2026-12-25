@@ -24,6 +24,7 @@
 #include "checkasm.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define EPS 0.0005
 
@@ -45,6 +46,7 @@ static const int check_lens[] = {
 };
 
 static AVTXContext *tx_refs[AV_TX_NB][2 /* Direction */][FF_ARRAY_ELEMS(check_lens)] = { 0 };
+static AVTXContext *tx_mdct_strided_ref = NULL;
 
 void checkasm_uninit_tx(void)
 {
@@ -52,6 +54,7 @@ void checkasm_uninit_tx(void)
         for (int j = 0; j < FF_ARRAY_ELEMS(*tx_refs); j++)
             for (int k = 0; k < FF_ARRAY_ELEMS(**tx_refs); k++)
                 av_tx_uninit(&tx_refs[i][j][k]);
+    av_tx_uninit(&tx_mdct_strided_ref);
 }
 
 #define CHECK_TEMPLATE(PREFIX, TYPE, DIR, DATA_TYPE, SCALE_TYPE, LENGTHS, CHECK_EXPRESSION) \
@@ -112,6 +115,44 @@ void checkasm_check_av_tx(void)
 
     CHECK_TEMPLATE("float_imdct", AV_TX_FLOAT_MDCT, 1, float, float, check_lens,
                    !float_near_abs_eps_array(out_ref, out_new, EPS, len));
+
+    CHECK_TEMPLATE("float_mdct", AV_TX_FLOAT_MDCT, 0, float, float, check_lens,
+                   !float_near_abs_eps_array(out_ref, out_new, EPS, len));
+
+    /* Verify strided forward MDCT output (e.g. Opus transient 8x120 interleaved blocks) */
+    {
+        AVTXContext *tx;
+        av_tx_fn fn;
+        const int len = 120;
+        const int blocks = 8;
+        const float scale = 1.0f / len;
+        int err = av_tx_init(&tx, &fn, AV_TX_FLOAT_MDCT, 0, len, &scale, 0);
+        if (err < 0) {
+            fprintf(stderr, "av_tx: %s\n", av_err2str(err));
+        } else if (check_func(fn, "float_mdct_strided_%i", len)) {
+            AVTXContext *tx_ref = tx_mdct_strided_ref ? tx_mdct_strided_ref : tx;
+            float *ref_f = out_ref;
+            float *new_f = out_new;
+            float *in_f  = in;
+            memset(out_ref, 0, len * blocks * sizeof(float));
+            memset(out_new, 0, len * blocks * sizeof(float));
+            for (int b = 0; b < blocks; b++) {
+                call_ref(tx_ref, ref_f + b, in_f + b * 2 * len, blocks * sizeof(float));
+                call_new(tx,     new_f + b, in_f + b * 2 * len, blocks * sizeof(float));
+            }
+            if (!float_near_abs_eps_array(out_ref, out_new, EPS, len * blocks)) {
+                fail();
+                av_tx_uninit(&tx);
+            } else {
+                bench_new(tx, out_new, in, blocks * sizeof(float));
+                av_tx_uninit(&tx_mdct_strided_ref);
+                tx_mdct_strided_ref = tx;
+                report("float_mdct_strided_%i", len);
+            }
+        } else {
+            av_tx_uninit(&tx);
+        }
+    }
 
     randomize_complex(in, 16384, AVComplexDouble, SCALE_NOOP);
     CHECK_TEMPLATE("double_fft", AV_TX_DOUBLE_FFT, 0, AVComplexDouble, double, check_lens,

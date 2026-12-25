@@ -28,6 +28,10 @@
 extern float ff_pvq_search_approx_sse2(float *X, int *y, int K, int N);
 extern float ff_pvq_search_approx_sse4(float *X, int *y, int K, int N);
 extern float ff_pvq_search_exact_avx  (float *X, int *y, int K, int N);
+#if ARCH_X86_64
+extern float ff_pvq_search_exact_avx2  (float *X, int *y, int K, int N);
+extern float ff_pvq_search_exact_avx512(float *X, int *y, int K, int N);
+#endif
 
 av_cold void ff_celt_pvq_init_x86(CeltPVQ *s)
 {
@@ -41,4 +45,12 @@ av_cold void ff_celt_pvq_init_x86(CeltPVQ *s)
 
     if (EXTERNAL_AVX_FAST(cpu_flags))
         s->pvq_search = ff_pvq_search_exact_avx;
+
+#if ARCH_X86_64
+    if (EXTERNAL_AVX2_FAST(cpu_flags) && EXTERNAL_FMA3_FAST(cpu_flags))
+        s->pvq_search = ff_pvq_search_exact_avx2;
+
+    if (EXTERNAL_AVX512(cpu_flags))
+        s->pvq_search = ff_pvq_search_exact_avx512;
+#endif
 }

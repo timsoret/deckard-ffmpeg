@@ -95,6 +95,76 @@ static void celt_exp_rotation_impl(float *X, uint32_t len, uint32_t stride,
     float *Xptr;
     int i;
 
+    if (stride == 1) {
+        if (len >= 2) {
+            float x1 = X[0];
+            for (i = 0; i < (int)len - 1; i++) {
+                float x2 = X[i + 1];
+                X[i] = c * x1 - s * x2;
+                x1   = c * x2 + s * x1;
+            }
+            X[len - 1] = x1;
+        }
+        if (len >= 3) {
+            float x2 = X[len - 2];
+            for (i = (int)len - 3; i >= 0; i--) {
+                float x1 = X[i];
+                X[i + 1] = c * x2 + s * x1;
+                x2       = c * x1 - s * x2;
+            }
+            X[0] = x2;
+        }
+        return;
+    }
+
+    if (stride >= 4) {
+        int lim = (int)len - (int)stride;
+        for (i = 0; i + 4 <= lim; i += 4) {
+            float *p0 = &X[i];
+            float *p1 = &X[i + stride];
+            float x10 = p0[0], x20 = p1[0];
+            float x11 = p0[1], x21 = p1[1];
+            float x12 = p0[2], x22 = p1[2];
+            float x13 = p0[3], x23 = p1[3];
+            p0[0] = c * x10 - s * x20;
+            p0[1] = c * x11 - s * x21;
+            p0[2] = c * x12 - s * x22;
+            p0[3] = c * x13 - s * x23;
+            p1[0] = c * x20 + s * x10;
+            p1[1] = c * x21 + s * x11;
+            p1[2] = c * x22 + s * x12;
+            p1[3] = c * x23 + s * x13;
+        }
+        for (; i < lim; i++) {
+            float x1 = X[i], x2 = X[i + stride];
+            X[i + stride] = c * x2 + s * x1;
+            X[i]          = c * x1 - s * x2;
+        }
+
+        for (i = (int)len - 2 * (int)stride - 1; i >= 3; i -= 4) {
+            float *p0 = &X[i - 3];
+            float *p1 = &X[i - 3 + stride];
+            float x10 = p0[0], x20 = p1[0];
+            float x11 = p0[1], x21 = p1[1];
+            float x12 = p0[2], x22 = p1[2];
+            float x13 = p0[3], x23 = p1[3];
+            p0[0] = c * x10 - s * x20;
+            p0[1] = c * x11 - s * x21;
+            p0[2] = c * x12 - s * x22;
+            p0[3] = c * x13 - s * x23;
+            p1[0] = c * x20 + s * x10;
+            p1[1] = c * x21 + s * x11;
+            p1[2] = c * x22 + s * x12;
+            p1[3] = c * x23 + s * x13;
+        }
+        for (; i >= 0; i--) {
+            float x1 = X[i], x2 = X[i + stride];
+            X[i + stride] = c * x2 + s * x1;
+            X[i]          = c * x1 - s * x2;
+        }
+        return;
+    }
+
     Xptr = X;
     for (i = 0; i < len - stride; i++) {
         float x1     = Xptr[0];
@@ -263,11 +333,19 @@ static inline int celt_compute_qn(int N, int b, int offset, int pulse_cap,
 /* Convert the quantized vector to an index */
 static inline uint32_t celt_icwrsi(uint32_t N, uint32_t K, const int *y)
 {
-    int i, idx = 0, sum = 0;
-    for (i = N - 1; i >= 0; i--) {
-        const uint32_t i_s = CELT_PVQ_U(N - i, sum + FFABS(y[i]) + 1);
-        idx += CELT_PVQ_U(N - i, sum) + (y[i] < 0)*i_s;
-        sum += FFABS(y[i]);
+    int i = N - 1, sum = 0;
+    uint32_t idx = 0;
+
+    while (i >= 0 && y[i] == 0)
+        i--;
+
+    for (; i >= 0; i--) {
+        const int v  = y[i];
+        const int av = FFABS(v);
+        idx += CELT_PVQ_U(N - i, sum);
+        sum += av;
+        if (v < 0)
+            idx += CELT_PVQ_U(N - i, sum + 1);
     }
     return idx;
 }
@@ -916,6 +994,8 @@ int av_cold ff_celt_pvq_init(CeltPVQ **pvq, int encode)
     s->pvq_search = ppp_pvq_search_c;
 #if ARCH_X86 && HAVE_X86ASM
     ff_celt_pvq_init_x86(s);
+#elif ARCH_AARCH64
+    ff_celt_pvq_init_aarch64(s);
 #endif
 #endif
 

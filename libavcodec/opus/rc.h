@@ -124,4 +124,48 @@ void     ff_opus_rc_enc_init(OpusRangeCoder *rc);
 #define OPUS_RC_CHECKPOINT_ROLLBACK(rc) \
     memcpy(rc, &rc_rollback_ctx, sizeof(OpusRangeCoder)); \
 
+typedef struct OpusRangeCoderState {
+    RawBitsContext rb;
+    uint32_t range;
+    uint32_t value;
+    uint32_t total_bits;
+    uint8_t *rng_cur;
+    int ext;
+    int rem;
+} OpusRangeCoderState;
+
+static av_always_inline void opus_rc_state_save(OpusRangeCoderState *st,
+                                                const OpusRangeCoder *rc)
+{
+    st->rb         = rc->rb;
+    st->range      = rc->range;
+    st->value      = rc->value;
+    st->total_bits = rc->total_bits;
+    st->rng_cur    = rc->rng_cur;
+    st->ext        = rc->ext;
+    st->rem        = rc->rem;
+}
+
+static av_always_inline void opus_rc_state_restore(OpusRangeCoder *rc,
+                                                   const OpusRangeCoderState *st)
+{
+    rc->rb         = st->rb;
+    rc->range      = st->range;
+    rc->value      = st->value;
+    rc->total_bits = st->total_bits;
+    rc->rng_cur    = st->rng_cur;
+    rc->ext        = st->ext;
+    rc->rem        = st->rem;
+}
+
+/* Lightweight checkpoint saving only the ~56B scalar header; valid when
+ * rc->buf bytes written after spawn are never read (e.g. RDO cost search). */
+#define OPUS_RC_CHECKPOINT_LIGHT_SPAWN(rc)                         \
+    uint32_t rc_rollback_bits = opus_rc_tell_frac(rc);             \
+    OpusRangeCoderState rc_rollback_state;                         \
+    opus_rc_state_save(&rc_rollback_state, rc)
+
+#define OPUS_RC_CHECKPOINT_LIGHT_ROLLBACK(rc)                      \
+    opus_rc_state_restore(rc, &rc_rollback_state)
+
 #endif /* AVCODEC_OPUS_RC_H */

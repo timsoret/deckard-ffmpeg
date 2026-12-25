@@ -61,6 +61,7 @@ AVCODECOBJS-$(CONFIG_MJPEG_DECODER)     += mjpegdsp.o
 AVCODECOBJS-$(CONFIG_MJPEG_ENCODER)     += mjpegdsp.o
 AVCODECOBJS-$(CONFIG_MPEG4_DECODER)     += mpeg4videodsp.o
 AVCODECOBJS-$(CONFIG_OPUS_DECODER)      += opusdsp.o
+AVCODECOBJS-$(CONFIG_OPUS_ENCODER)      += celt_pvq.o
 AVCODECOBJS-$(CONFIG_PIXBLOCKDSP)       += pixblockdsp.o
 AVCODECOBJS-$(CONFIG_HEVC_DECODER)      += hevc_add_res.o hevc_deblock.o hevc_dequant.o \
 					   hevc_idct.o hevc_pel.o hevc_pred.o hevc_sao.o

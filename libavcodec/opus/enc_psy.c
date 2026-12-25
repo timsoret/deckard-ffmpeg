@@ -28,10 +28,29 @@
 #include "tab.h"
 #include "libavfilter/window_func.h"
 
+#define PSY_BAND_CACHE_MAX 8
+
+typedef struct PsyBandCacheEntry {
+    int      b;
+    int      remaining2;
+    uint32_t range;
+    uint32_t total_bits;
+    uint32_t seed_in;
+    uint32_t seed_out;
+    float    dist;
+    uint8_t  is_is;
+    uint8_t  used_seed;
+} PsyBandCacheEntry;
+
+typedef struct PsyBandCache {
+    PsyBandCacheEntry entries[CELT_MAX_BANDS][PSY_BAND_CACHE_MAX];
+    int count[CELT_MAX_BANDS];
+} PsyBandCache;
+
 static float pvq_band_cost(CeltPVQ *pvq, CeltFrame *f, OpusRangeCoder *rc, int band,
-                           float *bits, float lambda)
+                           int b, int remaining2, float *bits, float lambda)
 {
-    int i, b = 0;
+    int i;
     uint32_t cm[2] = { (1 << f->blocks) - 1, (1 << f->blocks) - 1 };
     const int band_size = ff_celt_freq_range[band] << f->size;
     float buf[176 * 2], lowband_scratch[176], norm1[176], norm2[176];
@@ -40,17 +59,13 @@ static float pvq_band_cost(CeltPVQ *pvq, CeltFrame *f, OpusRangeCoder *rc, int b
     float *X_orig = f->block[0].coeffs + (ff_celt_freq_bands[band] << f->size);
     float *Y = (f->channels == 2) ? &buf[176] : NULL;
     float *Y_orig = f->block[1].coeffs + (ff_celt_freq_bands[band] << f->size);
-    OPUS_RC_CHECKPOINT_SPAWN(rc);
+    OPUS_RC_CHECKPOINT_LIGHT_SPAWN(rc);
 
     memcpy(X, X_orig, band_size*sizeof(float));
     if (Y)
         memcpy(Y, Y_orig, band_size*sizeof(float));
 
-    f->remaining2 = ((f->framebits << 3) - f->anticollapse_needed) - opus_rc_tell_frac(rc) - 1;
-    if (band <= f->coded_bands - 1) {
-        int curr_balance = f->remaining / FFMIN(3, f->coded_bands - band);
-        b = av_clip_uintp2(FFMIN(f->remaining2 + 1, f->pulses[band] + curr_balance), 14);
-    }
+    f->remaining2 = remaining2;
 
     if (f->dual_stereo) {
         pvq->quant_band(pvq, f, rc, band, X, NULL, band_size, b / 2, f->blocks, NULL,
@@ -73,7 +88,7 @@ static float pvq_band_cost(CeltPVQ *pvq, CeltFrame *f, OpusRangeCoder *rc, int b
     cost = OPUS_RC_CHECKPOINT_BITS(rc)/8.0f;
     *bits += cost;
 
-    OPUS_RC_CHECKPOINT_ROLLBACK(rc);
+    OPUS_RC_CHECKPOINT_LIGHT_ROLLBACK(rc);
 
     return lambda*dist*cost;
 }
@@ -98,12 +113,18 @@ static void step_collect_psy_metrics(OpusPsyContext *s, int index)
     st->index = index;
 
     for (ch = 0; ch < s->avctx->ch_layout.nb_channels; ch++) {
-        memset(s->scratch, 0, sizeof(float) * (half_samples << 1));
+        const int left_steps = FFMIN(steps_per_half, index + 1);
+        if (left_steps < steps_per_half)
+            memset(s->scratch, 0,
+                   sizeof(float) * (steps_per_half - left_steps) * step_samples);
 
-        for (i = 1; i <= FFMIN(steps_per_half, index + 1); i++) {
+        for (i = 1; i <= left_steps; i++) {
             const int offset = (steps_per_half - i) * step_samples;
             AVFrame *cur = ff_bufqueue_peek(s->bufqueue, index + 1 - i);
             memcpy(&s->scratch[offset], cur->extended_data[ch], cur->nb_samples*sizeof(float));
+            if (cur->nb_samples < step_samples)
+                memset(&s->scratch[offset + cur->nb_samples], 0,
+                       (step_samples - cur->nb_samples) * sizeof(float));
         }
         for (i = 0; i < steps_per_half; i++) {
             if (index + 1 + i >= s->bufqueue->available)
@@ -111,6 +132,14 @@ static void step_collect_psy_metrics(OpusPsyContext *s, int index)
             const int offset = (steps_per_half + i) * step_samples;
             AVFrame *cur = ff_bufqueue_peek(s->bufqueue, index + 1 + i);
             memcpy(&s->scratch[offset], cur->extended_data[ch], cur->nb_samples*sizeof(float));
+            if (cur->nb_samples < step_samples)
+                memset(&s->scratch[offset + cur->nb_samples], 0,
+                       (step_samples - cur->nb_samples) * sizeof(float));
+        }
+        if (i < steps_per_half) {
+            const int filled = half_samples + i * step_samples;
+            memset(&s->scratch[filled], 0,
+                   sizeof(float) * ((half_samples << 1) - filled));
         }
 
         s->dsp->vector_fmul(s->scratch, s->scratch, s->window[s->bsize_analysis],
@@ -400,17 +429,69 @@ static void celt_gauge_psy_weight(OpusPsyContext *s, OpusPsyStep **start,
     f_out->framebits = FFALIGN(f_out->framebits, 8);
 }
 
-static int bands_dist(OpusPsyContext *s, CeltFrame *f, float *total_dist)
+static int bands_dist(OpusPsyContext *s, CeltFrame *f, OpusRangeCoder *dump,
+                      const CeltBitallocState *ba_state, float *total_dist,
+                      PsyBandCache *cache)
 {
-    int i, tdist = 0.0f;
-    OpusRangeCoder dump;
+    int i, tdist = 0;
+    int base_remaining2;
 
-    ff_opus_rc_enc_init(&dump);
-    ff_celt_bitalloc(f, &dump, 1);
+    ff_celt_bitalloc_finish(f, dump, ba_state);
+
+    base_remaining2 = ((f->framebits << 3) - f->anticollapse_needed) -
+                      opus_rc_tell_frac(dump) - 1;
 
     for (i = 0; i < CELT_MAX_BANDS; i++) {
         float bits = 0.0f;
-        float dist = pvq_band_cost(f->pvq, f, &dump, i, &bits, s->lambda);
+        float dist;
+        int b = 0;
+
+        if (i <= f->coded_bands - 1) {
+            int curr_balance = f->remaining / FFMIN(3, f->coded_bands - i);
+            b = av_clip_uintp2(FFMIN(base_remaining2 + 1, f->pulses[i] + curr_balance), 14);
+        }
+
+        if (cache && !f->dual_stereo) {
+            const uint8_t is_is = (i >= f->intensity_stereo);
+            const uint32_t seed_in = f->seed;
+            const int n = cache->count[i];
+            PsyBandCacheEntry *ents = cache->entries[i];
+            int j, hit = 0;
+
+            for (j = 0; j < n; j++) {
+                if (ents[j].b == b &&
+                    ents[j].remaining2 == base_remaining2 &&
+                    ents[j].is_is == is_is &&
+                    ents[j].range == dump->range &&
+                    ents[j].total_bits == dump->total_bits &&
+                    (!ents[j].used_seed || ents[j].seed_in == seed_in)) {
+                    dist = ents[j].dist;
+                    if (ents[j].used_seed)
+                        f->seed = ents[j].seed_out;
+                    hit = 1;
+                    break;
+                }
+            }
+
+            if (!hit) {
+                dist = pvq_band_cost(f->pvq, f, dump, i, b, base_remaining2, &bits, s->lambda);
+                if (n < PSY_BAND_CACHE_MAX) {
+                    ents[n].b          = b;
+                    ents[n].remaining2 = base_remaining2;
+                    ents[n].range      = dump->range;
+                    ents[n].total_bits = dump->total_bits;
+                    ents[n].seed_in    = seed_in;
+                    ents[n].seed_out   = f->seed;
+                    ents[n].dist       = dist;
+                    ents[n].is_is      = is_is;
+                    ents[n].used_seed  = (f->seed != seed_in);
+                    cache->count[i]    = n + 1;
+                }
+            }
+        } else {
+            dist = pvq_band_cost(f->pvq, f, dump, i, b, base_remaining2, &bits, s->lambda);
+        }
+
         tdist += dist;
     }
 
@@ -419,7 +500,11 @@ static int bands_dist(OpusPsyContext *s, CeltFrame *f, float *total_dist)
     return 0;
 }
 
-static void celt_search_for_dual_stereo(OpusPsyContext *s, CeltFrame *f)
+static void celt_search_for_dual_stereo(OpusPsyContext *s, CeltFrame *f,
+                                        OpusRangeCoder *dump,
+                                        const CeltBitallocState *ba_state,
+                                        PsyBandCache *cache,
+                                        float best_dist, int best_seed_clean)
 {
     float td1, td2;
     f->dual_stereo = 0;
@@ -427,35 +512,51 @@ static void celt_search_for_dual_stereo(OpusPsyContext *s, CeltFrame *f)
     if (s->avctx->ch_layout.nb_channels < 2)
         return;
 
-    bands_dist(s, f, &td1);
+    if (best_seed_clean)
+        td1 = best_dist;
+    else
+        bands_dist(s, f, dump, ba_state, &td1, cache);
+
     f->dual_stereo = 1;
-    bands_dist(s, f, &td2);
+    bands_dist(s, f, dump, ba_state, &td2, NULL);
 
     f->dual_stereo = td2 < td1;
     s->dual_stereo_used += td2 < td1;
 }
 
-static void celt_search_for_intensity(OpusPsyContext *s, CeltFrame *f)
+static void celt_search_for_intensity(OpusPsyContext *s, CeltFrame *f,
+                                      OpusRangeCoder *dump,
+                                      const CeltBitallocState *ba_state,
+                                      PsyBandCache *cache,
+                                      float *best_dist_out,
+                                      int *best_seed_clean)
 {
     int i, best_band = CELT_MAX_BANDS - 1;
     float dist, best_dist = FLT_MAX;
     /* TODO: fix, make some heuristic up here using the lambda value */
     float end_band = 0;
+    uint32_t best_seed_in = 0, best_seed_out = 0;
 
+    *best_seed_clean = 0;
     if (s->avctx->ch_layout.nb_channels < 2)
         return;
 
     for (i = f->end_band; i >= end_band; i--) {
+        uint32_t seed_before = f->seed;
         f->intensity_stereo = i;
-        bands_dist(s, f, &dist);
+        bands_dist(s, f, dump, ba_state, &dist, cache);
         if (best_dist > dist) {
-            best_dist = dist;
-            best_band = i;
+            best_dist     = dist;
+            best_band     = i;
+            best_seed_in  = seed_before;
+            best_seed_out = f->seed;
         }
     }
 
     f->intensity_stereo = best_band;
     s->avg_is_band = (s->avg_is_band + f->intensity_stereo)/2.0f;
+    *best_dist_out = best_dist;
+    *best_seed_clean = (best_dist < FLT_MAX && best_seed_in == best_seed_out);
 }
 
 static int celt_search_for_tf(OpusPsyContext *s, OpusPsyStep **start, CeltFrame *f)
@@ -503,8 +604,18 @@ int ff_opus_psy_celt_frame_process(OpusPsyContext *s, CeltFrame *f, int index)
         return 0;
 
     celt_gauge_psy_weight(s, start, f);
-    celt_search_for_intensity(s, f);
-    celt_search_for_dual_stereo(s, f);
+    if (s->avctx->ch_layout.nb_channels >= 2) {
+        OpusRangeCoder dump;
+        CeltBitallocState ba_state;
+        PsyBandCache cache;
+        float best_dist = FLT_MAX;
+        int best_seed_clean = 0;
+        memset(cache.count, 0, sizeof(cache.count));
+        ff_opus_rc_enc_init(&dump);
+        ff_celt_bitalloc_prepare(f, &dump, &ba_state);
+        celt_search_for_intensity(s, f, &dump, &ba_state, &cache, &best_dist, &best_seed_clean);
+        celt_search_for_dual_stereo(s, f, &dump, &ba_state, &cache, best_dist, best_seed_clean);
+    }
     celt_search_for_tf(s, start, f);
 
     if (f->transient != start_transient_flag) {
