@@ -24,6 +24,8 @@
 
 void ff_opus_postfilter_fma3(float *data, int period, float *gains, int len);
 float ff_opus_deemphasis_fma3(float *out, float *in, float coeff, const float *weights, int len);
+float ff_opus_deemphasis_avx2(float *out, float *in, float coeff, const float *weights, int len);
+float ff_opus_deemphasis_avx512(float *out, float *in, float coeff, const float *weights, int len);
 
 av_cold void ff_opus_dsp_init_x86(OpusDSP *ctx)
 {
@@ -33,4 +35,10 @@ av_cold void ff_opus_dsp_init_x86(OpusDSP *ctx)
         ctx->postfilter = ff_opus_postfilter_fma3;
         ctx->deemphasis = ff_opus_deemphasis_fma3;
     }
+#if ARCH_X86_64
+    if (EXTERNAL_AVX2_FAST(cpu_flags) && EXTERNAL_FMA3_FAST(cpu_flags))
+        ctx->deemphasis = ff_opus_deemphasis_avx2;
+    if (EXTERNAL_AVX512(cpu_flags))
+        ctx->deemphasis = ff_opus_deemphasis_avx512;
+#endif
 }
