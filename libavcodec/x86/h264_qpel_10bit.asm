@@ -189,6 +189,28 @@ cglobal_mc %1, mc00, 4, 3,4,0
     ret
 
 INIT_XMM sse2
+cglobal %1_h264_qpel4_mc00_10, 3,4,5
+    lea  r3, [r2*3]
+    movq   m0, [r1]
+    movq   m1, [r1+r2]
+    movq   m2, [r1+2*r2]
+    movq   m3, [r1+r3]
+%ifidn %1, avg
+    movq   m4, [r0]
+    pavgw  m0, m4
+    movq   m4, [r0+r2]
+    pavgw  m1, m4
+    movq   m4, [r0+2*r2]
+    pavgw  m2, m4
+    movq   m4, [r0+r3]
+    pavgw  m3, m4
+%endif
+    movq      [r0], m0
+    movq   [r0+r2], m1
+    movq [r0+2*r2], m2
+    movq   [r0+r3], m3
+    RET
+
 cglobal %1_h264_qpel8_mc00_10, 3,4
     lea  r3, [r2*3]
     COPY4
@@ -1118,6 +1140,7 @@ put_hv16_10_avx2:
     movu     m4, [r3]
     add      r3, r2
     mov     r1d, 8             ; note: caller does not need r1 after put_hv16_10_avx2
+ALIGN 16
 .loop_y:
     movu     m5, [r3]
     paddw    m0, m5
@@ -1157,6 +1180,7 @@ put_hv16_10_avx2:
     movu    xm4, [r3]
     add      r3, r2
     mov     r1d, 8
+ALIGN 16
 .loop_x:
     movu    xm5, [r3]
     vpaddw  xm0, xm0, xm5
@@ -1201,6 +1225,7 @@ put_h16_10_avx2:
     mov     r3d, 16
     mov      r6, r5
     mova     m6, [pad20]
+ALIGN 16
 .nextrow:
     movu     m2, [r4-4]
     paddw    m2, [r4+6]
@@ -1258,6 +1283,7 @@ cglobal %1_h264_qpel16_mc22_10, 3,7,13, 1024
     mova    m11, [depad]
     mova    m12, [pd_65535]
     mov      r1, rsp
+ALIGN 16
 .h_loop:
     H16_HV2_STEP_AVX2
     OP_YMM  [r0], m1
@@ -1309,6 +1335,7 @@ cglobal %1_h264_qpel16_mc12_10, 3,7,15, 2048
     mova    m13, [depad2]
     mova    m14, [unpad]
     mov      r1, rsp
+ALIGN 16
 .h_loop:
     H16_HV2_STEP_AVX2
     movu     m3, [r1+r4]
@@ -1325,6 +1352,703 @@ cglobal %1_h264_qpel16_mc12_10, 3,7,15, 2048
     RET
 %endmacro
 
+; ============================================================================
+; 10-BIT QPEL8 COMPLETE AVX2 (2 rows per YMM, ZERO stack!)
+; Exact 32-byte row footprint [src-4 .. src+27] (cols -2..+13).
+; ============================================================================
+
+%macro STORE_2ROWS8_10_AVX2 3 ; op, in_idx, tmp_idx (r0=dst, r2=stride)
+    vextracti128 xm%3, m%2, 1
+%ifidn %1, avg
+    vpavgw       xm%2, xm%2, [r0]
+    vpavgw       xm%3, xm%3, [r0+r2]
+%endif
+    vmovdqu      [r0], xm%2
+    vmovdqu   [r0+r2], xm%3
+%endmacro
+
+; Compute 2 rows of 8-pixel 10-bit H halfpel from [%1] and [%1+r2] -> m%2
+; Clobbers m%2..m%5 (4 YMM regs). Exact 26B footprint [-4..+21].
+%macro H8_10_2ROWS_INLINE_AVX2 5 ; src_reg, dst_idx, t1_idx, t2_idx, t3_idx
+    vmovdqu     xm%2, [%1-4]
+    vinserti128  m%2, m%2, [%1+r2-4], 1
+    vmovdqu     xm%3, [%1+6]
+    vinserti128  m%3, m%3, [%1+r2+6], 1
+    vpaddw       m%2, m%2, m%3            ; a = s[-2] + s[+3]
+
+    vmovdqu     xm%3, [%1-2]
+    vinserti128  m%3, m%3, [%1+r2-2], 1
+    vmovdqu     xm%4, [%1+4]
+    vinserti128  m%4, m%4, [%1+r2+4], 1
+    vpaddw       m%3, m%3, m%4            ; b = s[-1] + s[+2]
+
+    vmovdqu     xm%4, [%1]
+    vinserti128  m%4, m%4, [%1+r2], 1
+    vmovdqu     xm%5, [%1+2]
+    vinserti128  m%5, m%5, [%1+r2+2], 1
+    vpaddw       m%4, m%4, m%5            ; c = s[0] + s[+1]
+
+    FILT_H       m%2, m%3, m%4, [pw_16_y]
+    vpsraw       m%2, m%2, 1
+    vpxor        m%5, m%5, m%5
+    CLIPW        m%2, m%5, [pw_pixel_max]
+%endmacro
+
+%macro PRELOAD_HV8_10_AVX2 0 ; r1=src, r2=stride -> r1=src+3*s-4, m0..m4 = rows -2..+2
+    lea           r1, [r1-4]
+    sub           r1, r2
+    sub           r1, r2
+    vmovdqu       m0, [r1]                ; r0 (-2..+13)
+    vmovdqu       m1, [r1+r2]             ; r1
+    lea           r1, [r1+2*r2]
+    vmovdqu       m2, [r1]                ; r2
+    vmovdqu       m3, [r1+r2]             ; r3
+    lea           r1, [r1+2*r2]
+    vmovdqu       m4, [r1]                ; r4
+    add           r1, r2                  ; r1 = src + 3*s - 4 (points to r5)
+%endmacro
+
+; Compute 2 rows of 8-pixel 10-bit HV -> m8, keeping V[0..7]-pad20 in m10 & V[1..8]-pad20 in m11
+; Rotates m0..m4 forward by 2 rows, advances r1 += 2*r2. Zero over-read on final iter!
+%macro HV8_10_2ROWS_STEP_AVX2 0
+    vmovdqu       m5, [r1]                ; r5
+    vpaddw        m0, m0, m5
+    vpaddw        m6, m1, m4
+    vpaddw        m7, m2, m3
+    FILT_H2       m0, m6, m7
+    vpsubw        m6, m0, [pad20]         ; m6 = V_y(-2..+13) - pad20
+
+    vmovdqu       m0, [r1+r2]             ; r6
+    vpaddw        m1, m1, m0
+    vpaddw        m7, m2, m5
+    vpaddw        m8, m3, m4
+    FILT_H2       m1, m7, m8
+    vpsubw        m7, m1, [pad20]         ; m7 = V_{y+1}(-2..+13) - pad20
+
+    vmovdqa       m8, m0                  ; rotate window forward by 2 rows
+    vmovdqa       m0, m2
+    vmovdqa       m1, m3
+    vmovdqa       m2, m4
+    vmovdqa       m3, m5
+    vmovdqa       m4, m8
+    lea           r1, [r1+2*r2]
+
+    vperm2i128    m5, m6, m7, 0x20        ; V_lo = [V_y(-2..5) | V_{y+1}(-2..5)]
+    vperm2i128    m7, m6, m7, 0x31        ; V_hi = [V_y(6..13) | V_{y+1}(6..13)]
+
+    vpmaddwd      m8, m5, [tap1]          ; even: tap1
+    vpalignr      m9, m7, m5, 2
+    vpmaddwd      m9, m9, [tap1]          ; odd:  tap1
+    vpalignr     m10, m7, m5, 4           ; V[0..7] - pad20 (mc12)
+    vpmaddwd     m12, m10, [tap2]         ; even: tap2
+    vpaddd        m8, m8, m12
+    vpalignr     m11, m7, m5, 6           ; V[1..8] - pad20 (mc32)
+    vpmaddwd     m12, m11, [tap2]         ; odd:  tap2
+    vpaddd        m9, m9, m12
+    vpalignr     m12, m7, m5, 8
+    vpmaddwd     m12, m12, [tap3]         ; even: tap3
+    vpaddd        m8, m8, m12
+    vpalignr     m12, m7, m5, 10
+    vpmaddwd     m12, m12, [tap3]         ; odd:  tap3
+    vpaddd        m9, m9, m12
+    vpaddd        m8, m8, [depad]
+    vpaddd        m9, m9, [depad]
+    vpsrad        m8, m8, 10
+    vpsrad        m9, m9, 10
+    vpslld        m9, m9, 16
+    vpand         m8, m8, [pd_65535]
+    vpor          m8, m8, m9
+    vpxor        m12, m12, m12
+    CLIPW         m8, m12, [pw_pixel_max]
+%endmacro
+
+%macro MC20_8_10_AVX2 1
+cglobal %1_h264_qpel8_mc20_10, 3,4,6 ; ONLY 6 YMM regs -> 0 Win64 callee-saves!
+    mov          r3d, 4
+ALIGN 16
+.loop:
+    H8_10_2ROWS_INLINE_AVX2 r1, 0, 1, 2, 3
+    STORE_2ROWS8_10_AVX2 %1, 0, 1
+    lea           r0, [r0+2*r2]
+    lea           r1, [r1+2*r2]
+    dec          r3d
+    jg         .loop
+    RET
+%endmacro
+
+%macro MC10_30_8_10_AVX2 2 ; op, mc10 vs mc30
+cglobal %1_h264_qpel8_%2_10, 3,4,6 ; ONLY 6 YMM regs -> 0 Win64 callee-saves!
+    mov          r3d, 4
+ALIGN 16
+.loop:
+    vmovdqu      xm0, [r1-4]
+    vinserti128   m0, m0, [r1+r2-4], 1
+    vmovdqu      xm1, [r1+6]
+    vinserti128   m1, m1, [r1+r2+6], 1
+    vpaddw        m0, m0, m1
+    vmovdqu      xm1, [r1-2]
+    vinserti128   m1, m1, [r1+r2-2], 1
+    vmovdqu      xm2, [r1+4]
+    vinserti128   m2, m2, [r1+r2+4], 1
+    vpaddw        m1, m1, m2
+    vmovdqu      xm2, [r1]                ; s[0] (free for mc10!)
+    vinserti128   m2, m2, [r1+r2], 1
+    vmovdqu      xm3, [r1+2]              ; s[+1] (free for mc30!)
+    vinserti128   m3, m3, [r1+r2+2], 1
+    vpaddw        m4, m2, m3
+    FILT_H        m0, m1, m4, [pw_16_y]
+    vpsraw        m0, m0, 1
+    vpxor         m5, m5, m5
+    CLIPW         m0, m5, [pw_pixel_max]
+%ifidn %2, mc10
+    vpavgw        m0, m0, m2
+%else
+    vpavgw        m0, m0, m3
+%endif
+    STORE_2ROWS8_10_AVX2 %1, 0, 1
+    lea           r0, [r0+2*r2]
+    lea           r1, [r1+2*r2]
+    dec          r3d
+    jg         .loop
+    RET
+%endmacro
+
+%macro PRELOAD_V8_10_AVX2 0 ; r1=src, r2=stride -> r1=src+4*s, m0..m4=[r0|r1]..[r4|r5]
+    sub           r1, r2
+    sub           r1, r2
+    vmovdqu      xm0, [r1]                ; r0
+    vmovdqu      xm1, [r1+r2]             ; r1
+    lea           r1, [r1+2*r2]
+    vmovdqu      xm2, [r1]                ; r2 (src+0)
+    vmovdqu      xm3, [r1+r2]             ; r3 (src+1)
+    lea           r1, [r1+2*r2]
+    vmovdqu      xm4, [r1]                ; r4 (src+2)
+    vmovdqu      xm5, [r1+r2]             ; r5 (src+3)
+    lea           r1, [r1+2*r2]           ; r1 = src+4*s (points to r6)
+    vinserti128   m0, m0, xm1, 1
+    vinserti128   m1, m1, xm2, 1
+    vinserti128   m2, m2, xm3, 1
+    vinserti128   m3, m3, xm4, 1
+    vinserti128   m4, m4, xm5, 1
+%endmacro
+
+; Compute 2 rows of 8-pixel 10-bit V -> m6; loads r6 into m5=[r5|r6]; clobbers m0, m5, m6, m7 (preserves m1..m4!)
+%macro V8_10_2ROWS_STEP_AVX2 0
+    vextracti128 xm5, m4, 1
+    vinserti128   m5, m5, [r1], 1         ; [r5 | r6]
+    vpaddw        m6, m0, m5              ; a
+    vpaddw        m7, m1, m4              ; b
+    vpaddw        m0, m2, m3              ; c (m0 dead!)
+    FILT_H        m6, m7, m0, [pw_16_y]
+    vpsraw        m6, m6, 1
+    vpxor         m7, m7, m7
+    CLIPW         m6, m7, [pw_pixel_max]
+%endmacro
+
+%macro V8_10_2ROWS_ADVANCE_AVX2 0
+    vmovdqa       m0, m2
+    vmovdqa       m1, m3
+    vmovdqa       m2, m4
+    vmovdqa       m3, m5
+    vextracti128 xm4, m5, 1
+    vinserti128   m4, m4, [r1+r2], 1      ; [r6 | r7]
+    lea           r1, [r1+2*r2]
+    lea           r0, [r0+2*r2]
+%endmacro
+
+%macro MC02_8_10_AVX2 1
+cglobal %1_h264_qpel8_mc02_10, 3,4,8
+    PRELOAD_V8_10_AVX2
+    mov          r3d, 3
+ALIGN 16
+.loop:
+    V8_10_2ROWS_STEP_AVX2
+    STORE_2ROWS8_10_AVX2 %1, 6, 7
+    V8_10_2ROWS_ADVANCE_AVX2
+    dec          r3d
+    jg         .loop
+    V8_10_2ROWS_STEP_AVX2
+    STORE_2ROWS8_10_AVX2 %1, 6, 7
+    RET
+%endmacro
+
+%macro MC01_03_8_10_AVX2 2 ; op, mc01 vs mc03
+cglobal %1_h264_qpel8_%2_10, 3,4,8
+    PRELOAD_V8_10_AVX2
+    mov          r3d, 3
+ALIGN 16
+.loop:
+    V8_10_2ROWS_STEP_AVX2
+%ifidn %2, mc01
+    vpavgw        m6, m6, m2
+%else
+    vpavgw        m6, m6, m3
+%endif
+    STORE_2ROWS8_10_AVX2 %1, 6, 7
+    V8_10_2ROWS_ADVANCE_AVX2
+    dec          r3d
+    jg         .loop
+    V8_10_2ROWS_STEP_AVX2
+%ifidn %2, mc01
+    vpavgw        m6, m6, m2
+%else
+    vpavgw        m6, m6, m3
+%endif
+    STORE_2ROWS8_10_AVX2 %1, 6, 7
+    RET
+%endmacro
+
+%macro MC11_31_13_33_8_10_AVX2 1
+cglobal %1_h264_qpel8_mc31_10, 3,5,11
+    mov           r4, r1
+    add           r1, 2
+    jmp %1_h264_qpel8_mc11_10_avx2_body
+
+cglobal %1_h264_qpel8_mc13_10, 3,5,11
+    lea           r4, [r1+r2]
+    jmp %1_h264_qpel8_mc11_10_avx2_body
+
+cglobal %1_h264_qpel8_mc33_10, 3,5,11
+    lea           r4, [r1+r2]
+    add           r1, 2
+    jmp %1_h264_qpel8_mc11_10_avx2_body
+
+cglobal %1_h264_qpel8_mc11_10, 3,5,11
+    mov           r4, r1
+%1_h264_qpel8_mc11_10_avx2_body:
+    PRELOAD_V8_10_AVX2
+    mov          r3d, 3
+ALIGN 16
+.loop:
+    V8_10_2ROWS_STEP_AVX2                 ; m6 = V (preserves m1..m5!)
+    H8_10_2ROWS_INLINE_AVX2 r4, 7, 8, 9, 10
+    vpavgw        m6, m6, m7
+    STORE_2ROWS8_10_AVX2 %1, 6, 7
+    V8_10_2ROWS_ADVANCE_AVX2
+    lea           r4, [r4+2*r2]
+    dec          r3d
+    jg         .loop
+    V8_10_2ROWS_STEP_AVX2
+    H8_10_2ROWS_INLINE_AVX2 r4, 7, 8, 9, 10
+    vpavgw        m6, m6, m7
+    STORE_2ROWS8_10_AVX2 %1, 6, 7
+    RET
+%endmacro
+
+%macro MC22_8_10_AVX2 1
+cglobal %1_h264_qpel8_mc22_10, 3,4,13
+    PRELOAD_HV8_10_AVX2
+    mov          r3d, 4
+ALIGN 16
+.loop:
+    HV8_10_2ROWS_STEP_AVX2
+    STORE_2ROWS8_10_AVX2 %1, 8, 6
+    lea           r0, [r0+2*r2]
+    dec          r3d
+    jg         .loop
+    RET
+%endmacro
+
+%macro MC12_32_8_10_AVX2 2
+cglobal %1_h264_qpel8_%2_10, 3,4,13
+    PRELOAD_HV8_10_AVX2
+    mov          r3d, 4
+ALIGN 16
+.loop:
+    HV8_10_2ROWS_STEP_AVX2
+%ifidn %2, mc12
+    vpaddw       m10, m10, [depad2]
+    vpsrlw       m10, m10, 5
+    vpsubw       m10, m10, [unpad]
+    CLIPW        m10, m12, [pw_pixel_max]
+    vpavgw        m8, m8, m10
+%else
+    vpaddw       m11, m11, [depad2]
+    vpsrlw       m11, m11, 5
+    vpsubw       m11, m11, [unpad]
+    CLIPW        m11, m12, [pw_pixel_max]
+    vpavgw        m8, m8, m11
+%endif
+    STORE_2ROWS8_10_AVX2 %1, 8, 6
+    lea           r0, [r0+2*r2]
+    dec          r3d
+    jg         .loop
+    RET
+%endmacro
+
+%macro MC21_23_8_10_AVX2 2
+cglobal %1_h264_qpel8_%2_10, 3,5,13
+%ifidn %2, mc21
+    mov           r4, r1
+%else
+    lea           r4, [r1+r2]
+%endif
+    PRELOAD_HV8_10_AVX2
+    mov          r3d, 4
+ALIGN 16
+.loop:
+    HV8_10_2ROWS_STEP_AVX2
+    H8_10_2ROWS_INLINE_AVX2 r4, 9, 10, 11, 12
+    vpavgw        m8, m8, m9
+    STORE_2ROWS8_10_AVX2 %1, 8, 6
+    lea           r0, [r0+2*r2]
+    lea           r4, [r4+2*r2]
+    dec          r3d
+    jg         .loop
+    RET
+%endmacro
+
+; ============================================================================
+; 10-BIT QPEL4 COMPLETE ZERO-MMX AVX2 (ALL 4 ROWS IN 1 SHOT, ZERO STACK!)
+; ============================================================================
+
+; Load 4 rows of 4 uint16 pixels (8B each) from [%1] (stride r2, r3=3*r2) into m%2
+%macro LOAD_4x8B_YMM 3 ; ptr_expr, dst_idx, tmp_idx
+    vmovq       xm%2, [%1]
+    vmovhps     xm%2, xm%2, [%1+r2]
+    vmovq       xm%3, [%1+2*r2]
+    vmovhps     xm%3, xm%3, [%1+r3]
+    vinserti128  m%2, m%2, xm%3, 1
+%endmacro
+
+%macro STORE_4x8B_YMM 4 ; op, in_idx, t1_idx, t2_idx
+    vextracti128 xm%3, m%2, 1
+%ifidn %1, avg
+    vmovq       xm%4, [r0]
+    vmovhps     xm%4, xm%4, [r0+r2]
+    vpavgw      xm%2, xm%2, xm%4
+    vmovq       xm%4, [r0+2*r2]
+    vmovhps     xm%4, xm%4, [r0+r3]
+    vpavgw      xm%3, xm%3, xm%4
+%endif
+    vmovq       [r0], xm%2
+    vmovhps  [r0+r2], xm%2
+    vmovq  [r0+2*r2], xm%3
+    vmovhps  [r0+r3], xm%3
+%endmacro
+
+; Compute all 4 rows of 4-pixel 10-bit H halfpel from [%1] -> m%2 (uses m%2..m%6, 5 regs!)
+; Keeps m%4 = s[0], m%5 = s[+1] when %7==1? Simpler: standalone macro for mc20/mc11..33!
+%macro H4_10_4ROWS_AVX2 6 ; src_reg, dst_idx, t1_idx, t2_idx, t3_idx, t4_idx
+    LOAD_4x8B_YMM %1-4, %2, %6
+    LOAD_4x8B_YMM %1+6, %3, %6
+    vpaddw       m%2, m%2, m%3
+    LOAD_4x8B_YMM %1-2, %3, %6
+    LOAD_4x8B_YMM %1+4, %4, %6
+    vpaddw       m%3, m%3, m%4
+    LOAD_4x8B_YMM %1,   %4, %6
+    LOAD_4x8B_YMM %1+2, %5, %6
+    vpaddw       m%4, m%4, m%5
+    FILT_H       m%2, m%3, m%4, [pw_16_y]
+    vpsraw       m%2, m%2, 1
+    vpxor        m%6, m%6, m%6
+    CLIPW        m%2, m%6, [pw_pixel_max]
+%endmacro
+
+%macro MC20_4_10_AVX2 1
+cglobal %1_h264_qpel4_mc20_10, 3,4,6 ; ONLY 6 YMM regs -> 0 Win64 callee-saves!
+    lea           r3, [r2*3]
+    H4_10_4ROWS_AVX2 r1, 0, 1, 2, 3, 4
+    STORE_4x8B_YMM %1, 0, 1, 2
+    RET
+%endmacro
+
+%macro MC10_30_4_10_AVX2 2 ; op, mc10 vs mc30
+cglobal %1_h264_qpel4_%2_10, 3,4,6 ; ONLY 6 YMM regs -> 0 Win64 callee-saves!
+    lea           r3, [r2*3]
+    LOAD_4x8B_YMM r1-4, 0, 5
+    LOAD_4x8B_YMM r1+6, 1, 5
+    vpaddw        m0, m0, m1
+    LOAD_4x8B_YMM r1-2, 1, 5
+    LOAD_4x8B_YMM r1+4, 2, 5
+    vpaddw        m1, m1, m2
+    LOAD_4x8B_YMM r1,   2, 5              ; s[0] (free for mc10!)
+    LOAD_4x8B_YMM r1+2, 3, 5              ; s[+1] (free for mc30!)
+    vpaddw        m4, m2, m3
+    FILT_H        m0, m1, m4, [pw_16_y]
+    vpsraw        m0, m0, 1
+    vpxor         m5, m5, m5
+    CLIPW         m0, m5, [pw_pixel_max]
+%ifidn %2, mc10
+    vpavgw        m0, m0, m2
+%else
+    vpavgw        m0, m0, m3
+%endif
+    STORE_4x8B_YMM %1, 0, 1, 2
+    RET
+%endmacro
+
+; Compute all 4 rows of 4-pixel 10-bit V halfpel -> m0 (ONLY m0..m5 = 6 YMM regs!)
+; Preserves m2 = [src+0..+3] (mc01) and m3 = [src+1..+4] (mc03)!
+%macro V4_10_4ROWS_AVX2 0
+    sub           r1, r2
+    sub           r1, r2
+    vmovq        xm0, [r1]                ; r0
+    vmovq        xm1, [r1+r2]             ; r1
+    vmovq        xm2, [r1+2*r2]           ; r2 (src+0)
+    vmovq        xm3, [r1+r3]             ; r3 (src+1)
+    lea           r1, [r1+4*r2]           ; r1 = src+2*s (r4)
+    vmovq        xm4, [r1]                ; r4
+    vmovq        xm5, [r1+r2]             ; r5
+
+    vpunpcklqdq  xm0, xm0, xm1            ; [r0, r1]
+    vpunpcklqdq  xm1, xm1, xm2            ; [r1, r2]
+    vpunpcklqdq  xm2, xm2, xm3            ; [r2, r3]
+    vpunpcklqdq  xm3, xm3, xm4            ; [r3, r4]
+    vpunpcklqdq  xm4, xm4, xm5            ; [r4, r5]
+    vinserti128   m0, m0, xm2, 1          ; Y0 = [r0,r1 | r2,r3]
+    vinserti128   m1, m1, xm3, 1          ; Y1 = [r1,r2 | r3,r4]
+    vinserti128   m2, m2, xm4, 1          ; Y2 = [r2,r3 | r4,r5]
+
+    vmovhps      xm5, xm5, [r1+2*r2]      ; [r5, r6]
+    vinserti128   m3, m3, xm5, 1          ; Y3 = [r3,r4 | r5,r6]
+    vmovq        xm5, [r1+2*r2]           ; r6
+    vmovhps      xm5, xm5, [r1+r3]        ; [r6, r7]
+    vinserti128   m4, m4, xm5, 1          ; Y4 = [r4,r5 | r6,r7]
+
+    vpaddw        m1, m1, m4              ; b = Y1 + Y4 (m4 now free!)
+    vmovq        xm4, [r1+r2]             ; r5
+    vmovhps      xm4, xm4, [r1+2*r2]      ; [r5, r6]
+    vmovq        xm5, [r1+r3]             ; r7
+    vmovhps      xm5, xm5, [r1+4*r2]      ; [r7, r8]
+    vinserti128   m4, m4, xm5, 1          ; Y5 = [r5,r6 | r7,r8]
+    vpaddw        m0, m0, m4              ; a = Y0 + Y5
+    vpaddw        m4, m2, m3              ; c = Y2 + Y3
+    FILT_H        m0, m1, m4, [pw_16_y]
+    vpsraw        m0, m0, 1
+    vpxor         m5, m5, m5
+    CLIPW         m0, m5, [pw_pixel_max]
+%endmacro
+
+%macro MC02_4_10_AVX2 1
+cglobal %1_h264_qpel4_mc02_10, 3,4,6
+    lea           r3, [r2*3]
+    V4_10_4ROWS_AVX2
+    STORE_4x8B_YMM %1, 0, 1, 2
+    RET
+%endmacro
+
+%macro MC01_03_4_10_AVX2 2
+cglobal %1_h264_qpel4_%2_10, 3,4,6
+    lea           r3, [r2*3]
+    V4_10_4ROWS_AVX2
+%ifidn %2, mc01
+    vpavgw        m0, m0, m2
+%else
+    vpavgw        m0, m0, m3
+%endif
+    STORE_4x8B_YMM %1, 0, 1, 2
+    RET
+%endmacro
+
+%macro MC11_31_13_33_4_10_AVX2 1
+cglobal %1_h264_qpel4_mc31_10, 3,5,6
+    mov           r4, r1
+    add           r1, 2
+    jmp %1_h264_qpel4_mc11_10_avx2_body
+
+cglobal %1_h264_qpel4_mc13_10, 3,5,6
+    lea           r4, [r1+r2]
+    jmp %1_h264_qpel4_mc11_10_avx2_body
+
+cglobal %1_h264_qpel4_mc33_10, 3,5,6
+    lea           r4, [r1+r2]
+    add           r1, 2
+    jmp %1_h264_qpel4_mc11_10_avx2_body
+
+cglobal %1_h264_qpel4_mc11_10, 3,5,6 ; ONLY 6 YMM regs -> 0 Win64 callee-saves!
+    mov           r4, r1
+%1_h264_qpel4_mc11_10_avx2_body:
+    lea           r3, [r2*3]
+    V4_10_4ROWS_AVX2                      ; m0 = V (uses m0..m5)
+    H4_10_4ROWS_AVX2 r4, 1, 2, 3, 4, 5    ; m1 = H (uses m1..m5, preserves m0!)
+    vpavgw        m0, m0, m1
+    STORE_4x8B_YMM %1, 0, 1, 2
+    RET
+%endmacro
+
+; Exact 18-byte row load ([ptr .. ptr+17] = cols -2..+6 of 10-bit row) -> m%1 = [cols -2..+5 | col +6, 0..0]
+%macro LOAD_ROW18_10_YMM 3 ; dst_idx, tmp_idx, addr (clobbers r3d)
+    vmovdqu     xm%1, [%3]
+    movzx        r3d, word [%3+16]
+    vmovd       xm%2, r3d
+    vinserti128  m%1, m%1, xm%2, 1
+%endmacro
+
+%macro PRELOAD_HV4_10_AVX2 0 ; r1=src, r2=stride -> r1=src+3*s-4, m0..m4=rows -2..+2
+    lea           r1, [r1-4]
+    sub           r1, r2
+    sub           r1, r2
+    LOAD_ROW18_10_YMM 0, 6, r1
+    LOAD_ROW18_10_YMM 1, 6, r1+r2
+    lea           r1, [r1+2*r2]
+    LOAD_ROW18_10_YMM 2, 6, r1
+    LOAD_ROW18_10_YMM 3, 6, r1+r2
+    lea           r1, [r1+2*r2]
+    LOAD_ROW18_10_YMM 4, 6, r1
+    add           r1, r2
+%endmacro
+
+%macro HV4_10_2ROWS_STEP_AVX2 0
+    LOAD_ROW18_10_YMM 5, 6, r1            ; r5
+    vpaddw        m0, m0, m5
+    vpaddw        m6, m1, m4
+    vpaddw        m7, m2, m3
+    FILT_H2       m0, m6, m7
+    vpsubw        m6, m0, [pad20]
+
+    LOAD_ROW18_10_YMM 0, 7, r1+r2         ; r6
+    vpaddw        m1, m1, m0
+    vpaddw        m7, m2, m5
+    vpaddw        m8, m3, m4
+    FILT_H2       m1, m7, m8
+    vpsubw        m7, m1, [pad20]
+
+    vmovdqa       m8, m0
+    vmovdqa       m0, m2
+    vmovdqa       m1, m3
+    vmovdqa       m2, m4
+    vmovdqa       m3, m5
+    vmovdqa       m4, m8
+    lea           r1, [r1+2*r2]
+
+    vperm2i128    m5, m6, m7, 0x20
+    vperm2i128    m7, m6, m7, 0x31
+
+    vpmaddwd      m8, m5, [tap1]
+    vpalignr      m9, m7, m5, 2
+    vpmaddwd      m9, m9, [tap1]
+    vpalignr     m10, m7, m5, 4
+    vpmaddwd     m12, m10, [tap2]
+    vpaddd        m8, m8, m12
+    vpalignr     m11, m7, m5, 6
+    vpmaddwd     m12, m11, [tap2]
+    vpaddd        m9, m9, m12
+    vpalignr     m12, m7, m5, 8
+    vpmaddwd     m12, m12, [tap3]
+    vpaddd        m8, m8, m12
+    vpalignr     m12, m7, m5, 10
+    vpmaddwd     m12, m12, [tap3]
+    vpaddd        m9, m9, m12
+    vpaddd        m8, m8, [depad]
+    vpaddd        m9, m9, [depad]
+    vpsrad        m8, m8, 10
+    vpsrad        m9, m9, 10
+    vpslld        m9, m9, 16
+    vpand         m8, m8, [pd_65535]
+    vpor          m8, m8, m9
+    vpxor        m12, m12, m12
+    CLIPW         m8, m12, [pw_pixel_max]
+%endmacro
+
+%macro STORE_2ROWS4_10_AVX2 4 ; op, in_idx, t1_idx, t2_idx
+    vextracti128 xm%3, m%2, 1
+%ifidn %1, avg
+    vmovq       xm%4, [r0]
+    vpavgw      xm%2, xm%2, xm%4
+    vmovq       xm%4, [r0+r2]
+    vpavgw      xm%3, xm%3, xm%4
+%endif
+    vmovq       [r0], xm%2
+    vmovq    [r0+r2], xm%3
+%endmacro
+
+; Safe 8B-per-row 2-row 10-bit H filter for mc21/23_4_10 (exact 18B footprint!)
+%macro H4_10_2ROWS_INLINE_AVX2 5 ; src_reg, dst_idx, t1_idx, t2_idx, t3_idx
+    vmovq       xm%2, [%1-4]
+    vmovq       xm%3, [%1+r2-4]
+    vinserti128  m%2, m%2, xm%3, 1
+    vmovq       xm%3, [%1+6]
+    vmovq       xm%4, [%1+r2+6]
+    vinserti128  m%3, m%3, xm%4, 1
+    vpaddw       m%2, m%2, m%3
+
+    vmovq       xm%3, [%1-2]
+    vmovq       xm%4, [%1+r2-2]
+    vinserti128  m%3, m%3, xm%4, 1
+    vmovq       xm%4, [%1+4]
+    vmovq       xm%5, [%1+r2+4]
+    vinserti128  m%4, m%4, xm%5, 1
+    vpaddw       m%3, m%3, m%4
+
+    vmovq       xm%4, [%1]
+    vmovq       xm%5, [%1+r2]
+    vinserti128  m%4, m%4, xm%5, 1
+    vmovq       xm%5, [%1+2]
+    vmovq       xm6,  [%1+r2+2]
+    vinserti128  m%5, m%5, xm6, 1
+    vpaddw       m%4, m%4, m%5
+
+    FILT_H       m%2, m%3, m%4, [pw_16_y]
+    vpsraw       m%2, m%2, 1
+    vpxor        m%5, m%5, m%5
+    CLIPW        m%2, m%5, [pw_pixel_max]
+%endmacro
+
+%macro MC22_4_10_AVX2 1
+cglobal %1_h264_qpel4_mc22_10, 3,5,13
+    PRELOAD_HV4_10_AVX2
+    mov          r4d, 2
+ALIGN 16
+.loop:
+    HV4_10_2ROWS_STEP_AVX2
+    STORE_2ROWS4_10_AVX2 %1, 8, 6, 7
+    lea           r0, [r0+2*r2]
+    dec          r4d
+    jg         .loop
+    RET
+%endmacro
+
+%macro MC12_32_4_10_AVX2 2
+cglobal %1_h264_qpel4_%2_10, 3,5,13
+    PRELOAD_HV4_10_AVX2
+    mov          r4d, 2
+ALIGN 16
+.loop:
+    HV4_10_2ROWS_STEP_AVX2
+%ifidn %2, mc12
+    vpaddw       m10, m10, [depad2]
+    vpsrlw       m10, m10, 5
+    vpsubw       m10, m10, [unpad]
+    CLIPW        m10, m12, [pw_pixel_max]
+    vpavgw        m8, m8, m10
+%else
+    vpaddw       m11, m11, [depad2]
+    vpsrlw       m11, m11, 5
+    vpsubw       m11, m11, [unpad]
+    CLIPW        m11, m12, [pw_pixel_max]
+    vpavgw        m8, m8, m11
+%endif
+    STORE_2ROWS4_10_AVX2 %1, 8, 6, 7
+    lea           r0, [r0+2*r2]
+    dec          r4d
+    jg         .loop
+    RET
+%endmacro
+
+%macro MC21_23_4_10_AVX2 1
+cglobal %1_h264_qpel4_mc23_10, 3,6,13
+    lea           r4, [r1+r2]
+    jmp %1_h264_qpel4_mc21_10_avx2_body
+
+cglobal %1_h264_qpel4_mc21_10, 3,6,13
+    mov           r4, r1
+%1_h264_qpel4_mc21_10_avx2_body:
+    PRELOAD_HV4_10_AVX2
+    mov          r5d, 2
+ALIGN 16
+.loop:
+    HV4_10_2ROWS_STEP_AVX2
+    H4_10_2ROWS_INLINE_AVX2 r4, 9, 10, 11, 12
+    vpavgw        m8, m8, m9
+    STORE_2ROWS4_10_AVX2 %1, 8, 6, 7
+    lea           r0, [r0+2*r2]
+    lea           r4, [r4+2*r2]
+    dec          r5d
+    jg         .loop
+    RET
+%endmacro
+
 %macro ALL_10BIT_AVX2 1
 MC00_16_AVX2           %1
 MC20_16_AVX2           %1
@@ -1334,6 +2058,31 @@ MC01_03_16_AVX2        %1
 MC11_31_13_33_16_AVX2  %1
 MC22_16_AVX2           %1
 MC12_32_21_23_16_AVX2  %1
+
+MC20_8_10_AVX2         %1
+MC10_30_8_10_AVX2      %1, mc10
+MC10_30_8_10_AVX2      %1, mc30
+MC02_8_10_AVX2         %1
+MC01_03_8_10_AVX2      %1, mc01
+MC01_03_8_10_AVX2      %1, mc03
+MC11_31_13_33_8_10_AVX2 %1
+MC22_8_10_AVX2         %1
+MC12_32_8_10_AVX2      %1, mc12
+MC12_32_8_10_AVX2      %1, mc32
+MC21_23_8_10_AVX2      %1, mc21
+MC21_23_8_10_AVX2      %1, mc23
+
+MC20_4_10_AVX2         %1
+MC10_30_4_10_AVX2      %1, mc10
+MC10_30_4_10_AVX2      %1, mc30
+MC02_4_10_AVX2         %1
+MC01_03_4_10_AVX2      %1, mc01
+MC01_03_4_10_AVX2      %1, mc03
+MC11_31_13_33_4_10_AVX2 %1
+MC22_4_10_AVX2         %1
+MC12_32_4_10_AVX2      %1, mc12
+MC12_32_4_10_AVX2      %1, mc32
+MC21_23_4_10_AVX2      %1
 %endmacro
 
 INIT_YMM avx2

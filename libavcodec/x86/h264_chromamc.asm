@@ -68,7 +68,13 @@ SECTION .text
 %endmacro
 
 %macro chroma_mc2_sse2_func 2
+%if WIN64
+cglobal %1_%2_chroma_mc2, 4, 7, 6
+    mov          r4d, r4m
+    mov          r5d, r5m
+%else
 cglobal %1_%2_chroma_mc2, 6, 7, 6
+%endif
     mov          r6d, r4d
     shl          r4d, 16
     sub          r4d, r6d
@@ -413,3 +419,312 @@ chroma_mc8_ssse3_func avg, vc1,  _nornd
 rv40_chroma_mc8_func avg
 chroma_mc4_ssse3_func avg, h264
 rv40_chroma_mc4_func avg
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+
+; ============================================================================
+; 8-BIT H.264 CHROMA MC8 & MC4 AVX2 (VEX-128: ZERO Win64 callee-saves 6/6/6,
+; ZERO vzeroupper, ZERO lane-cross stalls!)
+; ============================================================================
+
+%macro CHROMA_MC8_AVX2 1 ; put vs avg
+%if WIN64
+cglobal %1_h264_chroma_mc8_rnd, 4,6,6 ; dst, src, stride, h (load 32-bit int x, y via mov r4d/r5d -> ZERO Win64 STLF stall!)
+    mov          r4d, r4m
+    mov          r5d, r5m
+%else
+cglobal %1_h264_chroma_mc8_rnd, 6,6,6 ; dst, src, stride, h, x, y
+%endif
+    test         r5d, r5d
+    jz .my_is_zero
+    test         r4d, r4d
+    jz .mx_is_zero
+
+    ; 2D bilinear (x in 1..7, y in 1..7), 2 rows/iter, 3-op VEX, 3 P5 uops/2 rows!
+    imul         r4d, 255
+    add          r4d, 8                   ; (x << 8) | (8 - x)
+    imul         r5d, r4d                 ; CD = (x*y << 8) | ((8-x)*y)
+    shl          r4d, 3
+    sub          r4d, r5d                 ; AB = ((8-y)*x << 8) | ((8-y)*(8-x))
+    vmovd         m4, r4d
+    vmovd         m5, r5d
+    vpbroadcastw  m4, m4
+    vpbroadcastw  m5, m5
+
+    vmovq         m0, [r1]
+    vmovq         m1, [r1+1]
+    vpunpcklbw    m0, m0, m1              ; P0
+ALIGN 16
+.next2drows:
+    vmovq         m1, [r1+r2]
+    vmovq         m2, [r1+r2+1]
+    vpunpcklbw    m1, m1, m2              ; P1
+    vpmaddubsw    m0, m0, m4              ; P0 * AB
+    vpmaddubsw    m2, m1, m5              ; P1 * CD
+    vpaddw        m0, m0, [pw_32]
+    vpaddw        m0, m0, m2
+
+    vmovq         m2, [r1+2*r2]
+    vmovq         m3, [r1+2*r2+1]
+    vpunpcklbw    m2, m2, m3              ; P2
+    lea           r1, [r1+2*r2]
+    vpmaddubsw    m1, m1, m4              ; P1 * AB
+    vpmaddubsw    m3, m2, m5              ; P2 * CD
+    vpaddw        m1, m1, [pw_32]
+    vpaddw        m1, m1, m3
+
+    vpsrlw        m0, m0, 6
+    vpsrlw        m1, m1, 6
+    vpackuswb     m0, m0, m1
+%ifidn %1, avg
+    vmovq         m3, [r0]
+    vmovhps       m3, m3, [r0+r2]
+    vpavgb        m0, m0, m3
+%endif
+    vmovq       [r0], m0
+    vmovhps  [r0+r2], m0
+    vmovdqa       m0, m2
+    lea           r0, [r0+2*r2]
+    sub          r3d, 2
+    jg .next2drows
+    RET
+
+.my_is_zero:
+    test         r4d, r4d
+    jz .no_filter
+    imul         r4d, 255
+    add          r4d, 8
+    vmovd         m4, r4d
+    vpbroadcastw  m4, m4
+ALIGN 16
+.next2xrows:
+    vmovq         m0, [r1]
+    vmovq         m1, [r1+1]
+    vmovq         m2, [r1+r2]
+    vmovq         m3, [r1+r2+1]
+    vpunpcklbw    m0, m0, m1
+    vpunpcklbw    m2, m2, m3
+    vpmaddubsw    m0, m0, m4
+    vpmaddubsw    m2, m2, m4
+    vpaddw        m0, m0, [pw_4]
+    vpaddw        m2, m2, [pw_4]
+    vpsrlw        m0, m0, 3
+    vpsrlw        m2, m2, 3
+    vpackuswb     m0, m0, m2
+%ifidn %1, avg
+    vmovq         m3, [r0]
+    vmovhps       m3, m3, [r0+r2]
+    vpavgb        m0, m0, m3
+%endif
+    vmovq       [r0], m0
+    vmovhps  [r0+r2], m0
+    lea           r0, [r0+2*r2]
+    lea           r1, [r1+2*r2]
+    sub          r3d, 2
+    jg .next2xrows
+    RET
+
+.mx_is_zero:
+    imul         r5d, 255
+    add          r5d, 8
+    vmovd         m4, r5d
+    vpbroadcastw  m4, m4
+    vmovq         m0, [r1]
+ALIGN 16
+.next2yrows:
+    vmovq         m1, [r1+r2]
+    vmovq         m2, [r1+2*r2]
+    lea           r1, [r1+2*r2]
+    vpunpcklbw    m0, m0, m1
+    vpunpcklbw    m1, m1, m2
+    vpmaddubsw    m0, m0, m4
+    vpmaddubsw    m1, m1, m4
+    vpaddw        m0, m0, [pw_4]
+    vpaddw        m1, m1, [pw_4]
+    vpsrlw        m0, m0, 3
+    vpsrlw        m1, m1, 3
+    vpackuswb     m0, m0, m1
+%ifidn %1, avg
+    vmovq         m3, [r0]
+    vmovhps       m3, m3, [r0+r2]
+    vpavgb        m0, m0, m3
+%endif
+    vmovq       [r0], m0
+    vmovhps  [r0+r2], m0
+    vmovdqa       m0, m2
+    lea           r0, [r0+2*r2]
+    sub          r3d, 2
+    jg .next2yrows
+    RET
+
+.no_filter:
+ALIGN 16
+.next2copy:
+    vmovq         m0, [r1]
+    vmovq         m1, [r1+r2]
+%ifidn %1, avg
+    vmovq         m2, [r0]
+    vmovq         m3, [r0+r2]
+    vpavgb        m0, m0, m2
+    vpavgb        m1, m1, m3
+%endif
+    vmovq       [r0], m0
+    vmovq    [r0+r2], m1
+    lea           r0, [r0+2*r2]
+    lea           r1, [r1+2*r2]
+    sub          r3d, 2
+    jg .next2copy
+    RET
+%endmacro
+
+%macro CHROMA_MC4_AVX2 1 ; put vs avg
+%if WIN64
+cglobal %1_h264_chroma_mc4, 4,6,6 ; dst, src, stride, h (32-bit load for int x, y -> ZERO Win64 STLF stall!)
+    mov          r4d, r4m
+    mov          r5d, r5m
+%else
+cglobal %1_h264_chroma_mc4, 6,6,6 ; dst, src, stride, h, x, y
+%endif
+    test         r5d, r5d
+    jz .my_is_zero
+    test         r4d, r4d
+    jz .mx_is_zero
+
+    ; 2D bilinear (x in 1..7, y in 1..7), 2 rows/XMM (handles h=2,4,6,8,16!)
+    imul         r4d, 255
+    add          r4d, 8
+    imul         r5d, r4d                 ; CD
+    shl          r4d, 3
+    sub          r4d, r5d                 ; AB
+    vmovd         m4, r4d
+    vmovd         m5, r5d
+    vpbroadcastw  m4, m4
+    vpbroadcastw  m5, m5
+
+    vmovd         m0, [r1]
+    vmovd         m1, [r1+1]
+    vpunpcklbw    m0, m0, m1              ; P0 (lo8)
+ALIGN 16
+.next2drows:
+    vmovd         m1, [r1+r2]
+    vmovd         m2, [r1+2*r2]
+    vpunpckldq    m1, m1, m2              ; [r1_0, r2_0]
+    vmovd         m2, [r1+r2+1]
+    vmovd         m3, [r1+2*r2+1]
+    vpunpckldq    m2, m2, m3              ; [r1_1, r2_1]
+    lea           r1, [r1+2*r2]
+    vpunpcklbw    m1, m1, m2              ; B = [P1, P2] (1 punpck for 2 rows!)
+    vpunpcklqdq   m0, m0, m1              ; T = [P0, P1]
+    vpmaddubsw    m0, m0, m4
+    vpmaddubsw    m2, m1, m5
+    vpaddw        m0, m0, [pw_32]
+    vpaddw        m0, m0, m2
+    vpsrlw        m0, m0, 6
+    vpackuswb     m0, m0, m0
+%ifidn %1, avg
+    vmovd         m2, [r0]
+    vmovd         m3, [r0+r2]
+    vpunpckldq    m2, m2, m3
+    vpavgb        m0, m0, m2
+%endif
+    vmovd       [r0], m0
+    vpextrd  [r0+r2], m0, 1
+    vpsrldq       m0, m1, 8               ; next P0 = P2
+    lea           r0, [r0+2*r2]
+    sub          r3d, 2
+    jg .next2drows
+    RET
+
+.my_is_zero:
+    test         r4d, r4d
+    jz .no_filter
+    imul         r4d, 255
+    add          r4d, 8
+    vmovd         m4, r4d
+    vpbroadcastw  m4, m4
+ALIGN 16
+.next2xrows:
+    vmovd         m0, [r1]
+    vmovd         m1, [r1+r2]
+    vpunpckldq    m0, m0, m1
+    vmovd         m1, [r1+1]
+    vmovd         m2, [r1+r2+1]
+    vpunpckldq    m1, m1, m2
+    vpunpcklbw    m0, m0, m1
+    vpmaddubsw    m0, m0, m4
+    vpaddw        m0, m0, [pw_4]
+    vpsrlw        m0, m0, 3
+    vpackuswb     m0, m0, m0
+%ifidn %1, avg
+    vmovd         m2, [r0]
+    vmovd         m3, [r0+r2]
+    vpunpckldq    m2, m2, m3
+    vpavgb        m0, m0, m2
+%endif
+    vmovd       [r0], m0
+    vpextrd  [r0+r2], m0, 1
+    lea           r0, [r0+2*r2]
+    lea           r1, [r1+2*r2]
+    sub          r3d, 2
+    jg .next2xrows
+    RET
+
+.mx_is_zero:
+    imul         r5d, 255
+    add          r5d, 8
+    vmovd         m4, r5d
+    vpbroadcastw  m4, m4
+    vmovd         m0, [r1]
+ALIGN 16
+.next2yrows:
+    vmovd         m1, [r1+r2]
+    vmovd         m2, [r1+2*r2]
+    lea           r1, [r1+2*r2]
+    vpunpckldq    m0, m0, m1
+    vpunpckldq    m1, m1, m2
+    vpunpcklbw    m0, m0, m1
+    vpmaddubsw    m0, m0, m4
+    vpaddw        m0, m0, [pw_4]
+    vpsrlw        m0, m0, 3
+    vpackuswb     m0, m0, m0
+%ifidn %1, avg
+    vmovd         m1, [r0]
+    vmovd         m3, [r0+r2]
+    vpunpckldq    m1, m1, m3
+    vpavgb        m0, m0, m1
+%endif
+    vmovd       [r0], m0
+    vpextrd  [r0+r2], m0, 1
+    vmovdqa       m0, m2
+    lea           r0, [r0+2*r2]
+    sub          r3d, 2
+    jg .next2yrows
+    RET
+
+.no_filter:
+ALIGN 16
+.next2copy:
+    vmovd         m0, [r1]
+    vmovd         m1, [r1+r2]
+%ifidn %1, avg
+    vmovd         m2, [r0]
+    vmovd         m3, [r0+r2]
+    vpavgb        m0, m0, m2
+    vpavgb        m1, m1, m3
+%endif
+    vmovd       [r0], m0
+    vmovd    [r0+r2], m1
+    lea           r0, [r0+2*r2]
+    lea           r1, [r1+2*r2]
+    sub          r3d, 2
+    jg .next2copy
+    RET
+%endmacro
+
+INIT_XMM avx2
+CHROMA_MC8_AVX2 put
+CHROMA_MC8_AVX2 avg
+CHROMA_MC4_AVX2 put
+CHROMA_MC4_AVX2 avg
+
+%endif ; ARCH_X86_64 && HAVE_AVX2_EXTERNAL

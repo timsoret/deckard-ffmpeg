@@ -53,6 +53,21 @@ CHROMA_MC(avg, 8, 10, sse2)
 CHROMA_MC(put, 8, 10, avx)
 CHROMA_MC(avg, 8, 10, avx)
 
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+void ff_put_h264_chroma_mc8_rnd_avx2 (uint8_t *dst, const uint8_t *src,
+                                      ptrdiff_t stride, int h, int x, int y);
+void ff_avg_h264_chroma_mc8_rnd_avx2 (uint8_t *dst, const uint8_t *src,
+                                      ptrdiff_t stride, int h, int x, int y);
+void ff_put_h264_chroma_mc4_avx2     (uint8_t *dst, const uint8_t *src,
+                                      ptrdiff_t stride, int h, int x, int y);
+void ff_avg_h264_chroma_mc4_avx2     (uint8_t *dst, const uint8_t *src,
+                                      ptrdiff_t stride, int h, int x, int y);
+CHROMA_MC(put, 8, 10, avx2)
+CHROMA_MC(avg, 8, 10, avx2)
+CHROMA_MC(put, 4, 10, avx2)
+CHROMA_MC(avg, 4, 10, avx2)
+#endif
+
 av_cold void ff_h264chroma_init_x86(H264ChromaContext *c, int bit_depth)
 {
     int high_bit_depth = bit_depth > 8;
@@ -85,4 +100,20 @@ av_cold void ff_h264chroma_init_x86(H264ChromaContext *c, int bit_depth)
         c->put_h264_chroma_pixels_tab[0] = ff_put_h264_chroma_mc8_10_avx;
         c->avg_h264_chroma_pixels_tab[0] = ff_avg_h264_chroma_mc8_10_avx;
     }
+
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+    if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+        if (!high_bit_depth) {
+            c->put_h264_chroma_pixels_tab[0] = ff_put_h264_chroma_mc8_rnd_avx2;
+            c->avg_h264_chroma_pixels_tab[0] = ff_avg_h264_chroma_mc8_rnd_avx2;
+            c->put_h264_chroma_pixels_tab[1] = ff_put_h264_chroma_mc4_avx2;
+            c->avg_h264_chroma_pixels_tab[1] = ff_avg_h264_chroma_mc4_avx2;
+        } else if (bit_depth > 8 && bit_depth <= 10) {
+            c->put_h264_chroma_pixels_tab[0] = ff_put_h264_chroma_mc8_10_avx2;
+            c->avg_h264_chroma_pixels_tab[0] = ff_avg_h264_chroma_mc8_10_avx2;
+            c->put_h264_chroma_pixels_tab[1] = ff_put_h264_chroma_mc4_10_avx2;
+            c->avg_h264_chroma_pixels_tab[1] = ff_avg_h264_chroma_mc4_10_avx2;
+        }
+    }
+#endif
 }

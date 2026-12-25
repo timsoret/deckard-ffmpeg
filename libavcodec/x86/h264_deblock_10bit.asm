@@ -26,6 +26,9 @@
 
 %include "libavutil/x86/x86util.asm"
 
+SECTION_RODATA 32
+pw_3_y: times 16 dw 3
+
 SECTION .text
 
 cextern pw_2
@@ -457,6 +460,104 @@ cglobal deblock_v_luma_10, 5,5,15
     movu        [r2], m2
     movu     [r2+r1], m3
     RET
+
+; Store 8 rows of 4 words (p1', p0', q0', q1') from XMM %4..%7
+%macro LUMA_H_STORE_XMM 7 ; base0, base3, stride3, rA, rB, rC, rD
+    movq        [%1-4], %4
+    movhps      [%1+r1-4], %4
+    movq        [%1+r1*2-4], %5
+    movhps      [%2-4], %5
+    movq        [%2+r1-4], %6
+    movhps      [%2+r1*2-4], %6
+    movq        [%2+%3-4], %7
+    movhps      [%2+r1*4-4], %7
+%endmacro
+
+; Pack 4 16-bit pixels from 4 memory addresses into a 64-bit GPR using integer ALU (zero Port-5 shuffle uops!)
+%macro PACK4W_GPR 6 ; dst, tmp, addr0, addr1, addr2, addr3
+    movzx        %1d, word [%6]
+    movzx        %2d, word [%5]
+    shl          %1,  16
+    or           %1,  %2
+    movzx        %2d, word [%4]
+    shl          %1,  16
+    or           %1,  %2
+    movzx        %2d, word [%3]
+    shl          %1,  16
+    or           %1,  %2
+%endmacro
+
+cglobal deblock_h_luma_10, 5,9,15
+    shl          r2d, 2
+    shl          r3d, 2
+    LOAD_AB_YMM  12, 13, r2d, r3d
+    lea           r2, [r1*3]
+    lea           r3, [r0+r2]
+    lea           r5, [r0+r1*8]
+    lea           r6, [r5+r2]
+
+    ; Load p1, p0, q0, q1 (8 bytes at [row-4]) matching the 8-byte stores (zero STLF hazard)
+    movq         xm0, [r0-4]
+    movhps       xm0, [r3+r1-4]
+    movq         xm4, [r5-4]
+    movhps       xm4, [r6+r1-4]
+    vinserti128   m0, m0, xm4, 1
+
+    movq         xm1, [r0+r1-4]
+    movhps       xm1, [r3+r1*2-4]
+    movq         xm5, [r5+r1-4]
+    movhps       xm5, [r6+r1*2-4]
+    vinserti128   m1, m1, xm5, 1
+
+    movq         xm2, [r0+r1*2-4]
+    movhps       xm2, [r3+r2-4]
+    movq         xm6, [r5+r1*2-4]
+    movhps       xm6, [r6+r2-4]
+    vinserti128   m2, m2, xm6, 1
+
+    movq         xm3, [r3-4]
+    movhps       xm3, [r3+r1*4-4]
+    movq         xm7, [r6-4]
+    movhps       xm7, [r6+r1*4-4]
+    vinserti128   m3, m3, xm7, 1
+
+    ; Pack p2 ([row-6]) and q2 ([row+4]) on integer ports in parallel with the Port-5 transpose!
+    PACK4W_GPR    r7, r8, r0-6, r0+r1-6, r0+r1*2-6, r3-6
+    vmovq        xm8, r7
+    SBUTTERFLY    wd, 0, 1, 4
+    PACK4W_GPR    r7, r8, r3+r1-6, r3+r1*2-6, r3+r2-6, r3+r1*4-6
+    vpinsrq      xm8, xm8, r7, 1
+    SBUTTERFLY    wd, 2, 3, 4
+    PACK4W_GPR    r7, r8, r5-6, r5+r1-6, r5+r1*2-6, r6-6
+    vmovq       xm10, r7
+    SBUTTERFLY    dq, 0, 2, 4
+    PACK4W_GPR    r7, r8, r6+r1-6, r6+r1*2-6, r6+r2-6, r6+r1*4-6
+    vpinsrq     xm10, xm10, r7, 1
+    vinserti128   m8, m8, xm10, 1
+    SBUTTERFLY    dq, 1, 3, 4
+
+    PACK4W_GPR    r7, r8, r0+4, r0+r1+4, r0+r1*2+4, r3+4
+    vmovq        xm9, r7
+    SBUTTERFLY   qdq, 0, 1, 4
+    PACK4W_GPR    r7, r8, r3+r1+4, r3+r1*2+4, r3+r2+4, r3+r1*4+4
+    vpinsrq      xm9, xm9, r7, 1
+    SBUTTERFLY   qdq, 2, 3, 4
+    PACK4W_GPR    r7, r8, r5+4, r5+r1+4, r5+r1*2+4, r6+4
+    vmovq       xm10, r7
+    PACK4W_GPR    r7, r8, r6+r1+4, r6+r1*2+4, r6+r2+4, r6+r1*4+4
+    vpinsrq     xm10, xm10, r7, 1
+    vinserti128   m9, m9, xm10, 1
+
+    DEBLOCK_LUMA_INTER_YMM
+
+    TRANSPOSE4x4W 0, 1, 2, 3, 4
+    LUMA_H_STORE_XMM r0, r3, r2, xm0, xm1, xm2, xm3
+    vextracti128 xm4, m0, 1
+    vextracti128 xm5, m1, 1
+    vextracti128 xm6, m2, 1
+    vextracti128 xm7, m3, 1
+    LUMA_H_STORE_XMM r5, r6, r2, xm4, xm5, xm6, xm7
+    RET
 %endif ; HAVE_AVX2_EXTERNAL
 %endif
 
@@ -719,6 +820,190 @@ DEBLOCK_LUMA_INTRA_64
 INIT_XMM avx
 DEBLOCK_LUMA_INTRA_64
 %endif
+
+%if HAVE_AVX2_EXTERNAL
+%macro SWAPMOVU 2
+%ifid %1
+    SWAP %1, %2
+%else
+    movu %1, %2
+%endif
+%endmacro
+
+%macro LUMA_INTRA_P012_YMM 12
+    paddw     t0, %3, %2
+    movu      t2, %4
+    paddw     t2, %3
+    paddw     t0, %1
+    paddw     t2, t2
+    paddw     t0, %5
+    paddw     t2, %9
+    paddw     t0, %9    ; (p2 + p1 + p0 + q0 + 2)
+    paddw     t2, t0    ; (2*p3 + 3*p2 + p1 + p0 + q0 + 4)
+
+    psrlw     t2, 3
+    psrlw     t1, t0, 2
+    vpblendvb t2, %3, t2, %8
+    vpblendvb t1, %2, t1, %8
+    SWAPMOVU %11, t1
+
+    psubw     t1, t0, %3
+    paddw     t0, t0
+    psubw     t1, %5
+    psubw     t0, %3
+    paddw     t1, %6
+    paddw     t1, %2
+    paddw     t0, %6
+    psrlw     t1, 2     ; (2*p1 + p0 + q1 + 2)/4
+    psrlw     t0, 3     ; (p2 + 2*p1 + 2*p0 + 2*q0 + q1 + 4)>>3
+
+    vpblendvb t0, t1, t0, %8
+    vpblendvb t0, %1, t0, %7
+    SWAPMOVU %10, t0
+    SWAPMOVU %12, t2
+%endmacro
+
+; Store 16 full 16-byte rows (p3..q3) at [row-8] matching the 16-byte loads (zero STLF hazard)
+%macro LUMA_H_INTRA_STORE_YMM 10 ; q3, q2', q1', q0', p0', p1', p2', p3, tmp, tmp2
+    TRANSPOSE2x4x4W %1, %2, %3, %4, %9
+    SWAP       %1, %8
+    ; Now %8,%2,%3,%4 hold [lo4(row0,4)|lo4(row8,12)], [row1,5|9,13], [row2,6|10,14], [row3,7|11,15]
+    TRANSPOSE2x4x4W %5, %6, %7, %1, %9
+    ; Now %5,%6,%7,%1 hold [hi4(row0,4)|hi4(row8,12)], [row1,5|9,13], [row2,6|10,14], [row3,7|11,15]
+
+    SBUTTERFLY qdq, %8, %5, %9
+    movu          [r0-8], xm%8
+    movu          [r3-8], xm%5
+    vextracti128   xm%9, m%8, 1
+    vextracti128  xm%10, m%5, 1
+    movu          [r4-8], xm%9
+    movu          [r5-8], xm%10
+
+    SBUTTERFLY qdq, %2, %6, %9
+    movu       [r0+r1-8], xm%2
+    movu       [r3+r1-8], xm%6
+    vextracti128   xm%9, m%2, 1
+    vextracti128  xm%10, m%6, 1
+    movu       [r4+r1-8], xm%9
+    movu       [r5+r1-8], xm%10
+
+    SBUTTERFLY qdq, %3, %7, %9
+    movu     [r0+r1*2-8], xm%3
+    movu     [r3+r1*2-8], xm%7
+    vextracti128   xm%9, m%3, 1
+    vextracti128  xm%10, m%7, 1
+    movu     [r4+r1*2-8], xm%9
+    movu     [r5+r1*2-8], xm%10
+
+    SBUTTERFLY qdq, %4, %1, %9
+    movu       [r0+r2-8], xm%4
+    movu       [r3+r2-8], xm%1
+    vextracti128   xm%9, m%4, 1
+    vextracti128  xm%10, m%1, 1
+    movu       [r4+r2-8], xm%9
+    movu       [r5+r2-8], xm%10
+%endmacro
+
+INIT_YMM avx2
+cglobal deblock_v_luma_intra_10, 4,6,15
+    %define t0 m1
+    %define t1 m2
+    %define t2 m4
+    %define p2 m8
+    %define p1 m9
+    %define p0 m10
+    %define q0 m11
+    %define q1 m12
+    %define q2 m13
+    %define aa m5
+    %define bb m14
+    lea     r4, [r1*4]
+    lea     r5, [r1*3]
+    neg     r4
+    add     r4, r0     ; pix-4*stride
+    mova    m0, [pw_2]
+    shl    r2d, 2
+    shl    r3d, 2
+    LOAD_AB_YMM 5, 14, r2d, r3d
+
+    movu    p2, [r4+r1]
+    movu    p1, [r4+2*r1]
+    movu    p0, [r4+r5]
+    movu    q0, [r0]
+    movu    q1, [r0+r1]
+    movu    q2, [r0+2*r1]
+
+    LOAD_MASK p1, p0, q0, q1, aa, bb, m3, t0, t1
+    psrlw   t2, aa, 2
+    paddw   t2, m0 ; alpha/4+2
+    DIFF_LT p0, q0, t2, m6, t0 ; m6 = |p0-q0| < alpha/4+2
+    DIFF_LT p2, p0, bb, t1, t0 ; t1 = |p2-p0| < beta
+    DIFF_LT q2, q0, bb, m7, t0 ; m7 = |q2-q0| < beta
+    pand    m6, m3
+    pand    m7, m6
+    pand    m6, t1
+    LUMA_INTRA_P012_YMM p0, p1, p2, [r4], q0, q1, m3, m6, m0, [r4+r5], [r4+2*r1], [r4+r1]
+    LUMA_INTRA_P012_YMM q0, q1, q2, [r0+r5], p0, p1, m3, m7, m0, [r0], [r0+r1], [r0+2*r1]
+    RET
+
+cglobal deblock_h_luma_intra_10, 4,6,16,32
+    %define t0 m15
+    %define t1 m14
+    %define t2 m2
+    %define q3 m5
+    %define q2 m8
+    %define q1 m9
+    %define q0 m10
+    %define p0 m11
+    %define p1 m12
+    %define p2 m13
+    %define p3 m4
+    %define spill [rsp]
+    shl    r2d, 2
+    shl    r3d, 2
+    LOAD_AB_YMM 14, 2, r2d, r3d
+    lea     r2, [r1*3]          ; 3*stride
+    lea     r3, [r0+r1*4]       ; pix+4*stride
+    lea     r4, [r0+r1*8]       ; pix+8*stride
+    lea     r5, [r4+r1*4]       ; pix+12*stride
+    mova    m0, [pw_2]
+
+    movu         xm5, [r0-8]
+    movu         xm8, [r0+r1-8]
+    movu         xm9, [r0+r1*2-8]
+    movu        xm10, [r0+r2-8]
+    movu        xm11, [r3-8]
+    movu        xm12, [r3+r1-8]
+    movu        xm13, [r3+r1*2-8]
+    movu         xm4, [r3+r2-8]
+    vinserti128   m5,  m5, [r4-8],      1
+    vinserti128   m8,  m8, [r4+r1-8],   1
+    vinserti128   m9,  m9, [r4+r1*2-8], 1
+    vinserti128  m10, m10, [r4+r2-8],   1
+    vinserti128  m11, m11, [r5-8],      1
+    vinserti128  m12, m12, [r5+r1-8],   1
+    vinserti128  m13, m13, [r5+r1*2-8], 1
+    vinserti128   m4,  m4, [r5+r2-8],   1
+    TRANSPOSE8x8W 5, 8, 9, 10, 11, 12, 13, 4, 1
+
+    LOAD_MASK q1, q0, p0, p1, m14, m2, m3, t0, m1
+    psrlw   m1, m14, 2
+    paddw   m1, m0 ; alpha/4+2
+    DIFF_LT p0, q0, m1, m6, t0 ; m6 = |p0-q0| < alpha/4+2
+    DIFF_LT q2, q0, m2, m14, t0 ; m14 = |q2-q0| < beta
+    DIFF_LT p0, p2, m2, m7, t0 ; m7 = |p2-p0| < beta
+    pand    m6, m3
+    pand    m7, m6
+    pand    m6, m14
+
+    mova spill, q3
+    LUMA_INTRA_P012_YMM q0, q1, q2, q3, p0, p1, m3, m6, m0, m5, m1, q2
+    LUMA_INTRA_P012_YMM p0, p1, p2, p3, q0, q1, m3, m7, m0, p0, m6, p2
+    mova    m7, spill
+
+    LUMA_H_INTRA_STORE_YMM 7, 8, 1, 5, 11, 6, 13, 4, 14, 15
+    RET
+%endif ; HAVE_AVX2_EXTERNAL
 
 %endif
 
@@ -1007,3 +1292,112 @@ DEBLOCK_CHROMA
 INIT_XMM avx
 DEBLOCK_CHROMA
 %endif
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+%macro CHROMA_DEBLOCK_P0_Q0_INTRA_AVX2 7
+    mova      %6, [pw_2]
+    paddw     %6, %3
+    paddw     %6, %4
+    paddw     %7, %6, %2
+    paddw     %6, %1
+    paddw     %6, %3
+    paddw     %7, %4
+    psraw     %6, 2
+    psraw     %7, 2
+    vpblendvb %1, %1, %6, %5
+    vpblendvb %2, %2, %7, %5
+%endmacro
+
+%macro CHROMA_H_STORE_8ROWS_XMM 7 ; base0, base3, stride3, xm0..xm3
+    movq        [%1-4], %4
+    movhps      [%1+stride_q-4], %4
+    movq        [%1+2*stride_q-4], %5
+    movhps      [%2-4], %5
+    movq        [%2+stride_q-4], %6
+    movhps      [%2+2*stride_q-4], %6
+    movq        [%2+%3-4], %7
+    movhps      [%2+4*stride_q-4], %7
+%endmacro
+
+; Load 16 rows x 4 words (8 bytes/row) from (pix0, pix3, pix8, pix11) into YMM m0..m3 and transpose to m0=p1, m1=p0, m2=q0, m3=q1
+%macro TRANSPOSE4x16W_LOAD_YMM 4 ; pix0, pix3, pix8, pix11 (stride_q, r6=3*stride)
+    movq          xm0, [%1-4]
+    movhps        xm0, [%2+stride_q-4]
+    movq          xm4, [%3-4]
+    movhps        xm4, [%4+stride_q-4]
+    vinserti128    m0, m0, xm4, 1
+
+    movq          xm1, [%1+stride_q-4]
+    movhps        xm1, [%2+2*stride_q-4]
+    movq          xm5, [%3+stride_q-4]
+    movhps        xm5, [%4+2*stride_q-4]
+    vinserti128    m1, m1, xm5, 1
+
+    movq          xm2, [%1+2*stride_q-4]
+    movhps        xm2, [%2+r6-4]
+    movq          xm6, [%3+2*stride_q-4]
+    movhps        xm6, [%4+r6-4]
+    vinserti128    m2, m2, xm6, 1
+
+    movq          xm3, [%2-4]
+    movhps        xm3, [%2+4*stride_q-4]
+    movq          xm7, [%4-4]
+    movhps        xm7, [%4+4*stride_q-4]
+    vinserti128    m3, m3, xm7, 1
+
+    SBUTTERFLY     wd, 0, 1, 4
+    SBUTTERFLY     wd, 2, 3, 4
+    SBUTTERFLY     dq, 0, 2, 4
+    SBUTTERFLY     dq, 1, 3, 4
+    SBUTTERFLY    qdq, 0, 1, 4
+    SBUTTERFLY    qdq, 2, 3, 4
+%endmacro
+
+INIT_YMM avx2
+cglobal deblock_h_chroma422_10, 5, 9, 10, pix_, stride_, alpha_, beta_, tc0_
+    shl       alpha_d, 2
+    shl        beta_d, 2
+    lea            r6, [3*stride_q]
+    lea            r5, [pix_q+r6]
+    lea            r7, [pix_q+8*stride_q]
+    lea            r8, [r7+r6]
+    TRANSPOSE4x16W_LOAD_YMM pix_q, r5, r7, r8
+    mova           m8, m0
+    mova           m9, m3
+    LOAD_AB_YMM     4, 5, alpha_d, beta_d
+    LOAD_MASK      m0, m1, m2, m3, m4, m5, m7, m6, m4
+    pxor           m4, m4
+    LOAD_TC_YMM     6, tc0_q
+    psubw          m6, [pw_3_y]
+    pmaxsw         m6, m4
+    pand           m7, m6
+    DEBLOCK_P0_Q0  m1, m2, m0, m3, m7, m5, m6
+    TRANSPOSE4x4W   8, 1, 2, 9, 4
+    CHROMA_H_STORE_8ROWS_XMM pix_q, r5, r6, xm8, xm1, xm2, xm9
+    vextracti128  xm4, m8, 1
+    vextracti128  xm5, m1, 1
+    vextracti128  xm6, m2, 1
+    vextracti128  xm7, m9, 1
+    CHROMA_H_STORE_8ROWS_XMM r7, r8, r6, xm4, xm5, xm6, xm7
+    RET
+
+cglobal deblock_h_chroma422_intra_10, 4, 8, 8, pix_, stride_, alpha_, beta_
+    shl       alpha_d, 2
+    shl        beta_d, 2
+    lea            r6, [3*stride_q]
+    lea            r4, [pix_q+r6]
+    lea            r5, [pix_q+8*stride_q]
+    lea            r7, [r5+r6]
+    TRANSPOSE4x16W_LOAD_YMM pix_q, r4, r5, r7
+    LOAD_AB_YMM     4, 5, alpha_d, beta_d
+    LOAD_MASK      m0, m1, m2, m3, m4, m5, m7, m6, m4
+    CHROMA_DEBLOCK_P0_Q0_INTRA_AVX2 m1, m2, m0, m3, m7, m5, m6
+    TRANSPOSE4x4W   0, 1, 2, 3, 4
+    CHROMA_H_STORE_8ROWS_XMM pix_q, r4, r6, xm0, xm1, xm2, xm3
+    vextracti128  xm4, m0, 1
+    vextracti128  xm5, m1, 1
+    vextracti128  xm6, m2, 1
+    vextracti128  xm7, m3, 1
+    CHROMA_H_STORE_8ROWS_XMM r5, r7, r6, xm4, xm5, xm6, xm7
+    RET
+%endif ; ARCH_X86_64 && HAVE_AVX2_EXTERNAL

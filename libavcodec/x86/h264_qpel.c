@@ -31,6 +31,7 @@
 #include "qpel.h"
 
 void ff_avg_pixels4_mmxext(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
+void ff_avg_pixels4_sse2(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
 void ff_put_pixels4x4_l2_mmxext(uint8_t *dst, const uint8_t *src1, const uint8_t *src2,
                                 ptrdiff_t stride);
 void ff_avg_pixels4x4_l2_mmxext(uint8_t *dst, const uint8_t *src1, const uint8_t *src2,
@@ -91,17 +92,29 @@ static av_always_inline void ff_ ## OPNAME ## h264_qpel16_h_lowpass_l2_ ## EXT(u
 void ff_avg_h264_qpel16_h_lowpass_l2_ssse3(uint8_t *dst, const uint8_t *src, const uint8_t *src2, ptrdiff_t dstStride, ptrdiff_t src2Stride);
 void ff_put_h264_qpel16_h_lowpass_l2_ssse3(uint8_t *dst, const uint8_t *src, const uint8_t *src2, ptrdiff_t dstStride, ptrdiff_t src2Stride);
 #if HAVE_AVX2_EXTERNAL
-#define DEF_QPEL16_AVX2(OPNAME) \
-void ff_ ## OPNAME ## _h264_qpel16_h_lowpass_avx2(uint8_t *dst, const uint8_t *src, ptrdiff_t dstStride, ptrdiff_t srcStride); \
-void ff_ ## OPNAME ## _h264_qpel16_h_lowpass_l2_avx2(uint8_t *dst, const uint8_t *src, const uint8_t *src2, ptrdiff_t dstStride, ptrdiff_t src2Stride); \
-void ff_ ## OPNAME ## _h264_qpel16_v_lowpass_avx2(uint8_t *dst, const uint8_t *src, ptrdiff_t dstStride, ptrdiff_t srcStride); \
-void ff_ ## OPNAME ## _h264_qpel16_v_lowpass_l2_avx2(uint8_t *dst, const uint8_t *src, const uint8_t *src2, ptrdiff_t stride); \
-void ff_ ## OPNAME ## _h264_qpel16_hv2_lowpass_avx2(uint8_t *dst, int16_t *tmp, ptrdiff_t dstStride); \
-void ff_ ## OPNAME ## _pixels16_l2_shift5_avx2(uint8_t *dst, const int16_t *src16, const uint8_t *src8, ptrdiff_t dstStride); \
-void ff_ ## OPNAME ## _h264_qpel8_v_lowpass_l2_avx2(uint8_t *dst, const uint8_t *src, const uint8_t *src2, ptrdiff_t stride);
-DEF_QPEL16_AVX2(put)
-DEF_QPEL16_AVX2(avg)
-void ff_put_h264_qpel16_hv1_lowpass_avx2(int16_t *tmp, const uint8_t *src, ptrdiff_t srcStride);
+#define LUMA_MC_8_OP(OP, NUM, TYPE) \
+void ff_ ## OP ## _h264_qpel ## NUM ## _ ## TYPE ## _avx2(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
+
+#define DEF_QPEL8B_AVX2(NUM) \
+    LUMA_MC_8_OP(put, NUM, mc10) LUMA_MC_8_OP(avg, NUM, mc10) \
+    LUMA_MC_8_OP(put, NUM, mc20) LUMA_MC_8_OP(avg, NUM, mc20) \
+    LUMA_MC_8_OP(put, NUM, mc30) LUMA_MC_8_OP(avg, NUM, mc30) \
+    LUMA_MC_8_OP(put, NUM, mc01) LUMA_MC_8_OP(avg, NUM, mc01) \
+    LUMA_MC_8_OP(put, NUM, mc02) LUMA_MC_8_OP(avg, NUM, mc02) \
+    LUMA_MC_8_OP(put, NUM, mc03) LUMA_MC_8_OP(avg, NUM, mc03) \
+    LUMA_MC_8_OP(put, NUM, mc11) LUMA_MC_8_OP(avg, NUM, mc11) \
+    LUMA_MC_8_OP(put, NUM, mc31) LUMA_MC_8_OP(avg, NUM, mc31) \
+    LUMA_MC_8_OP(put, NUM, mc13) LUMA_MC_8_OP(avg, NUM, mc13) \
+    LUMA_MC_8_OP(put, NUM, mc33) LUMA_MC_8_OP(avg, NUM, mc33) \
+    LUMA_MC_8_OP(put, NUM, mc22) LUMA_MC_8_OP(avg, NUM, mc22) \
+    LUMA_MC_8_OP(put, NUM, mc12) LUMA_MC_8_OP(avg, NUM, mc12) \
+    LUMA_MC_8_OP(put, NUM, mc32) LUMA_MC_8_OP(avg, NUM, mc32) \
+    LUMA_MC_8_OP(put, NUM, mc21) LUMA_MC_8_OP(avg, NUM, mc21) \
+    LUMA_MC_8_OP(put, NUM, mc23) LUMA_MC_8_OP(avg, NUM, mc23)
+
+DEF_QPEL8B_AVX2(16)
+DEF_QPEL8B_AVX2(8)
+DEF_QPEL8B_AVX2(4)
 #endif
 
 #else // ARCH_X86_64
@@ -301,50 +314,6 @@ H264_MC_816(H264_MC_HV, sse2, sse2)
 H264_MC_816(H264_MC_H, ssse3, sse2)
 H264_MC_816(H264_MC_HV, ssse3, sse2)
 
-#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
-#define QPEL16_HV_AVX2(OPNAME) \
-static av_always_inline void OPNAME ## h264_qpel16_hv_lowpass_avx2(uint8_t *dst, int16_t *tmp, const uint8_t *src, ptrdiff_t dstStride, ptrdiff_t srcStride) \
-{ \
-    ff_put_h264_qpel16_hv1_lowpass_avx2(tmp, src, srcStride); \
-    ff_ ## OPNAME ## h264_qpel16_hv2_lowpass_avx2(dst, tmp, dstStride); \
-}
-QPEL16_HV_AVX2(put_)
-QPEL16_HV_AVX2(avg_)
-
-#define H264_MC_V16_AVX2(OPNAME) \
-static void OPNAME ## h264_qpel16_mc01_avx2(uint8_t *dst, const uint8_t *src, ptrdiff_t stride) \
-{ \
-    ff_ ## OPNAME ## h264_qpel16_v_lowpass_l2_avx2(dst, src, src, stride); \
-} \
-static void OPNAME ## h264_qpel16_mc02_avx2(uint8_t *dst, const uint8_t *src, ptrdiff_t stride) \
-{ \
-    ff_ ## OPNAME ## h264_qpel16_v_lowpass_avx2(dst, src, stride, stride); \
-} \
-static void OPNAME ## h264_qpel16_mc03_avx2(uint8_t *dst, const uint8_t *src, ptrdiff_t stride) \
-{ \
-    ff_ ## OPNAME ## h264_qpel16_v_lowpass_l2_avx2(dst, src, src + stride, stride); \
-}
-
-H264_MC_V16_AVX2(put_)
-H264_MC_V16_AVX2(avg_)
-H264_MC_H(put_, 16, avx2, 32, avx2)
-H264_MC_H(avg_, 16, avx2, 32, avx2)
-H264_MC_HV(put_, 16, avx2, 32, avx2)
-H264_MC_HV(avg_, 16, avx2, 32, avx2)
-
-#define QPEL8_VL2_AVX2(OPNAME) \
-static void OPNAME ## h264_qpel8_mc01_avx2(uint8_t *dst, const uint8_t *src, ptrdiff_t stride) \
-{ \
-    ff_ ## OPNAME ## h264_qpel8_v_lowpass_l2_avx2(dst, src, src, stride); \
-} \
-static void OPNAME ## h264_qpel8_mc03_avx2(uint8_t *dst, const uint8_t *src, ptrdiff_t stride) \
-{ \
-    ff_ ## OPNAME ## h264_qpel8_v_lowpass_l2_avx2(dst, src, src + stride, stride); \
-}
-QPEL8_VL2_AVX2(put_)
-QPEL8_VL2_AVX2(avg_)
-#endif
-
 
 //10bit
 #define LUMA_MC_OP(OP, NUM, DEPTH, TYPE, OPT) \
@@ -378,6 +347,7 @@ LUMA_MC_4(10, mc13, mmxext)
 LUMA_MC_4(10, mc23, mmxext)
 LUMA_MC_4(10, mc33, mmxext)
 
+LUMA_MC_4(10, mc00, sse2)
 LUMA_MC_816(10, mc00, sse2)
 LUMA_MC_816(10, mc10, sse2)
 LUMA_MC_816(10, mc10, ssse3_cache64)
@@ -399,26 +369,21 @@ LUMA_MC_816(10, mc23, sse2)
 LUMA_MC_816(10, mc33, sse2)
 
 #if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
-#define LUMA_MC_16_AVX2(TYPE) \
-    LUMA_MC_OP(put, 16, 10, TYPE, avx2) \
-    LUMA_MC_OP(avg, 16, 10, TYPE, avx2)
+#define LUMA_MC_10_AVX2(NUM, TYPE) \
+    LUMA_MC_OP(put, NUM, 10, TYPE, avx2) \
+    LUMA_MC_OP(avg, NUM, 10, TYPE, avx2)
 
-LUMA_MC_16_AVX2(mc00)
-LUMA_MC_16_AVX2(mc10)
-LUMA_MC_16_AVX2(mc20)
-LUMA_MC_16_AVX2(mc30)
-LUMA_MC_16_AVX2(mc01)
-LUMA_MC_16_AVX2(mc11)
-LUMA_MC_16_AVX2(mc21)
-LUMA_MC_16_AVX2(mc31)
-LUMA_MC_16_AVX2(mc02)
-LUMA_MC_16_AVX2(mc12)
-LUMA_MC_16_AVX2(mc22)
-LUMA_MC_16_AVX2(mc32)
-LUMA_MC_16_AVX2(mc03)
-LUMA_MC_16_AVX2(mc13)
-LUMA_MC_16_AVX2(mc23)
-LUMA_MC_16_AVX2(mc33)
+#define DEF_QPEL10_AVX2_1PP(NUM) \
+    LUMA_MC_10_AVX2(NUM, mc10) LUMA_MC_10_AVX2(NUM, mc20) LUMA_MC_10_AVX2(NUM, mc30) \
+    LUMA_MC_10_AVX2(NUM, mc01) LUMA_MC_10_AVX2(NUM, mc02) LUMA_MC_10_AVX2(NUM, mc03) \
+    LUMA_MC_10_AVX2(NUM, mc11) LUMA_MC_10_AVX2(NUM, mc31) LUMA_MC_10_AVX2(NUM, mc13) \
+    LUMA_MC_10_AVX2(NUM, mc33) LUMA_MC_10_AVX2(NUM, mc22) LUMA_MC_10_AVX2(NUM, mc12) \
+    LUMA_MC_10_AVX2(NUM, mc32) LUMA_MC_10_AVX2(NUM, mc21) LUMA_MC_10_AVX2(NUM, mc23)
+
+LUMA_MC_10_AVX2(16, mc00)
+DEF_QPEL10_AVX2_1PP(16)
+DEF_QPEL10_AVX2_1PP(8)
+DEF_QPEL10_AVX2_1PP(4)
 #endif
 
 #define SET_QPEL_FUNCS_1PP(PFX, IDX, SIZE, CPU, PREFIX)                      \
@@ -494,6 +459,7 @@ av_cold void ff_h264qpel_init_x86(H264QpelContext *c, int bit_depth)
             c->put_h264_qpel_pixels_tab[0][0] = ff_put_pixels16x16_sse2;
             c->avg_h264_qpel_pixels_tab[0][0] = ff_avg_pixels16x16_sse2;
             c->avg_h264_qpel_pixels_tab[1][0] = ff_avg_pixels8x8_sse2;
+            c->avg_h264_qpel_pixels_tab[2][0] = ff_avg_pixels4_sse2;
         }
 
         if (bit_depth == 10) {
@@ -501,6 +467,8 @@ av_cold void ff_h264qpel_init_x86(H264QpelContext *c, int bit_depth)
             SET_QPEL_FUNCS(put_h264_qpel, 1,  8, 10_sse2, ff_);
             SET_QPEL_FUNCS(avg_h264_qpel, 0, 16, 10_sse2, ff_);
             SET_QPEL_FUNCS(avg_h264_qpel, 1,  8, 10_sse2, ff_);
+            c->put_h264_qpel_pixels_tab[2][0] = ff_put_h264_qpel4_mc00_10_sse2;
+            c->avg_h264_qpel_pixels_tab[2][0] = ff_avg_h264_qpel4_mc00_10_sse2;
             H264_QPEL_FUNCS_10(1, 0, sse2);
             H264_QPEL_FUNCS_10(2, 0, sse2);
             H264_QPEL_FUNCS_10(3, 0, sse2);
@@ -533,15 +501,19 @@ av_cold void ff_h264qpel_init_x86(H264QpelContext *c, int bit_depth)
 #if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
     if (EXTERNAL_AVX2_FAST(cpu_flags)) {
         if (!high_bit_depth) {
-            SET_QPEL_FUNCS_1PP(put_h264_qpel, 0, 16, avx2, );
-            SET_QPEL_FUNCS_1PP(avg_h264_qpel, 0, 16, avx2, );
-            c->put_h264_qpel_pixels_tab[1][ 4] = put_h264_qpel8_mc01_avx2;
-            c->put_h264_qpel_pixels_tab[1][12] = put_h264_qpel8_mc03_avx2;
-            c->avg_h264_qpel_pixels_tab[1][ 4] = avg_h264_qpel8_mc01_avx2;
-            c->avg_h264_qpel_pixels_tab[1][12] = avg_h264_qpel8_mc03_avx2;
+            SET_QPEL_FUNCS_1PP(put_h264_qpel, 0, 16, avx2, ff_);
+            SET_QPEL_FUNCS_1PP(avg_h264_qpel, 0, 16, avx2, ff_);
+            SET_QPEL_FUNCS_1PP(put_h264_qpel, 1,  8, avx2, ff_);
+            SET_QPEL_FUNCS_1PP(avg_h264_qpel, 1,  8, avx2, ff_);
+            SET_QPEL_FUNCS_1PP(put_h264_qpel, 2,  4, avx2, ff_);
+            SET_QPEL_FUNCS_1PP(avg_h264_qpel, 2,  4, avx2, ff_);
         } else if (bit_depth == 10) {
-            SET_QPEL_FUNCS_1PP(put_h264_qpel, 0, 16, 10_avx2, ff_);
-            SET_QPEL_FUNCS_1PP(avg_h264_qpel, 0, 16, 10_avx2, ff_);
+            SET_QPEL_FUNCS(put_h264_qpel, 0, 16, 10_avx2, ff_);
+            SET_QPEL_FUNCS(avg_h264_qpel, 0, 16, 10_avx2, ff_);
+            SET_QPEL_FUNCS_1PP(put_h264_qpel, 1, 8, 10_avx2, ff_);
+            SET_QPEL_FUNCS_1PP(avg_h264_qpel, 1, 8, 10_avx2, ff_);
+            SET_QPEL_FUNCS_1PP(put_h264_qpel, 2, 4, 10_avx2, ff_);
+            SET_QPEL_FUNCS_1PP(avg_h264_qpel, 2, 4, 10_avx2, ff_);
         }
     }
 #endif
