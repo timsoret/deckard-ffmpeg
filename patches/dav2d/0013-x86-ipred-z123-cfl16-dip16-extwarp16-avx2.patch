@@ -1,0 +1,5454 @@
+diff --git a/src/x86/cfl16_avx2.asm b/src/x86/cfl16_avx2.asm
+index c263805e..86731fe1 100644
+--- a/src/x86/cfl16_avx2.asm
++++ b/src/x86/cfl16_avx2.asm
+@@ -46,6 +46,10 @@ pw_flt2: dw 4, 1
+          dw 6, 1
+ pd_9:  dd 9
+ pd_11: dd 11
++pd_0xffff: dd 0x0000ffff
++pd_1024:   dd 1024
++ALIGN 32
++cfl_l0_perm: dd 0, 0, 1, 2, 3, 4, 5, 6
+ 
+ %macro JMP_TABLE2 2-* ; fn, name, min_log2, labels
+     %assign %%min_log2 %2
+@@ -2222,3 +2226,1113 @@ cglobal cfl_mh_pred_l_16bpc, 4, 13, 16, dst, ds, src, w, h, a, flags, bd, a2, _,
+     dec                     hd
+     jg .no_left.w16.yloop
+     jmp mangle(private_prefix %+ _cfl_mh_pred_c_16bpc_avx2).ret
++
++; ============================================================================
++; cfl_explicit_420_16bpc_avx2 / cfl_implicit_420_16bpc_avx2
++; ============================================================================
++; Stack layout (160 bytes):
++;   [rsp+  0] dc[0] (int32)
++;   [rsp+  4] dc[1] (int32)
++;   [rsp+  8] dc[2] (int32)
++;   [rsp+ 12] edge_cnt (int32)
++;   [rsp+ 16] alpha[0] (int32)
++;   [rsp+ 20] alpha[1] (int32)
++;   [rsp+ 24] xlim (int32)
++;   [rsp+ 28] ylim (int32)
++;   [rsp+ 32] w (int32)
++;   [rsp+ 36] h (int32)
++;   [rsp+ 40] flags (uint32)
++;   [rsp+ 44] bdmax (int32)
++;   [rsp+ 48] ystride (ptrdiff_t, bytes)
++;   [rsp+ 56] cstride (ptrdiff_t, bytes)
++;   [rsp+ 64] ptrs (pixel **)
++;   [rsp+ 72] edge[0][0..7] (8 x uint16_t)
++;   [rsp+ 88] edge[1][0..7] (8 x uint16_t)
++;   [rsp+104] edge[2][0..7] (8 x uint16_t)
++;   [rsp+120] n_top (int32)
++;   [rsp+124] n_left (int32)
++;   [rsp+128] alpha_mask (bit0: a0!=0, bit1: a1!=0)
++;   [rsp+136] dst_u_cur (pixel *)
++;   [rsp+144] dst_v_cur (pixel *)
++
++INIT_YMM avx2
++%macro CFL_420_16BPC 1 ; explicit / implicit
++cglobal cfl_%1_420_16bpc, 4, 15, 16, -160, ptrs, strides, wpad, hpad
++    mov                  r4d, r4m               ; w
++    mov                  r5d, r5m               ; h
++    mov                  r6d, r6m               ; flags
++    mov                  r7d, r7m               ; bdmax
++    mov             [rsp+32], r4d               ; w
++    mov             [rsp+36], r5d               ; h
++    mov             [rsp+40], r6d               ; flags
++    mov             [rsp+44], r7d               ; bdmax
++    mov             [rsp+64], ptrsq
++    mov                   r8, [stridesq+0]      ; ystride (bytes)
++    mov                   r9, [stridesq+8]      ; cstride (bytes)
++    mov             [rsp+48], r8
++    mov             [rsp+56], r9
++    mov                  r10d, r2d              ; wpad
++    shl                  r10d, 2
++    mov                  r11d, r4d
++    sub                  r11d, r10d             ; xlim = w - 4*wpad
++    mov             [rsp+24], r11d
++    mov                  r10d, r3d              ; hpad
++    shl                  r10d, 2
++    mov                  r11d, r5d
++    sub                  r11d, r10d             ; ylim = h - 4*hpad
++    mov             [rsp+28], r11d
++    xor                  r10d, r10d
++    mov              [rsp+ 0], r10d             ; dc[0] = 0
++    mov              [rsp+ 4], r10d             ; dc[1] = 0
++    mov              [rsp+ 8], r10d             ; dc[2] = 0
++    mov              [rsp+12], r10d             ; edge_cnt = 0
++
++%ifidn %1, implicit
++    ; Compute n_top and n_left
++    xor                  r10d, r10d             ; n_top = 0
++    xor                  r11d, r11d             ; n_left = 0
++    test                  r6d, 4                ; has_t
++    jz .imp_no_t
++    test                  r6d, 8                ; has_l
++    jz .imp_t_only
++    ; both has_t and has_l
++    lea                  r12d, [r5d*2]          ; h * 2
++    cmp                   r4d, r12d             ; w > h * 2
++    jg .imp_t8
++    lea                  r12d, [r4d*2]          ; w * 2
++    cmp                   r5d, r12d             ; h > w * 2
++    jg .imp_l8
++    mov                  r10d, 4
++    mov                  r11d, 4
++    jmp .imp_nt_done
++.imp_t8:
++    mov                  r10d, 8
++    jmp .imp_nt_done
++.imp_l8:
++    mov                  r11d, 8
++    jmp .imp_nt_done
++.imp_t_only:
++    mov                  r10d, 8
++    cmp                   r4d, 8
++    cmovl                r10d, r4d              ; imin(8, w)
++    jmp .imp_nt_done
++.imp_no_t:
++    test                  r6d, 8                ; has_l
++    jz .imp_nt_done
++    mov                  r11d, 8
++    cmp                   r5d, 8
++    cmovl                r11d, r5d              ; imin(8, h)
++.imp_nt_done:
++    mov             [rsp+120], r10d             ; n_top
++    mov             [rsp+124], r11d             ; n_left
++%endif
++
++    ; --- Left edge (has_l = flags & 8) ---
++    test                  r6d, 8
++    jz .do_top_edge
++    ; r0 = yleft (ptrs[3] - 4), r1 = uleft (ptrs[4] - 2), r2 = vleft (ptrs[5] - 2)
++    ; r8 = ystride, r9 = cstride
++    mov                    r1, [ptrsq+32]
++    sub                    r1, 2
++    mov                    r2, [ptrsq+40]
++    sub                    r2, 2
++    mov                    r0, [ptrsq+24]
++    sub                    r0, 4
++    xor                   r3d, r3d              ; y = 0
++    ; r10d = dc[0], r11d = dc[1], r12d = dc[2]
++    xor                  r10d, r10d
++    xor                  r11d, r11d
++    xor                  r12d, r12d
++%ifidn %1, implicit
++    ; step_l in r13d (0 if n_left == 0), half_l in r14d
++    xor                  r13d, r13d
++    xor                  r14d, r14d
++    mov                   r7d, [rsp+124]
++    test                  r7d, r7d
++    jz .left_step_done
++    tzcnt                 r7d, r7d
++    mov                  r13d, [rsp+36]         ; h
++    shrx                 r13d, r13d, r7d        ; step = h >> ctz(n_left)
++    mov                  r14d, r13d
++    shr                  r14d, 1                ; step >> 1
++    dec                  r13d                   ; mask = step - 1
++.left_step_done:
++%endif
++    mov                   r4d, [rsp+28]         ; ylim
++.left_vis_loop:
++    mov                   r5d, r6d
++    and                   r5d, 3                ; flt
++    cmp                   r5d, 1
++    jb .left_f0
++    je .left_f1
++.left_f2:
++    ; l = yleft[-1] + 4*yleft[0] + yleft[1] + yleft[y ? -ystride : 0] + yleft[ystride]
++    movzx                 r5d, word [r0]
++    shl                   r5d, 2
++    movzx                 r7d, word [r0-2]
++    add                   r5d, r7d
++    movzx                 r7d, word [r0+2]
++    add                   r5d, r7d
++    movzx                 r7d, word [r0+r8]
++    add                   r5d, r7d
++    test                  r3d, r3d
++    jz .left_f2_y0
++    mov                    r7, r0
++    sub                    r7, r8
++    movzx                 r7d, word [r7]
++    jmp .left_f2_add
++.left_f2_y0:
++    movzx                 r7d, word [r0]
++.left_f2_add:
++    add                   r5d, r7d
++    jmp .left_l_done
++.left_f1:
++    ; l = yleft[-1]+2*yleft[0]+yleft[1]+yleft[ys-1]+2*yleft[ys]+yleft[ys+1]
++    movzx                 r5d, word [r0]
++    movzx                 r7d, word [r0+r8]
++    add                   r5d, r7d
++    shl                   r5d, 1
++    movzx                 r7d, word [r0-2]
++    add                   r5d, r7d
++    movzx                 r7d, word [r0+2]
++    add                   r5d, r7d
++    movzx                 r7d, word [r0+r8-2]
++    add                   r5d, r7d
++    movzx                 r7d, word [r0+r8+2]
++    add                   r5d, r7d
++    jmp .left_l_done
++.left_f0:
++    ; l = (yleft[0] + yleft[1] + yleft[ys] + yleft[ys+1]) << 1
++    movzx                 r5d, word [r0]
++    movzx                 r7d, word [r0+2]
++    add                   r5d, r7d
++    movzx                 r7d, word [r0+r8]
++    add                   r5d, r7d
++    movzx                 r7d, word [r0+r8+2]
++    add                   r5d, r7d
++    shl                   r5d, 1
++.left_l_done:
++    ; r5d = l; load u, v
++    cmp            dword [rsp+36], 64
++    jne .left_acc_dc
++    test                  r3d, 1
++    jnz .left_skip_dc
++.left_acc_dc:
++    movzx                 r7d, word [r1]
++    add                  r10d, r5d
++    add                  r11d, r7d
++    movzx                 r7d, word [r2]
++    add                  r12d, r7d
++.left_skip_dc:
++%ifidn %1, implicit
++    cmp            dword [rsp+124], 0
++    je .left_vis_next
++    mov                   r7d, r3d
++    and                   r7d, r13d
++    cmp                   r7d, r14d
++    jne .left_vis_next
++    mov                   r7d, [rsp+12]         ; i
++    push                   r5
++    shr                   r5d, 3
++    mov        [rsp+8+72+r7*2], r5w
++    movzx                 r5d, word [r1]
++    mov        [rsp+8+88+r7*2], r5w
++    movzx                 r5d, word [r2]
++    mov       [rsp+8+104+r7*2], r5w
++    pop                    r5
++    inc                   r7d
++    mov              [rsp+12], r7d
++.left_vis_next:
++%endif
++    lea                    r0, [r0+r8*2]
++    add                    r1, r9
++    add                    r2, r9
++    inc                   r3d
++    cmp                   r3d, r4d
++    jl .left_vis_loop
++
++    ; Padded left rows (y = ylim .. h - 1): r5d still holds last l!
++    mov                   r4d, [rsp+36]         ; h
++    cmp                   r3d, r4d
++    jge .left_save_dc
++    sub                    r1, r9               ; uleft[-cstride]
++    sub                    r2, r9               ; vleft[-cstride]
++    movzx                  r0d, word [r1]       ; last u
++    movzx                  r1d, word [r2]       ; last v
++.left_pad_loop:
++    cmp            dword [rsp+36], 64
++    jne .left_pad_dc
++    test                  r3d, 1
++    jnz .left_pad_skip_dc
++.left_pad_dc:
++    add                  r10d, r5d
++    add                  r11d, r0d
++    add                  r12d, r1d
++.left_pad_skip_dc:
++%ifidn %1, implicit
++    cmp            dword [rsp+124], 0
++    je .left_pad_next
++    mov                   r7d, r3d
++    and                   r7d, r13d
++    cmp                   r7d, r14d
++    jne .left_pad_next
++    mov                   r7d, [rsp+12]
++    push                   r5
++    shr                   r5d, 3
++    mov        [rsp+8+72+r7*2], r5w
++    mov        [rsp+8+88+r7*2], r0w
++    mov       [rsp+8+104+r7*2], r1w
++    pop                    r5
++    inc                   r7d
++    mov              [rsp+12], r7d
++.left_pad_next:
++%endif
++    inc                   r3d
++    cmp                   r3d, r4d
++    jl .left_pad_loop
++.left_save_dc:
++    mov              [rsp+ 0], r10d
++    mov              [rsp+ 4], r11d
++    mov              [rsp+ 8], r12d
++
++.do_top_edge:
++    mov                   r6d, [rsp+40]         ; flags
++    test                  r6d, 4                ; has_t
++    jz .finalize_dc
++    mov                    r4, [rsp+64]         ; ptrs
++    mov                    r0, [r4+ 0]          ; ytop
++    mov                    r1, [r4+ 8]          ; utop
++    mov                    r2, [r4+16]          ; vtop
++    mov                    r8, [rsp+48]         ; ystride
++    xor                    r9, r9
++    test                  r6d, 16               ; is_top_sb_edge
++    cmovz                  r9, r8               ; bottom = is_top_sb_edge ? 0 : ystride
++    ; r10d = dc[0], r11d = dc[1], r12d = dc[2]
++    mov                  r10d, [rsp+ 0]
++    mov                  r11d, [rsp+ 4]
++    mov                  r12d, [rsp+ 8]
++%ifidn %1, implicit
++    xor                  r13d, r13d
++    xor                  r14d, r14d
++    mov                   r7d, [rsp+120]        ; n_top
++    test                  r7d, r7d
++    jz .top_step_done
++    tzcnt                 r7d, r7d
++    mov                  r13d, [rsp+32]         ; w
++    shrx                 r13d, r13d, r7d        ; step
++    mov                  r14d, r13d
++    shr                  r14d, 1                ; step >> 1
++    dec                  r13d                   ; mask
++.top_step_done:
++%endif
++    xor                   r3d, r3d              ; x = 0
++    mov                   r4d, [rsp+24]         ; xlim
++.top_vis_loop:
++    ; xl_bytes = r3 * 4
++    mov                   r5d, r6d
++    and                   r5d, 3                ; flt
++    cmp                   r5d, 1
++    jb .top_f0
++    je .top_f1
++.top_f2:
++    ; ytop[max(0,xl-1)] + 4*ytop[xl] + ytop[xl+1] + ytop[xl-bottom] + ytop[xl+bottom]
++    movzx                 r5d, word [r0+r3*4]
++    shl                   r5d, 2
++    movzx                 r7d, word [r0+r3*4+2]
++    add                   r5d, r7d
++    lea                    r8, [r0+r3*4]
++    movzx                 r7d, word [r8+r9]     ; ytop[xl+bottom]
++    add                   r5d, r7d
++    sub                    r8, r9
++    movzx                 r7d, word [r8]        ; ytop[xl-bottom]
++    add                   r5d, r7d
++    test                  r3d, r3d
++    jz .top_f2_x0
++    movzx                 r7d, word [r0+r3*4-2]
++    jmp .top_f2_add
++.top_f2_x0:
++    movzx                 r7d, word [r0]
++.top_f2_add:
++    add                   r5d, r7d
++    jmp .top_l_done
++.top_f1:
++    ; ytop[left] + 2*ytop[xl] + ytop[xl+1] + ytop[left+bot] + 2*ytop[xl+bot] + ytop[xl+1+bot]
++    lea                    r8, [r0+r3*4]
++    movzx                 r5d, word [r8]
++    movzx                 r7d, word [r8+r9]
++    add                   r5d, r7d
++    shl                   r5d, 1
++    movzx                 r7d, word [r8+2]
++    add                   r5d, r7d
++    movzx                 r7d, word [r8+r9+2]
++    add                   r5d, r7d
++    test                  r3d, r3d
++    jz .top_f1_x0
++    movzx                 r7d, word [r8-2]
++    add                   r5d, r7d
++    movzx                 r7d, word [r8+r9-2]
++    jmp .top_f1_add
++.top_f1_x0:
++    movzx                 r7d, word [r8]
++    add                   r5d, r7d
++    movzx                 r7d, word [r8+r9]
++.top_f1_add:
++    add                   r5d, r7d
++    jmp .top_l_done
++.top_f0:
++    lea                    r8, [r0+r3*4]
++    movzx                 r5d, word [r8]
++    movzx                 r7d, word [r8+2]
++    add                   r5d, r7d
++    movzx                 r7d, word [r8+r9]
++    add                   r5d, r7d
++    movzx                 r7d, word [r8+r9+2]
++    add                   r5d, r7d
++    shl                   r5d, 1
++.top_l_done:
++    cmp            dword [rsp+32], 64
++    jne .top_acc_dc
++    test                  r3d, 1
++    jnz .top_skip_dc
++.top_acc_dc:
++    movzx                 r7d, word [r1+r3*2]
++    add                  r10d, r5d
++    add                  r11d, r7d
++    movzx                 r7d, word [r2+r3*2]
++    add                  r12d, r7d
++.top_skip_dc:
++%ifidn %1, implicit
++    cmp            dword [rsp+120], 0
++    je .top_vis_next
++    mov                   r7d, r3d
++    and                   r7d, r13d
++    cmp                   r7d, r14d
++    jne .top_vis_next
++    mov                   r7d, [rsp+12]
++    push                   r5
++    shr                   r5d, 3
++    mov        [rsp+8+72+r7*2], r5w
++    movzx                 r5d, word [r1+r3*2]
++    mov        [rsp+8+88+r7*2], r5w
++    movzx                 r5d, word [r2+r3*2]
++    mov       [rsp+8+104+r7*2], r5w
++    pop                    r5
++    inc                   r7d
++    mov              [rsp+12], r7d
++.top_vis_next:
++%endif
++    inc                   r3d
++    cmp                   r3d, r4d
++    jl .top_vis_loop
++
++    ; Padded top cols (x = xlim .. w - 1): r5d holds last l!
++    mov                   r4d, [rsp+32]         ; w
++    cmp                   r3d, r4d
++    jge .top_save_dc
++    mov                   r8d, [rsp+24]         ; xlim
++    dec                   r8d
++    movzx                 r0d, word [r1+r8*2]   ; utop[xlim-1]
++    movzx                 r1d, word [r2+r8*2]   ; vtop[xlim-1]
++.top_pad_loop:
++    cmp            dword [rsp+32], 64
++    jne .top_pad_dc
++    test                  r3d, 1
++    jnz .top_pad_skip_dc
++.top_pad_dc:
++    add                  r10d, r5d
++    add                  r11d, r0d
++    add                  r12d, r1d
++.top_pad_skip_dc:
++%ifidn %1, implicit
++    cmp            dword [rsp+120], 0
++    je .top_pad_next
++    mov                   r7d, r3d
++    and                   r7d, r13d
++    cmp                   r7d, r14d
++    jne .top_pad_next
++    mov                   r7d, [rsp+12]
++    push                   r5
++    shr                   r5d, 3
++    mov        [rsp+8+72+r7*2], r5w
++    mov        [rsp+8+88+r7*2], r0w
++    mov       [rsp+8+104+r7*2], r1w
++    pop                    r5
++    inc                   r7d
++    mov              [rsp+12], r7d
++.top_pad_next:
++%endif
++    inc                   r3d
++    cmp                   r3d, r4d
++    jl .top_pad_loop
++.top_save_dc:
++    mov              [rsp+ 0], r10d
++    mov              [rsp+ 4], r11d
++    mov              [rsp+ 8], r12d
++
++.finalize_dc:
++    mov                   r6d, [rsp+40]         ; flags
++    mov                   r7d, [rsp+44]         ; bdmax
++    test                  r6d, 12               ; has_t | has_l
++    jnz .have_edges
++    ; !has_t && !has_l
++    lea                   r0d, [r7d+1]
++    mov                   r1d, r0d
++    shl                   r0d, 2                ; 4 << bd
++    shr                   r1d, 1                ; (bdmax + 1) >> 1
++    mov              [rsp+ 0], r0d
++    mov              [rsp+ 4], r1d
++    mov              [rsp+ 8], r1d
++    jmp .calc_alpha
++.have_edges:
++    ; npx = (has_t ? w >> (w==64) : 0) + (has_l ? h >> (h==64) : 0)
++    xor                   r0d, r0d
++    test                  r6d, 4
++    jz .npx_no_t
++    mov                   r0d, [rsp+32]
++    cmp                   r0d, 64
++    sete                  r1b
++    movzx                 r1d, r1b
++    shrx                  r0d, r0d, r1d
++.npx_no_t:
++    test                  r6d, 8
++    jz .npx_done
++    mov                   r2d, [rsp+36]
++    cmp                   r2d, 64
++    sete                  r1b
++    movzx                 r1d, r1b
++    shrx                  r2d, r2d, r1d
++    add                   r0d, r2d
++.npx_done:
++    ; r0d = npx (> 0)
++    lea                   r1d, [r0d-1]
++    test                  r0d, r1d
++    jnz .dc_fast_div
++    ; Power of 2: (dc[k] + (npx >> 1)) >> ctz(npx)
++    tzcnt                 r1d, r0d
++    shr                   r0d, 1
++    mov                   r2d, [rsp+0]
++    add                   r2d, r0d
++    shrx                  r2d, r2d, r1d
++    mov              [rsp+ 0], r2d
++    mov                   r2d, [rsp+4]
++    add                   r2d, r0d
++    shrx                  r2d, r2d, r1d
++    mov              [rsp+ 4], r2d
++    mov                   r2d, [rsp+8]
++    add                   r2d, r0d
++    shrx                  r2d, r2d, r1d
++    mov              [rsp+ 8], r2d
++    jmp .calc_alpha
++.dc_fast_div:
++    ; shift = bsr(npx), idx = (npx - (1<<shift)) << (7 - shift), recip = div_recip[idx]
++    bsr                   r1d, r0d              ; shift
++    mov                   r2d, 1
++    shlx                  r2d, r2d, r1d
++    mov                   r3d, r0d
++    sub                   r3d, r2d              ; rem
++    mov                   r4d, 7
++    sub                   r4d, r1d
++    shlx                  r3d, r3d, r4d         ; idx
++    lea                    r5, [div_recip]
++    movzx                 r3d, word [r5+r3*2]   ; recip
++    add                   r1d, 9                ; shift + 9
++    mov                   r4d, 1
++    shlx                  r4d, r4d, r1d
++    shr                   r4d, 1                ; rnd = (1 << (shift+9)) >> 1
++    ; dc[0] = min((dc[0]*recip + rnd) >> sh, (bdmax<<3)|7)
++    mov                   r2d, [rsp+0]
++    imul                  r2d, r3d
++    add                   r2d, r4d
++    shrx                  r2d, r2d, r1d
++    lea                   r5d, [r7d*8+7]
++    cmp                   r2d, r5d
++    cmova                 r2d, r5d
++    mov              [rsp+ 0], r2d
++    ; dc[1]
++    mov                   r2d, [rsp+4]
++    imul                  r2d, r3d
++    add                   r2d, r4d
++    shrx                  r2d, r2d, r1d
++    cmp                   r2d, r7d
++    cmova                 r2d, r7d
++    mov              [rsp+ 4], r2d
++    ; dc[2]
++    mov                   r2d, [rsp+8]
++    imul                  r2d, r3d
++    add                   r2d, r4d
++    shrx                  r2d, r2d, r1d
++    cmp                   r2d, r7d
++    cmova                 r2d, r7d
++    mov              [rsp+ 8], r2d
++
++.calc_alpha:
++%ifidn %1, explicit
++    ; alpha[0] = ((int16_t)(flags & 0xf800)) >> 6
++    ; alpha[1] = ((int32_t)(flags & 0xf8000000)) >> 22
++    movsx                 r0d, r6w
++    and                   r0d, ~0x7ff
++    sar                   r0d, 6
++    mov              [rsp+16], r0d
++    mov                   r1d, r6d
++    and                   r1d, 0xf8000000
++    sar                   r1d, 22
++    mov              [rsp+20], r1d
++%else
++    ; Implicit linear regression over n = edge_cnt samples (0, 4, or 8)
++    mov                   r0d, [rsp+12]         ; n
++    xor                   r1d, r1d
++    mov              [rsp+16], r1d
++    mov              [rsp+20], r1d
++    test                  r0d, r0d
++    jz .alpha_done
++    ; Compute sum_x, sum_y[0], sum_y[1], sum_xx, sum_xy[0], sum_xy[1]
++    ; r1 = sum_x, r2 = sum_y0, r3 = sum_y1, r4 = sum_xx, r5 = sum_xy0, r7 = sum_xy1
++    xor                   r1d, r1d
++    xor                   r2d, r2d
++    xor                   r3d, r3d
++    xor                   r4d, r4d
++    xor                   r5d, r5d
++    xor                   r7d, r7d
++    xor                   r8d, r8d              ; idx
++.reg_loop:
++    movzx                 r9d, word [rsp+ 72+r8*2] ; x
++    movzx                r10d, word [rsp+ 88+r8*2] ; y0
++    movzx                r11d, word [rsp+104+r8*2] ; y1
++    add                   r1d, r9d
++    add                   r2d, r10d
++    add                   r3d, r11d
++    mov                  r12d, r9d
++    imul                 r12d, r9d
++    add                   r4d, r12d
++    imul                 r10d, r9d
++    add                   r5d, r10d
++    imul                 r11d, r9d
++    add                   r7d, r11d
++    inc                   r8d
++    cmp                   r8d, r0d
++    jl .reg_loop
++    ; count_l2 = ctz(n) in r0d
++    tzcnt                 r0d, r0d
++    ; den = sum_xx - (int)(((int64_t)sum_x * sum_x) >> count_l2)
++    mov                    r8, r1               ; zero-extended sum_x
++    imul                   r8, r1
++    shrx                   r8, r8, r0
++    sub                   r4d, r8d              ; den in r4d
++    test                  r4d, r4d
++    jz .alpha_done
++    ; num0 = sum_xy0 - (int)(((int64_t)sum_x * sum_y0) >> count_l2)
++    mov                    r8, r1
++    imul                   r8, r2
++    shrx                   r8, r8, r0
++    sub                   r5d, r8d              ; num0 in r5d
++    ; num1 = sum_xy1 - (int)(((int64_t)sum_x * sum_y1) >> count_l2)
++    mov                    r8, r1
++    imul                   r8, r3
++    shrx                   r8, r8, r0
++    sub                   r7d, r8d              ; num1 in r7d
++    ; Derive alpha[0] from (num0=r5d, den=r4d), alpha[1] from (num1=r7d, den=r4d)
++    ; Precompute shift_d (r8d) and div_recip[f_d] (r9d)
++    bsr                   r8d, r4d              ; shift_d
++    mov                  r10d, 1
++    shlx                 r10d, r10d, r8d
++    mov                  r11d, r4d
++    sub                  r11d, r10d             ; e_d
++    cmp                   r8d, 7
++    jg .fd_gt7
++    mov                  r10d, 7
++    sub                  r10d, r8d
++    shlx                 r11d, r11d, r10d       ; f_d
++    jmp .fd_done
++.fd_gt7:
++    lea                  r10d, [r8d-8]
++    mov                  r12d, 1
++    shlx                 r12d, r12d, r10d
++    add                  r11d, r12d
++    inc                  r10d
++    shrx                 r11d, r11d, r10d       ; f_d
++.fd_done:
++    lea                   r10, [div_recip]
++    movzx                 r9d, word [r10+r11*2] ; div_recip[f_d]
++    ; Helper inline for plane 0 (r5d) and plane 1 (r7d)
++    mov                   r0d, r5d
++    call mangle(private_prefix %+ _cfl_explicit_420_16bpc_avx2).derive_alpha
++    mov              [rsp+16], r0d
++    mov                   r0d, r7d
++    call mangle(private_prefix %+ _cfl_explicit_420_16bpc_avx2).derive_alpha
++    mov              [rsp+20], r0d
++.alpha_done:
++%endif
++
++    jmp mangle(private_prefix %+ _cfl_explicit_420_16bpc_avx2).pred_2d
++%ifidn %1, explicit
++; Shared derive_alpha helper:
++;   in:  r0d = num, r8d = shift_d, r9d = div_recip[f_d]
++;   out: r0d = alpha
++;   clobbers: r1d, r2d, r3d, r10d, r11d
++.derive_alpha:
++    test                  r0d, r0d
++    jz .da_ret_zero
++    mov                   r1d, r0d              ; save signed num
++    mov                   r2d, r0d
++    neg                   r2d
++    cmovl                 r2d, r0d              ; num_abs
++    bsr                   r3d, r2d              ; shift_n
++    cmp                   r3d, 7
++    jg .da_fn_gt7
++    mov                  r10d, 7
++    sub                  r10d, r3d
++    shlx                  r2d, r2d, r10d        ; f_n
++    jmp .da_fn_done
++.da_fn_gt7:
++    lea                  r10d, [r3d-8]
++    mov                  r11d, 1
++    shlx                 r11d, r11d, r10d
++    add                   r2d, r11d
++    inc                  r10d
++    shrx                  r2d, r2d, r10d        ; f_n
++.da_fn_done:
++    ; shift_add = shift_d - shift_n - 8
++    mov                  r10d, r8d
++    sub                  r10d, r3d
++    sub                  r10d, 8
++    cmp                  r10d, 1
++    jg .da_ret_zero
++    add                  r10d, 16               ; shift0 = 16 + shift_add
++    mov                   r0d, 511
++    test                 r10d, r10d
++    js .da_apply_sign
++    imul                  r2d, r9d              ; div_recip[f_d] * f_n
++    shrx                  r2d, r2d, r10d
++    cmp                   r2d, 511
++    cmovl                 r0d, r2d
++    test                  r0d, r0d
++    jz .da_ret_zero
++.da_apply_sign:
++    mov                   r2d, r0d
++    neg                   r2d
++    test                  r1d, r1d
++    cmovs                 r0d, r2d
++    ret
++.da_ret_zero:
++    xor                   r0d, r0d
++    ret
++
++; Shared 2D prediction stage (both explicit and implicit jump here with stack frame populated)
++.pred_2d:
++    mov                    r4, [rsp+64]         ; ptrs
++    mov                    r8, [rsp+48]         ; ystride
++    mov                    r9, [rsp+56]         ; cstride
++    mov                   r5d, [rsp+32]         ; w
++    mov                   r6d, [rsp+36]         ; h
++    mov                   r0d, [rsp+16]         ; alpha[0]
++    mov                   r1d, [rsp+20]         ; alpha[1]
++    xor                   r2d, r2d
++    test                  r0d, r0d
++    setnz                 r2b
++    test                  r1d, r1d
++    jz .chk_splat_v
++    or                    r2d, 2
++    jmp .chk_splat_u
++.chk_splat_v:
++    ; alpha[1] == 0 -> splat dc[2] to dst_v
++    mov                   r10, [r4+40]          ; dst_v
++    vpbroadcastw           m0, [rsp+8]          ; dc[2]
++    mov                  r11d, r6d              ; h
++    call .splat_plane
++.chk_splat_u:
++    test                  r2d, 1
++    jnz .pred_main_setup
++    ; alpha[0] == 0 -> splat dc[1] to dst_u
++    mov                   r10, [r4+32]          ; dst_u
++    vpbroadcastw           m0, [rsp+4]          ; dc[1]
++    mov                  r11d, r6d              ; h
++    call .splat_plane
++.pred_main_setup:
++    test                  r2d, 3
++    jz .ret
++    mov             [rsp+128], r2d              ; alpha_mask
++    ; Load constant YMMs
++    vpbroadcastw          m15, [rsp+44]         ; bdmax
++    vpbroadcastd          m14, [rsp+ 0]         ; dc[0]
++    vpbroadcastd          m13, [pd_1024]
++    vpbroadcastd          m12, [pd_0xffff]
++    movu                  m11, [cfl_l0_perm]
++    vpbroadcastd          m10, [rsp+16]         ; alpha[0]
++    vpbroadcastd           m9, [rsp+20]         ; alpha[1]
++    vpbroadcastd           m8, [rsp+ 4]         ; dc[1]
++    vpbroadcastd           m7, [rsp+ 8]         ; dc[2]
++    mov                   r3d, [rsp+40]
++    and                   r3d, 3                ; flt
++    cmp                   r3d, 1
++    jb .load_flt0
++    je .load_flt1
++    vpbroadcastd           m6, [pw_flt2]
++    jmp .flt_loaded
++.load_flt1:
++    vpbroadcastd           m6, [pw_flt1]
++    jmp .flt_loaded
++.load_flt0:
++    vpbroadcastd           m6, [pw_flt0]
++.flt_loaded:
++    mov                    r0, [r4+24]          ; ypx
++    mov                    r1, [r4+32]          ; dst_u
++    mov                    r2, [r4+40]          ; dst_v
++    mov             [rsp+136], r1
++    mov             [rsp+144], r2
++    xor                   r7d, r7d              ; y = 0
++    ; r3d = flt (0,1,2), r8 = ystride, r9 = cstride
++    ; r10d = xlim, r11d = ylim, r12d = alpha_mask
++    mov                  r10d, [rsp+24]         ; xlim
++    mov                  r11d, [rsp+28]         ; ylim
++    mov                  r12d, [rsp+128]        ; alpha_mask
++.row_loop:
++    ; r14 = row_top (only used for flt==2: (y&31)==0 ? ypx : ypx - ystride)
++    mov                   r14, r0
++    test                  r7d, 31
++    jz .top_row_ok
++    sub                   r14, r8
++.top_row_ok:
++    xor                   r4d, r4d              ; x = 0 (chroma pixels)
++    mov                   r5d, r10d
++    and                   r5d, ~7               ; xlim_8 = xlim & ~7
++    jz .x_tail4
++.x8_loop:
++    ; row0 = r0 + r4*4, row1 = row0 + r8
++    lea                   r13, [r0+r4*4]
++    movu                   m0, [r13]
++    cmp                   r3d, 1
++    jb .x8_f0
++    je .x8_f1
++.x8_f2:
++    ; GAUSS: 4*r0[2k]+r0[2k+1] + r_top[2k] + r1[2k] + r0[left]
++    pmaddwd                m2, m0, m6
++    lea                    r6, [r14+r4*4]
++    pand                   m3, m12, [r6]        ; r_top[2k]
++    pand                   m4, m12, [r13+r8]    ; r1[2k]
++    paddd                  m2, m3
++    paddd                  m2, m4
++    test                  r4d, 31
++    jz .x8_f2_edge
++    pand                   m4, m12, [r13-2]
++    paddd                  m2, m4
++    jmp .x8_apply
++.x8_f2_edge:
++    psrld                  m4, m0, 16
++    vpermd                 m4, m11, m4
++    pand                  xm5, xm0, xm12
++    vpblendd               m4, m4, m5, 0x01
++    paddd                  m2, m4
++    jmp .x8_apply
++.x8_f1:
++    ; VSTRIP: 2*r0[2k]+r0[2k+1] + 2*r1[2k]+r1[2k+1] + r0[left] + r1[left]
++    movu                   m1, [r13+r8]
++    pmaddwd                m2, m0, m6
++    pmaddwd                m3, m1, m6
++    paddd                  m2, m3
++    test                  r4d, 31
++    jz .x8_f1_edge
++    pand                   m4, m12, [r13-2]
++    pand                   m5, m12, [r13+r8-2]
++    paddd                  m2, m4
++    paddd                  m2, m5
++    jmp .x8_apply
++.x8_f1_edge:
++    psrld                  m4, m0, 16
++    vpermd                 m4, m11, m4
++    pand                  xm5, xm0, xm12
++    vpblendd               m4, m4, m5, 0x01
++    paddd                  m2, m4
++    psrld                  m4, m1, 16
++    vpermd                 m4, m11, m4
++    pand                  xm5, xm1, xm12
++    vpblendd               m4, m4, m5, 0x01
++    paddd                  m2, m4
++    jmp .x8_apply
++.x8_f0:
++    movu                   m1, [r13+r8]
++    pmaddwd                m2, m0, m6
++    pmaddwd                m3, m1, m6
++    paddd                  m2, m3
++.x8_apply:
++    psubd                  m2, m14              ; ac
++    test                 r12d, 1
++    jz .x8_skip_u
++    pmulld                 m3, m2, m10
++    pabsd                  m4, m3
++    paddd                  m4, m13
++    psrld                  m4, 11
++    psignd                 m4, m3
++    paddd                  m4, m8
++    vextracti128          xm5, m4, 1
++    packusdw              xm4, xm5
++    pminuw                xm4, xm15
++    movu            [r1+r4*2], xm4
++.x8_skip_u:
++    test                 r12d, 2
++    jz .x8_skip_v
++    pmulld                 m3, m2, m9
++    pabsd                  m4, m3
++    paddd                  m4, m13
++    psrld                  m4, 11
++    psignd                 m4, m3
++    paddd                  m4, m7
++    vextracti128          xm5, m4, 1
++    packusdw              xm4, xm5
++    pminuw                xm4, xm15
++    movu            [r2+r4*2], xm4
++.x8_skip_v:
++    add                   r4d, 8
++    cmp                   r4d, r5d
++    jl .x8_loop
++
++.x_tail4:
++    cmp                   r4d, r10d
++    jge .row_wpad
++    lea                   r13, [r0+r4*4]
++    movu                  xm0, [r13]
++    cmp                   r3d, 1
++    jb .x4_f0
++    je .x4_f1
++.x4_f2:
++    pmaddwd               xm2, xm0, xm6
++    lea                    r6, [r14+r4*4]
++    movu                  xm3, [r6]
++    movu                  xm4, [r13+r8]
++    pand                  xm3, xm12
++    pand                  xm4, xm12
++    paddd                 xm2, xm3
++    paddd                 xm2, xm4
++    test                  r4d, 31
++    jz .x4_f2_edge
++    movu                  xm4, [r13-2]
++    pand                  xm4, xm12
++    paddd                 xm2, xm4
++    jmp .x4_apply
++.x4_f2_edge:
++    psrld                 xm4, xm0, 16
++    pslldq                xm4, 4
++    pand                  xm5, xm0, xm12
++    vpblendd              xm4, xm4, xm5, 0x01
++    paddd                 xm2, xm4
++    jmp .x4_apply
++.x4_f1:
++    movu                  xm1, [r13+r8]
++    pmaddwd               xm2, xm0, xm6
++    pmaddwd               xm3, xm1, xm6
++    paddd                 xm2, xm3
++    test                  r4d, 31
++    jz .x4_f1_edge
++    movu                  xm4, [r13-2]
++    movu                  xm5, [r13+r8-2]
++    pand                  xm4, xm12
++    pand                  xm5, xm12
++    paddd                 xm2, xm4
++    paddd                 xm2, xm5
++    jmp .x4_apply
++.x4_f1_edge:
++    psrld                 xm4, xm0, 16
++    pslldq                xm4, 4
++    pand                  xm5, xm0, xm12
++    vpblendd              xm4, xm4, xm5, 0x01
++    paddd                 xm2, xm4
++    psrld                 xm4, xm1, 16
++    pslldq                xm4, 4
++    pand                  xm5, xm1, xm12
++    vpblendd              xm4, xm4, xm5, 0x01
++    paddd                 xm2, xm4
++    jmp .x4_apply
++.x4_f0:
++    movu                  xm1, [r13+r8]
++    pmaddwd               xm2, xm0, xm6
++    pmaddwd               xm3, xm1, xm6
++    paddd                 xm2, xm3
++.x4_apply:
++    psubd                 xm2, xm14
++    test                 r12d, 1
++    jz .x4_skip_u
++    pmulld                xm3, xm2, xm10
++    pabsd                 xm4, xm3
++    paddd                 xm4, xm13
++    psrld                 xm4, 11
++    psignd                xm4, xm3
++    paddd                 xm4, xm8
++    packusdw              xm4, xm4
++    pminuw                xm4, xm15
++    movq            [r1+r4*2], xm4
++.x4_skip_u:
++    test                 r12d, 2
++    jz .row_wpad
++    pmulld                xm3, xm2, xm9
++    pabsd                 xm4, xm3
++    paddd                 xm4, xm13
++    psrld                 xm4, 11
++    psignd                xm4, xm3
++    paddd                 xm4, xm7
++    packusdw              xm4, xm4
++    pminuw                xm4, xm15
++    movq            [r2+r4*2], xm4
++
++.row_wpad:
++    mov                   r5d, [rsp+32]         ; w
++    cmp                  r10d, r5d
++    jge .row_next
++    ; Pad x = xlim .. w - 1 with dst[xlim - 1] (always multiple of 4 pixels)
++    test                 r12d, 1
++    jz .wpad_v
++    vpbroadcastw          xm0, [r1+r10*2-2]
++    mov                   r4d, r10d
++.wpad_u_loop:
++    movq            [r1+r4*2], xm0
++    add                   r4d, 4
++    cmp                   r4d, r5d
++    jl .wpad_u_loop
++.wpad_v:
++    test                 r12d, 2
++    jz .row_next
++    vpbroadcastw          xm0, [r2+r10*2-2]
++    mov                   r4d, r10d
++.wpad_v_loop:
++    movq            [r2+r4*2], xm0
++    add                   r4d, 4
++    cmp                   r4d, r5d
++    jl .wpad_v_loop
++
++.row_next:
++    lea                    r0, [r0+r8*2]
++    add                    r1, r9
++    add                    r2, r9
++    inc                   r7d
++    cmp                   r7d, r11d
++    jl .row_loop
++
++    ; Vertical padding (y = ylim .. h - 1): copy row ylim - 1
++    mov                   r6d, [rsp+36]         ; h
++    cmp                  r11d, r6d
++    jge .ret
++    mov                   r5d, [rsp+32]         ; w
++    sub                   r6d, r11d             ; n_pad_rows
++    test                 r12d, 1
++    jz .hpad_v
++    mov                    r3, r1
++    sub                    r3, r9               ; src = dst_u - cstride
++    mov                   r10, r1
++    mov                  r11d, r6d
++    call .copy_rows
++.hpad_v:
++    test                 r12d, 2
++    jz .ret
++    mov                    r3, r2
++    sub                    r3, r9               ; src = dst_v - cstride
++    mov                   r10, r2
++    mov                  r11d, r6d
++    call .copy_rows
++.ret:
++    RET
++
++; Helper: splat m0 across (r5d=w) x (r11d=h) at dst=r10, stride=r9
++.splat_plane:
++    cmp                   r5d, 16
++    jb .sp_lt16
++    je .sp_16
++    cmp                   r5d, 32
++    je .sp_32
++.sp_64:
++    movu            [r10+  0], m0
++    movu            [r10+ 32], m0
++    movu            [r10+ 64], m0
++    movu            [r10+ 96], m0
++    add                   r10, r9
++    dec                  r11d
++    jg .sp_64
++    ret
++.sp_32:
++    movu            [r10+  0], m0
++    movu            [r10+ 32], m0
++    add                   r10, r9
++    dec                  r11d
++    jg .sp_32
++    ret
++.sp_16:
++    movu            [r10+  0], m0
++    add                   r10, r9
++    dec                  r11d
++    jg .sp_16
++    ret
++.sp_lt16:
++    cmp                   r5d, 4
++    je .sp_4
++.sp_8:
++    movu            [r10+  0], xm0
++    add                   r10, r9
++    dec                  r11d
++    jg .sp_8
++    ret
++.sp_4:
++    movq            [r10+  0], xm0
++    add                   r10, r9
++    dec                  r11d
++    jg .sp_4
++    ret
++
++; Helper: copy row r3 (r5d=w pixels) to r10 for r11d rows, stride=r9
++.copy_rows:
++    cmp                   r5d, 16
++    jb .cr_lt16
++    je .cr_16
++    cmp                   r5d, 32
++    je .cr_32
++.cr_64:
++    movu                   m0, [r3+ 0]
++    movu                   m1, [r3+32]
++    movu                   m2, [r3+64]
++    movu                   m3, [r3+96]
++.cr_64_loop:
++    movu            [r10+ 0], m0
++    movu            [r10+32], m1
++    movu            [r10+64], m2
++    movu            [r10+96], m3
++    add                   r10, r9
++    dec                  r11d
++    jg .cr_64_loop
++    ret
++.cr_32:
++    movu                   m0, [r3+ 0]
++    movu                   m1, [r3+32]
++.cr_32_loop:
++    movu            [r10+ 0], m0
++    movu            [r10+32], m1
++    add                   r10, r9
++    dec                  r11d
++    jg .cr_32_loop
++    ret
++.cr_16:
++    movu                   m0, [r3+ 0]
++.cr_16_loop:
++    movu            [r10+ 0], m0
++    add                   r10, r9
++    dec                  r11d
++    jg .cr_16_loop
++    ret
++.cr_lt16:
++    cmp                   r5d, 4
++    je .cr_4
++    movu                  xm0, [r3+ 0]
++.cr_8_loop:
++    movu            [r10+ 0], xm0
++    add                   r10, r9
++    dec                  r11d
++    jg .cr_8_loop
++    ret
++.cr_4:
++    movq                  xm0, [r3+ 0]
++.cr_4_loop:
++    movq            [r10+ 0], xm0
++    add                   r10, r9
++    dec                  r11d
++    jg .cr_4_loop
++    ret
++%endif
++%endmacro
++
++CFL_420_16BPC explicit
++CFL_420_16BPC implicit
+diff --git a/src/x86/ipred.h b/src/x86/ipred.h
+index 51eef490..0f13e815 100644
+--- a/src/x86/ipred.h
++++ b/src/x86/ipred.h
+@@ -144,15 +144,11 @@ static ALWAYS_INLINE void intra_pred_dsp_init_x86(Dav2dIntraPredDSPContext *cons
+     init_angular_ipred_fn(SMOOTH_PRED,   ipred_smooth,   avx2);
+     init_angular_ipred_fn(SMOOTH_H_PRED, ipred_smooth_h, avx2);
+     init_angular_ipred_fn(SMOOTH_V_PRED, ipred_smooth_v, avx2);
+-#if 0
+     init_angular_ipred_fn(Z1_PRED,       ipred_z1,       avx2);
+     init_angular_ipred_fn(Z2_PRED,       ipred_z2,       avx2);
+     init_angular_ipred_fn(Z3_PRED,       ipred_z3,       avx2);
+-#endif
+-#if BITDEPTH == 8
+     init_angular_ipred_fn(DIP_PRED,      ipred_dip,      avx2);
+     init_cfl_fns(420, avx2);
+-#endif
+     init_cfl_mh_fns(avx2);
+ 
+     c->pal_pred = BF(dav2d_pal_pred, avx2);
+diff --git a/src/x86/ipred16_avx2.asm b/src/x86/ipred16_avx2.asm
+index 70d8f9fc..bc2f12e8 100644
+--- a/src/x86/ipred16_avx2.asm
++++ b/src/x86/ipred16_avx2.asm
+@@ -154,6 +154,11 @@ pw_16384: times 2 dw 16384
+ pw_32768: times 2 dw 32768
+ pw_m511: times 2 dw -511
+ pd_1:    dd 1
++pd_2:    dd 2
++pd_4:    dd 4
++pd_2048: dd 2048
++ALIGN 32
++dip_w64_mul: dw 7, 1, 6, 2, 5, 3, 4, 4, 3, 5, 2, 6, 1, 7, 0, 8
+ dc_mul:  dd 0x1e2, 0x1c7, 0x19a, 0x155, 0x100, 0x155, 0x19a, 0x1c7, 0x1e2
+ 
+ %macro IBP_WEIGHT_TABLE 1-*
+@@ -204,6 +209,48 @@ JMP_TABLE ipred_z3_16bpc,         avx2, h4, h8, h16, h32, h64
+ JMP_TABLE pal_pred_16bpc,         avx2, w4, w8, w16, w32, w64
+ 
+ cextern dr_intra_derivative
++cextern dip_weights
++extern mangle(private_prefix %+ _ibp_weights)
++
++ALIGN 32
++z_dr_filter_16bpc:
++    dw   0, 128,   0,   0
++    dw  -2, 127,   4,  -1
++    dw  -3, 125,   8,  -2
++    dw  -5, 123,  13,  -3
++    dw  -6, 121,  17,  -4
++    dw  -7, 118,  22,  -5
++    dw  -9, 116,  27,  -6
++    dw  -9, 112,  32,  -7
++    dw -10, 109,  37,  -8
++    dw -11, 106,  41,  -8
++    dw -11, 102,  46,  -9
++    dw -12,  98,  52, -10
++    dw -12,  94,  56, -10
++    dw -12,  90,  61, -11
++    dw -12,  85,  66, -11
++    dw -12,  81,  71, -12
++    dw -12,  76,  76, -12
++    dw -12,  71,  81, -12
++    dw -11,  66,  85, -12
++    dw -11,  61,  90, -12
++    dw -10,  56,  94, -12
++    dw -10,  52,  98, -12
++    dw  -9,  46, 102, -11
++    dw  -8,  41, 106, -11
++    dw  -8,  37, 109, -10
++    dw  -7,  32, 112,  -9
++    dw  -6,  27, 116,  -9
++    dw  -5,  22, 118,  -7
++    dw  -4,  17, 121,  -6
++    dw  -3,  13, 123,  -5
++    dw  -2,   8, 125,  -3
++    dw  -1,   4, 127,  -2
++
++pw_5_z16: times 2 dw 5
++pw_6_z16: times 2 dw 6
++pw_8_z16: times 2 dw 8
++pd_64_z16: dd 64
+ 
+ SECTION .text
+ 
+@@ -5352,3 +5399,2175 @@ DEFINE_ARGS dst, stride, stride3, idx, w, h
+     dec                   hd
+     jg .w64
+     RET
++
++INIT_YMM avx2
++cglobal ipred_dip_16bpc, 4, 13, 16, 64, dst, stride, tl, w, h, mode, \
++                                       t0, t1, bdmax, weight, dst2, wstride, ycnt
++    movifnidn            hd, hm
++    movifnidn         moded, modem
++    vpbroadcastw        m15, bdmaxm
++    vpbroadcastd        m14, [pw_1]
++    pxor                 m0, m0
++    mova             [rsp+0], m0
++    movzx               t0d, word [tlq]
++    mov             [rsp+0], t0w
++    ; --- Top 5 downsampled inputs ---
++    lea                 t0q, [rsp+2]
++    lea                 t1q, [rsp+12]
++    test              moded, 16
++    cmovnz              t0q, t1q
++    cmp                  wd, 16
++    jb .top_lt16
++    je .top_16
++    cmp                  wd, 32
++    je .top_32
++.top_64:
++    xor                  r9, r9
++    lea                 t1q, [tlq+2]
++.top_64_loop:
++    pmaddwd              m0, m14, [t1q]
++    vextracti128        xm1, m0, 1
++    paddd               xm0, xm1
++    phaddd              xm0, xm0
++    phaddd              xm0, xm0
++    movd               r10d, xm0
++    add                r10d, 8
++    shr                r10d, 4
++    mov          [t0q+r9*2], r10w
++    add                 t1q, 32
++    inc                  r9
++    cmp                  r9, 5
++    jl .top_64_loop
++    jmp .left_start
++.top_lt16:
++    cmp                  wd, 4
++    je .top_4
++.top_8:
++    movu                xm0, [tlq+2]
++    movd                xm1, [tlq+18]
++    vpbroadcastd        xm2, [pd_1]
++    pmaddwd             xm0, xm14
++    pmaddwd             xm1, xm14
++    paddd               xm0, xm2
++    paddd               xm1, xm2
++    psrld               xm0, 1
++    psrld               xm1, 1
++    packusdw            xm0, xm1
++    movq              [t0q], xm0
++    pextrw          [t0q+8], xm0, 4
++    jmp .left_start
++.top_4:
++    movq                xm0, [tlq+2]
++    movzx               t1d, word [tlq+10]
++    movq              [t0q], xm0
++    mov             [t0q+8], t1w
++    jmp .left_start
++.top_16:
++    movu                 m0, [tlq+2]
++    movq                xm1, [tlq+34]
++    vpbroadcastd        xm2, [pd_2]
++    pmaddwd              m0, m14
++    pmaddwd             xm1, xm14
++    phaddd               m0, m0
++    vextracti128        xm3, m0, 1
++    punpcklqdq          xm0, xm3
++    phaddd              xm1, xm1
++    paddd               xm0, xm2
++    paddd               xm1, xm2
++    psrld               xm0, 2
++    psrld               xm1, 2
++    packusdw            xm0, xm1
++    movq              [t0q], xm0
++    pextrw          [t0q+8], xm0, 4
++    jmp .left_start
++.top_32:
++    movu                 m0, [tlq+2]
++    movu                 m1, [tlq+34]
++    movu                xm2, [tlq+66]
++    vpbroadcastd        xm3, [pd_4]
++    pmaddwd              m0, m14
++    pmaddwd              m1, m14
++    pmaddwd             xm2, xm14
++    phaddd               m0, m1
++    phaddd               m0, m0
++    vextracti128        xm1, m0, 1
++    punpckldq           xm0, xm1
++    phaddd              xm2, xm2
++    phaddd              xm2, xm2
++    paddd               xm0, xm3
++    paddd               xm2, xm3
++    psrld               xm0, 3
++    psrld               xm2, 3
++    packusdw            xm0, xm2
++    movq              [t0q], xm0
++    pextrw          [t0q+8], xm0, 4
++.left_start:
++    ; --- Left 5 downsampled inputs (reversed) ---
++    lea                 t0q, [rsp+12]
++    lea                 t1q, [rsp+2]
++    test              moded, 16
++    cmovnz              t0q, t1q
++    cmp                  hd, 16
++    jb .left_lt16
++    je .left_16
++    cmp                  hd, 32
++    je .left_32
++.left_64:
++    mov                  r9, 0
++    lea                 t1q, [tlq-32]
++.left_64_loop:
++    pmaddwd              m0, m14, [t1q]
++    vextracti128        xm1, m0, 1
++    paddd               xm0, xm1
++    phaddd              xm0, xm0
++    phaddd              xm0, xm0
++    movd               r10d, xm0
++    add                r10d, 8
++    shr                r10d, 4
++    mov          [t0q+r9*2], r10w
++    sub                 t1q, 32
++    inc                  r9
++    cmp                  r9, 5
++    jl .left_64_loop
++    jmp .inputs_done
++.left_lt16:
++    cmp                  hd, 4
++    je .left_4
++.left_8:
++    movu                xm0, [tlq-16]
++    movd                xm1, [tlq-20]
++    vpbroadcastd        xm2, [pd_1]
++    pmaddwd             xm0, xm14
++    pmaddwd             xm1, xm14
++    pshufd              xm0, xm0, q0123
++    paddd               xm0, xm2
++    paddd               xm1, xm2
++    psrld               xm0, 1
++    psrld               xm1, 1
++    packusdw            xm0, xm1
++    movq              [t0q], xm0
++    pextrw          [t0q+8], xm0, 4
++    jmp .inputs_done
++.left_4:
++    movq                xm0, [tlq-8]
++    movzx               t1d, word [tlq-10]
++    pshuflw             xm0, xm0, q0123
++    movq              [t0q], xm0
++    mov             [t0q+8], t1w
++    jmp .inputs_done
++.left_16:
++    movu                 m0, [tlq-32]
++    movq                xm1, [tlq-40]
++    vpbroadcastd        xm2, [pd_2]
++    pmaddwd              m0, m14
++    pmaddwd             xm1, xm14
++    phaddd               m0, m0
++    vextracti128        xm3, m0, 1
++    punpcklqdq          xm0, xm3
++    pshufd              xm0, xm0, q0123
++    phaddd              xm1, xm1
++    paddd               xm0, xm2
++    paddd               xm1, xm2
++    psrld               xm0, 2
++    psrld               xm1, 2
++    packusdw            xm0, xm1
++    movq              [t0q], xm0
++    pextrw          [t0q+8], xm0, 4
++    jmp .inputs_done
++.left_32:
++    movu                 m0, [tlq-32]
++    movu                 m1, [tlq-64]
++    movu                xm2, [tlq-80]
++    vpbroadcastd        xm3, [pd_4]
++    pmaddwd              m0, m14
++    pmaddwd              m1, m14
++    pmaddwd             xm2, xm14
++    phaddd               m0, m1
++    phaddd               m0, m0
++    vextracti128        xm1, m0, 1
++    punpckldq           xm1, xm0
++    phaddd              xm2, xm2
++    phaddd              xm2, xm2
++    paddd               xm1, xm3
++    paddd               xm2, xm3
++    psrld               xm1, 3
++    psrld               xm2, 3
++    packusdw            xm1, xm2
++    movq              [t0q], xm1
++    pextrw          [t0q+8], xm1, 4
++.inputs_done:
++    ; Load in[0..10] (with zeros in 11..15) into m6, compute bias m7 = 2048 - (in_sum << 12)
++    mova                 m6, [rsp+0]
++    pmaddwd              m0, m6, m14
++    vextracti128        xm1, m0, 1
++    paddd               xm0, xm1
++    phaddd              xm0, xm0
++    phaddd              xm0, xm0
++    pslld               xm0, 12
++    vpbroadcastd         m7, [pd_2048]
++    vpbroadcastd         m0, xm0
++    psubd                m7, m0
++    ; Weight base pointer: dav2d_dip_weights[mode & 7]
++    mov             weightd, moded
++    and             weightd, 7
++    imul            weightd, 64*11*2
++    lea                 t0q, [dip_weights]
++    add             weightq, t0q
++    ; step_y = max(h >> 3, 1), ch = min(h, 8)
++    mov                 t0d, hd
++    shr                 t0d, 3
++    mov               ycntd, 8
++    mov                 t1d, 4
++    cmp                  hd, 4
++    cmove             ycntd, t1d
++    mov                 t1d, 1
++    cmp                 t0d, 1
++    cmovl               t0d, t1d ; t0d = step_y (1, 1, 2, 4, 8)
++    ; dst2q = dst + (step_y - 1) * stride
++    ; [rsp+32] = step_y * stride, [rsp+40] = -2 * step_y (for left edge in interp_h), [rsp+48] = step_y
++    mov            [rsp+48], t0d
++    mov                 r8q, t0q
++    imul                r8q, strideq
++    mov            [rsp+32], r8q ; step_y * stride
++    mov               dst2q, r8q
++    sub               dst2q, strideq
++    add               dst2q, dstq ; dst + (step_y - 1) * stride
++    mov                 r8q, t0q
++    shl                 r8q, 1
++    neg                 r8q
++    mov            [rsp+40], r8q ; -2 * step_y
++    ; wstrideq = dh * 22:
++    ;   t=0: h>=8 -> 8*22=176, h==4 -> 16*22=352
++    ;   t=1: h>=8 -> 1*22=22,  h==4 -> 2*22=44
++    test              moded, 16
++    jnz .setup_t1
++    mov            wstrided, 176
++    mov                 t1d, 352
++    cmp                  hd, 4
++    cmove          wstrided, t1d
++    jmp .coarse_dispatch
++.setup_t1:
++    mov            wstrided, 22
++    mov                 t1d, 44
++    cmp                  hd, 4
++    cmove          wstrided, t1d
++.coarse_dispatch:
++    ; r8q = left edge pointer for horizontal interp: &tl[-step_y] = tl + (-2*step_y)
++    mov                 r8q, tlq
++    add                 r8q, [rsp+40]
++    cmp                  wd, 4
++    je .coarse_w4_loop
++    ; w >= 8: compute 8 coarse pixels per row, then expand horizontally if w > 8
++    mova                m13, [dip_w64_mul]
++.coarse_w8_loop:
++    test              moded, 16
++    jnz .coarse_row8_t1
++    pmaddwd              m0, m6, [weightq+22*0]
++    pmaddwd              m1, m6, [weightq+22*1]
++    pmaddwd              m2, m6, [weightq+22*2]
++    pmaddwd              m3, m6, [weightq+22*3]
++    phaddd               m0, m1
++    phaddd               m2, m3
++    phaddd               m0, m2
++    pmaddwd              m4, m6, [weightq+22*4]
++    pmaddwd              m1, m6, [weightq+22*5]
++    pmaddwd              m2, m6, [weightq+22*6]
++    pmaddwd              m3, m6, [weightq+22*7]
++    jmp .coarse_row8_finish
++.coarse_row8_t1:
++    pmaddwd              m0, m6, [weightq+22* 0]
++    pmaddwd              m1, m6, [weightq+22* 8]
++    pmaddwd              m2, m6, [weightq+22*16]
++    pmaddwd              m3, m6, [weightq+22*24]
++    phaddd               m0, m1
++    phaddd               m2, m3
++    phaddd               m0, m2
++    pmaddwd              m4, m6, [weightq+22*32]
++    pmaddwd              m1, m6, [weightq+22*40]
++    pmaddwd              m2, m6, [weightq+22*48]
++    pmaddwd              m3, m6, [weightq+22*56]
++.coarse_row8_finish:
++    phaddd               m4, m1
++    phaddd               m2, m3
++    phaddd               m4, m2
++    vperm2i128           m1, m0, m4, 0x20
++    vperm2i128           m2, m0, m4, 0x31
++    paddd                m0, m1, m2
++    paddd                m0, m7
++    psrad                m0, 12
++    vextracti128        xm1, m0, 1
++    packusdw            xm0, xm1
++    pminuw              xm0, xm15 ; xm0 = 8 coarse pixels
++    cmp                  wd, 16
++    jb .store_w8
++    je .expand_w16
++    cmp                  wd, 32
++    je .expand_w32
++.expand_w64:
++    pslldq              xm1, xm0, 2
++    pinsrw              xm1, [r8q], 0
++    punpcklwd           xm2, xm1, xm0 ; pairs 0..3
++    punpckhwd           xm3, xm1, xm0 ; pairs 4..7
++    pshufd              xm0, xm2, q0000
++    vinserti128          m0, m0, xm0, 1
++    pshufd              xm1, xm2, q1111
++    vinserti128          m1, m1, xm1, 1
++    pmaddwd              m0, m13
++    pmaddwd              m1, m13
++    psrld                m0, 3
++    psrld                m1, 3
++    packusdw             m0, m1
++    vpermq               m0, m0, q3120
++    movu         [dst2q+ 0], m0
++    pshufd              xm0, xm2, q2222
++    vinserti128          m0, m0, xm0, 1
++    pshufd              xm1, xm2, q3333
++    vinserti128          m1, m1, xm1, 1
++    pmaddwd              m0, m13
++    pmaddwd              m1, m13
++    psrld                m0, 3
++    psrld                m1, 3
++    packusdw             m0, m1
++    vpermq               m0, m0, q3120
++    movu         [dst2q+32], m0
++    pshufd              xm0, xm3, q0000
++    vinserti128          m0, m0, xm0, 1
++    pshufd              xm1, xm3, q1111
++    vinserti128          m1, m1, xm1, 1
++    pmaddwd              m0, m13
++    pmaddwd              m1, m13
++    psrld                m0, 3
++    psrld                m1, 3
++    packusdw             m0, m1
++    vpermq               m0, m0, q3120
++    movu         [dst2q+64], m0
++    pshufd              xm0, xm3, q2222
++    vinserti128          m0, m0, xm0, 1
++    pshufd              xm1, xm3, q3333
++    vinserti128          m1, m1, xm1, 1
++    pmaddwd              m0, m13
++    pmaddwd              m1, m13
++    psrld                m0, 3
++    psrld                m1, 3
++    packusdw             m0, m1
++    vpermq               m0, m0, q3120
++    movu         [dst2q+96], m0
++    jmp .coarse_w8_next
++.expand_w32:
++    pslldq              xm1, xm0, 2
++    pinsrw              xm1, [r8q], 0
++    paddw               xm2, xm1, xm0
++    psrlw               xm2, 1 ; (p0 + p1) >> 1
++    paddw               xm3, xm1, xm1
++    paddw               xm3, xm1
++    paddw               xm3, xm0
++    psrlw               xm3, 2 ; (3*p0 + p1) >> 2
++    paddw               xm4, xm0, xm0
++    paddw               xm4, xm0
++    paddw               xm4, xm1
++    psrlw               xm4, 2 ; (p0 + 3*p1) >> 2
++    punpcklwd           xm1, xm3, xm2
++    punpckhwd           xm3, xm3, xm2
++    punpcklwd           xm2, xm4, xm0
++    punpckhwd           xm4, xm4, xm0
++    punpckldq           xm0, xm1, xm2
++    punpckhdq           xm1, xm1, xm2
++    movu         [dst2q+ 0], xm0
++    movu         [dst2q+16], xm1
++    punpckldq           xm0, xm3, xm4
++    punpckhdq           xm3, xm3, xm4
++    movu         [dst2q+32], xm0
++    movu         [dst2q+48], xm3
++    jmp .coarse_w8_next
++.expand_w16:
++    pslldq              xm1, xm0, 2
++    pinsrw              xm1, [r8q], 0
++    paddw               xm2, xm1, xm0
++    psrlw               xm2, 1
++    punpcklwd           xm1, xm2, xm0
++    punpckhwd           xm2, xm2, xm0
++    movu         [dst2q+ 0], xm1
++    movu         [dst2q+16], xm2
++    jmp .coarse_w8_next
++.store_w8:
++    movu            [dst2q], xm0
++.coarse_w8_next:
++    add               dst2q, [rsp+32]
++    add                 r8q, [rsp+40]
++    add             weightq, wstrideq
++    dec               ycntd
++    jg .coarse_w8_loop
++    jmp .check_interp_v
++.coarse_w4_loop:
++    test              moded, 16
++    jnz .coarse_row4_t1
++    pmaddwd              m0, m6, [weightq+22*0]
++    pmaddwd              m1, m6, [weightq+22*2]
++    pmaddwd              m2, m6, [weightq+22*4]
++    pmaddwd              m3, m6, [weightq+22*6]
++    jmp .coarse_row4_finish
++.coarse_row4_t1:
++    pmaddwd              m0, m6, [weightq+22* 0]
++    pmaddwd              m1, m6, [weightq+22*16]
++    pmaddwd              m2, m6, [weightq+22*32]
++    pmaddwd              m3, m6, [weightq+22*48]
++.coarse_row4_finish:
++    phaddd               m0, m1
++    phaddd               m2, m3
++    phaddd               m0, m2
++    vextracti128        xm1, m0, 1
++    paddd               xm0, xm1
++    paddd               xm0, xm7
++    psrad               xm0, 12
++    packusdw            xm0, xm0
++    pminuw              xm0, xm15
++    movq            [dst2q], xm0
++    add               dst2q, [rsp+32]
++    add             weightq, wstrideq
++    dec               ycntd
++    jg .coarse_w4_loop
++.check_interp_v:
++    cmp                  hd, 8
++    jle .ret
++    ; --- Vertical interpolation across 8 bands (h in {16, 32, 64}) ---
++    ; prev_ptr (r8q) = tl + 2 for band 0, then previous cur_ptr
++    ; cur_ptr (dst2q) = dst + (step_y - 1) * stride, advancing by step_y * stride (t0q)
++    ; dstq = -stride, tlq = -3*stride
++    mov                 t0q, [rsp+32] ; step_y * stride
++    lea               dst2q, [dstq+t0q]
++    sub               dst2q, strideq  ; cur_ptr
++    lea                 r8q, [tlq+2]  ; prev_ptr
++    mov               ycntd, 8
++    mov                dstq, strideq
++    neg                dstq           ; -stride
++    cmp                  hd, 32
++    jb .iv_h16
++    je .iv_h32
++.iv_h64:
++    lea                 tlq, [dstq*3] ; -3*stride
++.iv_h64_band:
++    cmp                  wd, 16
++    jb .iv_h64_lt16
++    xor                 t1q, t1q
++    lea            wstrided, [wd*2]
++.iv_h64_w16_loop:
++    movu                 m0, [r8q+t1q]   ; prev
++    movu                 m1, [dst2q+t1q] ; cur
++    psubw                m2, m0, m1      ; diff = prev - cur
++    psllw                m1, 3           ; acc = 8 * cur
++    lea             weightq, [dst2q+t1q]
++    paddw                m1, m2
++    psrlw                m3, m1, 3
++    movu     [weightq+dstq], m3          ; -1*stride
++    paddw                m1, m2
++    psrlw                m3, m1, 3
++    movu   [weightq+dstq*2], m3          ; -2*stride
++    paddw                m1, m2
++    psrlw                m3, m1, 3
++    movu      [weightq+tlq], m3          ; -3*stride
++    lea             weightq, [weightq+dstq*4]
++    paddw                m1, m2
++    psrlw                m3, m1, 3
++    movu          [weightq], m3          ; -4*stride
++    paddw                m1, m2
++    psrlw                m3, m1, 3
++    movu     [weightq+dstq], m3          ; -5*stride
++    paddw                m1, m2
++    psrlw                m3, m1, 3
++    movu   [weightq+dstq*2], m3          ; -6*stride
++    paddw                m1, m2
++    psrlw                m3, m1, 3
++    movu      [weightq+tlq], m3          ; -7*stride
++    add                 t1q, 32
++    cmp                 t1q, wstrideq
++    jl .iv_h64_w16_loop
++    jmp .iv_h64_next
++.iv_h64_lt16:
++    cmp                  wd, 4
++    je .iv_h64_w4
++    movu                xm0, [r8q]
++    movu                xm1, [dst2q]
++    psubw               xm2, xm0, xm1
++    psllw               xm1, 3
++    mov             weightq, dst2q
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movu     [weightq+dstq], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movu   [weightq+dstq*2], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movu      [weightq+tlq], xm3
++    lea             weightq, [weightq+dstq*4]
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movu          [weightq], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movu     [weightq+dstq], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movu   [weightq+dstq*2], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movu      [weightq+tlq], xm3
++    jmp .iv_h64_next
++.iv_h64_w4:
++    movq                xm0, [r8q]
++    movq                xm1, [dst2q]
++    psubw               xm2, xm0, xm1
++    psllw               xm1, 3
++    mov             weightq, dst2q
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movq     [weightq+dstq], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movq   [weightq+dstq*2], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movq      [weightq+tlq], xm3
++    lea             weightq, [weightq+dstq*4]
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movq          [weightq], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movq     [weightq+dstq], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movq   [weightq+dstq*2], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 3
++    movq      [weightq+tlq], xm3
++.iv_h64_next:
++    mov                 r8q, dst2q
++    add               dst2q, t0q
++    dec               ycntd
++    jg .iv_h64_band
++    RET
++.iv_h32:
++    lea                 tlq, [dstq*3]
++.iv_h32_band:
++    cmp                  wd, 16
++    jb .iv_h32_lt16
++    xor                 t1q, t1q
++    lea            wstrided, [wd*2]
++.iv_h32_w16_loop:
++    movu                 m0, [r8q+t1q]
++    movu                 m1, [dst2q+t1q]
++    psubw                m2, m0, m1
++    psllw                m1, 2
++    lea             weightq, [dst2q+t1q]
++    paddw                m1, m2
++    psrlw                m3, m1, 2
++    movu     [weightq+dstq], m3
++    paddw                m1, m2
++    psrlw                m3, m1, 2
++    movu   [weightq+dstq*2], m3
++    paddw                m1, m2
++    psrlw                m3, m1, 2
++    movu      [weightq+tlq], m3
++    add                 t1q, 32
++    cmp                 t1q, wstrideq
++    jl .iv_h32_w16_loop
++    jmp .iv_h32_next
++.iv_h32_lt16:
++    cmp                  wd, 4
++    je .iv_h32_w4
++    movu                xm0, [r8q]
++    movu                xm1, [dst2q]
++    psubw               xm2, xm0, xm1
++    psllw               xm1, 2
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 2
++    movu       [dst2q+dstq], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 2
++    movu     [dst2q+dstq*2], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 2
++    movu        [dst2q+tlq], xm3
++    jmp .iv_h32_next
++.iv_h32_w4:
++    movq                xm0, [r8q]
++    movq                xm1, [dst2q]
++    psubw               xm2, xm0, xm1
++    psllw               xm1, 2
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 2
++    movq       [dst2q+dstq], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 2
++    movq     [dst2q+dstq*2], xm3
++    paddw               xm1, xm2
++    psrlw               xm3, xm1, 2
++    movq        [dst2q+tlq], xm3
++.iv_h32_next:
++    mov                 r8q, dst2q
++    add               dst2q, t0q
++    dec               ycntd
++    jg .iv_h32_band
++    RET
++.iv_h16:
++.iv_h16_band:
++    cmp                  wd, 16
++    jb .iv_h16_lt16
++    xor                 t1q, t1q
++    lea            wstrided, [wd*2]
++.iv_h16_w16_loop:
++    movu                 m0, [r8q+t1q]
++    paddw                m0, [dst2q+t1q]
++    psrlw                m0, 1
++    lea             weightq, [dst2q+t1q]
++    movu     [weightq+dstq], m0
++    add                 t1q, 32
++    cmp                 t1q, wstrideq
++    jl .iv_h16_w16_loop
++    jmp .iv_h16_next
++.iv_h16_lt16:
++    cmp                  wd, 4
++    je .iv_h16_w4
++    movu                xm0, [r8q]
++    paddw               xm0, [dst2q]
++    psrlw               xm0, 1
++    movu       [dst2q+dstq], xm0
++    jmp .iv_h16_next
++.iv_h16_w4:
++    movq                xm0, [r8q]
++    movq                xm1, [dst2q]
++    paddw               xm0, xm1
++    psrlw               xm0, 1
++    movq       [dst2q+dstq], xm0
++.iv_h16_next:
++    mov                 r8q, dst2q
++    add               dst2q, t0q
++    dec               ycntd
++    jg .iv_h16_band
++.ret:
++    RET
++
++; ============================================================================
++; AV2 Directional Intra Prediction: ipred_z1/z2/z3_16bpc_avx2
++; Supports 4-tap luma dr_interp_filter, 2-tap chroma bilinear, edge filter,
++; MRL (single & multi-line), and IBP blending (10-bit & 12-bit).
++; Invariant: m15 holds broadcast bdmax across all internal z16_* calls!
++; ============================================================================
++
++%macro SUB_RSP_PROBE16 1
++%if WIN64 && (%1 >= 4096)
++    %assign %%rem %1
++    %rep (%1 / 4096)
++        sub rsp, 4096
++        or  dword [rsp], 0
++        %assign %%rem %%rem - 4096
++    %endrep
++    %if %%rem > 0
++        sub rsp, %%rem
++    %endif
++%else
++    sub rsp, %1
++%endif
++%endmacro
++
++INIT_YMM avx2
++
++z16_get_filter_strength:
++    test                r2d, r2d
++    jnz .sm
++    cmp                 r0d, 8
++    jle .ns_8
++    cmp                 r0d, 16
++    jle .ns_16
++    cmp                 r0d, 24
++    jle .ns_24
++    cmp                 r0d, 32
++    jle .ns_32
++    mov                 r0d, 3
++    ret
++.ns_8:
++    xor                 r0d, r0d
++    cmp                 r1d, 56
++    setge               r0b
++    ret
++.ns_16:
++    xor                 r0d, r0d
++    cmp                 r1d, 40
++    setge               r0b
++    ret
++.ns_24:
++    cmp                 r1d, 32
++    jge .ret3
++    cmp                 r1d, 16
++    jge .ret2
++    xor                 r0d, r0d
++    cmp                 r1d, 8
++    setge               r0b
++    ret
++.ns_32:
++    cmp                 r1d, 32
++    jge .ret3
++    cmp                 r1d, 4
++    jge .ret2
++    mov                 r0d, 1
++    ret
++.sm:
++    cmp                 r0d, 8
++    jle .sm_8
++    cmp                 r0d, 16
++    jle .sm_16
++    cmp                 r0d, 24
++    jle .sm_24
++    mov                 r0d, 3
++    ret
++.sm_8:
++    cmp                 r1d, 64
++    jge .ret2
++    xor                 r0d, r0d
++    cmp                 r1d, 40
++    setge               r0b
++    ret
++.sm_16:
++    cmp                 r1d, 48
++    jge .ret2
++    xor                 r0d, r0d
++    cmp                 r1d, 20
++    setge               r0b
++    ret
++.sm_24:
++    xor                 r0d, r0d
++    cmp                 r1d, 4
++    jl .ret0
++.ret3:
++    mov                 r0d, 3
++    ret
++.ret2:
++    mov                 r0d, 2
++    ret
++.ret0:
++    xor                 r0d, r0d
++    ret
++
++; void z16_filter_edge(r0=out, r1=in, r2d=sz (pixels), r3d=lim_from, r4d=lim_to, r5d=str)
++; Preserves m15! Clobbers r0..r9, m0..m7.
++z16_filter_edge:
++    xor                 r6d, r6d
++.copy16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r2d
++    jg .copy_tail
++    movu                 m0, [r1+r6*2]
++    movu          [r0+r6*2], m0
++    mov                 r6d, r7d
++    jmp .copy16
++.copy_tail:
++    cmp                 r6d, r2d
++    jge .copy_done
++    movzx               r7d, word [r1+r6*2]
++    mov           [r0+r6*2], r7w
++    inc                 r6d
++    jmp .copy_tail
++.copy_done:
++    test                r5d, r5d
++    jz .fe_ret
++    xor                 r6d, r6d
++    cmp                 r3d, 0
++    cmovl               r3d, r6d
++    cmp                 r3d, r2d
++    cmovg               r3d, r2d
++    cmp                 r4d, r3d
++    cmovl               r4d, r3d
++    cmp                 r4d, r2d
++    cmovg               r4d, r2d
++    cmp                 r3d, r4d
++    jge .fe_ret
++    sub                 rsp, 320                ; tmp[0..159] (uint16_t)
++    xor                 r6d, r6d
++.tc16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r2d
++    jg .tc_tail
++    movu                 m0, [r0+r6*2]
++    movu        [rsp+4+r6*2], m0
++    mov                 r6d, r7d
++    jmp .tc16
++.tc_tail:
++    cmp                 r6d, r2d
++    jge .tc_pad
++    movzx               r7d, word [r0+r6*2]
++    mov         [rsp+4+r6*2], r7w
++    inc                 r6d
++    jmp .tc_tail
++.tc_pad:
++    movzx               r6d, word [rsp+4]
++    mov             [rsp+0], r6w
++    mov             [rsp+2], r6w
++    movzx               r6d, word [rsp+2+r2*2]
++    mov         [rsp+4+r2*2], r6w
++    mov         [rsp+6+r2*2], r6w
++    mov                 r6d, r3d
++    cmp                 r5d, 2
++    jb .fe_str1
++    je .fe_str2
++.fe_str3:
++    ; (t0 + 2*(t1 + t2 + t3) + t4 + 4) >> 3 (fits in uint16_t <= 32764)
++    vpbroadcastw         m7, [pw_4]
++.fe_s3_loop16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r4d
++    jg .fe_s3_tail
++    movu                 m0, [rsp+r6*2+0]
++    movu                 m1, [rsp+r6*2+2]
++    movu                 m2, [rsp+r6*2+4]
++    movu                 m3, [rsp+r6*2+6]
++    movu                 m4, [rsp+r6*2+8]
++    paddw                m1, m2
++    paddw                m1, m3
++    paddw                m1, m1
++    paddw                m0, m4
++    paddw                m0, m1
++    paddw                m0, m7
++    psrlw                m0, 3
++    movu          [r0+r6*2], m0
++    mov                 r6d, r7d
++    jmp .fe_s3_loop16
++.fe_s3_tail:
++    cmp                 r6d, r4d
++    jge .fe_pop
++    movzx               r7d, word [rsp+r6*2+2]
++    movzx               r8d, word [rsp+r6*2+4]
++    add                 r7d, r8d
++    movzx               r8d, word [rsp+r6*2+6]
++    add                 r7d, r8d
++    shl                 r7d, 1
++    movzx               r8d, word [rsp+r6*2+0]
++    add                 r7d, r8d
++    movzx               r8d, word [rsp+r6*2+8]
++    add                 r7d, r8d
++    add                 r7d, 4
++    shr                 r7d, 3
++    mov           [r0+r6*2], r7w
++    inc                 r6d
++    jmp .fe_s3_tail
++.fe_str2:
++    ; (5*t1 + 6*t2 + 5*t3 + 8) >> 4 (fits in uint16_t <= 65528!)
++    vpbroadcastw         m5, [pw_5_z16]
++    vpbroadcastw         m6, [pw_6_z16]
++    vpbroadcastw         m7, [pw_8_z16]
++.fe_s2_loop16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r4d
++    jg .fe_s2_tail
++    movu                 m1, [rsp+r6*2+2]
++    movu                 m2, [rsp+r6*2+4]
++    movu                 m3, [rsp+r6*2+6]
++    paddw                m1, m3
++    pmullw               m1, m5
++    pmullw               m2, m6
++    paddw                m1, m2
++    paddw                m1, m7
++    psrlw                m1, 4
++    movu          [r0+r6*2], m1
++    mov                 r6d, r7d
++    jmp .fe_s2_loop16
++.fe_s2_tail:
++    cmp                 r6d, r4d
++    jge .fe_pop
++    movzx               r7d, word [rsp+r6*2+2]
++    movzx               r8d, word [rsp+r6*2+6]
++    add                 r7d, r8d
++    imul                r7d, 5
++    movzx               r8d, word [rsp+r6*2+4]
++    imul                r8d, 6
++    add                 r7d, r8d
++    add                 r7d, 8
++    shr                 r7d, 4
++    mov           [r0+r6*2], r7w
++    inc                 r6d
++    jmp .fe_s2_tail
++.fe_str1:
++    ; (t1 + 2*t2 + t3 + 2) >> 2 (fits in uint16_t <= 16382)
++    vpbroadcastw         m7, [pw_2]
++.fe_s1_loop16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r4d
++    jg .fe_s1_tail
++    movu                 m1, [rsp+r6*2+2]
++    movu                 m2, [rsp+r6*2+4]
++    movu                 m3, [rsp+r6*2+6]
++    paddw                m2, m2
++    paddw                m1, m3
++    paddw                m1, m2
++    paddw                m1, m7
++    psrlw                m1, 2
++    movu          [r0+r6*2], m1
++    mov                 r6d, r7d
++    jmp .fe_s1_loop16
++.fe_s1_tail:
++    cmp                 r6d, r4d
++    jge .fe_pop
++    movzx               r7d, word [rsp+r6*2+2]
++    movzx               r8d, word [rsp+r6*2+4]
++    shl                 r8d, 1
++    add                 r7d, r8d
++    movzx               r8d, word [rsp+r6*2+6]
++    add                 r7d, r8d
++    add                 r7d, 2
++    shr                 r7d, 2
++    mov           [r0+r6*2], r7w
++    inc                 r6d
++    jmp .fe_s1_tail
++.fe_pop:
++    add                 rsp, 320
++.fe_ret:
++    ret
++
++; void z16_filter_row(r0=dst, r1=src, r2d=len (1..64 px), r3d=shift (0..31), r4d=is_luma; m15=bdmax)
++; Preserves r5..r14 and m15! Clobbers r0..r4, m0..m8.
++z16_filter_row:
++    test                r3d, r3d
++    jz .copy
++    test                r4d, r4d
++    jz .chroma
++.luma:
++    lea                  r4, [z_dr_filter_16bpc]
++    vpbroadcastd         m6, [r4+r3*8+0]        ; {a, b}
++    vpbroadcastd         m7, [r4+r3*8+4]        ; {c, d}
++    vpbroadcastd         m8, [pd_64_z16]
++    cmp                 r2d, 16
++    jl .luma_lt16
++.luma16:
++    movu                 m0, [r1-2]
++    movu                 m1, [r1+0]
++    movu                 m2, [r1+2]
++    movu                 m3, [r1+4]
++    punpcklwd            m4, m0, m1
++    punpckhwd            m0, m0, m1
++    punpcklwd            m5, m2, m3
++    punpckhwd            m2, m2, m3
++    pmaddwd              m4, m6
++    pmaddwd              m5, m7
++    pmaddwd              m0, m6
++    pmaddwd              m2, m7
++    paddd                m4, m5
++    paddd                m0, m2
++    paddd                m4, m8
++    paddd                m0, m8
++    psrad                m4, 7
++    psrad                m0, 7
++    packusdw             m4, m0
++    pminuw               m4, m15
++    movu               [r0], m4
++    add                  r0, 32
++    add                  r1, 32
++    sub                 r2d, 16
++    cmp                 r2d, 16
++    jge .luma16
++    test                r2d, r2d
++    jz .fr_ret
++.luma_lt16:
++    cmp                 r2d, 8
++    jl .luma_lt8
++    movu                xm0, [r1-2]
++    movu                xm1, [r1+0]
++    movu                xm2, [r1+2]
++    movu                xm3, [r1+4]
++    punpcklwd           xm4, xm0, xm1
++    punpckhwd           xm0, xm0, xm1
++    punpcklwd           xm5, xm2, xm3
++    punpckhwd           xm2, xm2, xm3
++    pmaddwd             xm4, xm6
++    pmaddwd             xm5, xm7
++    pmaddwd             xm0, xm6
++    pmaddwd             xm2, xm7
++    paddd               xm4, xm5
++    paddd               xm0, xm2
++    paddd               xm4, xm8
++    paddd               xm0, xm8
++    psrad               xm4, 7
++    psrad               xm0, 7
++    packusdw            xm4, xm0
++    pminuw              xm4, xm15
++    movu               [r0], xm4
++    add                  r0, 16
++    add                  r1, 16
++    sub                 r2d, 8
++    jz .fr_ret
++.luma_lt8:
++    cmp                 r2d, 4
++    jl .luma_lt4
++    movq                xm0, [r1-2]
++    movq                xm1, [r1+0]
++    movq                xm2, [r1+2]
++    movq                xm3, [r1+4]
++    punpcklwd           xm0, xm1
++    punpcklwd           xm2, xm3
++    pmaddwd             xm0, xm6
++    pmaddwd             xm2, xm7
++    paddd               xm0, xm2
++    paddd               xm0, xm8
++    psrad               xm0, 7
++    packusdw            xm0, xm0
++    pminuw              xm0, xm15
++    movq               [r0], xm0
++    add                  r0, 8
++    add                  r1, 8
++    sub                 r2d, 4
++    jz .fr_ret
++.luma_lt4:
++    movq                xm0, [r1-2]
++    movq                xm1, [r1+0]
++    movq                xm2, [r1+2]
++    movq                xm3, [r1+4]
++    punpcklwd           xm0, xm1
++    punpcklwd           xm2, xm3
++    pmaddwd             xm0, xm6
++    pmaddwd             xm2, xm7
++    paddd               xm0, xm2
++    paddd               xm0, xm8
++    psrad               xm0, 7
++    packusdw            xm0, xm0
++    pminuw              xm0, xm15
++    movq                 r3, xm0
++.store_tail_words:
++    mov                [r0], r3w
++    add                  r0, 2
++    shr                  r3, 16
++    dec                 r2d
++    jg .store_tail_words
++    ret
++.chroma:
++    ; p0 + pmulhrsw(p1 - p0, shift << 10)
++    shl                 r3d, 10
++    movd                xm6, r3d
++    vpbroadcastw         m6, xm6
++    cmp                 r2d, 16
++    jl .chr_lt16
++.chr16:
++    movu                 m0, [r1+0]
++    movu                 m1, [r1+2]
++    psubw                m1, m0
++    pmulhrsw             m1, m6
++    paddw                m0, m1
++    movu               [r0], m0
++    add                  r0, 32
++    add                  r1, 32
++    sub                 r2d, 16
++    cmp                 r2d, 16
++    jge .chr16
++    test                r2d, r2d
++    jz .fr_ret
++.chr_lt16:
++    cmp                 r2d, 8
++    jl .chr_lt8
++    movu                xm0, [r1+0]
++    movu                xm1, [r1+2]
++    psubw               xm1, xm0
++    pmulhrsw            xm1, xm6
++    paddw               xm0, xm1
++    movu               [r0], xm0
++    add                  r0, 16
++    add                  r1, 16
++    sub                 r2d, 8
++    jz .fr_ret
++.chr_lt8:
++    cmp                 r2d, 4
++    jl .chr_lt4
++    movq                xm0, [r1+0]
++    movq                xm1, [r1+2]
++    psubw               xm1, xm0
++    pmulhrsw            xm1, xm6
++    paddw               xm0, xm1
++    movq               [r0], xm0
++    add                  r0, 8
++    add                  r1, 8
++    sub                 r2d, 4
++    jz .fr_ret
++.chr_lt4:
++    movq                xm0, [r1+0]
++    movq                xm1, [r1+2]
++    psubw               xm1, xm0
++    pmulhrsw            xm1, xm6
++    paddw               xm0, xm1
++    movq                 r3, xm0
++    jmp .store_tail_words
++.copy:
++    cmp                 r2d, 16
++    jl .cp_lt16
++.cp16:
++    movu                 m0, [r1]
++    movu               [r0], m0
++    add                  r0, 32
++    add                  r1, 32
++    sub                 r2d, 16
++    cmp                 r2d, 16
++    jge .cp16
++    test                r2d, r2d
++    jz .fr_ret
++.cp_lt16:
++    cmp                 r2d, 8
++    jl .cp_lt8
++    movu                xm0, [r1]
++    movu               [r0], xm0
++    add                  r0, 16
++    add                  r1, 16
++    sub                 r2d, 8
++    jz .fr_ret
++.cp_lt8:
++    cmp                 r2d, 4
++    jl .cp_lt4
++    movq                xm0, [r1]
++    movq               [r0], xm0
++    add                  r0, 8
++    add                  r1, 8
++    sub                 r2d, 4
++    jz .fr_ret
++.cp_lt4:
++    movzx               r3d, word [r1]
++    mov                [r0], r3w
++    add                  r0, 2
++    add                  r1, 2
++    dec                 r2d
++    jg .cp_lt4
++.fr_ret:
++    ret
++
++; void z16_transpose(r0=dst, r1=stride, r2=col_buf (stride 128), r3d=w_cols (mult of 4), r4d=h_rows (mult of 4))
++; Preserves m15!
++z16_transpose:
++    lea                  r5, [r1*3]             ; 3*stride
++    xor                 r6d, r6d                ; y = 0
++.ty_loop:
++    lea                 r7d, [r6d+8]
++    cmp                 r7d, r4d
++    jg .ty4_row
++    mov                  r8, r0
++    xor                 r9d, r9d                ; x = 0
++.tx8_loop:
++    lea                r10d, [r9d+8]
++    cmp                r10d, r3d
++    jg .tx8_tail4
++    ; 8x8 uint16_t transpose from col_buf[x..x+7][y..y+7]
++    mov                 r10, r9
++    shl                 r10, 7                  ; x * 128
++    add                 r10, r2
++    lea                 r10, [r10+r6*2]
++    movu                xm0, [r10+128*0]
++    movu                xm1, [r10+128*1]
++    movu                xm2, [r10+128*2]
++    movu                xm3, [r10+128*3]
++    movu                xm4, [r10+128*4]
++    movu                xm5, [r10+128*5]
++    movu                xm6, [r10+128*6]
++    movu                xm7, [r10+128*7]
++    punpcklwd           xm8, xm0, xm1
++    punpckhwd           xm0, xm0, xm1
++    punpcklwd           xm9, xm2, xm3
++    punpckhwd           xm2, xm2, xm3
++    punpcklwd          xm10, xm4, xm5
++    punpckhwd           xm4, xm4, xm5
++    punpcklwd          xm11, xm6, xm7
++    punpckhwd           xm6, xm6, xm7
++    punpckldq           xm1, xm8, xm9           ; c0123_0, c0123_1
++    punpckhdq           xm3, xm8, xm9           ; c0123_2, c0123_3
++    punpckldq           xm5, xm10, xm11         ; c4567_0, c4567_1
++    punpckhdq           xm7, xm10, xm11         ; c4567_2, c4567_3
++    punpcklqdq          xm8, xm1, xm5           ; row 0
++    punpckhqdq          xm9, xm1, xm5           ; row 1
++    punpcklqdq         xm10, xm3, xm7           ; row 2
++    punpckhqdq         xm11, xm3, xm7           ; row 3
++    movu          [r8+r1*0], xm8
++    movu          [r8+r1*1], xm9
++    movu          [r8+r1*2], xm10
++    movu          [r8+r5  ], xm11
++    punpckldq           xm1, xm0, xm2           ; c0123_4, c0123_5
++    punpckhdq           xm3, xm0, xm2           ; c0123_6, c0123_7
++    punpckldq           xm5, xm4, xm6           ; c4567_4, c4567_5
++    punpckhdq           xm7, xm4, xm6           ; c4567_6, c4567_7
++    punpcklqdq          xm8, xm1, xm5           ; row 4
++    punpckhqdq          xm9, xm1, xm5           ; row 5
++    punpcklqdq         xm10, xm3, xm7           ; row 6
++    punpckhqdq         xm11, xm3, xm7           ; row 7
++    lea                 r10, [r8+r1*4]
++    movu         [r10+r1*0], xm8
++    movu         [r10+r1*1], xm9
++    movu         [r10+r1*2], xm10
++    movu         [r10+r5  ], xm11
++    add                  r8, 16
++    add                 r9d, 8
++    jmp .tx8_loop
++.tx8_tail4:
++    cmp                 r9d, r3d
++    jge .ty8_next
++    ; 4 cols x 8 rows
++    mov                 r10, r9
++    shl                 r10, 7
++    add                 r10, r2
++    lea                 r10, [r10+r6*2]
++    movu                xm0, [r10+128*0]
++    movu                xm1, [r10+128*1]
++    movu                xm2, [r10+128*2]
++    movu                xm3, [r10+128*3]
++    punpcklwd           xm4, xm0, xm1
++    punpckhwd           xm0, xm0, xm1
++    punpcklwd           xm5, xm2, xm3
++    punpckhwd           xm2, xm2, xm3
++    punpckldq           xm6, xm4, xm5           ; row 0, row 1
++    punpckhdq           xm7, xm4, xm5           ; row 2, row 3
++    punpckldq           xm8, xm0, xm2           ; row 4, row 5
++    punpckhdq           xm9, xm0, xm2           ; row 6, row 7
++    lea                 r10, [r8+r1*4]
++    movq          [r8+r1*0], xm6
++    movhps        [r8+r1*1], xm6
++    movq          [r8+r1*2], xm7
++    movhps        [r8+r5  ], xm7
++    movq         [r10+r1*0], xm8
++    movhps       [r10+r1*1], xm8
++    movq         [r10+r1*2], xm9
++    movhps       [r10+r5  ], xm9
++.ty8_next:
++    lea                  r0, [r0+r1*8]
++    add                 r6d, 8
++    cmp                 r6d, r4d
++    jl .ty_loop
++    ret
++.ty4_row:
++    mov                  r8, r0
++    xor                 r9d, r9d
++.tx4_loop:
++    cmp                 r9d, r3d
++    jge .tp_ret
++    mov                 r10, r9
++    shl                 r10, 7
++    add                 r10, r2
++    lea                 r10, [r10+r6*2]
++    movq                xm0, [r10+128*0]
++    movq                xm1, [r10+128*1]
++    movq                xm2, [r10+128*2]
++    movq                xm3, [r10+128*3]
++    punpcklwd           xm0, xm1
++    punpcklwd           xm2, xm3
++    punpckldq           xm4, xm0, xm2
++    punpckhdq           xm0, xm0, xm2
++    movq          [r8+r1*0], xm4
++    movhps        [r8+r1*1], xm4
++    movq          [r8+r1*2], xm0
++    movhps        [r8+r5  ], xm0
++    add                  r8, 8
++    add                 r9d, 4
++    jmp .tx4_loop
++.tp_ret:
++    ret
++
++; void z16_avg_tmp(r0=dst, r1=stride, r2=tmp (stride 128), r3d=w, r4d=h)
++z16_avg_tmp:
++    cmp                 r3d, 16
++    jl .avg_lt16
++    je .avg16
++    cmp                 r3d, 32
++    je .avg32
++.avg64:
++    movu                 m0, [r0+ 0]
++    movu                 m1, [r0+32]
++    movu                 m2, [r0+64]
++    movu                 m3, [r0+96]
++    pavgw                m0, [r2+ 0]
++    pavgw                m1, [r2+32]
++    pavgw                m2, [r2+64]
++    pavgw                m3, [r2+96]
++    movu            [r0+ 0], m0
++    movu            [r0+32], m1
++    movu            [r0+64], m2
++    movu            [r0+96], m3
++    add                  r0, r1
++    add                  r2, 128
++    dec                 r4d
++    jg .avg64
++    ret
++.avg32:
++    movu                 m0, [r0+ 0]
++    movu                 m1, [r0+32]
++    pavgw                m0, [r2+ 0]
++    pavgw                m1, [r2+32]
++    movu            [r0+ 0], m0
++    movu            [r0+32], m1
++    add                  r0, r1
++    add                  r2, 128
++    dec                 r4d
++    jg .avg32
++    ret
++.avg16:
++    movu                 m0, [r0]
++    pavgw                m0, [r2]
++    movu               [r0], m0
++    add                  r0, r1
++    add                  r2, 128
++    dec                 r4d
++    jg .avg16
++    ret
++.avg_lt16:
++    cmp                 r3d, 4
++    je .avg4
++.avg8:
++    movu                xm0, [r0]
++    pavgw               xm0, [r2]
++    movu               [r0], xm0
++    add                  r0, r1
++    add                  r2, 128
++    dec                 r4d
++    jg .avg8
++    ret
++.avg4:
++    movq                xm0, [r0]
++    movq                xm1, [r2]
++    pavgw               xm0, xm1
++    movq               [r0], xm0
++    add                  r0, r1
++    add                  r2, 128
++    dec                 r4d
++    jg .avg4
++    ret
++
++; void z16_ibp_blend(r0=dst, r1=stride, r2=tmp (stride 128), r3d=w, r4d=h, r5d=inv, r6d=mode_idx)
++; Preserves m15!
++z16_ibp_blend:
++    sub                 rsp, 32
++    shl                 r6d, 8
++    lea                  r7, [mangle(private_prefix %+ _ibp_weights)]
++    add                  r7, r6
++    mov                 r8d, r4d
++    shr                 r8d, 5                  ; y_shift
++    xor                 r9d, r9d                ; y = 0
++.ibp_yloop:
++    mov                r10d, r9d
++    shrx               r10d, r10d, r8d          ; wy
++    test                r5d, r5d
++    jnz .ibp_gather_col
++    shl                r10d, 4
++    movu                xm6, [r7+r10]
++    jmp .ibp_expand_w
++.ibp_gather_col:
++    lea                 r11, [r7+r10]
++    xor                r12d, r12d
++.ibp_gloop:
++    movzx              r13d, byte [r11]
++    mov          [rsp+r12], r13b
++    add                 r11, 16
++    inc                r12d
++    cmp                r12d, 16
++    jl .ibp_gloop
++    movu                xm6, [rsp]
++.ibp_expand_w:
++    cmp                 r3d, 32
++    jl .ibp_w_le16
++    je .ibp_w32
++.ibp_w64:
++    punpcklbw           xm0, xm6, xm6
++    punpckhbw           xm1, xm6, xm6
++    punpcklwd           xm2, xm0, xm0
++    punpckhwd           xm3, xm0, xm0
++    punpcklwd           xm4, xm1, xm1
++    punpckhwd           xm5, xm1, xm1
++    %assign z16_c 0
++    %rep 4
++        %if z16_c == 0
++            pmovzxbw     m7, xm2
++        %elif z16_c == 1
++            pmovzxbw     m7, xm3
++        %elif z16_c == 2
++            pmovzxbw     m7, xm4
++        %else
++            pmovzxbw     m7, xm5
++        %endif
++        psllw            m7, 8
++        movu             m0, [r0+z16_c*32]
++        movu             m1, [r2+z16_c*32]
++        psubw            m0, m1
++        pmulhrsw         m0, m7
++        paddw            m0, m1
++        movu    [r0+z16_c*32], m0
++        %assign z16_c z16_c + 1
++    %endrep
++    jmp .ibp_ynext
++.ibp_w32:
++    punpcklbw           xm2, xm6, xm6
++    punpckhbw           xm3, xm6, xm6
++    pmovzxbw             m7, xm2
++    psllw                m7, 8
++    movu                 m0, [r0+0]
++    movu                 m1, [r2+0]
++    psubw                m0, m1
++    pmulhrsw             m0, m7
++    paddw                m0, m1
++    movu             [r0+0], m0
++    pmovzxbw             m7, xm3
++    psllw                m7, 8
++    movu                 m0, [r0+32]
++    movu                 m1, [r2+32]
++    psubw                m0, m1
++    pmulhrsw             m0, m7
++    paddw                m0, m1
++    movu            [r0+32], m0
++    jmp .ibp_ynext
++.ibp_w_le16:
++    pmovzxbw             m7, xm6
++    psllw                m7, 8
++    cmp                 r3d, 8
++    jb .ibp_w4
++    je .ibp_w8
++    movu                 m0, [r0]
++    movu                 m1, [r2]
++    psubw                m0, m1
++    pmulhrsw             m0, m7
++    paddw                m0, m1
++    movu               [r0], m0
++    jmp .ibp_ynext
++.ibp_w8:
++    movu                xm0, [r0]
++    movu                xm1, [r2]
++    psubw               xm0, xm1
++    pmulhrsw            xm0, xm7
++    paddw               xm0, xm1
++    movu               [r0], xm0
++    jmp .ibp_ynext
++.ibp_w4:
++    movq                xm0, [r0]
++    movq                xm1, [r2]
++    psubw               xm0, xm1
++    pmulhrsw            xm0, xm7
++    paddw               xm0, xm1
++    movq               [r0], xm0
++.ibp_ynext:
++    add                  r0, r1
++    add                  r2, 128
++    inc                 r9d
++    cmp                 r9d, r4d
++    jl .ibp_yloop
++    add                 rsp, 32
++    ret
++
++; --- Z1 16bpc core ---
++z1_16bpc_core:
++    test                r5d, 0x8000
++    jnz .z1_mrl_mul
++    ; Frame: [rsp+0..63] saved args, [rsp+64..575] filt[0..255] (uint16_t)
++    sub                 rsp, 576
++    mov             [rsp+ 0], r0
++    mov             [rsp+ 8], r1
++    mov             [rsp+16], r2
++    mov             [rsp+24], r3d
++    mov             [rsp+28], r4d
++    mov             [rsp+32], r5d
++    mov             [rsp+36], r6d
++    mov             [rsp+40], r7d
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    mov             [rsp+44], r8d               ; mrl_idx
++    lea                 r9d, [r3d+r4d+1]
++    lea                r10d, [r8d*3]
++    add                 r9d, r10d
++    mov             [rsp+48], r9d               ; sz
++    xor                r10d, r10d
++    test                r8d, r8d
++    jnz .z1_str_done
++    mov                r11d, r5d
++    and                r11d, 0x20800
++    cmp                r11d, 0x20800
++    jne .z1_str_done
++    lea                 r0d, [r3d+r4d]
++    mov                 r1d, r5d
++    and                 r1d, 511
++    mov                r11d, 90
++    sub                r11d, r1d
++    mov                 r1d, r11d
++    mov                 r2d, r5d
++    and                 r2d, 0x400
++    call z16_get_filter_strength
++    mov                r10d, r0d
++.z1_str_done:
++    lea                  r0, [rsp+66]           ; &filt[1]
++    mov                  r1, [rsp+16]
++    mov                 r2d, [rsp+48]           ; sz
++    mov                 r3d, 1
++    mov                 r4d, r2d
++    add                 r4d, [rsp+36]
++    sub                 r4d, [rsp+24]
++    mov                 r5d, r10d
++    call z16_filter_edge
++    ; Pad filt[0] = filt[1], filt[sz+1 .. sz+66] = filt[sz] (68 words = 136 bytes)
++    mov                 r9d, [rsp+48]
++    movzx               r0d, word [rsp+66]
++    mov            [rsp+64], r0w
++    vpbroadcastw         m0, [rsp+64+r9*2]
++    movu     [rsp+66+r9*2+  0], m0
++    movu     [rsp+66+r9*2+ 32], m0
++    movu     [rsp+66+r9*2+ 64], m0
++    movu     [rsp+66+r9*2+ 96], m0
++    movq     [rsp+66+r9*2+128], xm0
++    mov                 r8d, [rsp+44]           ; mrl_idx
++    lea                 r10, [rsp+68+r8*2]      ; top = &filt[2 + mrl_idx]
++    mov                r11d, [rsp+24]
++    add                r11d, [rsp+28]
++    lea                r11d, [r11d+r8d*2-1]     ; max_base_x
++    mov                 r0d, [rsp+32]
++    and                 r0d, 511
++    lea                  r1, [dr_intra_derivative]
++    movzx              r12d, word [r1+r0*2]     ; dx
++    lea                 r0d, [r8d+1]
++    mov                r13d, r12d
++    imul               r13d, r0d                ; xpos
++    mov                  r5, [rsp+ 0]
++    mov                  r6, [rsp+ 8]
++    mov                 r7d, [rsp+24]
++    mov                 r8d, [rsp+28]
++    mov                 r9d, [rsp+32]
++    and                 r9d, 0x80000
++.z1_yloop:
++    mov                 r1d, r13d
++    sar                 r1d, 6
++    cmp                 r1d, r11d
++    jg .z1_splat_rem
++    mov                 r3d, r13d
++    and                 r3d, 0x3f
++    shr                 r3d, 1
++    mov                  r0, r5
++    lea                  r1, [r10+r1*2]
++    mov                 r2d, r7d
++    mov                 r4d, r9d
++    call z16_filter_row
++    add                  r5, r6
++    add                r13d, r12d
++    dec                 r8d
++    jg .z1_yloop
++    jmp .z1_check_ibp
++.z1_splat_rem:
++    vpbroadcastw         m0, [r10+r11*2]
++.z1_splat_loop:
++    cmp                 r7d, 16
++    jl .z1_sp_lt16
++    je .z1_sp16
++    cmp                 r7d, 32
++    je .z1_sp32
++    movu            [r5+ 0], m0
++    movu            [r5+32], m0
++    movu            [r5+64], m0
++    movu            [r5+96], m0
++    jmp .z1_sp_next
++.z1_sp32:
++    movu            [r5+ 0], m0
++    movu            [r5+32], m0
++    jmp .z1_sp_next
++.z1_sp16:
++    movu               [r5], m0
++    jmp .z1_sp_next
++.z1_sp_lt16:
++    cmp                 r7d, 4
++    je .z1_sp4
++    movu               [r5], xm0
++    jmp .z1_sp_next
++.z1_sp4:
++    movq               [r5], xm0
++.z1_sp_next:
++    add                  r5, r6
++    dec                 r8d
++    jg .z1_splat_loop
++.z1_check_ibp:
++    mov                 r5d, [rsp+32]
++    test                r5d, 0x1000
++    jz .z1_done
++    SUB_RSP_PROBE16     8192
++    mov                  r0, rsp
++    mov                  r1, 128
++    mov                  r2, [rsp+8192+16]
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    mov                 r5d, [rsp+8192+32]
++    mov                 r6d, r5d
++    and                 r6d, 511
++    add                 r6d, 180
++    and                 r5d, ~0x11ff
++    or                  r5d, r6d
++    mov                 r6d, [rsp+8192+36]
++    mov                 r7d, [rsp+8192+40]
++    call z3_16bpc_core
++    mov                 r6d, [rsp+8192+32]
++    and                 r6d, 511
++    shr                 r6d, 3
++    mov                 r7d, 10
++    sub                 r7d, r6d
++    mov                 r6d, 6
++    cmp                 r7d, 6
++    cmovl               r6d, r7d
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    xor                 r5d, r5d
++    call z16_ibp_blend
++    add                 rsp, 8192
++.z1_done:
++    add                 rsp, 576
++    ret
++.z1_mrl_mul:
++    SUB_RSP_PROBE16     8256
++    mov          [rsp+8192+ 0], r0
++    mov          [rsp+8192+ 8], r1
++    mov          [rsp+8192+16], r2
++    mov          [rsp+8192+24], r3d
++    mov          [rsp+8192+28], r4d
++    mov          [rsp+8192+32], r5d
++    mov          [rsp+8192+36], r6d
++    mov          [rsp+8192+40], r7d
++    mov                  r0, rsp
++    mov                  r1, 128
++    and                 r5d, 0x61ff
++    or                  r5d, 0x80000
++    call z1_16bpc_core
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, [rsp+8192+16]
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    mov                 r5d, [rsp+8192+32]
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    lea                 r9d, [r3d+r4d]
++    shl                 r9d, 1
++    lea                 r8d, [r8d*3+1]
++    add                 r9d, r8d
++    lea                  r2, [r2+r9*2]
++    and                 r5d, 511
++    or                  r5d, 0x80000
++    mov                 r6d, [rsp+8192+36]
++    mov                 r7d, [rsp+8192+40]
++    call z1_16bpc_core
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    call z16_avg_tmp
++    add                 rsp, 8256
++    ret
++
++; --- Z3 16bpc core ---
++z3_16bpc_core:
++    test                r5d, 0x8000
++    jnz .z3_mrl_mul
++    ; Frame: [rsp+0..8191] col_buf[64][64] (uint16_t), [rsp+8192..8255] saved args,
++    ;        [rsp+8256..8575] filt[0..159] (uint16_t), [rsp+8576..9087] rev_left[0..255] (uint16_t)
++    SUB_RSP_PROBE16     9088
++    mov          [rsp+8192+ 0], r0
++    mov          [rsp+8192+ 8], r1
++    mov          [rsp+8192+16], r2
++    mov          [rsp+8192+24], r3d
++    mov          [rsp+8192+28], r4d
++    mov          [rsp+8192+32], r5d
++    mov          [rsp+8192+36], r6d
++    mov          [rsp+8192+40], r7d
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    mov          [rsp+8192+44], r8d             ; mrl_idx
++    lea                 r9d, [r3d+r4d+1]
++    lea                r10d, [r8d*3]
++    add                 r9d, r10d
++    mov          [rsp+8192+48], r9d             ; sz
++    xor                r10d, r10d
++    test                r8d, r8d
++    jnz .z3_str_done
++    mov                r11d, r5d
++    and                r11d, 0x10800
++    cmp                r11d, 0x10800
++    jne .z3_str_done
++    lea                 r0d, [r3d+r4d]
++    mov                 r1d, r5d
++    and                 r1d, 511
++    sub                 r1d, 180
++    mov                 r2d, r5d
++    and                 r2d, 0x200
++    call z16_get_filter_strength
++    mov                r10d, r0d
++.z3_str_done:
++    lea                  r0, [rsp+8260]         ; &filt[2]
++    mov                  r1, [rsp+8192+16]
++    mov                 r2d, [rsp+8192+48]      ; sz
++    mov                 r3d, 1
++    sub                 r3d, r2d                ; 1 - sz
++    movsxd               r3, r3d
++    lea                  r1, [r1+r3*2]          ; &tl[1 - sz]
++    mov                 r3d, [rsp+8192+28]
++    sub                 r3d, [rsp+8192+40]      ; h - max_h
++    lea                 r4d, [r2d-1]            ; sz - 1
++    mov                 r5d, r10d
++    call z16_filter_edge
++    mov                 r9d, [rsp+8192+48]      ; sz
++    movzx               r0d, word [rsp+8260]
++    mov          [rsp+8256], r0w
++    mov          [rsp+8258], r0w
++    movzx               r0d, word [rsp+8258+r9*2]
++    mov     [rsp+8260+r9*2], r0w
++    ; Reverse into rev_left: rev_left[k] = filt[(sz - mrl_idx) + 1 - k]
++    mov                 r8d, [rsp+8192+44]
++    mov                 r0d, r9d
++    sub                 r0d, r8d
++    inc                 r0d
++    xor                 r1d, r1d
++.z3_rev_loop:
++    mov                 r2d, r0d
++    sub                 r2d, r1d
++    movzx               r3d, word [rsp+8256+r2*2]
++    mov     [rsp+8576+r1*2], r3w
++    inc                 r1d
++    cmp                 r1d, r0d
++    jle .z3_rev_loop
++    mov                r11d, [rsp+8192+24]
++    add                r11d, [rsp+8192+28]
++    lea                r11d, [r11d+r8d*2-1]     ; max_base_y
++    vpbroadcastw         m0, [rsp+8260]         ; filt[2]
++    movu  [rsp+8580+r11*2+  0], m0
++    movu  [rsp+8580+r11*2+ 32], m0
++    movu  [rsp+8580+r11*2+ 64], m0
++    movu  [rsp+8580+r11*2+ 96], m0
++    movq  [rsp+8580+r11*2+128], xm0
++    mov                 r0d, [rsp+8192+32]
++    and                 r0d, 511
++    mov                 r1d, 270
++    sub                 r1d, r0d
++    lea                  r2, [dr_intra_derivative]
++    movzx              r12d, word [r2+r1*2]     ; dy
++    lea                 r0d, [r8d+1]
++    mov                r13d, r12d
++    imul               r13d, r0d                ; ypos
++    mov                  r5, rsp
++    mov                 r7d, [rsp+8192+28]      ; h
++    mov                 r8d, [rsp+8192+24]      ; w
++    mov                 r9d, [rsp+8192+32]
++    and                 r9d, 0x80000
++    lea                 r10, [rsp+8578]         ; &rev_left[1]
++.z3_xloop:
++    mov                 r1d, r13d
++    sar                 r1d, 6
++    cmp                 r1d, r11d
++    jg .z3_splat_rem
++    mov                 r3d, r13d
++    and                 r3d, 0x3f
++    shr                 r3d, 1
++    mov                  r0, r5
++    lea                  r1, [r10+r1*2]
++    mov                 r2d, r7d
++    mov                 r4d, r9d
++    call z16_filter_row
++    add                  r5, 128
++    add                r13d, r12d
++    dec                 r8d
++    jg .z3_xloop
++    jmp .z3_transpose
++.z3_splat_rem:
++    vpbroadcastw         m0, [r10+r11*2]
++.z3_splat_loop:
++    movu            [r5+ 0], m0
++    movu            [r5+32], m0
++    movu            [r5+64], m0
++    movu            [r5+96], m0
++    add                  r5, 128
++    dec                 r8d
++    jg .z3_splat_loop
++.z3_transpose:
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    call z16_transpose
++    mov                 r5d, [rsp+8192+32]
++    test                r5d, 0x1000
++    jz .z3_done
++    mov                  r0, rsp
++    mov                  r1, 128
++    mov                  r2, [rsp+8192+16]
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    mov                 r6d, r5d
++    and                 r6d, 511
++    sub                 r6d, 180
++    and                 r5d, ~0x11ff
++    or                  r5d, r6d
++    mov                 r6d, [rsp+8192+36]
++    mov                 r7d, [rsp+8192+40]
++    call z1_16bpc_core
++    mov                 r6d, [rsp+8192+32]
++    and                 r6d, 511
++    sub                 r6d, 183
++    shr                 r6d, 3
++    mov                 r7d, 6
++    cmp                 r6d, 6
++    cmovg               r6d, r7d
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    mov                 r5d, 1
++    call z16_ibp_blend
++.z3_done:
++    add                 rsp, 9088
++    ret
++.z3_mrl_mul:
++    SUB_RSP_PROBE16     8256
++    mov          [rsp+8192+ 0], r0
++    mov          [rsp+8192+ 8], r1
++    mov          [rsp+8192+16], r2
++    mov          [rsp+8192+24], r3d
++    mov          [rsp+8192+28], r4d
++    mov          [rsp+8192+32], r5d
++    mov          [rsp+8192+36], r6d
++    mov          [rsp+8192+40], r7d
++    mov                  r0, rsp
++    mov                  r1, 128
++    and                 r5d, 0x61ff
++    or                  r5d, 0x80000
++    call z3_16bpc_core
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, [rsp+8192+16]
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    mov                 r5d, [rsp+8192+32]
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    lea                 r9d, [r3d+r4d]
++    shl                 r9d, 1
++    lea                 r8d, [r8d*3+1]
++    add                 r9d, r8d
++    lea                  r2, [r2+r9*2]
++    and                 r5d, 511
++    or                  r5d, 0x80000
++    mov                 r6d, [rsp+8192+36]
++    mov                 r7d, [rsp+8192+40]
++    call z3_16bpc_core
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    call z16_avg_tmp
++    add                 rsp, 8256
++    ret
++
++; --- Z2 16bpc core ---
++z2_16bpc_core:
++    test                r5d, 0x8000
++    jnz .z2_mrl_mul
++    ; Frame: [rsp+0..8191] col_buf[64][64], [rsp+8192..8255] saved args,
++    ;        [rsp+8256..8447] filt_t[0..95], [rsp+8448..8639] filt_l[0..95],
++    ;        [rsp+8640..8831] rev_left[0..95]
++    SUB_RSP_PROBE16     8832
++    mov          [rsp+8192+ 0], r0
++    mov          [rsp+8192+ 8], r1
++    mov          [rsp+8192+16], r2
++    mov          [rsp+8192+24], r3d
++    mov          [rsp+8192+28], r4d
++    mov          [rsp+8192+32], r5d
++    mov          [rsp+8192+36], r6d
++    mov          [rsp+8192+40], r7d
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    mov          [rsp+8192+44], r8d             ; mrl_idx
++    ; Top edge
++    lea                 r9d, [r3d+r8d+1]
++    mov          [rsp+8192+48], r9d             ; sz_t
++    xor                r10d, r10d
++    test                r8d, r8d
++    jnz .z2_str_t_done
++    mov                r11d, r5d
++    and                r11d, 0x20800
++    cmp                r11d, 0x20800
++    jne .z2_str_t_done
++    lea                 r0d, [r3d+r4d]
++    mov                 r1d, r5d
++    and                 r1d, 511
++    sub                 r1d, 90
++    mov                 r2d, r5d
++    and                 r2d, 0x400
++    call z16_get_filter_strength
++    mov                r10d, r0d
++.z2_str_t_done:
++    lea                  r0, [rsp+8258]         ; &filt_t[1]
++    mov                  r1, [rsp+8192+16]
++    mov                 r2d, [rsp+8192+48]      ; sz_t
++    mov                 r3d, 1
++    mov                 r4d, r2d
++    add                 r4d, [rsp+8192+36]
++    sub                 r4d, [rsp+8192+24]
++    mov                 r5d, r10d
++    call z16_filter_edge
++    mov                 r9d, [rsp+8192+48]
++    movzx               r0d, word [rsp+8258]
++    mov          [rsp+8256], r0w
++    vpbroadcastw        xm0, [rsp+8256+r9*2]
++    movu    [rsp+8258+r9*2], xm0                ; pad 8 words on right
++    ; Left edge
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    mov                 r5d, [rsp+8192+32]
++    mov                 r8d, [rsp+8192+44]
++    lea                 r9d, [r4d+r8d+1]
++    mov          [rsp+8192+52], r9d             ; sz_l
++    xor                r10d, r10d
++    test                r8d, r8d
++    jnz .z2_str_l_done
++    mov                r11d, r5d
++    and                r11d, 0x10800
++    cmp                r11d, 0x10800
++    jne .z2_str_l_done
++    lea                 r0d, [r3d+r4d]
++    mov                 r1d, r5d
++    and                 r1d, 511
++    mov                r11d, 180
++    sub                r11d, r1d
++    mov                 r1d, r11d
++    mov                 r2d, r5d
++    and                 r2d, 0x200
++    call z16_get_filter_strength
++    mov                r10d, r0d
++.z2_str_l_done:
++    lea                  r0, [rsp+8450]         ; &filt_l[1]
++    mov                  r1, [rsp+8192+16]
++    mov                 r2d, [rsp+8192+52]      ; sz_l
++    lea                 r3d, [r2d-1]
++    neg                  r3
++    lea                  r1, [r1+r3*2]          ; &tl[-(h + mrl_idx)]
++    mov                 r3d, [rsp+8192+28]
++    sub                 r3d, [rsp+8192+40]
++    lea                 r4d, [r2d-1]
++    mov                 r5d, r10d
++    call z16_filter_edge
++    mov                 r9d, [rsp+8192+52]
++    movzx               r0d, word [rsp+8450]
++    mov          [rsp+8448], r0w
++    movzx               r0d, word [rsp+8448+r9*2]
++    mov     [rsp+8450+r9*2], r0w
++    ; Reverse filt_l[0..sz_l+1] -> rev_left[0..sz_l+1]
++    lea                 r0d, [r9d+1]
++    xor                 r1d, r1d
++.z2_rev_loop:
++    mov                 r2d, r0d
++    sub                 r2d, r1d
++    movzx               r3d, word [rsp+8448+r2*2]
++    mov     [rsp+8640+r1*2], r3w
++    inc                 r1d
++    cmp                 r1d, r0d
++    jle .z2_rev_loop
++    vpbroadcastw        xm0, [rsp+8448]
++    movu    [rsp+8642+r0*2], xm0
++    mov                 r0d, [rsp+8192+32]
++    and                 r0d, 511
++    lea                  r1, [dr_intra_derivative]
++    lea                 r2d, [r0d-90]
++    movzx               r6d, word [r1+r2*2]     ; dy
++    mov                 r2d, 180
++    sub                 r2d, r0d
++    movzx               r7d, word [r1+r2*2]     ; dx
++    mov          [rsp+8192+56], r6d
++    mov          [rsp+8192+60], r7d
++    ; Pass 2 (Left columns)
++    mov                 r8d, [rsp+8192+44]
++    mov                 r0d, [rsp+8192+28]
++    add                 r0d, r8d
++    imul                r0d, r7d
++    lea                 r1d, [r8d+1]
++    shl                 r1d, 6
++    sub                 r0d, r1d
++    add                 r0d, 63
++    sar                 r0d, 6
++    xor                 r2d, r2d
++    cmp                 r0d, 0
++    cmovl               r0d, r2d
++    mov                 r3d, [rsp+8192+24]
++    cmp                 r0d, r3d
++    cmovg               r0d, r3d
++    test                r0d, r0d
++    jz .z2_pass1_top
++    mov                 r5d, r0d
++    mov                r10d, r7d
++    mov                r11d, [rsp+8192+56]
++    mov                r14d, [rsp+8192+44]
++    lea                 r8d, [r14d+1]
++    mov                 r9d, r8d
++    shl                 r9d, 6
++    mov                r12d, r8d
++    imul               r12d, r11d
++    imul                r8d, r10d
++    mov                r13d, [rsp+8192+32]
++    and                r13d, 0x80000
++    xor                 r6d, r6d
++    xor                 r7d, r7d
++.z2_left_xloop:
++    cmp                 r8d, r9d
++    jg .z2_ys_ok
++.z2_ys_inc:
++    add                 r8d, r10d
++    inc                 r7d
++    cmp                 r8d, r9d
++    jle .z2_ys_inc
++.z2_ys_ok:
++    mov                 r2d, [rsp+8192+28]
++    sub                 r2d, r7d
++    jle .z2_left_transpose
++    mov                 r3d, r7d
++    shl                 r3d, 6
++    sub                 r3d, r12d
++    mov                 r1d, r3d
++    sar                 r1d, 6
++    add                 r1d, r14d
++    add                 r1d, 2
++    movsxd               r1, r1d
++    lea                  r1, [rsp+8640+r1*2]
++    and                 r3d, 0x3f
++    shr                 r3d, 1
++    mov                  r0, r6
++    shl                  r0, 7                  ; x * 128
++    add                  r0, rsp
++    lea                  r0, [r0+r7*2]
++    mov                 r4d, r13d
++    call z16_filter_row
++    add                 r9d, 64
++    add                r12d, r11d
++    inc                 r6d
++    cmp                 r6d, r5d
++    jl .z2_left_xloop
++.z2_left_transpose:
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, rsp
++    lea                 r3d, [r5d+3]
++    and                 r3d, ~3
++    mov                 r4d, [rsp+8192+28]
++    call z16_transpose
++.z2_pass1_top:
++    mov                  r5, [rsp+8192+ 0]
++    mov                  r6, [rsp+8192+ 8]
++    mov                 r7d, [rsp+8192+24]
++    mov                 r8d, [rsp+8192+28]
++    mov                 r9d, [rsp+8192+32]
++    and                 r9d, 0x80000
++    mov                r14d, [rsp+8192+44]
++    lea                 r10, [rsp+8260+r14*2]   ; &filt_t[mrl_idx + 2]
++    mov                r11d, [rsp+8192+60]      ; dx
++    lea                r12d, [r14d+1]
++    mov                r13d, r12d
++    shl                r13d, 6
++    neg                r13d
++    imul               r12d, r11d
++    neg                r12d
++.z2_top_yloop:
++    mov                 r0d, r13d
++    sub                 r0d, r12d
++    add                 r0d, 63
++    sar                 r0d, 6
++    xor                 r1d, r1d
++    cmp                 r0d, 0
++    cmovl               r0d, r1d
++    cmp                 r0d, r7d
++    jge .z2_top_ynext
++    mov                 r3d, r0d
++    shl                 r3d, 6
++    add                 r3d, r12d
++    mov                 r1d, r3d
++    sar                 r1d, 6
++    movsxd               r1, r1d
++    lea                  r1, [r10+r1*2]
++    and                 r3d, 0x3f
++    shr                 r3d, 1
++    mov                 r2d, r7d
++    sub                 r2d, r0d
++    lea                  r0, [r5+r0*2]
++    mov                 r4d, r9d
++    call z16_filter_row
++.z2_top_ynext:
++    add                  r5, r6
++    sub                r12d, r11d
++    dec                 r8d
++    jg .z2_top_yloop
++    add                 rsp, 8832
++    ret
++.z2_mrl_mul:
++    SUB_RSP_PROBE16     8256
++    mov          [rsp+8192+ 0], r0
++    mov          [rsp+8192+ 8], r1
++    mov          [rsp+8192+16], r2
++    mov          [rsp+8192+24], r3d
++    mov          [rsp+8192+28], r4d
++    mov          [rsp+8192+32], r5d
++    mov          [rsp+8192+36], r6d
++    mov          [rsp+8192+40], r7d
++    mov                  r0, rsp
++    mov                  r1, 128
++    and                 r5d, 0x61ff
++    or                  r5d, 0x80000
++    call z2_16bpc_core
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, [rsp+8192+16]
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    mov                 r5d, [rsp+8192+32]
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    lea                 r9d, [r3d+r4d]
++    shl                 r9d, 1
++    lea                 r8d, [r8d*3+1]
++    add                 r9d, r8d
++    lea                  r2, [r2+r9*2]
++    and                 r5d, 511
++    or                  r5d, 0x80000
++    mov                 r6d, [rsp+8192+36]
++    mov                 r7d, [rsp+8192+40]
++    call z2_16bpc_core
++    mov                  r0, [rsp+8192+ 0]
++    mov                  r1, [rsp+8192+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+8192+24]
++    mov                 r4d, [rsp+8192+28]
++    call z16_avg_tmp
++    add                 rsp, 8256
++    ret
++
++; --- Exported 16bpc AVX2 entry points ---
++cglobal ipred_z1_16bpc, 4, 15, 16, dst, stride, tl, w
++    mov                 r3d, r3d
++    mov                 r4d, r4m
++    mov                 r5d, r5m
++    mov                 r6d, r6m
++    mov                 r7d, r7m
++    vpbroadcastw        m15, r8m
++    call z1_16bpc_core
++    RET
++
++cglobal ipred_z2_16bpc, 4, 15, 16, dst, stride, tl, w
++    mov                 r3d, r3d
++    mov                 r4d, r4m
++    mov                 r5d, r5m
++    mov                 r6d, r6m
++    mov                 r7d, r7m
++    vpbroadcastw        m15, r8m
++    call z2_16bpc_core
++    RET
++
++cglobal ipred_z3_16bpc, 4, 15, 16, dst, stride, tl, w
++    mov                 r3d, r3d
++    mov                 r4d, r4m
++    mov                 r5d, r5m
++    mov                 r6d, r6m
++    mov                 r7d, r7m
++    vpbroadcastw        m15, r8m
++    call z3_16bpc_core
++    RET
+diff --git a/src/x86/ipred_avx2.asm b/src/x86/ipred_avx2.asm
+index bbc8f340..1da470e3 100644
+--- a/src/x86/ipred_avx2.asm
++++ b/src/x86/ipred_avx2.asm
+@@ -216,6 +216,56 @@ JMP_TABLE pal_pred,         avx2, w4, w8, w16, w32, w64
+ 
+ cextern dr_intra_derivative
+ cextern dip_weights
++extern mangle(private_prefix %+ _ibp_weights)
++
++ALIGN 32
++z_dr_filter_8bpc:
++    db   0, 127,   0,   0
++    db  -2, 127,   4,  -1
++    db  -3, 125,   8,  -2
++    db  -5, 123,  13,  -3
++    db  -6, 121,  17,  -4
++    db  -7, 118,  22,  -5
++    db  -9, 116,  27,  -6
++    db  -9, 112,  32,  -7
++    db -10, 109,  37,  -8
++    db -11, 106,  41,  -8
++    db -11, 102,  46,  -9
++    db -12,  98,  52, -10
++    db -12,  94,  56, -10
++    db -12,  90,  61, -11
++    db -12,  85,  66, -11
++    db -12,  81,  71, -12
++    db -12,  76,  76, -12
++    db -12,  71,  81, -12
++    db -11,  66,  85, -12
++    db -11,  61,  90, -12
++    db -10,  56,  94, -12
++    db -10,  52,  98, -12
++    db  -9,  46, 102, -11
++    db  -8,  41, 106, -11
++    db  -8,  37, 109, -10
++    db  -7,  32, 112,  -9
++    db  -6,  27, 116,  -9
++    db  -5,  22, 118,  -7
++    db  -4,  17, 121,  -6
++    db  -3,  13, 123,  -5
++    db  -2,   8, 125,  -3
++    db  -1,   4, 127,  -2
++
++z_chr_filter_8bpc:
++%assign z_s 0
++%rep 32
++    db (32 - z_s), z_s
++    %assign z_s z_s + 1
++%endrep
++
++pw_2_z:  times 2 dw 2
++pw_4_z:  times 2 dw 4
++pw_5_z:  times 2 dw 5
++pw_6_z:  times 2 dw 6
++pw_8_z:  times 2 dw 8
++pw_16_z: times 2 dw 16
+ 
+ SECTION .text
+ 
+@@ -6462,3 +6512,1619 @@ ALIGN function_align
+     por                  m4, m2
+     por                 m10, m3
+     ret
++
++; ============================================================================
++; AV2 Directional Intra Prediction: ipred_z1/z2/z3_8bpc_avx2
++; Supports 4-tap luma dr_interp_filter, 2-tap chroma bilinear, edge filter,
++; MRL (single & multi-line), and IBP blending.
++; ============================================================================
++
++%macro SUB_RSP_PROBE 1
++%if WIN64 && (%1 >= 4096)
++    %assign %%rem %1
++    %rep (%1 / 4096)
++        sub rsp, 4096
++        or  dword [rsp], 0
++        %assign %%rem %%rem - 4096
++    %endrep
++    %if %%rem > 0
++        sub rsp, %%rem
++    %endif
++%else
++    sub rsp, %1
++%endif
++%endmacro
++
++INIT_YMM avx2
++
++; int z8_get_filter_strength(r0d=wh, r1d=angle_arg, r2d=is_sm) -> r0d=str (0..3)
++; Preserves all regs except r0d.
++z8_get_filter_strength:
++    test                r2d, r2d
++    jnz .sm
++    cmp                 r0d, 8
++    jle .ns_8
++    cmp                 r0d, 16
++    jle .ns_16
++    cmp                 r0d, 24
++    jle .ns_24
++    cmp                 r0d, 32
++    jle .ns_32
++    mov                 r0d, 3
++    ret
++.ns_8:
++    xor                 r0d, r0d
++    cmp                 r1d, 56
++    setge               r0b
++    ret
++.ns_16:
++    xor                 r0d, r0d
++    cmp                 r1d, 40
++    setge               r0b
++    ret
++.ns_24:
++    cmp                 r1d, 32
++    jge .ret3
++    cmp                 r1d, 16
++    jge .ret2
++    xor                 r0d, r0d
++    cmp                 r1d, 8
++    setge               r0b
++    ret
++.ns_32:
++    cmp                 r1d, 32
++    jge .ret3
++    cmp                 r1d, 4
++    jge .ret2
++    mov                 r0d, 1
++    ret
++.sm:
++    cmp                 r0d, 8
++    jle .sm_8
++    cmp                 r0d, 16
++    jle .sm_16
++    cmp                 r0d, 24
++    jle .sm_24
++    mov                 r0d, 3
++    ret
++.sm_8:
++    cmp                 r1d, 64
++    jge .ret2
++    xor                 r0d, r0d
++    cmp                 r1d, 40
++    setge               r0b
++    ret
++.sm_16:
++    cmp                 r1d, 48
++    jge .ret2
++    xor                 r0d, r0d
++    cmp                 r1d, 20
++    setge               r0b
++    ret
++.sm_24:
++    xor                 r0d, r0d
++    cmp                 r1d, 4
++    jl .ret0
++.ret3:
++    mov                 r0d, 3
++    ret
++.ret2:
++    mov                 r0d, 2
++    ret
++.ret0:
++    xor                 r0d, r0d
++    ret
++
++; void z8_filter_edge(r0=out, r1=in, r2d=sz, r3d=lim_from, r4d=lim_to, r5d=str)
++; Copies sz bytes from in to out, then if str>0 filters [clamp(lim_from,0,sz), clamp(lim_to,f_start,sz)).
++; Clobbers r0..r9, m0..m7.
++z8_filter_edge:
++    ; First copy sz bytes from r1 to r0
++    xor                 r6d, r6d
++.copy16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r2d
++    jg .copy_tail
++    movu                xm0, [r1+r6]
++    movu            [r0+r6], xm0
++    mov                 r6d, r7d
++    jmp .copy16
++.copy_tail:
++    cmp                 r6d, r2d
++    jge .copy_done
++    movzx               r7d, byte [r1+r6]
++    mov             [r0+r6], r7b
++    inc                 r6d
++    jmp .copy_tail
++.copy_done:
++    test                r5d, r5d
++    jz .fe_ret
++    ; f_start = clamp(lim_from, 0, sz)
++    xor                 r6d, r6d
++    cmp                 r3d, 0
++    cmovl               r3d, r6d
++    cmp                 r3d, r2d
++    cmovg               r3d, r2d
++    ; f_end = clamp(lim_to, f_start, sz)
++    cmp                 r4d, r3d
++    cmovl               r4d, r3d
++    cmp                 r4d, r2d
++    cmovg               r4d, r2d
++    cmp                 r3d, r4d
++    jge .fe_ret
++    ; Allocate 160-byte scratch tmp[2..sz+1] on stack with 2px left/right clamp padding
++    sub                 rsp, 160
++    xor                 r6d, r6d
++.tc16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r2d
++    jg .tc_tail
++    movu                xm0, [r0+r6]
++    movu        [rsp+2+r6], xm0
++    mov                 r6d, r7d
++    jmp .tc16
++.tc_tail:
++    cmp                 r6d, r2d
++    jge .tc_pad
++    movzx               r7d, byte [r0+r6]
++    mov         [rsp+2+r6], r7b
++    inc                 r6d
++    jmp .tc_tail
++.tc_pad:
++    movzx               r6d, byte [rsp+2]
++    mov             [rsp+0], r6b
++    mov             [rsp+1], r6b
++    movzx               r6d, byte [rsp+1+r2]
++    mov         [rsp+2+r2], r6b
++    mov         [rsp+3+r2], r6b
++    ; Vectorized filter from i = r3d to r4d - 1
++    ; tmp[i..i+4] = [rsp+i .. rsp+i+4]
++    mov                 r6d, r3d
++    cmp                 r5d, 2
++    jb .fe_str1
++    je .fe_str2
++.fe_str3:
++    ; (t0 + 2*(t1 + t2 + t3) + t4 + 4) >> 3
++    vpbroadcastw         m7, [pw_4_z]
++.fe_s3_loop16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r4d
++    jg .fe_s3_tail
++    pmovzxbw             m0, [rsp+r6+0]
++    pmovzxbw             m1, [rsp+r6+1]
++    pmovzxbw             m2, [rsp+r6+2]
++    pmovzxbw             m3, [rsp+r6+3]
++    pmovzxbw             m4, [rsp+r6+4]
++    paddw                m1, m2
++    paddw                m1, m3
++    paddw                m1, m1
++    paddw                m0, m4
++    paddw                m0, m1
++    paddw                m0, m7
++    psrlw                m0, 3
++    vextracti128        xm1, m0, 1
++    packuswb            xm0, xm1
++    movu            [r0+r6], xm0
++    mov                 r6d, r7d
++    jmp .fe_s3_loop16
++.fe_s3_tail:
++    cmp                 r6d, r4d
++    jge .fe_pop
++    movzx               r7d, byte [rsp+r6+1]
++    movzx               r8d, byte [rsp+r6+2]
++    add                 r7d, r8d
++    movzx               r8d, byte [rsp+r6+3]
++    add                 r7d, r8d
++    shl                 r7d, 1
++    movzx               r8d, byte [rsp+r6+0]
++    add                 r7d, r8d
++    movzx               r8d, byte [rsp+r6+4]
++    add                 r7d, r8d
++    add                 r7d, 4
++    shr                 r7d, 3
++    mov             [r0+r6], r7b
++    inc                 r6d
++    jmp .fe_s3_tail
++.fe_str2:
++    ; (5*t1 + 6*t2 + 5*t3 + 8) >> 4
++    vpbroadcastw         m5, [pw_5_z]
++    vpbroadcastw         m6, [pw_6_z]
++    vpbroadcastw         m7, [pw_8_z]
++.fe_s2_loop16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r4d
++    jg .fe_s2_tail
++    pmovzxbw             m1, [rsp+r6+1]
++    pmovzxbw             m2, [rsp+r6+2]
++    pmovzxbw             m3, [rsp+r6+3]
++    paddw                m1, m3
++    pmullw               m1, m5
++    pmullw               m2, m6
++    paddw                m1, m2
++    paddw                m1, m7
++    psrlw                m1, 4
++    vextracti128        xm2, m1, 1
++    packuswb            xm1, xm2
++    movu            [r0+r6], xm1
++    mov                 r6d, r7d
++    jmp .fe_s2_loop16
++.fe_s2_tail:
++    cmp                 r6d, r4d
++    jge .fe_pop
++    movzx               r7d, byte [rsp+r6+1]
++    movzx               r8d, byte [rsp+r6+3]
++    add                 r7d, r8d
++    imul                r7d, 5
++    movzx               r8d, byte [rsp+r6+2]
++    imul                r8d, 6
++    add                 r7d, r8d
++    add                 r7d, 8
++    shr                 r7d, 4
++    mov             [r0+r6], r7b
++    inc                 r6d
++    jmp .fe_s2_tail
++.fe_str1:
++    ; (t1 + 2*t2 + t3 + 2) >> 2
++    vpbroadcastw         m7, [pw_2_z]
++.fe_s1_loop16:
++    lea                 r7d, [r6d+16]
++    cmp                 r7d, r4d
++    jg .fe_s1_tail
++    pmovzxbw             m1, [rsp+r6+1]
++    pmovzxbw             m2, [rsp+r6+2]
++    pmovzxbw             m3, [rsp+r6+3]
++    paddw                m2, m2
++    paddw                m1, m3
++    paddw                m1, m2
++    paddw                m1, m7
++    psrlw                m1, 2
++    vextracti128        xm2, m1, 1
++    packuswb            xm1, xm2
++    movu            [r0+r6], xm1
++    mov                 r6d, r7d
++    jmp .fe_s1_loop16
++.fe_s1_tail:
++    cmp                 r6d, r4d
++    jge .fe_pop
++    movzx               r7d, byte [rsp+r6+1]
++    movzx               r8d, byte [rsp+r6+2]
++    shl                 r8d, 1
++    add                 r7d, r8d
++    movzx               r8d, byte [rsp+r6+3]
++    add                 r7d, r8d
++    add                 r7d, 2
++    shr                 r7d, 2
++    mov             [r0+r6], r7b
++    inc                 r6d
++    jmp .fe_s1_tail
++.fe_pop:
++    add                 rsp, 160
++.fe_ret:
++    ret
++
++; void z8_filter_row(r0=dst, r1=src, r2d=len (1..64), r3d=shift (0..31), r4d=is_luma)
++; Reads src[-1..len+1] (luma) or src[0..len] (chroma); src buffer has >=8B right pad.
++; Preserves r5..r14! Clobbers r0..r4, m0..m8.
++z8_filter_row:
++    test                r3d, r3d
++    jz .copy
++    test                r4d, r4d
++    jz .chroma
++.luma:
++    lea                  r4, [z_dr_filter_8bpc]
++    vpbroadcastw         m6, [r4+r3*4+0]        ; {a, b}
++    vpbroadcastw         m7, [r4+r3*4+2]        ; {c, d}
++    vpbroadcastd         m8, [pw_64]
++    cmp                 r2d, 32
++    jl .luma_lt32
++.luma32:
++    movu                 m0, [r1-1]
++    movu                 m1, [r1+0]
++    movu                 m2, [r1+1]
++    movu                 m3, [r1+2]
++    punpcklbw            m4, m0, m1
++    punpckhbw            m0, m0, m1
++    punpcklbw            m5, m2, m3
++    punpckhbw            m2, m2, m3
++    pmaddubsw            m4, m6
++    pmaddubsw            m5, m7
++    pmaddubsw            m0, m6
++    pmaddubsw            m2, m7
++    paddsw               m4, m5
++    paddsw               m0, m2
++    paddsw               m4, m8
++    paddsw               m0, m8
++    psraw                m4, 7
++    psraw                m0, 7
++    packuswb             m4, m0
++    movu               [r0], m4
++    add                  r0, 32
++    add                  r1, 32
++    sub                 r2d, 32
++    cmp                 r2d, 32
++    jge .luma32
++    test                r2d, r2d
++    jz .fr_ret
++.luma_lt32:
++    cmp                 r2d, 16
++    jl .luma_lt16
++    movu                xm0, [r1-1]
++    movu                xm1, [r1+0]
++    movu                xm2, [r1+1]
++    movu                xm3, [r1+2]
++    punpcklbw           xm4, xm0, xm1
++    punpckhbw           xm0, xm0, xm1
++    punpcklbw           xm5, xm2, xm3
++    punpckhbw           xm2, xm2, xm3
++    pmaddubsw           xm4, xm6
++    pmaddubsw           xm5, xm7
++    pmaddubsw           xm0, xm6
++    pmaddubsw           xm2, xm7
++    paddsw              xm4, xm5
++    paddsw              xm0, xm2
++    paddsw              xm4, xm8
++    paddsw              xm0, xm8
++    psraw               xm4, 7
++    psraw               xm0, 7
++    packuswb            xm4, xm0
++    movu               [r0], xm4
++    add                  r0, 16
++    add                  r1, 16
++    sub                 r2d, 16
++    jz .fr_ret
++.luma_lt16:
++    cmp                 r2d, 8
++    jl .luma_lt8
++    movq                xm0, [r1-1]
++    movq                xm1, [r1+0]
++    movq                xm2, [r1+1]
++    movq                xm3, [r1+2]
++    punpcklbw           xm0, xm1
++    punpcklbw           xm2, xm3
++    pmaddubsw           xm0, xm6
++    pmaddubsw           xm2, xm7
++    paddsw              xm0, xm2
++    paddsw              xm0, xm8
++    psraw               xm0, 7
++    packuswb            xm0, xm0
++    movq               [r0], xm0
++    add                  r0, 8
++    add                  r1, 8
++    sub                 r2d, 8
++    jz .fr_ret
++.luma_lt8:
++    cmp                 r2d, 4
++    jl .luma_lt4
++    movd                xm0, [r1-1]
++    movd                xm1, [r1+0]
++    movd                xm2, [r1+1]
++    movd                xm3, [r1+2]
++    punpcklbw           xm0, xm1
++    punpcklbw           xm2, xm3
++    pmaddubsw           xm0, xm6
++    pmaddubsw           xm2, xm7
++    paddsw              xm0, xm2
++    paddsw              xm0, xm8
++    psraw               xm0, 7
++    packuswb            xm0, xm0
++    movd               [r0], xm0
++    add                  r0, 4
++    add                  r1, 4
++    sub                 r2d, 4
++    jz .fr_ret
++.luma_lt4:
++    ; 1..3 bytes: compute 4px via XMM (safe due to edge right pad), store exact r2d bytes
++    movd                xm0, [r1-1]
++    movd                xm1, [r1+0]
++    movd                xm2, [r1+1]
++    movd                xm3, [r1+2]
++    punpcklbw           xm0, xm1
++    punpcklbw           xm2, xm3
++    pmaddubsw           xm0, xm6
++    pmaddubsw           xm2, xm7
++    paddsw              xm0, xm2
++    paddsw              xm0, xm8
++    psraw               xm0, 7
++    packuswb            xm0, xm0
++    movd                r3d, xm0
++.store_tail_bytes:
++    mov                [r0], r3b
++    inc                  r0
++    shr                 r3d, 8
++    dec                 r2d
++    jg .store_tail_bytes
++    ret
++.chroma:
++    lea                  r4, [z_chr_filter_8bpc]
++    vpbroadcastw         m6, [r4+r3*2]          ; {32-shift, shift}
++    vpbroadcastd         m7, [pw_16_z]
++    cmp                 r2d, 32
++    jl .chr_lt32
++.chr32:
++    movu                 m0, [r1+0]
++    movu                 m1, [r1+1]
++    punpcklbw            m2, m0, m1
++    punpckhbw            m0, m0, m1
++    pmaddubsw            m2, m6
++    pmaddubsw            m0, m6
++    paddw                m2, m7
++    paddw                m0, m7
++    psrlw                m2, 5
++    psrlw                m0, 5
++    packuswb             m2, m0
++    movu               [r0], m2
++    add                  r0, 32
++    add                  r1, 32
++    sub                 r2d, 32
++    cmp                 r2d, 32
++    jge .chr32
++    test                r2d, r2d
++    jz .fr_ret
++.chr_lt32:
++    cmp                 r2d, 16
++    jl .chr_lt16
++    movu                xm0, [r1+0]
++    movu                xm1, [r1+1]
++    punpcklbw           xm2, xm0, xm1
++    punpckhbw           xm0, xm0, xm1
++    pmaddubsw           xm2, xm6
++    pmaddubsw           xm0, xm6
++    paddw               xm2, xm7
++    paddw               xm0, xm7
++    psrlw               xm2, 5
++    psrlw               xm0, 5
++    packuswb            xm2, xm0
++    movu               [r0], xm2
++    add                  r0, 16
++    add                  r1, 16
++    sub                 r2d, 16
++    jz .fr_ret
++.chr_lt16:
++    cmp                 r2d, 8
++    jl .chr_lt8
++    movq                xm0, [r1+0]
++    movq                xm1, [r1+1]
++    punpcklbw           xm0, xm1
++    pmaddubsw           xm0, xm6
++    paddw               xm0, xm7
++    psrlw               xm0, 5
++    packuswb            xm0, xm0
++    movq               [r0], xm0
++    add                  r0, 8
++    add                  r1, 8
++    sub                 r2d, 8
++    jz .fr_ret
++.chr_lt8:
++    cmp                 r2d, 4
++    jl .chr_lt4
++    movd                xm0, [r1+0]
++    movd                xm1, [r1+1]
++    punpcklbw           xm0, xm1
++    pmaddubsw           xm0, xm6
++    paddw               xm0, xm7
++    psrlw               xm0, 5
++    packuswb            xm0, xm0
++    movd               [r0], xm0
++    add                  r0, 4
++    add                  r1, 4
++    sub                 r2d, 4
++    jz .fr_ret
++.chr_lt4:
++    movd                xm0, [r1+0]
++    movd                xm1, [r1+1]
++    punpcklbw           xm0, xm1
++    pmaddubsw           xm0, xm6
++    paddw               xm0, xm7
++    psrlw               xm0, 5
++    packuswb            xm0, xm0
++    movd                r3d, xm0
++    jmp .store_tail_bytes
++.copy:
++    cmp                 r2d, 32
++    jl .cp_lt32
++.cp32:
++    movu                 m0, [r1]
++    movu               [r0], m0
++    add                  r0, 32
++    add                  r1, 32
++    sub                 r2d, 32
++    cmp                 r2d, 32
++    jge .cp32
++    test                r2d, r2d
++    jz .fr_ret
++.cp_lt32:
++    cmp                 r2d, 16
++    jl .cp_lt16
++    movu                xm0, [r1]
++    movu               [r0], xm0
++    add                  r0, 16
++    add                  r1, 16
++    sub                 r2d, 16
++    jz .fr_ret
++.cp_lt16:
++    cmp                 r2d, 8
++    jl .cp_lt8
++    movq                xm0, [r1]
++    movq               [r0], xm0
++    add                  r0, 8
++    add                  r1, 8
++    sub                 r2d, 8
++    jz .fr_ret
++.cp_lt8:
++    cmp                 r2d, 4
++    jl .cp_lt4
++    mov                 r3d, [r1]
++    mov                [r0], r3d
++    add                  r0, 4
++    add                  r1, 4
++    sub                 r2d, 4
++    jz .fr_ret
++.cp_lt4:
++    movzx               r3d, byte [r1]
++    mov                [r0], r3b
++    inc                  r0
++    inc                  r1
++    dec                 r2d
++    jg .cp_lt4
++.fr_ret:
++    ret
++
++; void z8_transpose(r0=dst, r1=stride, r2=col_buf (stride 64), r3d=w_cols (mult of 4), r4d=h_rows (mult of 4))
++; Transposes col_buf[x*64 + y] -> dst[y*stride + x].
++; Clobbers r0..r10, m0..m11.
++z8_transpose:
++    lea                  r5, [r1*3]             ; 3*stride
++    xor                 r6d, r6d                ; y = 0
++.ty_loop:
++    lea                 r7d, [r6d+8]
++    cmp                 r7d, r4d
++    jg .ty4_row
++    ; 8 rows at a time: r8 = dst + y*stride
++    mov                  r8, r0
++    xor                 r9d, r9d                ; x = 0
++.tx8_loop:
++    lea                r10d, [r9d+8]
++    cmp                r10d, r3d
++    jg .tx8_tail4
++    ; 8x8 transpose from col_buf[x..x+7][y..y+7]
++    mov                 r10, r9
++    shl                 r10, 6
++    add                 r10, r2
++    add                 r10, r6                 ; &col_buf[x*64 + y]
++    movq                xm0, [r10+64*0]
++    movq                xm1, [r10+64*1]
++    movq                xm2, [r10+64*2]
++    movq                xm3, [r10+64*3]
++    movq                xm4, [r10+64*4]
++    movq                xm5, [r10+64*5]
++    movq                xm6, [r10+64*6]
++    movq                xm7, [r10+64*7]
++    punpcklbw           xm0, xm1                ; c01_0..7
++    punpcklbw           xm2, xm3                ; c23_0..7
++    punpcklbw           xm4, xm5                ; c45_0..7
++    punpcklbw           xm6, xm7                ; c67_0..7
++    punpcklwd           xm8, xm0, xm2           ; c0123_0..3
++    punpckhwd           xm0, xm0, xm2           ; c0123_4..7
++    punpcklwd           xm9, xm4, xm6           ; c4567_0..3
++    punpckhwd           xm4, xm4, xm6           ; c4567_4..7
++    punpckldq           xm1, xm8, xm9           ; r0, r1
++    punpckhdq           xm2, xm8, xm9           ; r2, r3
++    punpckldq           xm3, xm0, xm4           ; r4, r5
++    punpckhdq           xm5, xm0, xm4           ; r6, r7
++    lea                 r10, [r8+r1*4]
++    movq          [r8+r1*0], xm1
++    movhps        [r8+r1*1], xm1
++    movq          [r8+r1*2], xm2
++    movhps        [r8+r5  ], xm2
++    movq         [r10+r1*0], xm3
++    movhps       [r10+r1*1], xm3
++    movq         [r10+r1*2], xm5
++    movhps       [r10+r5  ], xm5
++    add                  r8, 8
++    add                 r9d, 8
++    jmp .tx8_loop
++.tx8_tail4:
++    cmp                 r9d, r3d
++    jge .ty8_next
++    ; 4 cols x 8 rows
++    mov                 r10, r9
++    shl                 r10, 6
++    add                 r10, r2
++    add                 r10, r6
++    movq                xm0, [r10+64*0]
++    movq                xm1, [r10+64*1]
++    movq                xm2, [r10+64*2]
++    movq                xm3, [r10+64*3]
++    punpcklbw           xm0, xm1
++    punpcklbw           xm2, xm3
++    punpcklwd           xm4, xm0, xm2           ; r0, r1, r2, r3
++    punpckhwd           xm0, xm0, xm2           ; r4, r5, r6, r7
++    lea                 r10, [r8+r1*4]
++    movd          [r8+r1*0], xm4
++    pextrd        [r8+r1*1], xm4, 1
++    pextrd        [r8+r1*2], xm4, 2
++    pextrd        [r8+r5  ], xm4, 3
++    movd         [r10+r1*0], xm0
++    pextrd       [r10+r1*1], xm0, 1
++    pextrd       [r10+r1*2], xm0, 2
++    pextrd       [r10+r5  ], xm0, 3
++.ty8_next:
++    lea                  r0, [r0+r1*8]
++    add                 r6d, 8
++    cmp                 r6d, r4d
++    jl .ty_loop
++    ret
++.ty4_row:
++    ; Remaining 4 rows (h_rows == 4)
++    mov                  r8, r0
++    xor                 r9d, r9d
++.tx4_loop:
++    cmp                 r9d, r3d
++    jge .tp_ret
++    mov                 r10, r9
++    shl                 r10, 6
++    add                 r10, r2
++    add                 r10, r6
++    movd                xm0, [r10+64*0]
++    movd                xm1, [r10+64*1]
++    movd                xm2, [r10+64*2]
++    movd                xm3, [r10+64*3]
++    punpcklbw           xm0, xm1
++    punpcklbw           xm2, xm3
++    punpcklwd           xm0, xm2
++    movd          [r8+r1*0], xm0
++    pextrd        [r8+r1*1], xm0, 1
++    pextrd        [r8+r1*2], xm0, 2
++    pextrd        [r8+r5  ], xm0, 3
++    add                  r8, 4
++    add                 r9d, 4
++    jmp .tx4_loop
++.tp_ret:
++    ret
++
++; void z8_avg_tmp(r0=dst, r1=stride, r2=tmp (stride 64), r3d=w, r4d=h)
++z8_avg_tmp:
++    cmp                 r3d, 32
++    jl .avg_lt32
++    je .avg32
++.avg64:
++    movu                 m0, [r0+ 0]
++    movu                 m1, [r0+32]
++    pavgb                m0, [r2+ 0]
++    pavgb                m1, [r2+32]
++    movu            [r0+ 0], m0
++    movu            [r0+32], m1
++    add                  r0, r1
++    add                  r2, 64
++    dec                 r4d
++    jg .avg64
++    ret
++.avg32:
++    movu                 m0, [r0]
++    pavgb                m0, [r2]
++    movu               [r0], m0
++    add                  r0, r1
++    add                  r2, 64
++    dec                 r4d
++    jg .avg32
++    ret
++.avg_lt32:
++    cmp                 r3d, 8
++    jb .avg4
++    je .avg8
++.avg16:
++    movu                xm0, [r0]
++    pavgb               xm0, [r2]
++    movu               [r0], xm0
++    add                  r0, r1
++    add                  r2, 64
++    dec                 r4d
++    jg .avg16
++    ret
++.avg8:
++    movq                xm0, [r0]
++    movq                xm1, [r2]
++    pavgb               xm0, xm1
++    movq               [r0], xm0
++    add                  r0, r1
++    add                  r2, 64
++    dec                 r4d
++    jg .avg8
++    ret
++.avg4:
++    movd                xm0, [r0]
++    movd                xm1, [r2]
++    pavgb               xm0, xm1
++    movd               [r0], xm0
++    add                  r0, r1
++    add                  r2, 64
++    dec                 r4d
++    jg .avg4
++    ret
++
++; void z8_ibp_blend(r0=dst, r1=stride, r2=tmp (stride 64), r3d=w, r4d=h, r5d=inv, r6d=mode_idx)
++; dst[x] = (tmp[x]*(128-w) + dst[x]*w + 64) >> 7 = tmp + pmulhrsw(dst - tmp, w << 8)
++z8_ibp_blend:
++    sub                 rsp, 64                 ; [rsp+0..63] = expanded row weights (up to 64 bytes)
++    shl                 r6d, 8                  ; mode_idx * 256
++    lea                  r7, [mangle(private_prefix %+ _ibp_weights)]
++    add                  r7, r6                 ; &dav2d_ibp_weights[mode_idx][0][0]
++    mov                 r8d, r4d
++    shr                 r8d, 5                  ; y_shift = h >> 5 (0, 1, 2)
++    xor                 r9d, r9d                ; y = 0
++.ibp_yloop:
++    mov                r10d, r9d
++    shrx               r10d, r10d, r8d          ; wy = y >> y_shift (0..15)
++    ; Load 16 weight bytes for row wy into xm6
++    test                r5d, r5d
++    jnz .ibp_gather_col
++    shl                r10d, 4
++    movu                xm6, [r7+r10]
++    jmp .ibp_expand_w
++.ibp_gather_col:
++    ; Gather column r10d: weights[0..15][wy]
++    lea                 r11, [r7+r10]
++    xor                r12d, r12d
++.ibp_gloop:
++    movzx              r13d, byte [r11]
++    mov          [rsp+r12], r13b
++    add                 r11, 16
++    inc                r12d
++    cmp                r12d, 16
++    jl .ibp_gloop
++    movu                xm6, [rsp]
++.ibp_expand_w:
++    cmp                 r3d, 32
++    jl .ibp_w_le16
++    je .ibp_w32
++.ibp_w64:
++    ; Each of 16 bytes repeated 4x -> 64 bytes in [rsp+0..63]
++    punpcklbw           xm0, xm6, xm6
++    punpckhbw           xm1, xm6, xm6
++    punpcklwd           xm2, xm0, xm0
++    punpckhwd           xm3, xm0, xm0
++    punpcklwd           xm4, xm1, xm1
++    punpckhwd           xm5, xm1, xm1
++    ; Process 64 bytes in 4 chunks of 16 bytes
++    %assign z_c 0
++    %rep 4
++        %if z_c == 0
++            pmovzxbw     m7, xm2
++        %elif z_c == 1
++            pmovzxbw     m7, xm3
++        %elif z_c == 2
++            pmovzxbw     m7, xm4
++        %else
++            pmovzxbw     m7, xm5
++        %endif
++        psllw            m7, 8
++        pmovzxbw         m0, [r0+z_c*16]
++        pmovzxbw         m1, [r2+z_c*16]
++        psubw            m0, m1
++        pmulhrsw         m0, m7
++        paddw            m0, m1
++        vextracti128    xm1, m0, 1
++        packuswb        xm0, xm1
++        movu    [r0+z_c*16], xm0
++        %assign z_c z_c + 1
++    %endrep
++    jmp .ibp_ynext
++.ibp_w32:
++    punpcklbw           xm2, xm6, xm6
++    punpckhbw           xm3, xm6, xm6
++    pmovzxbw             m7, xm2
++    psllw                m7, 8
++    pmovzxbw             m0, [r0+0]
++    pmovzxbw             m1, [r2+0]
++    psubw                m0, m1
++    pmulhrsw             m0, m7
++    paddw                m0, m1
++    vextracti128        xm1, m0, 1
++    packuswb            xm0, xm1
++    movu             [r0+0], xm0
++    pmovzxbw             m7, xm3
++    psllw                m7, 8
++    pmovzxbw             m0, [r0+16]
++    pmovzxbw             m1, [r2+16]
++    psubw                m0, m1
++    pmulhrsw             m0, m7
++    paddw                m0, m1
++    vextracti128        xm1, m0, 1
++    packuswb            xm0, xm1
++    movu            [r0+16], xm0
++    jmp .ibp_ynext
++.ibp_w_le16:
++    pmovzxbw             m7, xm6
++    psllw                m7, 8
++    cmp                 r3d, 8
++    jb .ibp_w4
++    je .ibp_w8
++    pmovzxbw             m0, [r0]
++    pmovzxbw             m1, [r2]
++    psubw                m0, m1
++    pmulhrsw             m0, m7
++    paddw                m0, m1
++    vextracti128        xm1, m0, 1
++    packuswb            xm0, xm1
++    movu               [r0], xm0
++    jmp .ibp_ynext
++.ibp_w8:
++    pmovzxbw            xm0, [r0]
++    pmovzxbw            xm1, [r2]
++    psubw               xm0, xm1
++    pmulhrsw            xm0, xm7
++    paddw               xm0, xm1
++    packuswb            xm0, xm0
++    movq               [r0], xm0
++    jmp .ibp_ynext
++.ibp_w4:
++    movd                xm0, [r0]
++    movd                xm1, [r2]
++    pmovzxbw            xm0, xm0
++    pmovzxbw            xm1, xm1
++    psubw               xm0, xm1
++    pmulhrsw            xm0, xm7
++    paddw               xm0, xm1
++    packuswb            xm0, xm0
++    movd               [r0], xm0
++.ibp_ynext:
++    add                  r0, r1
++    add                  r2, 64
++    inc                 r9d
++    cmp                 r9d, r4d
++    jl .ibp_yloop
++    add                 rsp, 64
++    ret
++
++; --- Z1 core: r0=dst, r1=stride, r2=tl, r3d=w, r4d=h, r5d=angle, r6d=max_w, r7d=max_h ---
++z1_8bpc_core:
++    test                r5d, 0x8000             ; ANGLE_MULTI_MRL_FLAG
++    jnz .z1_mrl_mul
++    ; Frame: [rsp+0..63] saved args, [rsp+64..319] filt[0..255] (max sz=138 + 68 pad = 206)
++    sub                 rsp, 320
++    mov             [rsp+ 0], r0                ; dst
++    mov             [rsp+ 8], r1                ; stride
++    mov             [rsp+16], r2                ; tl
++    mov             [rsp+24], r3d               ; w
++    mov             [rsp+28], r4d               ; h
++    mov             [rsp+32], r5d               ; orig_angle
++    mov             [rsp+36], r6d               ; max_w
++    mov             [rsp+40], r7d               ; max_h
++    ; mrl_idx = (angle >> 13) & 3 -> r8d
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    mov             [rsp+44], r8d               ; mrl_idx
++    ; sz = 1 + w + h + 3*mrl_idx -> r9d
++    lea                 r9d, [r3d+r4d+1]
++    lea                r10d, [r8d*3]
++    add                 r9d, r10d
++    mov             [rsp+48], r9d               ; sz
++    ; Check edge filter: enable_edge_flt (0x800) && have_top (0x20000) && !mrl_idx
++    xor                r10d, r10d               ; str = 0
++    test                r8d, r8d
++    jnz .z1_str_done
++    mov                r11d, r5d
++    and                r11d, 0x20800
++    cmp                r11d, 0x20800
++    jne .z1_str_done
++    lea                 r0d, [r3d+r4d]          ; w + h
++    mov                 r1d, r5d
++    and                 r1d, 511
++    mov                r11d, 90
++    sub                r11d, r1d
++    mov                 r1d, r11d               ; 90 - angle
++    mov                 r2d, r5d
++    and                 r2d, 0x400              ; is_sm_t
++    call z8_get_filter_strength
++    mov                r10d, r0d
++.z1_str_done:
++    ; Call z8_filter_edge(&filt[1], topleft_in, sz, 1, sz + max_w - w, str)
++    lea                  r0, [rsp+65]           ; &filt[1]
++    mov                  r1, [rsp+16]           ; topleft_in
++    mov                 r2d, [rsp+48]           ; sz
++    mov                 r3d, 1                  ; lim_from
++    mov                 r4d, r2d
++    add                 r4d, [rsp+36]           ; + max_w
++    sub                 r4d, [rsp+24]           ; - w
++    mov                 r5d, r10d               ; str
++    call z8_filter_edge
++    ; Pad filt[0] = filt[1], filt[sz+1 .. sz+66] = filt[sz]
++    mov                 r9d, [rsp+48]           ; sz
++    movzx               r0d, byte [rsp+65]
++    mov            [rsp+64], r0b
++    vpbroadcastb         m0, [rsp+64+r9]        ; filt[sz]
++    movu       [rsp+65+r9+ 0], m0
++    movu       [rsp+65+r9+32], m0
++    movq       [rsp+65+r9+64], xm0
++    ; top = &filt[2 + mrl_idx] -> r10
++    mov                 r8d, [rsp+44]           ; mrl_idx
++    lea                 r10, [rsp+66+r8]        ; top
++    ; max_base_x = w + h - 1 + 2*mrl_idx -> r11d
++    mov                r11d, [rsp+24]
++    add                r11d, [rsp+28]
++    lea                r11d, [r11d+r8d*2-1]
++    ; dx = dav2d_dr_intra_derivative[angle & 511] -> r12d
++    mov                 r0d, [rsp+32]
++    and                 r0d, 511
++    lea                  r1, [dr_intra_derivative]
++    movzx              r12d, word [r1+r0*2]
++    ; xpos = dx * (1 + mrl_idx) -> r13d
++    lea                 r0d, [r8d+1]
++    imul               r13d, r12d, 1
++    imul               r13d, r0d
++    ; r5 = cur_dst, r6 = stride, r7d = w, r8d = y_rem (h), r9d = is_luma
++    mov                  r5, [rsp+ 0]
++    mov                  r6, [rsp+ 8]
++    mov                 r7d, [rsp+24]
++    mov                 r8d, [rsp+28]
++    mov                 r9d, [rsp+32]
++    and                 r9d, 0x80000            ; ANGLE_IS_LUMA
++.z1_yloop:
++    mov                 r1d, r13d
++    sar                 r1d, 6                  ; base = xpos >> 6
++    cmp                 r1d, r11d
++    jg .z1_splat_rem
++    mov                 r3d, r13d
++    and                 r3d, 0x3f
++    shr                 r3d, 1                  ; shift
++    mov                  r0, r5                 ; dst
++    lea                  r1, [r10+r1]           ; &top[base]
++    mov                 r2d, r7d                ; w
++    mov                 r4d, r9d                ; is_luma
++    call z8_filter_row
++    add                  r5, r6
++    add                r13d, r12d               ; xpos += dx
++    dec                 r8d
++    jg .z1_yloop
++    jmp .z1_check_ibp
++.z1_splat_rem:
++    ; Splat top[max_base_x] across remaining r8d rows of width r7d
++    vpbroadcastb         m0, [r10+r11]
++.z1_splat_loop:
++    cmp                 r7d, 32
++    jl .z1_sp_lt32
++    je .z1_sp32
++    movu            [r5+ 0], m0
++    movu            [r5+32], m0
++    jmp .z1_sp_next
++.z1_sp32:
++    movu               [r5], m0
++    jmp .z1_sp_next
++.z1_sp_lt32:
++    cmp                 r7d, 8
++    jb .z1_sp4
++    je .z1_sp8
++    movu               [r5], xm0
++    jmp .z1_sp_next
++.z1_sp8:
++    movq               [r5], xm0
++    jmp .z1_sp_next
++.z1_sp4:
++    movd               [r5], xm0
++.z1_sp_next:
++    add                  r5, r6
++    dec                 r8d
++    jg .z1_splat_loop
++.z1_check_ibp:
++    mov                 r5d, [rsp+32]
++    test                r5d, 0x1000             ; ANGLE_IBP_FLAG
++    jz .z1_done
++    ; Allocate tmp[64*64] = 4096 bytes and call z3_8bpc_core
++    SUB_RSP_PROBE       4096
++    mov                  r0, rsp                ; tmp
++    mov                  r1, 64                 ; stride = 64
++    mov                  r2, [rsp+4096+16]      ; topleft_in
++    mov                 r3d, [rsp+4096+24]      ; w
++    mov                 r4d, [rsp+4096+28]      ; h
++    mov                 r5d, [rsp+4096+32]
++    mov                 r6d, r5d
++    and                 r6d, 511
++    add                 r6d, 180                ; 180 + angle
++    and                 r5d, ~0x11ff            ; angle_flags
++    or                  r5d, r6d
++    mov                 r6d, [rsp+4096+36]      ; max_w
++    mov                 r7d, [rsp+4096+40]      ; max_h
++    call z3_8bpc_core
++    ; mode_idx = imin(10 - ((orig_angle & 511) >> 3), 6)
++    mov                 r6d, [rsp+4096+32]
++    and                 r6d, 511
++    shr                 r6d, 3
++    mov                 r7d, 10
++    sub                 r7d, r6d
++    mov                 r6d, 6
++    cmp                 r7d, 6
++    cmovl               r6d, r7d
++    mov                  r0, [rsp+4096+ 0]      ; dst
++    mov                  r1, [rsp+4096+ 8]      ; stride
++    mov                  r2, rsp                ; tmp
++    mov                 r3d, [rsp+4096+24]      ; w
++    mov                 r4d, [rsp+4096+28]      ; h
++    xor                 r5d, r5d                ; inv = 0
++    call z8_ibp_blend
++    add                 rsp, 4096
++.z1_done:
++    add                 rsp, 320
++    ret
++.z1_mrl_mul:
++    SUB_RSP_PROBE       4160                    ; 4096 tmp + 64 saved args
++    mov          [rsp+4096+ 0], r0
++    mov          [rsp+4096+ 8], r1
++    mov          [rsp+4096+16], r2
++    mov          [rsp+4096+24], r3d
++    mov          [rsp+4096+28], r4d
++    mov          [rsp+4096+32], r5d
++    mov          [rsp+4096+36], r6d
++    mov          [rsp+4096+40], r7d
++    ; Call 1: tmp, 64, tl, w, h, (angle & 0x61ff) | 0x80000
++    mov                  r0, rsp
++    mov                  r1, 64
++    and                 r5d, 0x61ff
++    or                  r5d, 0x80000
++    call z1_8bpc_core
++    ; Call 2: dst, stride, tl + e_stride, w, h, (angle & 511) | 0x80000
++    mov                  r0, [rsp+4096+ 0]
++    mov                  r1, [rsp+4096+ 8]
++    mov                  r2, [rsp+4096+16]
++    mov                 r3d, [rsp+4096+24]
++    mov                 r4d, [rsp+4096+28]
++    mov                 r5d, [rsp+4096+32]
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3                  ; mrl_idx
++    lea                 r9d, [r3d+r4d]
++    shl                 r9d, 1
++    lea                 r8d, [r8d*3+1]
++    add                 r9d, r8d                ; e_stride
++    add                  r2, r9
++    and                 r5d, 511
++    or                  r5d, 0x80000
++    mov                 r6d, [rsp+4096+36]
++    mov                 r7d, [rsp+4096+40]
++    call z1_8bpc_core
++    ; Average tmp into dst
++    mov                  r0, [rsp+4096+ 0]
++    mov                  r1, [rsp+4096+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+4096+24]
++    mov                 r4d, [rsp+4096+28]
++    call z8_avg_tmp
++    add                 rsp, 4160
++    ret
++
++; --- Z3 core: r0=dst, r1=stride, r2=tl, r3d=w, r4d=h, r5d=angle, r6d=max_w, r7d=max_h ---
++z3_8bpc_core:
++    test                r5d, 0x8000             ; ANGLE_MULTI_MRL_FLAG
++    jnz .z3_mrl_mul
++    ; Frame: [rsp+0..4095] col_buf[64][64], [rsp+4096..4159] saved args,
++    ;        [rsp+4160..4319] filt[0..159], [rsp+4320..4575] rev_left[0..255]
++    SUB_RSP_PROBE       4608
++    mov          [rsp+4096+ 0], r0              ; dst
++    mov          [rsp+4096+ 8], r1              ; stride
++    mov          [rsp+4096+16], r2              ; tl
++    mov          [rsp+4096+24], r3d             ; w
++    mov          [rsp+4096+28], r4d             ; h
++    mov          [rsp+4096+32], r5d             ; orig_angle
++    mov          [rsp+4096+36], r6d             ; max_w
++    mov          [rsp+4096+40], r7d             ; max_h
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    mov          [rsp+4096+44], r8d             ; mrl_idx
++    lea                 r9d, [r3d+r4d+1]
++    lea                r10d, [r8d*3]
++    add                 r9d, r10d
++    mov          [rsp+4096+48], r9d             ; sz
++    ; str = enable_edge_flt (0x800) && !mrl_idx && have_left (0x10000)
++    xor                r10d, r10d
++    test                r8d, r8d
++    jnz .z3_str_done
++    mov                r11d, r5d
++    and                r11d, 0x10800
++    cmp                r11d, 0x10800
++    jne .z3_str_done
++    lea                 r0d, [r3d+r4d]
++    mov                 r1d, r5d
++    and                 r1d, 511
++    sub                 r1d, 180                ; angle - 180
++    mov                 r2d, r5d
++    and                 r2d, 0x200              ; is_sm_l
++    call z8_get_filter_strength
++    mov                r10d, r0d
++.z3_str_done:
++    ; filter_edge(&filt[2], &tl[1 - sz], sz, h - max_h, sz - 1, str)
++    lea                  r0, [rsp+4162]         ; &filt[2]
++    mov                  r1, [rsp+4096+16]      ; tl
++    mov                 r2d, [rsp+4096+48]      ; sz
++    mov                 r3d, 1
++    sub                 r3d, r2d                ; 1 - sz
++    movsxd               r3, r3d
++    add                  r1, r3                 ; &tl[1 - sz]
++    mov                 r3d, [rsp+4096+28]      ; h
++    sub                 r3d, [rsp+4096+40]      ; h - max_h
++    lea                 r4d, [r2d-1]            ; sz - 1
++    mov                 r5d, r10d               ; str
++    call z8_filter_edge
++    ; filt[0] = filt[1] = filt[2]; filt[sz+2] = filt[sz+1]
++    mov                 r9d, [rsp+4096+48]      ; sz
++    movzx               r0d, byte [rsp+4162]
++    mov          [rsp+4160], r0b
++    mov          [rsp+4161], r0b
++    movzx               r0d, byte [rsp+4161+r9]
++    mov       [rsp+4162+r9], r0b
++    ; Reverse filt into rev_left: rev_left[k] = filt[(sz - mrl_idx) + 1 - k]
++    ; for k = 0 .. (sz - mrl_idx) + 1 (i.e. 1 + max_base_y + 1)
++    mov                 r8d, [rsp+4096+44]      ; mrl_idx
++    mov                 r0d, r9d
++    sub                 r0d, r8d
++    inc                 r0d                     ; start_idx = sz - mrl_idx + 1
++    xor                 r1d, r1d                ; k = 0
++.z3_rev_loop:
++    mov                 r2d, r0d
++    sub                 r2d, r1d
++    movzx               r3d, byte [rsp+4160+r2]
++    mov       [rsp+4320+r1], r3b
++    inc                 r1d
++    cmp                 r1d, r0d
++    jle .z3_rev_loop
++    ; Pad rev_left[2 + max_base_y .. 67 + max_base_y] with filt[2] (= rev_left[1 + max_base_y])
++    mov                r11d, [rsp+4096+24]
++    add                r11d, [rsp+4096+28]
++    lea                r11d, [r11d+r8d*2-1]     ; max_base_y
++    vpbroadcastb         m0, [rsp+4162]         ; filt[2]
++    movu    [rsp+4322+r11+ 0], m0
++    movu    [rsp+4322+r11+32], m0
++    movq    [rsp+4322+r11+64], xm0
++    ; dy = dav2d_dr_intra_derivative[270 - (angle & 511)] -> r12d
++    mov                 r0d, [rsp+4096+32]
++    and                 r0d, 511
++    mov                 r1d, 270
++    sub                 r1d, r0d
++    lea                  r2, [dr_intra_derivative]
++    movzx              r12d, word [r2+r1*2]
++    ; ypos = dy * (1 + mrl_idx) -> r13d
++    lea                 r0d, [r8d+1]
++    mov                r13d, r12d
++    imul               r13d, r0d
++    ; Loop x = 0 .. w-1, writing col_buf[x*64 + 0..h-1]
++    ; r5 = &col_buf[x*64], r7d = h, r8d = x_rem (w), r9d = is_luma, r10 = &rev_left[1]
++    mov                  r5, rsp
++    mov                 r7d, [rsp+4096+28]      ; h
++    mov                 r8d, [rsp+4096+24]      ; w
++    mov                 r9d, [rsp+4096+32]
++    and                 r9d, 0x80000
++    lea                 r10, [rsp+4321]         ; &rev_left[1]
++.z3_xloop:
++    mov                 r1d, r13d
++    sar                 r1d, 6                  ; base = ypos >> 6
++    cmp                 r1d, r11d
++    jg .z3_splat_rem
++    mov                 r3d, r13d
++    and                 r3d, 0x3f
++    shr                 r3d, 1                  ; shift
++    mov                  r0, r5                 ; &col_buf[x*64]
++    lea                  r1, [r10+r1]           ; &rev_left[1 + base]
++    mov                 r2d, r7d                ; h
++    mov                 r4d, r9d                ; is_luma
++    call z8_filter_row
++    add                  r5, 64
++    add                r13d, r12d
++    dec                 r8d
++    jg .z3_xloop
++    jmp .z3_transpose
++.z3_splat_rem:
++    vpbroadcastb         m0, [r10+r11]
++.z3_splat_loop:
++    movu            [r5+ 0], m0
++    movu            [r5+32], m0
++    add                  r5, 64
++    dec                 r8d
++    jg .z3_splat_loop
++.z3_transpose:
++    mov                  r0, [rsp+4096+ 0]      ; dst
++    mov                  r1, [rsp+4096+ 8]      ; stride
++    mov                  r2, rsp                ; col_buf
++    mov                 r3d, [rsp+4096+24]      ; w
++    mov                 r4d, [rsp+4096+28]      ; h
++    call z8_transpose
++    ; Check IBP
++    mov                 r5d, [rsp+4096+32]
++    test                r5d, 0x1000
++    jz .z3_done
++    ; Reuse col_buf[0..4095] as tmp[64*64] for z1_8bpc_core!
++    mov                  r0, rsp                ; tmp
++    mov                  r1, 64
++    mov                  r2, [rsp+4096+16]      ; tl
++    mov                 r3d, [rsp+4096+24]      ; w
++    mov                 r4d, [rsp+4096+28]      ; h
++    mov                 r6d, r5d
++    and                 r6d, 511
++    sub                 r6d, 180                ; angle - 180
++    and                 r5d, ~0x11ff
++    or                  r5d, r6d
++    mov                 r6d, [rsp+4096+36]      ; max_w
++    mov                 r7d, [rsp+4096+40]      ; max_h
++    call z1_8bpc_core
++    ; mode_idx = imin(((orig_angle & 511) - 183) >> 3, 6)
++    mov                 r6d, [rsp+4096+32]
++    and                 r6d, 511
++    sub                 r6d, 183
++    shr                 r6d, 3
++    mov                 r7d, 6
++    cmp                 r6d, 6
++    cmovg               r6d, r7d
++    mov                  r0, [rsp+4096+ 0]
++    mov                  r1, [rsp+4096+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+4096+24]
++    mov                 r4d, [rsp+4096+28]
++    mov                 r5d, 1                  ; inv = 1
++    call z8_ibp_blend
++.z3_done:
++    add                 rsp, 4608
++    ret
++.z3_mrl_mul:
++    SUB_RSP_PROBE       4160
++    mov          [rsp+4096+ 0], r0
++    mov          [rsp+4096+ 8], r1
++    mov          [rsp+4096+16], r2
++    mov          [rsp+4096+24], r3d
++    mov          [rsp+4096+28], r4d
++    mov          [rsp+4096+32], r5d
++    mov          [rsp+4096+36], r6d
++    mov          [rsp+4096+40], r7d
++    mov                  r0, rsp
++    mov                  r1, 64
++    and                 r5d, 0x61ff
++    or                  r5d, 0x80000
++    call z3_8bpc_core
++    mov                  r0, [rsp+4096+ 0]
++    mov                  r1, [rsp+4096+ 8]
++    mov                  r2, [rsp+4096+16]
++    mov                 r3d, [rsp+4096+24]
++    mov                 r4d, [rsp+4096+28]
++    mov                 r5d, [rsp+4096+32]
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    lea                 r9d, [r3d+r4d]
++    shl                 r9d, 1
++    lea                 r8d, [r8d*3+1]
++    add                 r9d, r8d
++    add                  r2, r9
++    and                 r5d, 511
++    or                  r5d, 0x80000
++    mov                 r6d, [rsp+4096+36]
++    mov                 r7d, [rsp+4096+40]
++    call z3_8bpc_core
++    mov                  r0, [rsp+4096+ 0]
++    mov                  r1, [rsp+4096+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+4096+24]
++    mov                 r4d, [rsp+4096+28]
++    call z8_avg_tmp
++    add                 rsp, 4160
++    ret
++
++; --- Z2 core: r0=dst, r1=stride, r2=tl, r3d=w, r4d=h, r5d=angle, r6d=max_w, r7d=max_h ---
++z2_8bpc_core:
++    test                r5d, 0x8000             ; ANGLE_MULTI_MRL_FLAG
++    jnz .z2_mrl_mul
++    ; Frame: [rsp+0..4095] col_buf[64][64], [rsp+4096..4159] saved args,
++    ;        [rsp+4160..4255] filt_t[0..95], [rsp+4256..4351] filt_l[0..95],
++    ;        [rsp+4352..4447] rev_left[0..95]
++    SUB_RSP_PROBE       4480
++    mov          [rsp+4096+ 0], r0              ; dst
++    mov          [rsp+4096+ 8], r1              ; stride
++    mov          [rsp+4096+16], r2              ; tl
++    mov          [rsp+4096+24], r3d             ; w
++    mov          [rsp+4096+28], r4d             ; h
++    mov          [rsp+4096+32], r5d             ; orig_angle
++    mov          [rsp+4096+36], r6d             ; max_w
++    mov          [rsp+4096+40], r7d             ; max_h
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    mov          [rsp+4096+44], r8d             ; mrl_idx
++    ; --- Top edge: sz_t = 1 + w + mrl_idx ---
++    lea                 r9d, [r3d+r8d+1]
++    mov          [rsp+4096+48], r9d             ; sz_t
++    xor                r10d, r10d
++    test                r8d, r8d
++    jnz .z2_str_t_done
++    mov                r11d, r5d
++    and                r11d, 0x20800
++    cmp                r11d, 0x20800
++    jne .z2_str_t_done
++    lea                 r0d, [r3d+r4d]
++    mov                 r1d, r5d
++    and                 r1d, 511
++    sub                 r1d, 90                 ; angle - 90
++    mov                 r2d, r5d
++    and                 r2d, 0x400              ; is_sm_t
++    call z8_get_filter_strength
++    mov                r10d, r0d
++.z2_str_t_done:
++    lea                  r0, [rsp+4161]         ; &filt_t[1]
++    mov                  r1, [rsp+4096+16]      ; tl
++    mov                 r2d, [rsp+4096+48]      ; sz_t
++    mov                 r3d, 1
++    mov                 r4d, r2d
++    add                 r4d, [rsp+4096+36]      ; + max_w
++    sub                 r4d, [rsp+4096+24]      ; - w
++    mov                 r5d, r10d               ; str_t
++    call z8_filter_edge
++    mov                 r9d, [rsp+4096+48]      ; sz_t
++    movzx               r0d, byte [rsp+4161]
++    mov          [rsp+4160], r0b
++    vpbroadcastb        xm0, [rsp+4160+r9]      ; filt_t[sz_t]
++    movq       [rsp+4161+r9], xm0               ; pad filt_t[sz_t+1 .. sz_t+8]
++    ; --- Left edge: sz_l = 1 + h + mrl_idx ---
++    mov                 r3d, [rsp+4096+24]
++    mov                 r4d, [rsp+4096+28]
++    mov                 r5d, [rsp+4096+32]
++    mov                 r8d, [rsp+4096+44]
++    lea                 r9d, [r4d+r8d+1]
++    mov          [rsp+4096+52], r9d             ; sz_l
++    xor                r10d, r10d
++    test                r8d, r8d
++    jnz .z2_str_l_done
++    mov                r11d, r5d
++    and                r11d, 0x10800
++    cmp                r11d, 0x10800
++    jne .z2_str_l_done
++    lea                 r0d, [r3d+r4d]
++    mov                 r1d, r5d
++    and                 r1d, 511
++    mov                r11d, 180
++    sub                r11d, r1d
++    mov                 r1d, r11d               ; 180 - angle
++    mov                 r2d, r5d
++    and                 r2d, 0x200              ; is_sm_l
++    call z8_get_filter_strength
++    mov                r10d, r0d
++.z2_str_l_done:
++    lea                  r0, [rsp+4257]         ; &filt_l[1]
++    mov                  r1, [rsp+4096+16]      ; tl
++    mov                 r2d, [rsp+4096+52]      ; sz_l
++    lea                 r3d, [r2d-1]            ; h + mrl_idx
++    neg                  r3
++    add                  r1, r3                 ; &tl[-(h + mrl_idx)]
++    mov                 r3d, [rsp+4096+28]      ; h
++    sub                 r3d, [rsp+4096+40]      ; h - max_h
++    lea                 r4d, [r2d-1]            ; sz_l - 1
++    mov                 r5d, r10d               ; str_l
++    call z8_filter_edge
++    mov                 r9d, [rsp+4096+52]      ; sz_l
++    movzx               r0d, byte [rsp+4257]
++    mov          [rsp+4256], r0b
++    movzx               r0d, byte [rsp+4256+r9]
++    mov       [rsp+4257+r9], r0b
++    ; Reverse filt_l[0 .. sz_l+1] into rev_left[0 .. sz_l+1]
++    lea                 r0d, [r9d+1]            ; sz_l + 1
++    xor                 r1d, r1d
++.z2_rev_loop:
++    mov                 r2d, r0d
++    sub                 r2d, r1d
++    movzx               r3d, byte [rsp+4256+r2]
++    mov       [rsp+4352+r1], r3b
++    inc                 r1d
++    cmp                 r1d, r0d
++    jle .z2_rev_loop
++    vpbroadcastb        xm0, [rsp+4256]         ; filt_l[0] = rev_left[sz_l+1]
++    movq       [rsp+4353+r0], xm0               ; pad 8 bytes on right
++    ; Load dy = deriv[angle - 90], dx = deriv[180 - angle]
++    mov                 r0d, [rsp+4096+32]
++    and                 r0d, 511
++    lea                  r1, [dr_intra_derivative]
++    lea                 r2d, [r0d-90]
++    movzx               r6d, word [r1+r2*2]     ; dy
++    mov                 r2d, 180
++    sub                 r2d, r0d
++    movzx               r7d, word [r1+r2*2]     ; dx
++    mov          [rsp+4096+56], r6d             ; dy
++    mov          [rsp+4096+60], r7d             ; dx
++    ; --- Pass 2 (Left columns): x_max_left = x_split(h - 1) ---
++    ; xpos_last = -(h + mrl_idx) * dx
++    ; x_max_left = clamp((-64*(1 + mrl_idx) - xpos_last + 63) >> 6, 0, w)
++    mov                 r8d, [rsp+4096+44]      ; mrl_idx
++    mov                 r0d, [rsp+4096+28]      ; h
++    add                 r0d, r8d
++    imul                r0d, r7d                ; (h + mrl_idx) * dx
++    lea                 r1d, [r8d+1]
++    shl                 r1d, 6                  ; 64 * (1 + mrl_idx)
++    sub                 r0d, r1d                ; (h+mrl_idx)*dx - 64*(1+mrl_idx)
++    add                 r0d, 63
++    sar                 r0d, 6
++    xor                 r2d, r2d
++    cmp                 r0d, 0
++    cmovl               r0d, r2d
++    mov                 r3d, [rsp+4096+24]      ; w
++    cmp                 r0d, r3d
++    cmovg               r0d, r3d                ; r0d = x_max_left
++    test                r0d, r0d
++    jz .z2_pass1_top
++    ; Compute left columns x = 0 .. x_max_left - 1 into col_buf[x*64 + y_start..h-1]
++    ; r5d = x_max_left, r6d = x, r7d = y_start, r8d = lhs = (1+mrl_idx)*dx, r9d = rhs = 64*(1+mrl_idx)
++    ; r10d = dx, r11d = dy, r12d = (x+1+mrl_idx)*dy, r13d = is_luma, r14d = mrl_idx
++    mov                 r5d, r0d                ; x_max_left
++    mov                r10d, r7d                ; dx
++    mov                r11d, [rsp+4096+56]      ; dy
++    mov                r14d, [rsp+4096+44]      ; mrl_idx
++    lea                 r8d, [r14d+1]
++    mov                 r9d, r8d
++    shl                 r9d, 6                  ; rhs = 64*(1+mrl_idx)
++    mov                r12d, r8d
++    imul               r12d, r11d               ; (1+mrl_idx)*dy
++    imul                r8d, r10d               ; lhs = (1+mrl_idx)*dx
++    mov                r13d, [rsp+4096+32]
++    and                r13d, 0x80000            ; is_luma
++    xor                 r6d, r6d                ; x = 0
++    xor                 r7d, r7d                ; y_start = 0
++.z2_left_xloop:
++    cmp                 r8d, r9d
++    jg .z2_ys_ok
++.z2_ys_inc:
++    add                 r8d, r10d
++    inc                 r7d
++    cmp                 r8d, r9d
++    jle .z2_ys_inc
++.z2_ys_ok:
++    mov                 r2d, [rsp+4096+28]      ; h
++    sub                 r2d, r7d                ; len = h - y_start
++    jle .z2_left_transpose
++    ; ypos_l = (y_start << 6) - (x + 1 + mrl_idx) * dy
++    mov                 r3d, r7d
++    shl                 r3d, 6
++    sub                 r3d, r12d               ; ypos_l
++    mov                 r1d, r3d
++    sar                 r1d, 6                  ; base_y
++    add                 r1d, r14d               ; mrl_idx + base_y
++    add                 r1d, 2                  ; mrl_idx + base_y + 2
++    movsxd               r1, r1d
++    lea                  r1, [rsp+4352+r1]      ; &rev_left[mrl_idx + base_y + 2]
++    and                 r3d, 0x3f
++    shr                 r3d, 1                  ; shift
++    mov                  r0, r6
++    shl                  r0, 6
++    add                  r0, rsp
++    add                  r0, r7                 ; &col_buf[x*64 + y_start]
++    mov                 r4d, r13d               ; is_luma
++    call z8_filter_row
++    add                 r9d, 64
++    add                r12d, r11d
++    inc                 r6d
++    cmp                 r6d, r5d
++    jl .z2_left_xloop
++.z2_left_transpose:
++    ; Transpose col_buf for ((x_max_left + 3) & ~3) cols x h rows into dst
++    mov                  r0, [rsp+4096+ 0]      ; dst
++    mov                  r1, [rsp+4096+ 8]      ; stride
++    mov                  r2, rsp                ; col_buf
++    lea                 r3d, [r5d+3]
++    and                 r3d, ~3                 ; x_copy <= w
++    mov                 r4d, [rsp+4096+28]      ; h
++    call z8_transpose
++.z2_pass1_top:
++    ; --- Pass 1 (Top rows): for y = 0 .. h-1, filter x = x_split .. w-1 ---
++    ; r5 = cur_dst, r6 = stride, r7d = w, r8d = y_rem (h), r9d = is_luma
++    ; r10 = &filt_t[mrl_idx + 2], r11d = dx, r12d = xpos_0 = -(1+mrl_idx)*dx
++    ; r13d = thresh = -64*(1+mrl_idx)
++    mov                  r5, [rsp+4096+ 0]
++    mov                  r6, [rsp+4096+ 8]
++    mov                 r7d, [rsp+4096+24]      ; w
++    mov                 r8d, [rsp+4096+28]      ; h
++    mov                 r9d, [rsp+4096+32]
++    and                 r9d, 0x80000
++    mov                r14d, [rsp+4096+44]      ; mrl_idx
++    lea                 r10, [rsp+4162+r14]     ; &filt_t[mrl_idx + 2]
++    mov                r11d, [rsp+4096+60]      ; dx
++    lea                r12d, [r14d+1]
++    mov                r13d, r12d
++    shl                r13d, 6
++    neg                r13d                     ; thresh = -64*(1+mrl_idx)
++    imul               r12d, r11d
++    neg                r12d                     ; xpos_0 = -(1+mrl_idx)*dx
++.z2_top_yloop:
++    ; x_split = clamp((thresh - xpos_0 + 63) >> 6, 0, w)
++    mov                 r0d, r13d
++    sub                 r0d, r12d
++    add                 r0d, 63
++    sar                 r0d, 6
++    xor                 r1d, r1d
++    cmp                 r0d, 0
++    cmovl               r0d, r1d
++    cmp                 r0d, r7d
++    jge .z2_top_ynext                           ; entire row is left region
++    ; xpos = xpos_0 + 64 * x_split
++    mov                 r3d, r0d
++    shl                 r3d, 6
++    add                 r3d, r12d               ; xpos at x_split
++    mov                 r1d, r3d
++    sar                 r1d, 6                  ; base_x
++    movsxd               r1, r1d
++    lea                  r1, [r10+r1]           ; &top[base_x + 2]
++    and                 r3d, 0x3f
++    shr                 r3d, 1                  ; shift
++    mov                 r2d, r7d
++    sub                 r2d, r0d                ; len = w - x_split
++    lea                  r0, [r5+r0]            ; &dst[x_split]
++    mov                 r4d, r9d                ; is_luma
++    call z8_filter_row
++.z2_top_ynext:
++    add                  r5, r6
++    sub                r12d, r11d               ; xpos_0 -= dx
++    dec                 r8d
++    jg .z2_top_yloop
++    add                 rsp, 4480
++    ret
++.z2_mrl_mul:
++    SUB_RSP_PROBE       4160
++    mov          [rsp+4096+ 0], r0
++    mov          [rsp+4096+ 8], r1
++    mov          [rsp+4096+16], r2
++    mov          [rsp+4096+24], r3d
++    mov          [rsp+4096+28], r4d
++    mov          [rsp+4096+32], r5d
++    mov          [rsp+4096+36], r6d
++    mov          [rsp+4096+40], r7d
++    mov                  r0, rsp
++    mov                  r1, 64
++    and                 r5d, 0x61ff
++    or                  r5d, 0x80000
++    call z2_8bpc_core
++    mov                  r0, [rsp+4096+ 0]
++    mov                  r1, [rsp+4096+ 8]
++    mov                  r2, [rsp+4096+16]
++    mov                 r3d, [rsp+4096+24]
++    mov                 r4d, [rsp+4096+28]
++    mov                 r5d, [rsp+4096+32]
++    mov                 r8d, r5d
++    shr                 r8d, 13
++    and                 r8d, 3
++    lea                 r9d, [r3d+r4d]
++    shl                 r9d, 1
++    lea                 r8d, [r8d*3+1]
++    add                 r9d, r8d
++    add                  r2, r9
++    and                 r5d, 511
++    or                  r5d, 0x80000
++    mov                 r6d, [rsp+4096+36]
++    mov                 r7d, [rsp+4096+40]
++    call z2_8bpc_core
++    mov                  r0, [rsp+4096+ 0]
++    mov                  r1, [rsp+4096+ 8]
++    mov                  r2, rsp
++    mov                 r3d, [rsp+4096+24]
++    mov                 r4d, [rsp+4096+28]
++    call z8_avg_tmp
++    add                 rsp, 4160
++    ret
++
++; --- Exported 8bpc AVX2 entry points ---
++cglobal ipred_z1_8bpc, 4, 15, 16, dst, stride, tl, w
++    mov                 r3d, r3d
++    mov                 r4d, r4m
++    mov                 r5d, r5m
++    mov                 r6d, r6m
++    mov                 r7d, r7m
++    call z1_8bpc_core
++    RET
++
++cglobal ipred_z2_8bpc, 4, 15, 16, dst, stride, tl, w
++    mov                 r3d, r3d
++    mov                 r4d, r4m
++    mov                 r5d, r5m
++    mov                 r6d, r6m
++    mov                 r7d, r7m
++    call z2_8bpc_core
++    RET
++
++cglobal ipred_z3_8bpc, 4, 15, 16, dst, stride, tl, w
++    mov                 r3d, r3d
++    mov                 r4d, r4m
++    mov                 r5d, r5m
++    mov                 r6d, r6m
++    mov                 r7d, r7m
++    call z3_8bpc_core
++    RET
+diff --git a/src/x86/mc.h b/src/x86/mc.h
+index 7690643c..bd3e3f41 100644
+--- a/src/x86/mc.h
++++ b/src/x86/mc.h
+@@ -107,8 +107,6 @@ static ALWAYS_INLINE void mc_dsp_init_x86(Dav2dMCDSPContext *const c) {
+     init_mct_scaled_fn(DAV2D_FILTER_8TAP_SMOOTH,  8tap_scaled_smooth,  avx2);
+     init_mct_scaled_fn(DAV2D_FILTER_8TAP_SHARP,   8tap_scaled_sharp,   avx2);
+     init_mct_scaled_fn(DAV2D_FILTER_BILINEAR,     bilin_scaled,        avx2);
+-#if BITDEPTH == 8
+     c->ext_warp4x4  = BF(dav2d_ext_warp4x4, avx2);
+     c->ext_warp4x4t = BF(dav2d_ext_warp4x4t, avx2);
+-#endif
+ }
+diff --git a/src/x86/mc16_avx2.asm b/src/x86/mc16_avx2.asm
+index 8abe23eb..f54e0ce8 100644
+--- a/src/x86/mc16_avx2.asm
++++ b/src/x86/mc16_avx2.asm
+@@ -103,6 +103,14 @@ pd_0x3ff:      dd 0x3ff
+ pd_8M:         dd 8192*1024
+ pq_0x40000000: dq 0x40000000
+                dd 0
++ext_warp_h_rnd:       dd 68, 80
++ext_warp_hv_h_rnd:    dd 4, 16
++ext_warp_hv_h_sh:     dd 3, 5
++ext_warp_hv_v_rnd:    dd 1024, 256
++ext_warp_hv_v_sh:     dd 11, 9
++ext_warp_prep_1d_rnd: dd 4 - (8192 << 3), 16 - (8192 << 5)
++ext_warp_prep_2d_rnd: dd 64 - (8192 << 7)
++ext_warp_prep_0_sh:   dd 4, 2
+ 
+ sadrefinemv_idx2off: db -2, -2, -2, -1, -2, +0, -2, +1, -2, +2
+                      db -1, -2, -1, -1, -1, +0, -1, +1, -1, +2
+@@ -214,6 +222,7 @@ cextern mc_subpel_filters
+ %define subpel_filters (mangle(private_prefix %+ _mc_subpel_filters)-8)
+ 
+ cextern mc_warp_filter
++cextern ext_warp_filter
+ 
+ SECTION .text
+ 
+@@ -8305,3 +8314,342 @@ cglobal sad8x8_16bpc, 5, 7, 6, p0, p0s, p1, p1s, bdmax, p0s3, p1s3
+     add                 eax, edx
+     shrx                eax, eax, ecx
+     RET
++
++INIT_YMM avx2
++cglobal ext_warp4x4_16bpc, 4, 8, 16, dst, ds, src, ss, mx, my, bdmax, filter
++    movifnidn           mxd, mxm
++    movifnidn           myd, mym
++    lea             filterq, [ext_warp_filter-8]
++%if WIN64
++    test                mxd, mxd
++    jnz .h
++    test                myd, myd
++%else
++    and                 mxd, mxd ; zero upper half
++    jnz .h
++    and                 myd, myd
++%endif
++    jnz .v
++    mov                  r4, [srcq+ssq*0]
++    mov                  r5, [srcq+ssq*1]
++    lea                srcq, [srcq+ssq*2]
++    mov                  r6, [srcq+ssq*0]
++    mov                  r2, [srcq+ssq*1]
++    mov        [dstq+dsq*0], r4
++    mov        [dstq+dsq*1], r5
++    lea                dstq, [dstq+dsq*2]
++    mov        [dstq+dsq*0], r6
++    mov        [dstq+dsq*1], r2
++    RET
++.h:
++    mov                 r6d, bdmaxm
++    vpbroadcastw        m15, bdmaxm
++    shr                 r6d, 11
++%if WIN64
++    test                myd, myd
++%else
++    and                 myd, myd
++%endif
++    jnz .hv
++    call .main_h
++    lea                  r7, [ext_warp_h_rnd]
++    vpbroadcastd         m2, [r7+r6*4]
++    paddd                m0, m2
++    paddd                m1, m2
++    psrad                m0, 7
++    psrad                m1, 7
++    packusdw             m0, m1 ; [r0, r1 | r2, r3]
++    pminuw               m0, m15
++    vextracti128        xm1, m0, 1
++    movq       [dstq+dsq*0], xm0
++    movhps     [dstq+dsq*1], xm0
++    lea                dstq, [dstq+dsq*2]
++    movq       [dstq+dsq*0], xm1
++    movhps     [dstq+dsq*1], xm1
++    RET
++.v:
++    vpbroadcastw        m15, bdmaxm
++    call .main_v
++    vpbroadcastd         m2, [pd_64]
++    paddd                m0, m2
++    paddd                m1, m2
++    psrad                m0, 7
++    psrad                m1, 7
++    jmp .end_hv
++.hv:
++    call .main_hv
++    lea                  r7, [ext_warp_hv_v_rnd]
++    vpbroadcastd         m2, [r7+r6*4]
++    lea                  r7, [ext_warp_hv_v_sh]
++    movd                xm3, [r7+r6*4]
++    paddd                m0, m2
++    paddd                m1, m2
++    psrad                m0, xm3
++    psrad                m1, xm3
++.end_hv:
++    packusdw             m0, m1 ; [r0, r2 | r1, r3]
++    pminuw               m0, m15
++    vextracti128        xm1, m0, 1
++    movq       [dstq+dsq*0], xm0
++    movq       [dstq+dsq*1], xm1
++    lea                dstq, [dstq+dsq*2]
++    movhps     [dstq+dsq*0], xm0
++    movhps     [dstq+dsq*1], xm1
++    RET
++.main_h:
++    vpmovsxbw           xm4, [filterq+mxq*8]
++    vbroadcasti128      m12, [subpel_h_shufA]
++    vbroadcasti128      m13, [subpel_h_shufB]
++    psrldq              xm4, 2
++    vpbroadcastd         m8, xm4
++    psrldq              xm4, 4
++    vpbroadcastd         m9, xm4
++    psrldq              xm4, 4
++    vpbroadcastd        m10, xm4
++    movu                xm0, [srcq+ssq*0-4]
++    movu                xm1, [srcq+ssq*0+0]
++    movu                xm2, [srcq+ssq*1-4]
++    movu                xm3, [srcq+ssq*1+0]
++    lea                srcq, [srcq+ssq*2]
++    vinserti128          m0, [srcq+ssq*0-4], 1 ; r0, r2 [-2..5]
++    vinserti128          m1, [srcq+ssq*0+0], 1 ; r0, r2 [ 0..7]
++    vinserti128          m2, [srcq+ssq*1-4], 1 ; r1, r3 [-2..5]
++    vinserti128          m3, [srcq+ssq*1+0], 1 ; r1, r3 [ 0..7]
++    pshufb               m4, m0, m12
++    pshufb               m0, m13
++    pshufb               m1, m13
++    pmaddwd              m4, m8
++    pmaddwd              m0, m9
++    pmaddwd              m1, m10
++    paddd                m0, m4
++    paddd                m0, m1 ; [r0 | r2]
++    pshufb               m5, m2, m12
++    pshufb               m2, m13
++    pshufb               m3, m13
++    pmaddwd              m5, m8
++    pmaddwd              m2, m9
++    pmaddwd              m3, m10
++    paddd                m1, m2, m5
++    paddd                m1, m3 ; [r1 | r3]
++    ret
++.main_v:
++    mov                  r4, ssq
++    neg                  r4
++    movq                xm6, [srcq+r4*2]
++    vmovhps             xm6, xm6, [srcq+r4*1]
++    movq                xm1, [srcq+ssq*0]
++    vmovhps             xm1, xm1, [srcq+ssq*1]
++    vinserti128          m6, m6, xm1, 1 ; [r0, r1 | r2, r3]
++    lea                srcq, [srcq+ssq*2]
++    lea                  r4, [ssq*3]
++    movq                xm7, [srcq+ssq*0]
++    vmovhps             xm7, xm7, [srcq+ssq*1]
++    movq                xm1, [srcq+ssq*2]
++    vmovhps             xm1, xm1, [srcq+r4]
++    vinserti128          m7, m7, xm1, 1 ; [r4, r5 | r6, r7]
++    movq                xm0, [srcq+ssq*4] ; [r8, _]
++.do_v_core:
++    vpmovsxbw           xm4, [filterq+myq*8]
++    vpermq               m1, m6, q3120 ; [r0, r2 | r1, r3]
++    vpermq               m3, m7, q3120 ; [r4, r6 | r5, r7]
++    vperm2i128           m2, m6, m7, 0x21 ; [r2, r3 | r4, r5]
++    psrldq              xm4, 2
++    vpermq               m2, m2, q3120 ; [r2, r4 | r3, r5]
++    vpbroadcastd         m5, xm4 ; F12
++    vperm2i128           m2, m1, m2, 0x21 ; [r1, r3 | r2, r4]
++    psrldq              xm4, 4
++    vpbroadcastd         m6, xm4 ; F34
++    shufpd              xm8, xm3, xm0, 0x01 ; [r6, r8]
++    psrldq              xm4, 4
++    vpbroadcastd         m7, xm4 ; F56
++    vperm2i128           m8, m3, m8, 0x21 ; [r5, r7 | r6, r8]
++    punpcklwd            m0, m1, m2 ; P01_12
++    punpckhwd            m1, m1, m2 ; P23_34
++    punpcklwd            m2, m3, m8 ; P45_56
++    punpckhwd            m3, m3, m8 ; P67_78
++    pmaddwd              m4, m0, m5 ; out01_a
++    pmaddwd              m8, m1, m6 ; out01_b
++    pmaddwd              m9, m2, m7 ; out01_c
++    pmaddwd              m1, m1, m5 ; out23_a
++    pmaddwd              m2, m2, m6 ; out23_b
++    pmaddwd              m3, m3, m7 ; out23_c
++    paddd                m0, m4, m8
++    paddd                m1, m1, m2
++    paddd                m0, m9 ; [row0 | row1]
++    paddd                m1, m3 ; [row2 | row3]
++    ret
++.main_hv:
++    vpmovsxbw           xm4, [filterq+mxq*8]
++    vbroadcasti128      m12, [subpel_h_shufA]
++    vbroadcasti128      m13, [subpel_h_shufB]
++    lea                  r4, [ext_warp_hv_h_rnd]
++    vpbroadcastd        m11, [r4+r6*4]
++    lea                  r4, [ext_warp_hv_h_sh]
++    movd               xm14, [r4+r6*4]
++    psrldq              xm4, 2
++    vpbroadcastd         m8, xm4
++    psrldq              xm4, 4
++    vpbroadcastd         m9, xm4
++    psrldq              xm4, 4
++    vpbroadcastd        m10, xm4
++    ; rows 0..3: src - 2*ss .. src + 1*ss
++    mov                  r4, ssq
++    neg                  r4
++    movu                xm0, [srcq+r4*2-4]
++    movu                xm1, [srcq+r4*2+0]
++    movu                xm2, [srcq+r4*1-4]
++    movu                xm3, [srcq+r4*1+0]
++    vinserti128          m0, [srcq+ssq*0-4], 1 ; r0, r2
++    vinserti128          m1, [srcq+ssq*0+0], 1
++    vinserti128          m2, [srcq+ssq*1-4], 1 ; r1, r3
++    vinserti128          m3, [srcq+ssq*1+0], 1
++    pshufb               m4, m0, m12
++    pshufb               m0, m13
++    pshufb               m1, m13
++    pmaddwd              m4, m8
++    pmaddwd              m0, m9
++    pmaddwd              m1, m10
++    paddd                m0, m4
++    paddd                m0, m1
++    paddd                m0, m11
++    psrad                m0, xm14
++    pshufb               m5, m2, m12
++    pshufb               m2, m13
++    pshufb               m3, m13
++    pmaddwd              m5, m8
++    pmaddwd              m2, m9
++    pmaddwd              m3, m10
++    paddd                m2, m5
++    paddd                m2, m3
++    paddd                m2, m11
++    psrad                m2, xm14
++    packssdw             m6, m0, m2 ; [r0, r1 | r2, r3]
++    ; rows 4..7: src + 2*ss .. src + 5*ss
++    lea                srcq, [srcq+ssq*2]
++    lea                  r4, [ssq*3]
++    movu                xm0, [srcq+ssq*0-4]
++    movu                xm1, [srcq+ssq*0+0]
++    movu                xm2, [srcq+ssq*1-4]
++    movu                xm3, [srcq+ssq*1+0]
++    vinserti128          m0, [srcq+ssq*2-4], 1 ; r4, r6
++    vinserti128          m1, [srcq+ssq*2+0], 1
++    vinserti128          m2, [srcq+r4   -4], 1 ; r5, r7
++    vinserti128          m3, [srcq+r4   +0], 1
++    pshufb               m4, m0, m12
++    pshufb               m0, m13
++    pshufb               m1, m13
++    pmaddwd              m4, m8
++    pmaddwd              m0, m9
++    pmaddwd              m1, m10
++    paddd                m0, m4
++    paddd                m0, m1
++    paddd                m0, m11
++    psrad                m0, xm14
++    pshufb               m5, m2, m12
++    pshufb               m2, m13
++    pshufb               m3, m13
++    pmaddwd              m5, m8
++    pmaddwd              m2, m9
++    pmaddwd              m3, m10
++    paddd                m2, m5
++    paddd                m2, m3
++    paddd                m2, m11
++    psrad                m2, xm14
++    packssdw             m7, m0, m2 ; [r4, r5 | r6, r7]
++    ; row 8: src + 4*ss (original src + 6*ss)
++    movu                xm0, [srcq+ssq*4-4]
++    movu                xm1, [srcq+ssq*4+0]
++    pshufb              xm4, xm0, xm12
++    pshufb              xm0, xm13
++    pshufb              xm1, xm13
++    pmaddwd             xm4, xm8
++    pmaddwd             xm0, xm9
++    pmaddwd             xm1, xm10
++    paddd               xm0, xm4
++    paddd               xm0, xm1
++    paddd               xm0, xm11
++    psrad               xm0, xm14
++    packssdw            xm0, xm0 ; [r8, r8]
++    jmp .do_v_core
++
++cglobal ext_warp4x4t_16bpc, 4, 8, 16, tmp, ts, src, ss, mx, my, bdmax, filter
++    movifnidn           mxd, mxm
++    movifnidn           myd, mym
++    mov                 r6d, bdmaxm
++    lea             filterq, [ext_warp_filter-8]
++    shr                 r6d, 11
++%if WIN64
++    test                mxd, mxd
++    jnz .h
++    test                myd, myd
++%else
++    and                 mxd, mxd
++    jnz .h
++    and                 myd, myd
++%endif
++    jnz .v
++    lea                  r7, [ext_warp_prep_0_sh]
++    movd                xm2, [r7+r6*4]
++    vpbroadcastw        xm3, [pw_8192]
++    movq                xm0, [srcq+ssq*0]
++    vmovhps             xm0, xm0, [srcq+ssq*1]
++    lea                srcq, [srcq+ssq*2]
++    movq                xm1, [srcq+ssq*0]
++    vmovhps             xm1, xm1, [srcq+ssq*1]
++    psllw               xm0, xm2
++    psllw               xm1, xm2
++    psubw               xm0, xm3
++    psubw               xm1, xm3
++    jmp .end_h
++.h:
++%if WIN64
++    test                myd, myd
++%else
++    and                 myd, myd
++%endif
++    jnz .hv
++    call mangle(private_prefix %+ _ext_warp4x4_16bpc_avx2).main_h
++    lea                  r7, [ext_warp_prep_1d_rnd]
++    vpbroadcastd         m2, [r7+r6*4]
++    lea                  r7, [ext_warp_hv_h_sh]
++    movd                xm3, [r7+r6*4]
++    paddd                m0, m2
++    paddd                m1, m2
++    psrad                m0, xm3
++    psrad                m1, xm3
++    packssdw             m0, m1 ; [r0, r1 | r2, r3]
++    vextracti128        xm1, m0, 1
++.end_h:
++    movq       [tmpq+tsq*0], xm0
++    movhps     [tmpq+tsq*2], xm0
++    lea                tmpq, [tmpq+tsq*4]
++    movq       [tmpq+tsq*0], xm1
++    movhps     [tmpq+tsq*2], xm1
++    RET
++.v:
++    call mangle(private_prefix %+ _ext_warp4x4_16bpc_avx2).main_v
++    lea                  r7, [ext_warp_prep_1d_rnd]
++    vpbroadcastd         m2, [r7+r6*4]
++    lea                  r7, [ext_warp_hv_h_sh]
++    movd                xm3, [r7+r6*4]
++    paddd                m0, m2
++    paddd                m1, m2
++    psrad                m0, xm3
++    psrad                m1, xm3
++    jmp .end_hv
++.hv:
++    call mangle(private_prefix %+ _ext_warp4x4_16bpc_avx2).main_hv
++    vpbroadcastd         m2, [ext_warp_prep_2d_rnd]
++    paddd                m0, m2
++    paddd                m1, m2
++    psrad                m0, 7
++    psrad                m1, 7
++.end_hv:
++    packssdw             m0, m1 ; [r0, r2 | r1, r3]
++    vextracti128        xm1, m0, 1
++    movq       [tmpq+tsq*0], xm0
++    movq       [tmpq+tsq*2], xm1
++    lea                tmpq, [tmpq+tsq*4]
++    movhps     [tmpq+tsq*0], xm0
++    movhps     [tmpq+tsq*2], xm1
++    RET
