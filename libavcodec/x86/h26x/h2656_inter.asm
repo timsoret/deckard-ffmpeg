@@ -823,6 +823,194 @@ ALIGN 32
     packssdw          m0, m1
 %endmacro
 
+; 6-row zero-move 1-load/row sliding-window vertical 8-tap AVX2 helpers
+%macro MC_8TAP_V_ROW_AVX2 10 ; width, bitdepth, p0l, p0h, p1l, p1h, p2l, p2h, src_off, dst_off
+%if %2 == 8
+    pmaddubsw         m0, %3, [rsp +  0]
+    pmaddubsw         m1, %4, [rsp +  0]
+    movu              m2, [srcq + %9]
+    punpcklbw         %3, m3, m2
+    punpckhbw         %4, m3, m2
+    mova              m3, m2
+    pmaddubsw         m2, %5, [rsp + 32]
+    paddw             m0, m2
+    pmaddubsw         m2, %6, [rsp + 32]
+    paddw             m1, m2
+    pmaddubsw         m2, %7, [rsp + 64]
+    paddw             m0, m2
+    pmaddubsw         m2, %8, [rsp + 64]
+    paddw             m1, m2
+    pmaddubsw         m2, %3, [rsp + 96]
+    paddw             m0, m2
+    pmaddubsw         m2, %4, [rsp + 96]
+    paddw             m1, m2
+    vperm2i128        m2, m0, m1, q0301
+    vinserti128       m0, m0, xm1, 1
+    movu     [dstq + %10],      m0
+    movu     [dstq + %10 + 32], m2
+%else
+    pmaddwd           m0, %3, [rsp +  0]
+    pmaddwd           m1, %4, [rsp +  0]
+    movu              m2, [srcq + %9]
+    punpcklwd         %3, m3, m2
+    punpckhwd         %4, m3, m2
+    mova              m3, m2
+    pmaddwd           m2, %5, [rsp + 32]
+    paddd             m0, m2
+    pmaddwd           m2, %6, [rsp + 32]
+    paddd             m1, m2
+    pmaddwd           m2, %7, [rsp + 64]
+    paddd             m0, m2
+    pmaddwd           m2, %8, [rsp + 64]
+    paddd             m1, m2
+    pmaddwd           m2, %3, [rsp + 96]
+    paddd             m0, m2
+    pmaddwd           m2, %4, [rsp + 96]
+    paddd             m1, m2
+    psrad             m0, %2 - 8
+    psrad             m1, %2 - 8
+    packssdw          m0, m1
+    movu     [dstq + %10],      m0
+%endif
+%endmacro
+
+%macro MC_UNI_8TAP_V_ROW_AVX2 10 ; width, bitdepth, p0l, p0h, p1l, p1h, p2l, p2h, src_off, dst_off
+%if %2 == 8
+    pmaddubsw         m0, %3, [rsp +  0]
+    pmaddubsw         m1, %4, [rsp +  0]
+    movu              m2, [srcq + %9]
+    punpcklbw         %3, m3, m2
+    punpckhbw         %4, m3, m2
+    mova              m3, m2
+    pmaddubsw         m2, %5, [rsp + 32]
+    paddw             m0, m2
+    pmaddubsw         m2, %6, [rsp + 32]
+    paddw             m1, m2
+    pmaddubsw         m2, %7, [rsp + 64]
+    paddw             m0, m2
+    pmaddubsw         m2, %8, [rsp + 64]
+    paddw             m1, m2
+    pmaddubsw         m2, %3, [rsp + 96]
+    paddw             m0, m2
+    pmaddubsw         m2, %4, [rsp + 96]
+    paddw             m1, m2
+    pmulhrsw          m0, [scale_8]
+    pmulhrsw          m1, [scale_8]
+    packuswb          m0, m1
+    movu     [dstq + %10],      m0
+%else
+    pmaddwd           m0, %3, [rsp +  0]
+    pmaddwd           m1, %4, [rsp +  0]
+    movu              m2, [srcq + %9]
+    punpcklwd         %3, m3, m2
+    punpckhwd         %4, m3, m2
+    mova              m3, m2
+    pmaddwd           m2, %5, [rsp + 32]
+    paddd             m0, m2
+    pmaddwd           m2, %6, [rsp + 32]
+    paddd             m1, m2
+    pmaddwd           m2, %7, [rsp + 64]
+    paddd             m0, m2
+    pmaddwd           m2, %8, [rsp + 64]
+    paddd             m1, m2
+    pmaddwd           m2, %3, [rsp + 96]
+    paddd             m0, m2
+    pmaddwd           m2, %4, [rsp + 96]
+    paddd             m1, m2
+    psrad             m0, %2 - 8
+    psrad             m1, %2 - 8
+    packssdw          m0, m1
+    pmulhrsw          m0, [scale_%2]
+    pxor              m2, m2
+    pmaxsw            m0, m2
+    pminsw            m0, [max_pixels_%2]
+    movu     [dstq + %10],      m0
+%endif
+%endmacro
+
+%macro MC_8TAP_V_BODY_AVX2 3 ; row_macro, width, bitdepth
+    MC_8TAP_FILTER        %3, vf, 0
+    lea               r3srcq, [srcstrideq*3]
+    lea                  vfq, [dststrideq*3]
+    sub                 srcq, r3srcq
+    movu                  m0, [srcq]
+    movu                  m1, [srcq + srcstrideq]
+    movu                  m2, [srcq + srcstrideq*2]
+    movu                  m3, [srcq + r3srcq]
+%if %3 == 8
+    punpcklbw             m4, m0, m1
+    punpckhbw             m5, m0, m1
+    punpcklbw            m10, m1, m2
+    punpckhbw            m11, m1, m2
+    punpcklbw             m6, m2, m3
+    punpckhbw             m7, m2, m3
+%else
+    punpcklwd             m4, m0, m1
+    punpckhwd             m5, m0, m1
+    punpcklwd            m10, m1, m2
+    punpckhwd            m11, m1, m2
+    punpcklwd             m6, m2, m3
+    punpckhwd             m7, m2, m3
+%endif
+    lea                 srcq, [srcq + srcstrideq*4]
+    movu                  m0, [srcq]
+    movu                  m1, [srcq + srcstrideq]
+    movu                  m2, [srcq + srcstrideq*2]
+%if %3 == 8
+    punpcklbw            m12, m3, m0
+    punpckhbw            m13, m3, m0
+    punpcklbw             m8, m0, m1
+    punpckhbw             m9, m0, m1
+    punpcklbw            m14, m1, m2
+    punpckhbw            m15, m1, m2
+%else
+    punpcklwd            m12, m3, m0
+    punpckhwd            m13, m3, m0
+    punpcklwd             m8, m0, m1
+    punpckhwd             m9, m0, m1
+    punpcklwd            m14, m1, m2
+    punpckhwd            m15, m1, m2
+%endif
+    mova                  m3, m2
+    add                 srcq, r3srcq
+    sub              heightd, 6
+    jl .tail
+ALIGN 32
+.loop:
+    %1 %2, %3,  m4,  m5,  m6,  m7,  m8,  m9, 0,            0
+    %1 %2, %3, m10, m11, m12, m13, m14, m15, srcstrideq,   dststrideq
+    %1 %2, %3,  m6,  m7,  m8,  m9,  m4,  m5, 2*srcstrideq, 2*dststrideq
+    add                 srcq, r3srcq
+    add                 dstq, vfq
+    %1 %2, %3, m12, m13, m14, m15, m10, m11, 0,            0
+    %1 %2, %3,  m8,  m9,  m4,  m5,  m6,  m7, srcstrideq,   dststrideq
+    %1 %2, %3, m14, m15, m10, m11, m12, m13, 2*srcstrideq, 2*dststrideq
+    add                 srcq, r3srcq
+    add                 dstq, vfq
+    sub              heightd, 6
+    jge .loop
+.tail:
+    add              heightd, 6
+    jz .done
+    %1 %2, %3,  m4,  m5,  m6,  m7,  m8,  m9, 0,            0
+    dec              heightd
+    jz .done
+    %1 %2, %3, m10, m11, m12, m13, m14, m15, srcstrideq,   dststrideq
+    dec              heightd
+    jz .done
+    %1 %2, %3,  m6,  m7,  m8,  m9,  m4,  m5, 2*srcstrideq, 2*dststrideq
+    dec              heightd
+    jz .done
+    add                 srcq, r3srcq
+    add                 dstq, vfq
+    %1 %2, %3, m12, m13, m14, m15, m10, m11, 0,            0
+    dec              heightd
+    jz .done
+    %1 %2, %3,  m8,  m9,  m4,  m5,  m6,  m7, srcstrideq,   dststrideq
+.done:
+    RET
+%endmacro
+
 ; 2-row sliding-window vertical 4-tap AVX2 helpers (1 load & 2 punpcks/row instead of 4 loads & 4 punpcks)
 %macro MC_4TAP_V_ROW_AVX2 6 ; width, bitdepth, p_lo, p_hi, src_off, dst_off
 %if %2 == 8
@@ -1416,9 +1604,14 @@ cglobal %1_put_uni_8tap_h%2_%3, 6, 7, 16 , dst, dststride, src, srcstride, heigh
 ; void put_8tap_vX_X_X(int16_t *dst, ptrdiff_t dststride, const uint8_t *_src, ptrdiff_t srcstride,
 ;                      int height, const int8_t *hf, const int8_t *vf, int width)
 ; ******************************
+%if cpuflag(avx2)
+cglobal %1_put_8tap_v%2_%3, 7, 7, 16, 0 - 4*mmsize, dst, dststride, src, srcstride, height, r3src, vf
+    MC_8TAP_V_BODY_AVX2 MC_8TAP_V_ROW_AVX2, %2, %3
+%else
 cglobal %1_put_8tap_v%2_%3, 7, 8, 16, dst, dststride, src, srcstride, height, r3src, vf
     MC_8TAP_FILTER        %3, vf
     lea               r3srcq, [srcstrideq*3]
+ALIGN 16
 .loop:
     MC_8TAP_V_LOAD        %3, srcq, srcstride, %2, r7
     MC_8TAP_COMPUTE       %2, %3, 1
@@ -1428,15 +1621,21 @@ cglobal %1_put_8tap_v%2_%3, 7, 8, 16, dst, dststride, src, srcstride, height, r3
     PEL_10STORE%2       dstq, m0, m1
     LOOP_END             dst, src, srcstride
     RET
+%endif
 
 ; ******************************
 ; void put_uni_8tap_vX_X_X(int16_t *dst, ptrdiff_t dststride, const uint8_t *_src, ptrdiff_t srcstride,
 ;                       int height, const int8_t *hf, const int8_t *vf, int width)
 ; ******************************
+%if cpuflag(avx2)
+cglobal %1_put_uni_8tap_v%2_%3, 7, 7, 16, 0 - 4*mmsize, dst, dststride, src, srcstride, height, r3src, vf
+    MC_8TAP_V_BODY_AVX2 MC_UNI_8TAP_V_ROW_AVX2, %2, %3
+%else
 cglobal %1_put_uni_8tap_v%2_%3, 7, 9, 16, dst, dststride, src, srcstride, height, r3src, vf
     MC_8TAP_FILTER    %3, vf
     movdqa            m9, [scale_%3]
     lea           r3srcq, [srcstrideq*3]
+ALIGN 16
 .loop:
     MC_8TAP_V_LOAD    %3, srcq, srcstride, %2, r8
     MC_8TAP_COMPUTE   %2, %3
@@ -1450,6 +1649,7 @@ cglobal %1_put_uni_8tap_v%2_%3, 7, 9, 16, dst, dststride, src, srcstride, height
     dec          heightd                         ; cmp height
     jnz               .loop                      ; height loop
     RET
+%endif
 
 %endmacro
 
@@ -1806,8 +2006,487 @@ H2656PUT_8TAP_HV 8, 10
 H2656PUT_8TAP_HV 4, 12
 H2656PUT_8TAP_HV 8, 12
 
+; 8-bit w=16 1-YMM AVX2 MC kernels (shared by HEVC and VVC)
+%macro MC_4TAP_H16_EO8_AVX2 2 ; f01, f23 -> m0 = [8 even words | 8 odd words]
+    vmovdqu          xm0, [srcq - 1]
+    vinserti128       m0, m0, [srcq + 0], 1
+    vmovdqu          xm1, [srcq + 1]
+    vinserti128       m1, m1, [srcq + 2], 1
+    vpmaddubsw        m0, m0, %1
+    vpmaddubsw        m1, m1, %2
+    vpaddw            m0, m0, m1
+%endmacro
+
+%macro MC_8TAP_H16_EO8_AVX2 4 ; f01, f23, f45, f67 -> m0 = [8 even words | 8 odd words]
+    vmovdqu          xm0, [srcq - 3]
+    vinserti128       m0, m0, [srcq - 2], 1
+    vpmaddubsw        m0, m0, %1
+    vmovdqu          xm1, [srcq - 1]
+    vinserti128       m1, m1, [srcq + 0], 1
+    vpmaddubsw        m1, m1, %2
+    vpaddw            m0, m0, m1
+    vmovdqu          xm2, [srcq + 1]
+    vinserti128       m2, m2, [srcq + 2], 1
+    vpmaddubsw        m2, m2, %3
+    vmovdqu          xm3, [srcq + 3]
+    vinserti128       m3, m3, [srcq + 4], 1
+    vpmaddubsw        m3, m3, %4
+    vpaddw            m2, m2, m3
+    vpaddw            m0, m0, m2
+%endmacro
+
+%macro MC_8TAP_V16_2ROWS_AVX2 7 ; p0l, p0h, p1l, p1h, p2l, p2h, is_uni
+    vpmaddubsw        m0, m%1, m12
+    vpmaddubsw        m1, m%2, m12
+    vmovdqu          xm2, [srcq]
+    vinserti128       m3, m10, xm2, 1
+    vmovdqu         xm10, [srcq + srcstrideq]
+    vinserti128       m2, m2, xm10, 1
+    vpunpcklbw       m%1, m3, m2
+    vpunpckhbw       m%2, m3, m2
+    vpmaddubsw        m2, m%3, m13
+    vpmaddubsw        m3, m%4, m13
+    vpaddw            m0, m0, m2
+    vpaddw            m1, m1, m3
+    vpmaddubsw        m2, m%5, m14
+    vpmaddubsw        m3, m%6, m14
+    vpaddw            m0, m0, m2
+    vpaddw            m1, m1, m3
+    vpmaddubsw        m2, m%1, m15
+    vpmaddubsw        m3, m%2, m15
+    vpaddw            m0, m0, m2
+    vpaddw            m1, m1, m3
+%if %7 == 0
+    vperm2i128        m2, m0, m1, q0301
+    vinserti128       m0, m0, xm1, 1
+    vmovdqu       [dstq], m0
+    vmovdqu [dstq + dststrideq], m2
+%else
+    vpmulhrsw         m0, m0, m11
+    vpmulhrsw         m1, m1, m11
+    vpackuswb         m0, m0, m1
+    vmovdqu       [dstq], xm0
+    vextracti128 [dstq + dststrideq], m0, 1
+%endif
+%endmacro
+
+%macro MC_8TAP_V16_1ROW_AVX2 7 ; p0l, p0h, p1l, p1h, p2l, p2h, is_uni
+    vpmaddubsw       xm0, xm%1, xm12
+    vpmaddubsw       xm1, xm%2, xm12
+    vmovdqu          xm2, [srcq]
+    vpunpcklbw       xm3, xm10, xm2
+    vpunpckhbw       xm2, xm10, xm2
+    vpmaddubsw       xm3, xm3, xm15
+    vpmaddubsw       xm2, xm2, xm15
+    vpaddw           xm0, xm0, xm3
+    vpaddw           xm1, xm1, xm2
+    vpmaddubsw       xm2, xm%3, xm13
+    vpmaddubsw       xm3, xm%4, xm13
+    vpaddw           xm0, xm0, xm2
+    vpaddw           xm1, xm1, xm3
+    vpmaddubsw       xm2, xm%5, xm14
+    vpmaddubsw       xm3, xm%6, xm14
+    vpaddw           xm0, xm0, xm2
+    vpaddw           xm1, xm1, xm3
+%if %7 == 0
+    vmovdqu       [dstq], xm0
+    vmovdqu    [dstq+16], xm1
+%else
+    vpmulhrsw        xm0, xm0, xm11
+    vpmulhrsw        xm1, xm1, xm11
+    vpackuswb        xm0, xm0, xm1
+    vmovdqu       [dstq], xm0
+%endif
+%endmacro
+
+%macro H2656PUT_W16_8_AVX2 0
+cglobal h2656_put_pixels16_8, 5, 5, 2, dst, dststride, src, srcstride, height
+    sub          heightd, 2
+    jl .tail
+ALIGN 16
+.loop:
+    pmovzxbw          m0, [srcq]
+    pmovzxbw          m1, [srcq + srcstrideq]
+    psllw             m0, 6
+    psllw             m1, 6
+    movu          [dstq], m0
+    movu [dstq + dststrideq], m1
+    lea             srcq, [srcq + srcstrideq*2]
+    lea             dstq, [dstq + dststrideq*2]
+    sub          heightd, 2
+    jge .loop
+.tail:
+    test         heightd, 1
+    jz .done
+    pmovzxbw          m0, [srcq]
+    psllw             m0, 6
+    movu          [dstq], m0
+.done:
+    RET
+
+cglobal h2656_put_uni_pixels16_8, 5, 5, 2, dst, dststride, src, srcstride, height
+    sub          heightd, 2
+    jl .tail
+ALIGN 16
+.loop:
+    movu             xm0, [srcq]
+    movu             xm1, [srcq + srcstrideq]
+    movu          [dstq], xm0
+    movu [dstq + dststrideq], xm1
+    lea             srcq, [srcq + srcstrideq*2]
+    lea             dstq, [dstq + dststrideq*2]
+    sub          heightd, 2
+    jge .loop
+.tail:
+    test         heightd, 1
+    jz .done
+    movu             xm0, [srcq]
+    movu          [dstq], xm0
+.done:
+    RET
+
+cglobal h2656_put_4tap_h16_8, 6, 6, 6, dst, dststride, src, srcstride, height, hf
+    MC_4TAP_FILTER     8, hf, m4, m5
+    mova              m3, [pb_interleave_eo16]
+ALIGN 16
+.loop:
+    MC_4TAP_H16_EO8_AVX2 m4, m5
+    vpermq            m0, m0, 0xD8
+    vpshufb           m0, m0, m3
+    movu          [dstq], m0
+    LOOP_END         dst, src, srcstride
+    RET
+
+cglobal h2656_put_uni_4tap_h16_8, 6, 6, 6, dst, dststride, src, srcstride, height, hf
+    MC_4TAP_FILTER     8, hf, m4, m5
+    mova              m2, [scale_8]
+    mova             xm3, [pb_interleave_eo8]
+ALIGN 16
+.loop:
+    MC_4TAP_H16_EO8_AVX2 m4, m5
+    vpmulhrsw         m0, m0, m2
+    vextracti128     xm1, m0, 1
+    vpackuswb        xm0, xm0, xm1
+    vpshufb          xm0, xm0, xm3
+    movu          [dstq], xm0
+    add             dstq, dststrideq
+    add             srcq, srcstrideq
+    dec          heightd
+    jnz .loop
+    RET
+
+cglobal h2656_put_4tap_v16_8, 7, 7, 9, dst, dststride, src, srcstride, height, r3src, vf
+    sub             srcq, srcstrideq
+    MC_4TAP_FILTER     8, vf, m7, m8
+    movu             xm0, [srcq]
+    movu             xm1, [srcq + srcstrideq]
+    movu             xm6, [srcq + srcstrideq*2]
+    vinserti128       m2, m0, xm1, 1
+    vinserti128       m3, m1, xm6, 1
+    vpunpcklbw        m4, m2, m3
+    vpunpckhbw        m5, m2, m3
+    lea           r3srcq, [srcstrideq*3]
+    add             srcq, r3srcq
+    sub          heightd, 2
+    jl .tail
+ALIGN 32
+.loop:
+    vpmaddubsw        m0, m4, m7
+    vpmaddubsw        m1, m5, m7
+    vmovdqu          xm2, [srcq]
+    vinserti128       m3, m6, xm2, 1
+    vmovdqu          xm6, [srcq + srcstrideq]
+    vinserti128       m2, m2, xm6, 1
+    vpunpcklbw        m4, m3, m2
+    vpunpckhbw        m5, m3, m2
+    vpmaddubsw        m2, m4, m8
+    vpmaddubsw        m3, m5, m8
+    vpaddw            m0, m0, m2
+    vpaddw            m1, m1, m3
+    vperm2i128        m2, m0, m1, q0301
+    vinserti128       m0, m0, xm1, 1
+    vmovdqu       [dstq], m0
+    vmovdqu [dstq + dststrideq], m2
+    lea             dstq, [dstq + dststrideq*2]
+    lea             srcq, [srcq + srcstrideq*2]
+    sub          heightd, 2
+    jge .loop
+.tail:
+    test         heightd, 1
+    jz .done
+    vmovdqu          xm2, [srcq]
+    vpunpcklbw       xm3, xm6, xm2
+    vpunpckhbw       xm2, xm6, xm2
+    vpmaddubsw       xm0, xm4, xm7
+    vpmaddubsw       xm1, xm5, xm7
+    vpmaddubsw       xm3, xm3, xm8
+    vpmaddubsw       xm2, xm2, xm8
+    vpaddw           xm0, xm0, xm3
+    vpaddw           xm1, xm1, xm2
+    vmovdqu       [dstq], xm0
+    vmovdqu    [dstq+16], xm1
+.done:
+    RET
+
+cglobal h2656_put_uni_4tap_v16_8, 7, 7, 10, dst, dststride, src, srcstride, height, r3src, vf
+    mova              m9, [scale_8]
+    sub             srcq, srcstrideq
+    MC_4TAP_FILTER     8, vf, m7, m8
+    movu             xm0, [srcq]
+    movu             xm1, [srcq + srcstrideq]
+    movu             xm6, [srcq + srcstrideq*2]
+    vinserti128       m2, m0, xm1, 1
+    vinserti128       m3, m1, xm6, 1
+    vpunpcklbw        m4, m2, m3
+    vpunpckhbw        m5, m2, m3
+    lea           r3srcq, [srcstrideq*3]
+    add             srcq, r3srcq
+    sub          heightd, 2
+    jl .tail
+ALIGN 32
+.loop:
+    vpmaddubsw        m0, m4, m7
+    vpmaddubsw        m1, m5, m7
+    vmovdqu          xm2, [srcq]
+    vinserti128       m3, m6, xm2, 1
+    vmovdqu          xm6, [srcq + srcstrideq]
+    vinserti128       m2, m2, xm6, 1
+    vpunpcklbw        m4, m3, m2
+    vpunpckhbw        m5, m3, m2
+    vpmaddubsw        m2, m4, m8
+    vpmaddubsw        m3, m5, m8
+    vpaddw            m0, m0, m2
+    vpaddw            m1, m1, m3
+    vpmulhrsw         m0, m0, m9
+    vpmulhrsw         m1, m1, m9
+    vpackuswb         m0, m0, m1
+    vmovdqu       [dstq], xm0
+    vextracti128 [dstq + dststrideq], m0, 1
+    lea             dstq, [dstq + dststrideq*2]
+    lea             srcq, [srcq + srcstrideq*2]
+    sub          heightd, 2
+    jge .loop
+.tail:
+    test         heightd, 1
+    jz .done
+    vmovdqu          xm2, [srcq]
+    vpunpcklbw       xm3, xm6, xm2
+    vpunpckhbw       xm2, xm6, xm2
+    vpmaddubsw       xm0, xm4, xm7
+    vpmaddubsw       xm1, xm5, xm7
+    vpmaddubsw       xm3, xm3, xm8
+    vpmaddubsw       xm2, xm2, xm8
+    vpaddw           xm0, xm0, xm3
+    vpaddw           xm1, xm1, xm2
+    vpmulhrsw        xm0, xm0, xm9
+    vpmulhrsw        xm1, xm1, xm9
+    vpackuswb        xm0, xm0, xm1
+    vmovdqu       [dstq], xm0
+.done:
+    RET
+
+cglobal h2656_put_4tap_hv16_8, 7, 8, 16, dst, dststride, src, srcstride, height, hf, vf, r3src
+    sub             srcq, srcstrideq
+    MC_4TAP_HV_FILTER  8
+    mova              m8, [pb_interleave_eo16]
+    MC_4TAP_H16_EO8_AVX2 m14, m15
+    mova              m4, m0
+    add             srcq, srcstrideq
+    MC_4TAP_H16_EO8_AVX2 m14, m15
+    mova              m5, m0
+    add             srcq, srcstrideq
+    MC_4TAP_H16_EO8_AVX2 m14, m15
+    mova              m6, m0
+    add             srcq, srcstrideq
+ALIGN 32
+.loop:
+    MC_4TAP_H16_EO8_AVX2 m14, m15
+    mova              m7, m0
+    punpcklwd         m0, m4, m5
+    punpcklwd         m2, m6, m7
+    punpckhwd         m1, m4, m5
+    punpckhwd         m3, m6, m7
+    pmaddwd           m0, m12
+    pmaddwd           m2, m13
+    paddd             m0, m2
+    psrad             m0, 6
+    pmaddwd           m1, m12
+    pmaddwd           m3, m13
+    paddd             m1, m3
+    psrad             m1, 6
+    packssdw          m0, m1
+    vpermq            m0, m0, 0xD8
+    vpshufb           m0, m0, m8
+    movu          [dstq], m0
+    mova              m4, m5
+    mova              m5, m6
+    mova              m6, m7
+    LOOP_END         dst, src, srcstride
+    RET
+
+cglobal h2656_put_uni_4tap_hv16_8, 7, 8, 16, dst, dststride, src, srcstride, height, hf, vf, r3src
+    sub             srcq, srcstrideq
+    MC_4TAP_HV_FILTER  8
+    mova              m8, [scale_8]
+    mova             xm9, [pb_interleave_eo8]
+    MC_4TAP_H16_EO8_AVX2 m14, m15
+    mova              m4, m0
+    add             srcq, srcstrideq
+    MC_4TAP_H16_EO8_AVX2 m14, m15
+    mova              m5, m0
+    add             srcq, srcstrideq
+    MC_4TAP_H16_EO8_AVX2 m14, m15
+    mova              m6, m0
+    add             srcq, srcstrideq
+ALIGN 32
+.loop:
+    MC_4TAP_H16_EO8_AVX2 m14, m15
+    mova              m7, m0
+    punpcklwd         m0, m4, m5
+    punpcklwd         m2, m6, m7
+    punpckhwd         m1, m4, m5
+    punpckhwd         m3, m6, m7
+    pmaddwd           m0, m12
+    pmaddwd           m2, m13
+    paddd             m0, m2
+    psrad             m0, 6
+    pmaddwd           m1, m12
+    pmaddwd           m3, m13
+    paddd             m1, m3
+    psrad             m1, 6
+    packssdw          m0, m1
+    pmulhrsw          m0, m8
+    vextracti128     xm1, m0, 1
+    packuswb         xm0, xm1
+    pshufb           xm0, xm9
+    movu          [dstq], xm0
+    mova              m4, m5
+    mova              m5, m6
+    mova              m6, m7
+    add             dstq, dststrideq
+    add             srcq, srcstrideq
+    dec          heightd
+    jnz .loop
+    RET
+
+cglobal h2656_put_8tap_h16_8, 6, 6, 9, dst, dststride, src, srcstride, height, hf
+    VPBROADCASTW      m4, [hfq + 0 * 2]
+    VPBROADCASTW      m5, [hfq + 1 * 2]
+    VPBROADCASTW      m6, [hfq + 2 * 2]
+    VPBROADCASTW      m7, [hfq + 3 * 2]
+    mova              m8, [pb_interleave_eo16]
+ALIGN 16
+.loop:
+    MC_8TAP_H16_EO8_AVX2 m4, m5, m6, m7
+    vpermq            m0, m0, 0xD8
+    vpshufb           m0, m0, m8
+    movu          [dstq], m0
+    LOOP_END         dst, src, srcstride
+    RET
+
+cglobal h2656_put_uni_8tap_h16_8, 6, 6, 10, dst, dststride, src, srcstride, height, hf
+    VPBROADCASTW      m4, [hfq + 0 * 2]
+    VPBROADCASTW      m5, [hfq + 1 * 2]
+    VPBROADCASTW      m6, [hfq + 2 * 2]
+    VPBROADCASTW      m7, [hfq + 3 * 2]
+    mova              m8, [scale_8]
+    mova             xm9, [pb_interleave_eo8]
+ALIGN 16
+.loop:
+    MC_8TAP_H16_EO8_AVX2 m4, m5, m6, m7
+    vpmulhrsw         m0, m0, m8
+    vextracti128     xm1, m0, 1
+    vpackuswb        xm0, xm0, xm1
+    vpshufb          xm0, xm0, xm9
+    movu          [dstq], xm0
+    add             dstq, dststrideq
+    add             srcq, srcstrideq
+    dec          heightd
+    jnz .loop
+    RET
+
+%macro MC_8TAP_V16_8_BODY_AVX2 1 ; is_uni
+    MC_8TAP_FILTER     8, vf
+%if %1 != 0
+    mova             m11, [scale_8]
+%endif
+    lea           r3srcq, [srcstrideq*3]
+    sub             srcq, r3srcq
+    vmovdqu          xm0, [srcq]
+    vmovdqu          xm1, [srcq + srcstrideq]
+    vmovdqu          xm2, [srcq + srcstrideq*2]
+    vmovdqu          xm3, [srcq + r3srcq]
+    vinserti128       m0, m0, xm1, 1
+    vinserti128       m1, m1, xm2, 1
+    vpunpcklbw        m4, m0, m1
+    vpunpckhbw        m5, m0, m1
+    lea             srcq, [srcq + srcstrideq*4]
+    vmovdqu          xm0, [srcq]
+    vinserti128       m2, m2, xm3, 1
+    vinserti128       m3, m3, xm0, 1
+    vpunpcklbw        m6, m2, m3
+    vpunpckhbw        m7, m2, m3
+    vmovdqu          xm1, [srcq + srcstrideq]
+    vmovdqu         xm10, [srcq + srcstrideq*2]
+    vinserti128       m0, m0, xm1, 1
+    vinserti128       m1, m1, xm10, 1
+    vpunpcklbw        m8, m0, m1
+    vpunpckhbw        m9, m0, m1
+    add             srcq, r3srcq
+    sub          heightd, 6
+    jl .tail
+ALIGN 32
+.loop:
+    MC_8TAP_V16_2ROWS_AVX2 4, 5, 6, 7, 8, 9, %1
+    lea             srcq, [srcq + srcstrideq*2]
+    lea             dstq, [dstq + dststrideq*2]
+    MC_8TAP_V16_2ROWS_AVX2 6, 7, 8, 9, 4, 5, %1
+    lea             srcq, [srcq + srcstrideq*2]
+    lea             dstq, [dstq + dststrideq*2]
+    MC_8TAP_V16_2ROWS_AVX2 8, 9, 4, 5, 6, 7, %1
+    lea             srcq, [srcq + srcstrideq*2]
+    lea             dstq, [dstq + dststrideq*2]
+    sub          heightd, 6
+    jge .loop
+.tail:
+    add          heightd, 6
+    jz .done
+    cmp          heightd, 2
+    jl .tail1_0
+    MC_8TAP_V16_2ROWS_AVX2 4, 5, 6, 7, 8, 9, %1
+    lea             srcq, [srcq + srcstrideq*2]
+    lea             dstq, [dstq + dststrideq*2]
+    sub          heightd, 2
+    jz .done
+    cmp          heightd, 2
+    jl .tail1_1
+    MC_8TAP_V16_2ROWS_AVX2 6, 7, 8, 9, 4, 5, %1
+    lea             srcq, [srcq + srcstrideq*2]
+    lea             dstq, [dstq + dststrideq*2]
+    sub          heightd, 2
+    jz .done
+    MC_8TAP_V16_1ROW_AVX2  8, 9, 4, 5, 6, 7, %1
+    RET
+.tail1_0:
+    MC_8TAP_V16_1ROW_AVX2  4, 5, 6, 7, 8, 9, %1
+    RET
+.tail1_1:
+    MC_8TAP_V16_1ROW_AVX2  6, 7, 8, 9, 4, 5, %1
+.done:
+    RET
+%endmacro
+
+cglobal h2656_put_8tap_v16_8, 7, 7, 16, dst, dststride, src, srcstride, height, r3src, vf
+    MC_8TAP_V16_8_BODY_AVX2 0
+
+cglobal h2656_put_uni_8tap_v16_8, 7, 7, 16, dst, dststride, src, srcstride, height, r3src, vf
+    MC_8TAP_V16_8_BODY_AVX2 1
+%endmacro
+
 %if HAVE_AVX2_EXTERNAL
 INIT_YMM avx2
+
+H2656PUT_W16_8_AVX2
 
 H2656PUT_PIXELS  32, 8
 H2656PUT_PIXELS  16, 10

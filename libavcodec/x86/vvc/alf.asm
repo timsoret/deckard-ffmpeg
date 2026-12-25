@@ -23,13 +23,13 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA 32
+SECTION_RODATA 64
 
 %macro PARAM_SHUFFE 1
 %assign i (%1  * 2)
 %assign j ((i + 1) << 8) + (i)
 param_shuffe_ %+ %1:
-%rep 2
+%rep 4
     times 4 dw j
     times 4 dw (j + 0x0808)
 %endrep
@@ -40,16 +40,25 @@ PARAM_SHUFFE 1
 PARAM_SHUFFE 2
 PARAM_SHUFFE 3
 
-CLASSIFY_SHUFFE: times 2    db 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13
+perm_luma_0ab: dq 0, 3, 6, 9, 12, 15,  0,  0
+perm_luma_0c:  dq 0, 1, 2, 3,  4,  5, 10, 13
+perm_luma_1ab: dq 1, 4, 7, 10, 13, 0,  0,  0
+perm_luma_1c:  dq 0, 1, 2, 3,  4,  8, 11, 14
+perm_luma_2ab: dq 2, 5, 8, 11, 14, 0,  0,  0
+perm_luma_2c:  dq 0, 1, 2, 3,  4,  9, 12, 15
+
+CLASSIFY_SHUFFE: times 4    db 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13
 ARG_VAR_SHUFFE: times 2     db 0, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 4
 
 cextern pd_64
-dd448: times 8             dd 512 - 64
-dw3:  times 8              dd 3
-dw5:  times 8              dd 5
-dd15: times 8              dd 15
-pw_ones: times 16          dw 1
-pw_ff:   times 16          dw 0x00ff
+dd448:     times 16        dd 512 - 64
+dw3:       times 8         dd 3
+dw5:       times 8         dd 5
+dd15:      times 8         dd 15
+pw_ones:   times 32        dw 1
+pw_ff:     times 32        dw 0x00ff
+pw_max_10: times 32        dw 1023
+pw_max_12: times 32        dw 4095
 
 SECTION .text
 
@@ -126,8 +135,89 @@ SECTION .text
 %endif
 %endmacro
 
+; ALF_CLIP_SUM_MEM(param_idx, mem_bot, mem_top, dst_reg) - direct addressing for no-VB fast path
+%macro ALF_CLIP_SUM_MEM 4
+    %assign %%i (%1 % 4)
+    %assign %%k (%1 / 4 + 6)
+    %define %%clips m %+ %%k
+
+    LOAD_PIXELS      m10, %2
+    LOAD_PIXELS       m9, %3
+    pshufb           m12, %%clips, [param_shuffe_ %+ %%i]
+    psubw            m11, m14, m12
+    psubw             m9, m2
+    CLIPW             m9, m11, m12
+    psubw            m10, m2
+    CLIPW            m10, m11, m12
+    paddw             %4, m9, m10
+%endmacro
+
+%macro FILTER_PAIR_MEM 6 ; idx0, bot0, top0, idx1, bot1, top1
+    %assign %%i (%1 % 4)
+    %assign %%j (%1 / 4 + 3)
+    %define %%filters m %+ %%j
+
+    ALF_CLIP_SUM_MEM  %1, %2, %3, m13
+    ALF_CLIP_SUM_MEM  %4, %5, %6, m9
+
+    punpcklwd        m10, m13, m9
+    punpckhwd        m13, m13, m9
+%if %%i == 0
+    pshufd           m11, %%filters, q0000
+    pshufd           m12, %%filters, q2222
+%else
+    pshufd           m11, %%filters, q1111
+    pshufd           m12, %%filters, q3333
+%endif
+    pmaddwd          m10, m11
+    pmaddwd          m13, m12
+    paddd             m0, m10
+    paddd             m1, m13
+%endmacro
+
+%macro FILTER_LUMA_NOVB 0
+    vpbroadcastd      m0, [pd_64]
+    vpbroadcastd      m1, [pd_64]
+    FILTER_PAIR_MEM    0, [srcq + s1q],                   [s2q],                         1, [srcq + 2*src_strideq + 1*ps], [s2q + src_strideq - 1*ps]
+    FILTER_PAIR_MEM    2, [srcq + 2*src_strideq],         [s2q + src_strideq],           3, [srcq + 2*src_strideq - 1*ps], [s2q + src_strideq + 1*ps]
+    FILTER_PAIR_MEM    4, [srcq + src_strideq + 2*ps],    [s2q + 2*src_strideq - 2*ps],  5, [srcq + src_strideq + 1*ps],   [s2q + 2*src_strideq - 1*ps]
+    FILTER_PAIR_MEM    6, [srcq + src_strideq],           [s2q + 2*src_strideq],         7, [srcq + src_strideq - 1*ps],   [s2q + 2*src_strideq + 1*ps]
+    FILTER_PAIR_MEM    8, [srcq + src_strideq - 2*ps],    [s2q + 2*src_strideq + 2*ps],  9, [srcq + 3*ps],                 [srcq - 3*ps]
+    FILTER_PAIR_MEM   10, [srcq + 2*ps],                  [srcq - 2*ps],                11, [srcq + 1*ps],                 [srcq - 1*ps]
+    psrad             m0, 7
+    psrad             m1, 7
+    packssdw          m0, m0, m1
+%endmacro
+
+%macro FILTER_16x4_NOVB 2 ; width, step_bytes
+    mov              s2q, srcq
+    sub              s2q, s1q
+    mov               xd, 4
+%%loop_y:
+    LOAD_PIXELS       m2, [srcq]
+    FILTER_LUMA_NOVB
+    paddsw            m0, m2
+%if ps != 1
+    CLIPW             m0, m14, m15
+%endif
+    STORE_PIXELS    dstq, 0, %1, 2
+    add             srcq, src_strideq
+    add              s2q, src_strideq
+    add             dstq, dst_strideq
+    dec               xd
+    jnz %%loop_y
+%ifnidn %2, 0
+    mov               xq, src_strideq
+    neg               xq
+    lea             srcq, [srcq + xq * 4 + %2]
+    mov               xq, dst_strideq
+    neg               xq
+    lea             dstq, [dstq + xq * 4 + %2]
+%endif
+%endmacro
+
 ; ALF_CLIP_SUM(param_idx, bottom, top, byte_offset, dst_reg)
-; input:   m2 (center pixel), m6..m8 (clips), m14 (0 when ps != 1 || UNIX64)
+; input:   m2 (center pixel), m6..m8 (clips), m14 (0)
 ; output:  dst_reg = clip(top - c, -clip, +clip) + clip(bot - c, -clip, +clip)
 ; tmp:     m9..m12
 %macro ALF_CLIP_SUM 5
@@ -138,12 +228,7 @@ SECTION .text
     LOAD_PIXELS      m10, [%2 + %4]
     LOAD_PIXELS       m9, [%3 - %4]
     pshufb           m12, %%clips, [param_shuffe_ %+ %%i]    ;clip
-%if ps != 1 || UNIX64
     psubw            m11, m14, m12                           ;-clip
-%else
-    pxor             m11, m11
-    psubw            m11, m12                                ;-clip
-%endif
     psubw             m9, m2
     CLIPW             m9, m11, m12
     psubw            m10, m2
@@ -443,6 +528,109 @@ SECTION .text
 %endif
 %endmacro
 
+; Fast Same-ISA AVX2 Chroma filter: hoisted filters/clips, row-streaming loop, hoisted per-row VB
+%macro CHROMA_PAIR_AVX2 7 ; cA, botA, topA, cB, botB, topB, filt_off
+    LOAD_PIXELS       m3, %2
+    LOAD_PIXELS       m4, %3
+    psubw             m5, m14, %1
+    psubw             m3, m2
+    psubw             m4, m2
+    CLIPW             m3, m5, %1
+    CLIPW             m4, m5, %1
+    paddw             m3, m4
+
+    LOAD_PIXELS      m12, %5
+    LOAD_PIXELS      m13, %6
+    psubw             m5, m14, %4
+    psubw            m12, m2
+    psubw            m13, m2
+    CLIPW            m12, m5, %4
+    CLIPW            m13, m5, %4
+    paddw            m12, m13
+
+    vpbroadcastd     m13, [filterq + %7]
+    punpcklwd         m4, m3, m12
+    punpckhwd         m3, m3, m12
+    pmaddwd           m4, m13
+    pmaddwd           m3, m13
+    paddd             m0, m4
+    paddd             m1, m3
+%endmacro
+
+%macro CHROMA_ROW_COMPUTE_AVX2 1 ; near_vb (0 or 1)
+    LOAD_PIXELS       m2, [srcq + xq]
+    vpbroadcastd      m0, [pd_64]
+    mova              m1, m0
+    CHROMA_PAIR_AVX2  m6, [s3q + xq],          [s4q + xq],          m7, [s1q + xq + 1*ps],  [s2q + xq - 1*ps], 0
+    CHROMA_PAIR_AVX2  m8, [s1q + xq],          [s2q + xq],          m9, [s1q + xq - 1*ps],  [s2q + xq + 1*ps], 4
+    CHROMA_PAIR_AVX2 m10, [srcq + xq + 2*ps],  [srcq + xq - 2*ps], m11, [srcq + xq + 1*ps], [srcq + xq - 1*ps], 8
+%if %1 == 0
+    psrad             m0, 7
+    psrad             m1, 7
+%else
+    vpbroadcastd      m3, [dd448]
+    paddd             m0, m3
+    paddd             m1, m3
+    psrad             m0, 10
+    psrad             m1, 10
+%endif
+    packssdw          m0, m0, m1
+    paddsw            m0, m2
+%if ps != 1
+    CLIPW             m0, m14, m15
+%endif
+%endmacro
+
+%macro CHROMA_ROW_LOOP_AVX2 1 ; near_vb
+    xor               xq, xq
+    mov           clipd, widthd
+    cmp           clipd, 16
+    jl %%tail
+ALIGN 16
+%%w16:
+    CHROMA_ROW_COMPUTE_AVX2 %1
+%if ps == 1
+    vextracti128     xm2, m0, 1
+    packuswb         xm0, xm2
+    movu     [dstq + xq], xm0
+%else
+    movu     [dstq + xq], m0
+%endif
+    add               xq, 16 * ps
+    sub           clipd, 16
+    cmp           clipd, 16
+    jge %%w16
+%%tail:
+    test          clipd, clipd
+    jz %%row_done
+    CHROMA_ROW_COMPUTE_AVX2 %1
+%if ps == 1
+    packuswb          m0, m0
+%endif
+    cmp           clipd, 8
+    jl %%w4
+%if ps == 2
+    movu     [dstq + xq], xm0
+%else
+    movq     [dstq + xq], xm0
+%endif
+    je %%row_done
+    vextracti128     xm0, m0, 1
+%if ps == 2
+    movq [dstq + xq + 8*ps], xm0
+%else
+    movd [dstq + xq + 8], xm0
+%endif
+    jmp %%row_done
+%%w4:
+%if ps == 2
+    movq     [dstq + xq], xm0
+%else
+    movd     [dstq + xq], xm0
+%endif
+%%row_done:
+%endmacro
+
 ; FILTER(bd, luma/chroma, bd of implementation to use)
 %macro ALF_FILTER 3
 %ifidn %2, luma
@@ -459,23 +647,62 @@ SECTION .text
 ; ******************************
 cglobal vvc_alf_filter_%2_%1
 %if !LUMA
-; chroma does not use registers m5 and m8. Swap them to reduce the amount
-; of nonvolatile registers on Win64. It also reduces codesize generally
-; as encodings with high registers (m8-m15) take more bytes.
     %if ps != 1
-        SWAP 5,15
-        SWAP 8,14
-    %else
-        SWAP 5,12
-        SWAP 8,13
+        SWAP 5, 15
+        pcmpeqw         m15, m15
+        psrlw           m15, 16 - %1
     %endif
-%elif WIN64 && (ps != 1)
-; Swap m5 and m15, so that the register for the maximum pixel value
-; ends up in a volatile register
+%if %1 != %3
+    jmp vvc_alf_filter_%2_%3_prologue
+%else
+vvc_alf_filter_%2_%1_prologue:
+    PROLOGUE 9, 14, 15 + (ps != 1), dst, dst_stride, src, src_stride, width, height, filter, clip, vb_pos, \
+        x, s1, s2, s3, s4
+    vpbroadcastw      m6, [clipq +  0]
+    vpbroadcastw      m7, [clipq +  2]
+    vpbroadcastw      m8, [clipq +  4]
+    vpbroadcastw      m9, [clipq +  6]
+    vpbroadcastw     m10, [clipq +  8]
+    vpbroadcastw     m11, [clipq + 10]
+    pxor             m14, m14
+.loop_h:
+    lea              s1q, [srcq + src_strideq]
+    lea              s3q, [s1q  + src_strideq]
+    mov               xq, src_strideq
+    neg               xq
+    lea              s2q, [srcq + xq]
+    lea              s4q, [s2q  + xq]
+    lea            clipd, [vb_posd + 1]
+    cmp            clipd, 3
+    ja .row_novb
+    cmp            clipd, 1
+    je .row_nearvb
+    cmp            clipd, 2
+    je .row_nearvb
+    mov              s3q, s1q
+    mov              s4q, s2q
+.row_novb:
+    CHROMA_ROW_LOOP_AVX2 0
+    jmp .next_row
+.row_nearvb:
+    mov              s1q, srcq
+    mov              s2q, srcq
+    mov              s3q, srcq
+    mov              s4q, srcq
+    CHROMA_ROW_LOOP_AVX2 1
+.next_row:
+    add             srcq, src_strideq
+    add             dstq, dst_strideq
+    dec          vb_posd
+    dec          heightd
+    jnz .loop_h
+    RET
+%endif
+%else ; LUMA
+%if WIN64 && (ps != 1)
     SWAP 5,15
 %endif
 %if ps != 1
-  ; create pw_pixelmax for clipping
   pcmpeqw         m15, m15
   psrlw           m15, 16 - %1
 %endif
@@ -484,17 +711,41 @@ cglobal vvc_alf_filter_%2_%1
     jmp vvc_alf_filter_%2_%3_prologue
 %else
 vvc_alf_filter_%2_%1_prologue:
-    PROLOGUE 9, 14+LUMA, UNIX64 ? 16 : (12+2*(ps!=1)+2*LUMA), dst, dst_stride, src, src_stride, width, height, filter, clip, vb_pos, \
+    PROLOGUE 9, 15, 15 + (ps != 1), dst, dst_stride, src, src_stride, width, height, filter, clip, vb_pos, \
     x, s1, s2, s3, s4, s5
-%if ps != 1 || UNIX64
     pxor             m14, m14
-%endif
 
 .loop:
     push            srcq
     push            dstq
     push          widthq
 
+    cmp          vb_posd, 0
+    je          .band_vb
+    cmp          vb_posd, 4
+    je          .band_vb
+
+    lea              s1q, [src_strideq * 2 + src_strideq]
+    .loop_w_novb:
+        cmp       widthd, 16
+        jl .loop_w_novb_end
+        LOAD_PARAMS
+        FILTER_16x4_NOVB 16, 16 * ps
+        sub       widthd, 16
+        jmp .loop_w_novb
+    .loop_w_novb_end:
+    cmp           widthd, 0
+    je            .w_end
+SAVE_MM_PERMUTATION
+INIT_XMM cpuname
+LOAD_MM_PERMUTATION
+    LOAD_PARAMS
+    FILTER_16x4_NOVB widthd, 0
+INIT_YMM cpuname
+LOAD_MM_PERMUTATION
+    jmp           .w_end
+
+.band_vb:
     .loop_w:
         cmp       widthd, 16
         jl   .loop_w_end
@@ -509,16 +760,13 @@ vvc_alf_filter_%2_%1_prologue:
     cmp           widthd, 0
     je            .w_end
 
-%if LUMA
 SAVE_MM_PERMUTATION
 INIT_XMM cpuname
 LOAD_MM_PERMUTATION
-%endif
     LOAD_PARAMS
     FILTER_16x4  widthd, 0
-%if LUMA
 INIT_YMM cpuname
-%endif
+LOAD_MM_PERMUTATION
 
 .w_end:
 
@@ -532,6 +780,7 @@ INIT_YMM cpuname
     sub          heightd, 4
     jg             .loop
     RET
+%endif
 %endif
 %endmacro
 
@@ -549,7 +798,7 @@ INIT_YMM cpuname
 ;      ptrdiff_t src_stride,  intptr_t width, intptr_t height, intptr_t vb_pos);
 ; ******************************
 %macro ALF_CLASSIFY_GRAD 1
-cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12 + 4 * (ps == 1), gradient_sum, src, src_stride, width, height, vb_pos, \
+cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 13 + 3 * (ps == 1), gradient_sum, src, src_stride, width, height, vb_pos, \
     x, y, s0, s1, s2, s3, vb_pos_below, src_stride3
 
     lea         src_stride3q, [src_strideq * 2 + src_strideq]
@@ -566,6 +815,8 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12 + 4 * (ps == 1), gradient_sum, sr
 %if ps == 1
     mova                 m12, [pw_ff]
     mova                 m13, [pw_ones]
+%else
+    mova                 m12, [pw_ones]
 %endif
     xor                   yd, yd
 
@@ -584,6 +835,7 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12 + 4 * (ps == 1), gradient_sum, sr
     sub               widthd, 32
     cmp                   xd, widthd
     jg .loop_w16_prep
+ALIGN 32
     .loop_w32:
         ; Process 32x2 pixels directly from raw bytes (0 pmovzxbw, 0 pblendw, 0 pshufb!)
         movu              m0, [s0q + xq]
@@ -683,6 +935,7 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12 + 4 * (ps == 1), gradient_sum, sr
     jge .loop_w_done
     punpckhwd           xm11, xm11                     ; [v7,v7, h7,h7, d0_7,d0_7, d1_7,d1_7]
 %endif
+ALIGN 32
     .loop_w:
         LOAD_PIXELS       m0, [s0q + xq * ps]
         LOAD_PIXELS       m1, [s1q + xq * ps]
@@ -725,21 +978,37 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12 + 4 * (ps == 1), gradient_sum, sr
         pabsw             m4, m4                       ; di1
 
         ; Replace 4x 3-uop phaddw (8 p5 uops) with 1-uop pmaddwd + packusdw (4 p5 uops)
-        mova              m2, [pw_ones]
-        pmaddwd           m9, m2
-        pmaddwd           m5, m2
-        pmaddwd           m8, m2
-        pmaddwd           m4, m2
+%if ps == 1
+        pmaddwd           m9, m13
+        pmaddwd           m5, m13
+        pmaddwd           m8, m13
+        pmaddwd           m4, m13
         packusdw          m9, m5                       ; vh, 2x2 pixels
         packusdw          m8, m4                       ; di, 2x2 pixels
-        pmaddwd           m9, m2
-        pmaddwd           m8, m2
+        pmaddwd           m9, m13
+        pmaddwd           m8, m13
         packusdw          m0, m9, m8                   ; all = 4x2 pixels, v_h_d0_d1 x 4
 
         vinserti128      m11, m11, xm0, 1
         pblendw           m1,  m0, m11, 0xaa           ; t
-        pmaddwd           m1, m2
-        pmaddwd           m2, m0, m2
+        pmaddwd           m1, m13
+        pmaddwd           m2, m0, m13
+%else
+        pmaddwd           m9, m12
+        pmaddwd           m5, m12
+        pmaddwd           m8, m12
+        pmaddwd           m4, m12
+        packusdw          m9, m5                       ; vh, 2x2 pixels
+        packusdw          m8, m4                       ; di, 2x2 pixels
+        pmaddwd           m9, m12
+        pmaddwd           m8, m12
+        packusdw          m0, m9, m8                   ; all = 4x2 pixels, v_h_d0_d1 x 4
+
+        vinserti128      m11, m11, xm0, 1
+        pblendw           m1,  m0, m11, 0xaa           ; t
+        pmaddwd           m1, m12
+        pmaddwd           m2, m0, m12
+%endif
         packusdw          m1, m2                       ; 8x2 pixels, adjacent share 4x2
 
         vextracti128    xm11, m0, 1                    ; prev
@@ -1015,6 +1284,7 @@ cglobal vvc_alf_classify_%1bpc, 7, 14, 16, class_idx, transpose_idx, gradient_su
     pxor            xm12, xm5               ; y != vb_pos
     vpbroadcastd     m12, xm12
     xor               xd,  xd
+ALIGN 32
     .loop_sum_w16:
         lea           wd, [widthd]
         sub           wd, xd
@@ -1044,6 +1314,863 @@ cglobal vvc_alf_classify_%1bpc, 7, 14, 16, class_idx, transpose_idx, gradient_su
     RET
 %endmacro
 
+; =============================================================================
+; AVX-512 (F, CD, BW, DQ, VL) VVC ALF Luma & Chroma Filters
+; - Chroma: 22 volatile ZMM/YMM regs (0 Win64 XMM spills!), pre-broadcast
+;   filters & +/-clips, row-streaming 32px ZMM (w>=32) & 16px YMM EVEX (w<32).
+; - Luma: 28 ZMM/YMM/XMM regs, pre-unpacked 12 clips per 4-row tile (0 pshufb
+;   in 4-row loop!), 32x4 ZMM via vpermi2q (w>=32) & YMM/XMM EVEX (w<32).
+; =============================================================================
+
+%if HAVE_AVX512_EXTERNAL
+
+%macro CHROMA_PAIR_AVX512 9 ; pos_cA, neg_cA, botA, topA, pos_cB, neg_cB, botB, topB, filt_reg
+    LOAD_PIXELS       m3, %3
+    LOAD_PIXELS       m4, %4
+    psubw             m3, m2
+    psubw             m4, m2
+    CLIPW             m3, %2, %1
+    CLIPW             m4, %2, %1
+    paddw             m3, m4
+
+    LOAD_PIXELS       m4, %7
+    LOAD_PIXELS       m5, %8
+    psubw             m4, m2
+    psubw             m5, m2
+    CLIPW             m4, %6, %5
+    CLIPW             m5, %6, %5
+    paddw             m4, m5
+
+    punpcklwd         m5, m3, m4
+    punpckhwd         m3, m3, m4
+    pmaddwd           m5, %9
+    pmaddwd           m3, %9
+    paddd             m0, m5
+    paddd             m1, m3
+%endmacro
+
+%macro CHROMA_ROW_COMPUTE_AVX512 2 ; bd, near_vb
+    LOAD_PIXELS       m2, [srcq + xq]
+    vpbroadcastd      m0, [pd_64]
+    vmovdqa32         m1, m0
+    CHROMA_PAIR_AVX512  m6, m12, [s3q + xq],         [s4q + xq],         m7, m13, [s1q + xq + 1*ps],  [s2q + xq - 1*ps], m18
+    CHROMA_PAIR_AVX512  m8, m14, [s1q + xq],         [s2q + xq],         m9, m15, [s1q + xq - 1*ps],  [s2q + xq + 1*ps], m19
+    CHROMA_PAIR_AVX512 m10, m16, [srcq + xq + 2*ps], [srcq + xq - 2*ps], m11, m17, [srcq + xq + 1*ps], [srcq + xq - 1*ps], m20
+%if %2 == 0
+    psrad             m0, 7
+    psrad             m1, 7
+%else
+    vpbroadcastd      m3, [dd448]
+    paddd             m0, m3
+    paddd             m1, m3
+    psrad             m0, 10
+    psrad             m1, 10
+%endif
+    packssdw          m0, m0, m1
+    paddsw            m0, m2
+    vpmaxsw           m0, m0, m21
+%if ps != 1
+    vpminsw           m0, m0, [pw_max_%1]
+%endif
+%endmacro
+
+%macro CHROMA_TAIL_YMM_AVX512 2 ; bd, near_vb (called in INIT_YMM avx512, rem in clipd in 1..31)
+    cmp            clipd, 16
+    jl %%lt16
+    CHROMA_ROW_COMPUTE_AVX512 %1, %2
+%if ps == 1
+    vpmovuswb  [dstq + xq], m0
+%else
+    vmovdqu16  [dstq + xq], m0
+%endif
+    add               xq, 16 * ps
+    sub            clipd, 16
+%%lt16:
+    test           clipd, clipd
+    jz %%done
+    CHROMA_ROW_COMPUTE_AVX512 %1, %2
+%if ps == 1
+    vpmovuswb        xm0, m0
+    cmp            clipd, 8
+    jl %%w4
+    movq     [dstq + xq], xm0
+    je %%done
+    pextrd [dstq + xq + 8], xm0, 2
+    jmp %%done
+%%w4:
+    movd     [dstq + xq], xm0
+%else
+    cmp            clipd, 8
+    jl %%w4_16
+    vmovdqu16 [dstq + xq], xm0
+    je %%done
+    vextracti128     xm2, m0, 1
+    movq [dstq + xq + 16], xm2
+    jmp %%done
+%%w4_16:
+    movq     [dstq + xq], xm0
+%endif
+%%done:
+%endmacro
+
+%macro CHROMA_INIT_PARAMS_AVX512 0
+    vpxord           m21, m21, m21
+    vpbroadcastd     m18, [filterq +  0]
+    vpbroadcastd     m19, [filterq +  4]
+    vpbroadcastd     m20, [filterq +  8]
+    vpbroadcastw      m6, [clipq +  0]
+    vpbroadcastw      m7, [clipq +  2]
+    vpbroadcastw      m8, [clipq +  4]
+    vpbroadcastw      m9, [clipq +  6]
+    vpbroadcastw     m10, [clipq +  8]
+    vpbroadcastw     m11, [clipq + 10]
+    vpsubw           m12, m21, m6
+    vpsubw           m13, m21, m7
+    vpsubw           m14, m21, m8
+    vpsubw           m15, m21, m9
+    vpsubw           m16, m21, m10
+    vpsubw           m17, m21, m11
+%endmacro
+
+%macro ALF_FILTER_CHROMA_AVX512 1 ; bd
+%assign ps (%1 + 7) / 8
+INIT_ZMM avx512
+cglobal vvc_alf_filter_chroma_%1, 9, 14, 22, dst, dst_stride, src, src_stride, width, height, filter, clip, vb_pos, \
+    x, s1, s2, s3, s4
+    cmp           widthd, 32
+    jl .small_w
+
+    ; ZMM 512-bit path (width >= 32)
+    CHROMA_INIT_PARAMS_AVX512
+    mov          filterq, src_strideq
+    neg          filterq
+.loop_h_zmm:
+    lea              s1q, [srcq + src_strideq]
+    lea              s3q, [s1q  + src_strideq]
+    lea              s2q, [srcq + filterq]
+    lea              s4q, [s2q  + filterq]
+    lea            clipd, [vb_posd + 1]
+    cmp            clipd, 3
+    ja .zmm_novb
+    cmp            clipd, 1
+    je .zmm_nearvb
+    cmp            clipd, 2
+    je .zmm_nearvb
+    mov              s3q, s1q
+    mov              s4q, s2q
+.zmm_novb:
+    xor               xq, xq
+    mov            clipd, widthd
+ALIGN 16
+.zmm_w32_novb:
+    CHROMA_ROW_COMPUTE_AVX512 %1, 0
+%if ps == 1
+    vpmovuswb  [dstq + xq], m0
+%else
+    vmovdqu16  [dstq + xq], m0
+%endif
+    add               xq, 32 * ps
+    sub            clipd, 32
+    cmp            clipd, 32
+    jge .zmm_w32_novb
+    test           clipd, clipd
+    jz .zmm_next_row
+SAVE_MM_PERMUTATION
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+    CHROMA_TAIL_YMM_AVX512 %1, 0
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+    jmp .zmm_next_row
+
+.zmm_nearvb:
+    mov              s1q, srcq
+    mov              s2q, srcq
+    mov              s3q, srcq
+    mov              s4q, srcq
+    xor               xq, xq
+    mov            clipd, widthd
+.zmm_w32_vb:
+    CHROMA_ROW_COMPUTE_AVX512 %1, 1
+%if ps == 1
+    vpmovuswb  [dstq + xq], m0
+%else
+    vmovdqu16  [dstq + xq], m0
+%endif
+    add               xq, 32 * ps
+    sub            clipd, 32
+    cmp            clipd, 32
+    jge .zmm_w32_vb
+    test           clipd, clipd
+    jz .zmm_next_row
+SAVE_MM_PERMUTATION
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+    CHROMA_TAIL_YMM_AVX512 %1, 1
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+
+.zmm_next_row:
+    add             srcq, src_strideq
+    add             dstq, dst_strideq
+    dec          vb_posd
+    dec          heightd
+    jnz .loop_h_zmm
+    RET
+
+.small_w:
+SAVE_MM_PERMUTATION
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+    CHROMA_INIT_PARAMS_AVX512
+    mov          filterq, src_strideq
+    neg          filterq
+.loop_h_ymm:
+    lea              s1q, [srcq + src_strideq]
+    lea              s3q, [s1q  + src_strideq]
+    lea              s2q, [srcq + filterq]
+    lea              s4q, [s2q  + filterq]
+    lea            clipd, [vb_posd + 1]
+    cmp            clipd, 3
+    ja .ymm_novb
+    cmp            clipd, 1
+    je .ymm_nearvb
+    cmp            clipd, 2
+    je .ymm_nearvb
+    mov              s3q, s1q
+    mov              s4q, s2q
+.ymm_novb:
+    xor               xq, xq
+    mov            clipd, widthd
+    CHROMA_TAIL_YMM_AVX512 %1, 0
+    jmp .ymm_next_row
+.ymm_nearvb:
+    mov              s1q, srcq
+    mov              s2q, srcq
+    mov              s3q, srcq
+    mov              s4q, srcq
+    xor               xq, xq
+    mov            clipd, widthd
+    CHROMA_TAIL_YMM_AVX512 %1, 1
+.ymm_next_row:
+    add             srcq, src_strideq
+    add             dstq, dst_strideq
+    dec          vb_posd
+    dec          heightd
+    jnz .loop_h_ymm
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+    RET
+%endmacro
+
+%macro LOAD_LUMA_PARAMS_W32 4 ; p0, p1, p2, ptr (clobbers m0, m1, m2, m21)
+    vmovdqu64         m0, [%4q +   0]
+    vmovdqu64         m1, [%4q +  64]
+    vmovdqu64         m2, [%4q + 128]
+    add              %4q, 192
+    vmovdqa64        m21, [perm_luma_0ab]
+    vpermi2q         m21, m0, m1
+    vmovdqa64        m%1, [perm_luma_0c]
+    vpermi2q         m%1, m21, m2
+    vmovdqa64        m21, [perm_luma_1ab]
+    vpermi2q         m21, m0, m1
+    vmovdqa64        m%2, [perm_luma_1c]
+    vpermi2q         m%2, m21, m2
+    vmovdqa64        m21, [perm_luma_2ab]
+    vpermi2q         m21, m0, m1
+    vmovdqa64        m%3, [perm_luma_2c]
+    vpermi2q         m%3, m21, m2
+%endmacro
+
+%macro UNPACK_LUMA_CLIPS_AVX512 0 ; input: m18, m19, m20 (packed clips), m24..m27 (shuf0..3) -> m6..m17
+    vpshufb           m6, m18, m24
+    vpshufb           m7, m18, m25
+    vpshufb           m8, m18, m26
+    vpshufb           m9, m18, m27
+    vpshufb          m10, m19, m24
+    vpshufb          m11, m19, m25
+    vpshufb          m12, m19, m26
+    vpshufb          m13, m19, m27
+    vpshufb          m14, m20, m24
+    vpshufb          m15, m20, m25
+    vpshufb          m16, m20, m26
+    vpshufb          m17, m20, m27
+%endmacro
+
+%macro LOAD_LUMA_PARAMS_AVX512 0
+%if mmsize == 64
+    LOAD_LUMA_PARAMS_W32  3,  4,  5, filter
+    LOAD_LUMA_PARAMS_W32 18, 19, 20, clip
+%elif mmsize == 32
+    LOAD_LUMA_PARAMS_W16  3,  4,  5, filter, 0, 1
+    LOAD_LUMA_PARAMS_W16 18, 19, 20, clip,   0, 1
+%else
+    LOAD_LUMA_PARAMS_W8   3,  4,  5, filter, 0
+    LOAD_LUMA_PARAMS_W8  18, 19, 20, clip,   0
+%endif
+    UNPACK_LUMA_CLIPS_AVX512
+%endmacro
+
+; Pre-unpacked clips live in m6..m17, zero in m22, filters in m3..m5, scratch m18..m21
+%macro LUMA_PAIR_AVX512 6 ; idx0, mem_bot0, mem_top0, idx1, mem_bot1, mem_top1
+    %assign %%c0 (%1 + 6)
+    %assign %%c1 (%4 + 6)
+    %assign %%i (%1 % 4)
+    %assign %%j (%1 / 4 + 3)
+    %define %%filters m %+ %%j
+
+    LOAD_PIXELS      m18, %2
+    LOAD_PIXELS      m19, %3
+    vpsubw           m20, m22, m %+ %%c0
+    vpsubw           m18, m18, m2
+    vpsubw           m19, m19, m2
+    CLIPW            m18, m20, m %+ %%c0
+    CLIPW            m19, m20, m %+ %%c0
+    vpaddw           m18, m18, m19
+
+    LOAD_PIXELS      m19, %5
+    LOAD_PIXELS      m20, %6
+    vpsubw           m21, m22, m %+ %%c1
+    vpsubw           m19, m19, m2
+    vpsubw           m20, m20, m2
+    CLIPW            m19, m21, m %+ %%c1
+    CLIPW            m20, m21, m %+ %%c1
+    vpaddw           m19, m19, m20
+
+    vpunpcklwd       m20, m18, m19
+    vpunpckhwd       m18, m18, m19
+%if %%i == 0
+    vpshufd          m19, %%filters, q0000
+    vpshufd          m21, %%filters, q2222
+%else
+    vpshufd          m19, %%filters, q1111
+    vpshufd          m21, %%filters, q3333
+%endif
+    vpmaddwd         m20, m20, m19
+    vpmaddwd         m18, m18, m21
+    vpaddd            m0, m0, m20
+    vpaddd            m1, m1, m18
+%endmacro
+
+%macro STORE_LUMA_AVX512 1 ; bd
+    vpaddsw           m0, m0, m2
+    vpmaxsw           m0, m0, m22
+%if ps == 1
+    vpmovuswb     [dstq], m0
+%else
+    vpminsw           m0, m0, [pw_max_%1]
+    vmovdqu16     [dstq], m0
+%endif
+%endmacro
+
+%macro FILTER_LUMA_4ROWS_NOVB_AVX512 2 ; bd, step_bytes
+    mov              s2q, srcq
+    sub              s2q, s1q
+    mov               xd, 4
+%%loop_y:
+    LOAD_PIXELS       m2, [srcq]
+    vmovdqa32         m0, m23
+    vmovdqa32         m1, m23
+    LUMA_PAIR_AVX512   0, [srcq + s1q],                  [s2q],                         1, [srcq + 2*src_strideq + 1*ps], [s2q + src_strideq - 1*ps]
+    LUMA_PAIR_AVX512   2, [srcq + 2*src_strideq],        [s2q + src_strideq],           3, [srcq + 2*src_strideq - 1*ps], [s2q + src_strideq + 1*ps]
+    LUMA_PAIR_AVX512   4, [srcq + src_strideq + 2*ps],   [s2q + 2*src_strideq - 2*ps],  5, [srcq + src_strideq + 1*ps],   [s2q + 2*src_strideq - 1*ps]
+    LUMA_PAIR_AVX512   6, [srcq + src_strideq],          [s2q + 2*src_strideq],         7, [srcq + src_strideq - 1*ps],   [s2q + 2*src_strideq + 1*ps]
+    LUMA_PAIR_AVX512   8, [srcq + src_strideq - 2*ps],   [s2q + 2*src_strideq + 2*ps],  9, [srcq + 3*ps],                 [srcq - 3*ps]
+    LUMA_PAIR_AVX512  10, [srcq + 2*ps],                 [srcq - 2*ps],                11, [srcq + 1*ps],                 [srcq - 1*ps]
+    vpsrad            m0, m0, 7
+    vpsrad            m1, m1, 7
+    vpackssdw         m0, m0, m1
+    STORE_LUMA_AVX512 %1
+    add             srcq, src_strideq
+    add              s2q, src_strideq
+    add             dstq, dst_strideq
+    dec               xd
+    jnz %%loop_y
+%ifnidn %2, 0
+    mov               xq, src_strideq
+    neg               xq
+    lea             srcq, [srcq + xq * 4 + %2]
+    mov               xq, dst_strideq
+    neg               xq
+    lea             dstq, [dstq + xq * 4 + %2]
+%endif
+%endmacro
+
+%macro FILTER_LUMA_4ROWS_VB_AVX512 2 ; bd, step_bytes
+    push           clipq
+    %define s6q clipq
+    xor               xd, xd
+%%loop_y:
+    LOAD_PIXELS       m2, [srcq]
+    vmovdqa32         m0, m23
+    vmovdqa32         m1, m23
+    GET_SRCS          xd
+    LUMA_PAIR_AVX512   0, [s5q],          [s6q],           1, [s3q + 1*ps], [s4q - 1*ps]
+    LUMA_PAIR_AVX512   2, [s3q],          [s4q],           3, [s3q - 1*ps], [s4q + 1*ps]
+    LUMA_PAIR_AVX512   4, [s1q + 2*ps],   [s2q - 2*ps],    5, [s1q + 1*ps], [s2q - 1*ps]
+    LUMA_PAIR_AVX512   6, [s1q],          [s2q],           7, [s1q - 1*ps], [s2q + 1*ps]
+    LUMA_PAIR_AVX512   8, [s1q - 2*ps],   [s2q + 2*ps],    9, [srcq + 3*ps],[srcq - 3*ps]
+    LUMA_PAIR_AVX512  10, [srcq + 2*ps],  [srcq - 2*ps],  11, [srcq + 1*ps],[srcq - 1*ps]
+    cmp               xd, 3
+    je %%near_above
+    cmp               xd, 0
+    je %%near_below
+    jmp %%no_vb
+%%near_above:
+    cmp          vb_posd, 4
+    je %%near_vb
+    jmp %%no_vb
+%%near_below:
+    cmp          vb_posd, 0
+    je %%near_vb
+%%no_vb:
+    vpsrad            m0, m0, 7
+    vpsrad            m1, m1, 7
+    jmp %%shift_end
+%%near_vb:
+    vpbroadcastd     m18, [dd448]
+    vpaddd            m0, m0, m18
+    vpaddd            m1, m1, m18
+    vpsrad            m0, m0, 10
+    vpsrad            m1, m1, 10
+%%shift_end:
+    vpackssdw         m0, m0, m1
+    STORE_LUMA_AVX512 %1
+    add             srcq, src_strideq
+    add             dstq, dst_strideq
+    inc               xd
+    cmp               xd, 4
+    jl %%loop_y
+%ifnidn %2, 0
+    mov               xq, src_strideq
+    neg               xq
+    lea             srcq, [srcq + xq * 4 + %2]
+    mov               xq, dst_strideq
+    neg               xq
+    lea             dstq, [dstq + xq * 4 + %2]
+%endif
+    pop            clipq
+%endmacro
+
+%macro ALF_FILTER_LUMA_AVX512 1 ; bd
+%xdefine LUMA 1
+%assign ps (%1 + 7) / 8
+INIT_ZMM avx512
+cglobal vvc_alf_filter_luma_%1, 9, 15, 28, dst, dst_stride, src, src_stride, width, height, filter, clip, vb_pos, \
+    x, s1, s2, s3, s4, s5
+    cmp           widthd, 32
+    jl .small_w
+
+    ; ZMM 512-bit path (width >= 32)
+    vpxord           m22, m22, m22
+    vpbroadcastd     m23, [pd_64]
+    vmovdqa64        m24, [param_shuffe_0]
+    vmovdqa64        m25, [param_shuffe_1]
+    vmovdqa64        m26, [param_shuffe_2]
+    vmovdqa64        m27, [param_shuffe_3]
+.loop_zmm:
+    push            srcq
+    push            dstq
+    push          widthq
+    cmp          vb_posd, 0
+    je .zmm_vb
+    cmp          vb_posd, 4
+    je .zmm_vb
+
+    lea              s1q, [src_strideq * 2 + src_strideq]
+.zmm_w32_novb:
+    cmp           widthd, 32
+    jl .zmm_tail_novb
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_NOVB_AVX512 %1, 32 * ps
+    sub           widthd, 32
+    jmp .zmm_w32_novb
+.zmm_tail_novb:
+    cmp           widthd, 16
+    jl .zmm_w8_novb
+SAVE_MM_PERMUTATION
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_NOVB_AVX512 %1, 16 * ps
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+    sub           widthd, 16
+.zmm_w8_novb:
+    test          widthd, widthd
+    jz .zmm_band_done
+SAVE_MM_PERMUTATION
+INIT_XMM avx512
+LOAD_MM_PERMUTATION
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_NOVB_AVX512 %1, 0
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+    jmp .zmm_band_done
+
+.zmm_vb:
+.zmm_w32_vb:
+    cmp           widthd, 32
+    jl .zmm_tail_vb
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_VB_AVX512 %1, 32 * ps
+    sub           widthd, 32
+    jmp .zmm_w32_vb
+.zmm_tail_vb:
+    cmp           widthd, 16
+    jl .zmm_w8_vb
+SAVE_MM_PERMUTATION
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_VB_AVX512 %1, 16 * ps
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+    sub           widthd, 16
+.zmm_w8_vb:
+    test          widthd, widthd
+    jz .zmm_band_done
+SAVE_MM_PERMUTATION
+INIT_XMM avx512
+LOAD_MM_PERMUTATION
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_VB_AVX512 %1, 0
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+
+.zmm_band_done:
+    pop           widthq
+    pop             dstq
+    pop             srcq
+    lea             srcq, [srcq + 4 * src_strideq]
+    lea             dstq, [dstq + 4 * dst_strideq]
+    sub          vb_posd, 4
+    sub          heightd, 4
+    jg .loop_zmm
+    RET
+
+.small_w:
+SAVE_MM_PERMUTATION
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+    vpxord           m22, m22, m22
+    vpbroadcastd     m23, [pd_64]
+    vmovdqa64        m24, [param_shuffe_0]
+    vmovdqa64        m25, [param_shuffe_1]
+    vmovdqa64        m26, [param_shuffe_2]
+    vmovdqa64        m27, [param_shuffe_3]
+.loop_ymm:
+    push            srcq
+    push            dstq
+    push          widthq
+    cmp          vb_posd, 0
+    je .ymm_vb
+    cmp          vb_posd, 4
+    je .ymm_vb
+
+    lea              s1q, [src_strideq * 2 + src_strideq]
+    cmp           widthd, 16
+    jl .ymm_w8_novb
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_NOVB_AVX512 %1, 16 * ps
+    sub           widthd, 16
+.ymm_w8_novb:
+    test          widthd, widthd
+    jz .ymm_band_done
+SAVE_MM_PERMUTATION
+INIT_XMM avx512
+LOAD_MM_PERMUTATION
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_NOVB_AVX512 %1, 0
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+    jmp .ymm_band_done
+
+.ymm_vb:
+    cmp           widthd, 16
+    jl .ymm_w8_vb
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_VB_AVX512 %1, 16 * ps
+    sub           widthd, 16
+.ymm_w8_vb:
+    test          widthd, widthd
+    jz .ymm_band_done
+SAVE_MM_PERMUTATION
+INIT_XMM avx512
+LOAD_MM_PERMUTATION
+    LOAD_LUMA_PARAMS_AVX512
+    FILTER_LUMA_4ROWS_VB_AVX512 %1, 0
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+
+.ymm_band_done:
+    pop           widthq
+    pop             dstq
+    pop             srcq
+    lea             srcq, [srcq + 4 * src_strideq]
+    lea             dstq, [dstq + 4 * dst_strideq]
+    sub          vb_posd, 4
+    sub          heightd, 4
+    jg .loop_ymm
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+    RET
+%endmacro
+
+; AVX-512 16bpc ALF classify gradient (32x2 ZMM for width >= 32 + 16x2 YMM EVEX tail)
+%macro ALF_CLASSIFY_GRAD_16BPC_AVX512 0
+INIT_ZMM avx512
+cglobal vvc_alf_classify_grad_16bpc, 6, 14, 15, gradient_sum, src, src_stride, width, height, vb_pos, \
+    x, y, s0, s1, s2, s3, vb_pos_below, src_stride3
+    lea         src_stride3q, [src_strideq * 2 + src_strideq]
+    lea        vb_pos_belowd, [vb_posd + ALF_GRADIENT_BORDER]
+    sub                 srcq, src_stride3q
+    sub                 srcq, ALF_BORDER_LUMA * 2
+    add               widthd, ALF_GRADIENT_BORDER * 2
+    add              heightd, ALF_GRADIENT_BORDER * 2
+    mov                   xd, 0xaaaaaaaa
+    kmovd                 k1, xd
+    mov                   xd, 0x55555555
+    kmovd                 k2, xd
+    xor                   yd, yd
+
+    cmp               widthd, 32
+    jl .small_w
+
+    vmovdqa64            m12, [pw_ones]
+    vmovdqa64            m13, [CLASSIFY_SHUFFE]
+.loop_h:
+    xor                   xd, xd
+    vpxord               m11, m11, m11
+    mov                  s0q, srcq
+    lea                  s1q, [srcq + src_strideq]
+    lea                  s2q, [srcq + 2 * src_strideq]
+    lea                  s3q, [srcq + src_stride3q]
+    cmp                   yd, vb_pos_belowd
+    cmove                s0q, s1q
+    cmp                   yd, vb_posd
+    cmove                s3q, s2q
+    sub               widthd, 32
+ALIGN 16
+.loop_w32:
+    vmovdqu16             m0, [s0q + xq * 2]
+    vmovdqu16             m1, [s1q + xq * 2]
+    vmovdqu16             m2, [s2q + xq * 2]
+    vmovdqu16             m3, [s3q + xq * 2]
+    vmovdqu16             m4, [s0q + xq * 2 + 4]
+    vmovdqu16             m5, [s1q + xq * 2 + 4]
+    vmovdqu16             m6, [s2q + xq * 2 + 4]
+    vmovdqu16             m7, [s3q + xq * 2 + 4]
+
+    vpblendmw          m8{k1}, m0, m1
+    vpblendmw          m9{k2}, m0, m5
+    vpblendmw          m4{k1}, m4, m5
+    vpblendmw         m10{k1}, m1, m2
+    vpblendmw          m5{k1}, m5, m6
+    vpblendmw          m3{k1}, m2, m3
+    vpblendmw          m2{k2}, m2, m7
+    vpblendmw          m0{k2}, m1, m6
+    vpaddw                m0, m0, m0
+    vpshufb               m1, m0, m13
+
+    vpaddw                m9, m9, m2
+    vpsubw                m9, m9, m0
+    vpabsw                m9, m9
+
+    vpaddw                m5, m5, m10
+    vpsubw                m5, m5, m1
+    vpabsw                m5, m5
+
+    vpblendmw          m6{k1}, m6, m7
+    vpaddw                m8, m8, m6
+    vpsubw                m8, m8, m1
+    vpabsw                m8, m8
+
+    vpaddw                m4, m4, m3
+    vpsubw                m4, m4, m1
+    vpabsw                m4, m4
+
+    vpmaddwd              m9, m9, m12
+    vpmaddwd              m5, m5, m12
+    vpmaddwd              m8, m8, m12
+    vpmaddwd              m4, m4, m12
+    vpackusdw             m9, m9, m5
+    vpackusdw             m8, m8, m4
+    vpmaddwd              m9, m9, m12
+    vpmaddwd              m8, m8, m12
+    vpackusdw             m0, m9, m8
+
+    valignd              m11, m0, m11, 12
+    vpblendmw          m1{k1}, m0, m11
+    vpmaddwd              m1, m1, m12
+    vpmaddwd              m2, m0, m12
+    vpackusdw             m1, m1, m2
+    vmovdqa64            m11, m0
+    vmovdqu16 [gradient_sumq], m1
+
+    add        gradient_sumq, 64
+    add                   xd, 32
+    cmp                   xd, widthd
+    jle .loop_w32
+
+    add               widthd, 32
+    cmp                   xd, widthd
+    jge .loop_w_done
+    vextracti32x4       xm11, m11, 3
+SAVE_MM_PERMUTATION
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+.loop_w16_tail:
+    vmovdqu16             m0, [s0q + xq * 2]
+    vmovdqu16             m1, [s1q + xq * 2]
+    vmovdqu16             m2, [s2q + xq * 2]
+    vmovdqu16             m3, [s3q + xq * 2]
+    vmovdqu16             m4, [s0q + xq * 2 + 4]
+    vmovdqu16             m5, [s1q + xq * 2 + 4]
+    vmovdqu16             m6, [s2q + xq * 2 + 4]
+    vmovdqu16             m7, [s3q + xq * 2 + 4]
+
+    vpblendmw          m8{k1}, m0, m1
+    vpblendmw          m9{k2}, m0, m5
+    vpblendmw          m4{k1}, m4, m5
+    vpblendmw         m10{k1}, m1, m2
+    vpblendmw          m5{k1}, m5, m6
+    vpblendmw          m3{k1}, m2, m3
+    vpblendmw          m2{k2}, m2, m7
+    vpblendmw          m0{k2}, m1, m6
+    vpaddw                m0, m0, m0
+    vpshufb               m1, m0, m13
+
+    vpaddw                m9, m9, m2
+    vpsubw                m9, m9, m0
+    vpabsw                m9, m9
+    vpaddw                m5, m5, m10
+    vpsubw                m5, m5, m1
+    vpabsw                m5, m5
+    vpblendmw          m6{k1}, m6, m7
+    vpaddw                m8, m8, m6
+    vpsubw                m8, m8, m1
+    vpabsw                m8, m8
+    vpaddw                m4, m4, m3
+    vpsubw                m4, m4, m1
+    vpabsw                m4, m4
+
+    vpmaddwd              m9, m9, m12
+    vpmaddwd              m5, m5, m12
+    vpmaddwd              m8, m8, m12
+    vpmaddwd              m4, m4, m12
+    vpackusdw             m9, m9, m5
+    vpackusdw             m8, m8, m4
+    vpmaddwd              m9, m9, m12
+    vpmaddwd              m8, m8, m12
+    vpackusdw             m0, m9, m8
+
+    vinserti32x4         m11, m11, xm0, 1
+    vpblendmw          m1{k1}, m0, m11
+    vpmaddwd              m1, m1, m12
+    vpmaddwd              m2, m0, m12
+    vpackusdw             m1, m1, m2
+    vextracti32x4       xm11, m0, 1
+    vmovdqu16 [gradient_sumq], m1
+
+    add        gradient_sumq, 32
+    add                   xd, 16
+    cmp                   xd, widthd
+    jl .loop_w16_tail
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+.loop_w_done:
+    lea                 srcq, [srcq + 2 * src_strideq]
+    add                   yd, 2
+    cmp                   yd, heightd
+    jl .loop_h
+    RET
+
+.small_w:
+SAVE_MM_PERMUTATION
+INIT_YMM avx512
+LOAD_MM_PERMUTATION
+    vmovdqa64            m12, [pw_ones]
+    vmovdqa64            m13, [CLASSIFY_SHUFFE]
+.loop_h_small:
+    xor                   xd, xd
+    vpxord              xm11, xm11, xm11
+    mov                  s0q, srcq
+    lea                  s1q, [srcq + src_strideq]
+    lea                  s2q, [srcq + 2 * src_strideq]
+    lea                  s3q, [srcq + src_stride3q]
+    cmp                   yd, vb_pos_belowd
+    cmove                s0q, s1q
+    cmp                   yd, vb_posd
+    cmove                s3q, s2q
+.loop_w16_small:
+    vmovdqu16             m0, [s0q + xq * 2]
+    vmovdqu16             m1, [s1q + xq * 2]
+    vmovdqu16             m2, [s2q + xq * 2]
+    vmovdqu16             m3, [s3q + xq * 2]
+    vmovdqu16             m4, [s0q + xq * 2 + 4]
+    vmovdqu16             m5, [s1q + xq * 2 + 4]
+    vmovdqu16             m6, [s2q + xq * 2 + 4]
+    vmovdqu16             m7, [s3q + xq * 2 + 4]
+
+    vpblendmw          m8{k1}, m0, m1
+    vpblendmw          m9{k2}, m0, m5
+    vpblendmw          m4{k1}, m4, m5
+    vpblendmw         m10{k1}, m1, m2
+    vpblendmw          m5{k1}, m5, m6
+    vpblendmw          m3{k1}, m2, m3
+    vpblendmw          m2{k2}, m2, m7
+    vpblendmw          m0{k2}, m1, m6
+    vpaddw                m0, m0, m0
+    vpshufb               m1, m0, m13
+
+    vpaddw                m9, m9, m2
+    vpsubw                m9, m9, m0
+    vpabsw                m9, m9
+    vpaddw                m5, m5, m10
+    vpsubw                m5, m5, m1
+    vpabsw                m5, m5
+    vpblendmw          m6{k1}, m6, m7
+    vpaddw                m8, m8, m6
+    vpsubw                m8, m8, m1
+    vpabsw                m8, m8
+    vpaddw                m4, m4, m3
+    vpsubw                m4, m4, m1
+    vpabsw                m4, m4
+
+    vpmaddwd              m9, m9, m12
+    vpmaddwd              m5, m5, m12
+    vpmaddwd              m8, m8, m12
+    vpmaddwd              m4, m4, m12
+    vpackusdw             m9, m9, m5
+    vpackusdw             m8, m8, m4
+    vpmaddwd              m9, m9, m12
+    vpmaddwd              m8, m8, m12
+    vpackusdw             m0, m9, m8
+
+    vinserti32x4         m11, m11, xm0, 1
+    vpblendmw          m1{k1}, m0, m11
+    vpmaddwd              m1, m1, m12
+    vpmaddwd              m2, m0, m12
+    vpackusdw             m1, m1, m2
+    vextracti32x4       xm11, m0, 1
+    vmovdqu16 [gradient_sumq], m1
+
+    add        gradient_sumq, 32
+    add                   xd, 16
+    cmp                   xd, widthd
+    jl .loop_w16_small
+    lea                 srcq, [srcq + 2 * src_strideq]
+    add                   yd, 2
+    cmp                   yd, heightd
+    jl .loop_h_small
+INIT_ZMM avx512
+LOAD_MM_PERMUTATION
+    RET
+%endmacro
+
+%endif ; HAVE_AVX512_EXTERNAL
+
 %if ARCH_X86_64
 %if HAVE_AVX2_EXTERNAL
 INIT_YMM avx2
@@ -1052,5 +2179,14 @@ ALF_FILTER   10, 10
 ALF_CLASSIFY 16
 ALF_FILTER   8,  8
 ALF_CLASSIFY 8
+%endif
+%if HAVE_AVX512_EXTERNAL
+ALF_FILTER_LUMA_AVX512   8
+ALF_FILTER_LUMA_AVX512  10
+ALF_FILTER_LUMA_AVX512  12
+ALF_FILTER_CHROMA_AVX512  8
+ALF_FILTER_CHROMA_AVX512 10
+ALF_FILTER_CHROMA_AVX512 12
+ALF_CLASSIFY_GRAD_16BPC_AVX512
 %endif
 %endif

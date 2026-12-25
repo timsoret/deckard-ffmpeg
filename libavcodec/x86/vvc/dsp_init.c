@@ -66,6 +66,10 @@ void BF(ff_vvc_alf_classify, bpc, opt)(int *class_idx, int *transpose_idx, const
 
 ALF_BPC_PROTOTYPES(8,  avx2)
 ALF_BPC_PROTOTYPES(16, avx2)
+#if HAVE_AVX512_EXTERNAL
+void ff_vvc_alf_classify_grad_16bpc_avx512(int *gradient_sum,
+    const uint8_t *src, ptrdiff_t src_stride, intptr_t width, intptr_t height, intptr_t vb_pos);
+#endif
 
 #if ARCH_X86_64
 #define FW_PUT(name, depth, opt) \
@@ -109,6 +113,13 @@ FW_PUT_SSE4(12)
 #endif
 
 #if HAVE_AVX2_EXTERNAL
+H2656_PEL_PROTOTYPE(pixels16,   8, avx2);
+H2656_PEL_PROTOTYPE(4tap_h16,   8, avx2);
+H2656_PEL_PROTOTYPE(4tap_v16,   8, avx2);
+H2656_PEL_PROTOTYPE(4tap_hv16,  8, avx2);
+H2656_PEL_PROTOTYPE(8tap_h16,   8, avx2);
+H2656_PEL_PROTOTYPE(8tap_v16,   8, avx2);
+
 #define FW_PUT_TAP_AVX2(n, bitd)        \
     FW_PUT(n ## tap_h32,   bitd, avx2)  \
     FW_PUT(n ## tap_h64,   bitd, avx2)  \
@@ -125,10 +136,35 @@ FW_PUT_SSE4(12)
     FW_PUT_TAP_AVX2(8, bitd)      \
 
 FW_PUT_AVX2( 8)
+FW_PUT(pixels16,    8, avx2)
+FW_PUT(4tap_h16,    8, avx2)
+FW_PUT(4tap_v16,    8, avx2)
+FW_PUT(4tap_hv16,   8, avx2)
+FW_PUT(4tap_hv32,   8, avx2)
+FW_PUT(8tap_h16,    8, avx2)
+FW_PUT(8tap_v16,    8, avx2)
 FW_PUT(8tap_hv16,   8, avx2)
 FW_PUT(8tap_hv32,   8, avx2)
 FW_PUT(8tap_hv64,   8, avx2)
 FW_PUT(8tap_hv128,  8, avx2)
+
+#define VVC_REP_4TAP_HV_8_AVX2(W)                                                                              \
+static void vvc_put_4tap_hv##W##_8_avx2(int16_t *dst, const uint8_t *src, ptrdiff_t srcstride,                 \
+                                        int height, const int8_t *hf, const int8_t *vf, int width)             \
+{                                                                                                              \
+    for (int i = 0; i < (W); i += 32)                                                                          \
+        ff_h2656_put_4tap_hv32_8_avx2(dst + i, 2 * MAX_PB_SIZE, src + i, srcstride, height, hf, vf, width);    \
+}                                                                                                              \
+static void vvc_put_uni_4tap_hv##W##_8_avx2(uint8_t *dst, ptrdiff_t dststride, const uint8_t *src,             \
+                                            ptrdiff_t srcstride, int height, const int8_t *hf,                 \
+                                            const int8_t *vf, int width)                                       \
+{                                                                                                              \
+    for (int i = 0; i < (W); i += 32)                                                                          \
+        ff_h2656_put_uni_4tap_hv32_8_avx2(dst + i, dststride, src + i, srcstride, height, hf, vf, width);      \
+}
+
+VVC_REP_4TAP_HV_8_AVX2(64)
+VVC_REP_4TAP_HV_8_AVX2(128)
 FW_PUT_AVX2(10)
 FW_PUT_AVX2(12)
 
@@ -159,6 +195,18 @@ static void bf(vvc_alf_classify, bd, opt)(int *class_idx, int *transpose_idx,   
 ALF_FUNCS(8,  8,  avx2)
 ALF_FUNCS(16, 10, avx2)
 ALF_FUNCS(16, 12, avx2)
+
+#if HAVE_AVX512_EXTERNAL
+#define ALF_CLASSIFY_16BPC_AVX512(bd)                                                                                    \
+static void vvc_alf_classify_##bd##_avx512(int *class_idx, int *transpose_idx,                                           \
+    const uint8_t *src, ptrdiff_t src_stride, int width, int height, int vb_pos, int *gradient_tmp)                      \
+{                                                                                                                        \
+    ff_vvc_alf_classify_grad_16bpc_avx512(gradient_tmp, src, src_stride, width, height, vb_pos);                         \
+    ff_vvc_alf_classify_16bpc_avx2(class_idx, transpose_idx, gradient_tmp, width, height, vb_pos, bd);                   \
+}
+ALF_CLASSIFY_16BPC_AVX512(10)
+ALF_CLASSIFY_16BPC_AVX512(12)
+#endif
 
 #endif
 
@@ -285,7 +333,7 @@ void bf(ff_vvc_w_avg, bd, opt)(uint8_t *dst, ptrdiff_t dst_stride,   \
 int ff_vvc_sad_avx2(const int16_t *src0, const int16_t *src1, int dx, int dy, int block_w, int block_h);
 #define SAD_INIT() c->inter.sad = ff_vvc_sad_avx2
 
-#define ALF_INIT(bd, opt) do {                                                 \
+#define ALF_FILTER_INIT(bd, opt) do {                                          \
 void bf(ff_vvc_alf_filter_luma, bd, opt)(uint8_t *dst, ptrdiff_t dst_stride,   \
     const uint8_t *src, ptrdiff_t src_stride, int width, int height,           \
     const int16_t *filter, const int16_t *clip, int vb_pos);                   \
@@ -294,6 +342,10 @@ void bf(ff_vvc_alf_filter_chroma, bd, opt)(uint8_t *dst, ptrdiff_t dst_stride, \
     const int16_t *filter, const int16_t *clip, int vb_pos);                   \
     c->alf.filter[LUMA]   = bf(ff_vvc_alf_filter_luma, bd, opt);               \
     c->alf.filter[CHROMA] = bf(ff_vvc_alf_filter_chroma, bd, opt);             \
+} while (0)
+
+#define ALF_INIT(bd, opt) do {                                                 \
+    ALF_FILTER_INIT(bd, opt);                                                  \
     c->alf.classify       = bf(vvc_alf_classify, bd, opt);                     \
 } while (0)
 
@@ -358,10 +410,22 @@ av_cold void ff_vvc_dsp_init_x86(VVCDSPContext *const c, const int bd)
             AVG_INIT(8, avx2);
             DMVR_INIT(8);
             MC_LINKS_AVX2(8);
-            PEL_LINK(c->inter.put, LUMA, 3, 1, 1, 8tap_hv16,  8, avx2);
-            PEL_LINK(c->inter.put, LUMA, 4, 1, 1, 8tap_hv32,  8, avx2);
-            PEL_LINK(c->inter.put, LUMA, 5, 1, 1, 8tap_hv64,  8, avx2);
-            PEL_LINK(c->inter.put, LUMA, 6, 1, 1, 8tap_hv128, 8, avx2);
+            PEL_LINK(c->inter.put, LUMA,   3, 0, 0, pixels16,   8, avx2);
+            PEL_LINK(c->inter.put, LUMA,   3, 0, 1, 8tap_h16,   8, avx2);
+            PEL_LINK(c->inter.put, LUMA,   3, 1, 0, 8tap_v16,   8, avx2);
+            PEL_LINK(c->inter.put, LUMA,   3, 1, 1, 8tap_hv16,  8, avx2);
+            PEL_LINK(c->inter.put, LUMA,   4, 1, 1, 8tap_hv32,  8, avx2);
+            PEL_LINK(c->inter.put, LUMA,   5, 1, 1, 8tap_hv64,  8, avx2);
+            PEL_LINK(c->inter.put, LUMA,   6, 1, 1, 8tap_hv128, 8, avx2);
+            PEL_LINK(c->inter.put, CHROMA, 3, 0, 0, pixels16,   8, avx2);
+            PEL_LINK(c->inter.put, CHROMA, 3, 0, 1, 4tap_h16,   8, avx2);
+            PEL_LINK(c->inter.put, CHROMA, 3, 1, 0, 4tap_v16,   8, avx2);
+            PEL_LINK(c->inter.put, CHROMA, 3, 1, 1, 4tap_hv16,  8, avx2);
+            PEL_LINK(c->inter.put, CHROMA, 4, 1, 1, 4tap_hv32,  8, avx2);
+            c->inter.put[CHROMA][5][1][1]     = vvc_put_4tap_hv64_8_avx2;
+            c->inter.put_uni[CHROMA][5][1][1] = vvc_put_uni_4tap_hv64_8_avx2;
+            c->inter.put[CHROMA][6][1][1]     = vvc_put_4tap_hv128_8_avx2;
+            c->inter.put_uni[CHROMA][6][1][1] = vvc_put_uni_4tap_hv128_8_avx2;
             OF_INIT(8, avx2);
             SAD_INIT();
 
@@ -371,6 +435,11 @@ av_cold void ff_vvc_dsp_init_x86(VVCDSPContext *const c, const int bd)
             // filter
             ALF_INIT(8, avx2);
             SAO_INIT(8, avx2);
+        }
+#endif
+#if HAVE_AVX512_EXTERNAL
+        if (EXTERNAL_AVX512(cpu_flags)) {
+            ALF_FILTER_INIT(8, avx512);
         }
 #endif
         break;
@@ -395,6 +464,12 @@ av_cold void ff_vvc_dsp_init_x86(VVCDSPContext *const c, const int bd)
             SAO_INIT(10, avx2);
         }
 #endif
+#if HAVE_AVX512_EXTERNAL
+        if (EXTERNAL_AVX512(cpu_flags)) {
+            ALF_FILTER_INIT(10, avx512);
+            c->alf.classify = vvc_alf_classify_10_avx512;
+        }
+#endif
         break;
     case 12:
 #if HAVE_SSE4_EXTERNAL
@@ -415,6 +490,12 @@ av_cold void ff_vvc_dsp_init_x86(VVCDSPContext *const c, const int bd)
             // filter
             ALF_INIT(12, avx2);
             SAO_INIT(12, avx2);
+        }
+#endif
+#if HAVE_AVX512_EXTERNAL
+        if (EXTERNAL_AVX512(cpu_flags)) {
+            ALF_FILTER_INIT(12, avx512);
+            c->alf.classify = vvc_alf_classify_12_avx512;
         }
 #endif
         break;
