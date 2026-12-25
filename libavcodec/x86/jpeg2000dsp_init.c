@@ -30,6 +30,24 @@ void ff_ict_float_fma3(void *src0, void *src1, void *src2, int csize);
 void ff_ict_float_fma4(void *src0, void *src1, void *src2, int csize);
 void ff_rct_int_sse2 (void *src0, void *src1, void *src2, int csize);
 void ff_rct_int_avx2 (void *src0, void *src1, void *src2, int csize);
+#if ARCH_X86_64
+void ff_ict_int_avx2(void *src0, void *src1, void *src2, int csize);
+void ff_dwt_hor_53_avx2(int32_t *data, int32_t *tmp, int len, int cas);
+void ff_dwt_hor_97_float_avx2(float *data, float *tmp, int len, int cas);
+void ff_dwt_hor_97_int_avx2(int32_t *data, int32_t *tmp, int len, int cas);
+void ff_dwt_ver_53_loop_avx2(const int32_t *src_e, const int32_t *src_o,
+                             ptrdiff_t src_stride, int32_t *dst,
+                             ptrdiff_t dst_stride, int32_t *state,
+                             int width, int n_iters);
+void ff_dwt_ver_97_float_loop_avx2(const float *src_e, const float *src_o,
+                                   ptrdiff_t src_stride, float *dst,
+                                   ptrdiff_t dst_stride, float *state,
+                                   int width, int n_iters);
+void ff_dwt_ver_97_int_loop_avx2(const int32_t *src_e, const int32_t *src_o,
+                                 ptrdiff_t src_stride, int32_t *dst,
+                                 ptrdiff_t dst_stride, int32_t *state,
+                                 int width, int n_iters);
+#endif
 
 av_cold void ff_jpeg2000dsp_init_x86(Jpeg2000DSPContext *c)
 {
@@ -56,5 +74,14 @@ av_cold void ff_jpeg2000dsp_init_x86(Jpeg2000DSPContext *c)
 
     if (EXTERNAL_AVX2_FAST(cpu_flags)) {
         c->mct_decode[FF_DWT53] = ff_rct_int_avx2;
+#if ARCH_X86_64
+        c->mct_decode[FF_DWT97_INT] = ff_ict_int_avx2;
+        c->dwt_hor_53               = ff_dwt_hor_53_avx2;
+        c->dwt_hor_97_float         = ff_dwt_hor_97_float_avx2;
+        c->dwt_hor_97_int           = ff_dwt_hor_97_int_avx2;
+        c->dwt_ver_53_loop          = ff_dwt_ver_53_loop_avx2;
+        c->dwt_ver_97_float_loop    = ff_dwt_ver_97_float_loop_avx2;
+        c->dwt_ver_97_int_loop      = ff_dwt_ver_97_int_loop_avx2;
+#endif
     }
 }

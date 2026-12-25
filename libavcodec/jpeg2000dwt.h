@@ -27,12 +27,28 @@
  * Discrete wavelet transform
  */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define FF_DWT_MAX_DECLVLS 32 ///< max number of decomposition levels
+#define F_LFTG_ALPHA  1.586134342059924f
+#define F_LFTG_BETA   0.052980118572961f
+#define F_LFTG_GAMMA  0.882911075530934f
+#define F_LFTG_DELTA  0.443506852043971f
 #define F_LFTG_K      1.230174104914001f
 #define F_LFTG_X      0.812893066115961f
+
+/* Lifting parameters in integer format.
+ * Computed as param = (float param) * (1 << 16) */
+#define I_LFTG_ALPHA_PRIME   38413ll // = 103949 - 65536, (= alpha - 1.0)
+#define I_LFTG_BETA           3472ll
+#define I_LFTG_GAMMA         57862ll
+#define I_LFTG_DELTA         29066ll
+#define I_LFTG_K             80621ll
+#define I_LFTG_X             53274ll
 #define I_PRESHIFT 8
+
+#define FF_DWT_VER_STRIP_MAX 64
 
 enum DWTType {
     FF_DWT97,
@@ -49,6 +65,22 @@ typedef struct DWTContext {
     uint8_t type;                        ///< 0 for 9/7; 1 for 5/3
     int32_t *i_linebuf;                  ///< int buffer used by transform
     float   *f_linebuf;                  ///< float buffer used by transform
+    int      strip_w;                    ///< vertical strip width in elements (<= FF_DWT_VER_STRIP_MAX)
+    void (*dwt_hor_53)(int32_t *data, int32_t *tmp, int len, int cas);
+    void (*dwt_hor_97_float)(float *data, float *tmp, int len, int cas);
+    void (*dwt_hor_97_int)(int32_t *data, int32_t *tmp, int len, int cas);
+    void (*dwt_ver_53_loop)(const int32_t *src_e, const int32_t *src_o,
+                            ptrdiff_t src_stride, int32_t *dst,
+                            ptrdiff_t dst_stride, int32_t *state,
+                            int width, int n_iters);
+    void (*dwt_ver_97_float_loop)(const float *src_e, const float *src_o,
+                                  ptrdiff_t src_stride, float *dst,
+                                  ptrdiff_t dst_stride, float *state,
+                                  int width, int n_iters);
+    void (*dwt_ver_97_int_loop)(const int32_t *src_e, const int32_t *src_o,
+                                ptrdiff_t src_stride, int32_t *dst,
+                                ptrdiff_t dst_stride, int32_t *state,
+                                int width, int n_iters);
 } DWTContext;
 
 /**

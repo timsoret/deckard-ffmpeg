@@ -20,8 +20,10 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <string.h>
 #include "config.h"
 #include "libavutil/attributes.h"
+#include "libavutil/macros.h"
 #include "jpeg2000dsp.h"
 
 /* Inverse ICT parameters in float and integer.
@@ -90,13 +92,305 @@ static void rct_int(void *_src0, void *_src1, void *_src2, int csize)
     }
 }
 
+static void dwt_hor_53_c(int32_t *data, int32_t *tmp, int len, int cas)
+{
+    int n_even, n_odd, pairs, k;
+    int32_t *ebuf, *obuf;
+    const int32_t *oleft, *eleft;
+
+    if (len <= 1) {
+        if (len == 1 && cas)
+            data[0] >>= 1;
+        return;
+    }
+
+    n_even = (len + 1 - cas) >> 1;
+    n_odd  = (len + cas) >> 1;
+    ebuf   = tmp + 8;
+    obuf   = ebuf + ((n_even + 15) & ~7);
+
+    memcpy(obuf, data + n_even, n_odd * sizeof(*obuf));
+    obuf[-1]    = obuf[0];
+    obuf[n_odd] = obuf[n_odd - 1];
+    oleft = cas ? obuf : obuf - 1;
+
+    for (k = 0; k < n_even; k++)
+        ebuf[k] = (uint32_t)data[k] - ((int32_t)((uint32_t)oleft[k] + (uint32_t)oleft[k + 1] + 2U) >> 2);
+
+    ebuf[-1]     = ebuf[0];
+    ebuf[n_even] = ebuf[n_even - 1];
+    eleft = cas ? ebuf - 1 : ebuf;
+
+    pairs = len >> 1;
+    if (!cas) {
+        for (k = 0; k < pairs; k++) {
+            int32_t o1 = (uint32_t)obuf[k] + ((int32_t)((uint32_t)eleft[k] + (uint32_t)eleft[k + 1]) >> 1);
+            data[2 * k]     = ebuf[k];
+            data[2 * k + 1] = o1;
+        }
+        if (len & 1)
+            data[len - 1] = ebuf[pairs];
+    } else {
+        for (k = 0; k < pairs; k++) {
+            int32_t o1 = (uint32_t)obuf[k] + ((int32_t)((uint32_t)eleft[k] + (uint32_t)eleft[k + 1]) >> 1);
+            data[2 * k]     = o1;
+            data[2 * k + 1] = ebuf[k];
+        }
+        if (len & 1)
+            data[len - 1] = (uint32_t)obuf[pairs] + ((int32_t)((uint32_t)eleft[pairs] + (uint32_t)eleft[pairs + 1]) >> 1);
+    }
+}
+
+static void dwt_hor_97_float_c(float *data, float *tmp, int len, int cas)
+{
+    int n_even, n_odd, pairs, k;
+    float *ebuf, *obuf;
+    const float *oleft, *eleft;
+
+    if (len <= 1) {
+        if (len == 1)
+            data[0] *= cas ? (F_LFTG_K / 2.0f) : F_LFTG_X;
+        return;
+    }
+
+    n_even = (len + 1 - cas) >> 1;
+    n_odd  = (len + cas) >> 1;
+    ebuf   = tmp + 8;
+    obuf   = ebuf + ((n_even + 15) & ~7);
+
+    memcpy(obuf, data + n_even, n_odd * sizeof(*obuf));
+    obuf[-1]    = obuf[0];
+    obuf[n_odd] = obuf[n_odd - 1];
+    oleft = cas ? obuf : obuf - 1;
+
+    for (k = 0; k < n_even; k++)
+        ebuf[k] = data[k] - F_LFTG_DELTA * (oleft[k] + oleft[k + 1]);
+
+    ebuf[-1]     = ebuf[0];
+    ebuf[n_even] = ebuf[n_even - 1];
+    eleft = cas ? ebuf - 1 : ebuf;
+
+    for (k = 0; k < n_odd; k++)
+        obuf[k] -= F_LFTG_GAMMA * (eleft[k] + eleft[k + 1]);
+
+    obuf[-1]    = obuf[0];
+    obuf[n_odd] = obuf[n_odd - 1];
+
+    for (k = 0; k < n_even; k++)
+        ebuf[k] += F_LFTG_BETA * (oleft[k] + oleft[k + 1]);
+
+    ebuf[-1]     = ebuf[0];
+    ebuf[n_even] = ebuf[n_even - 1];
+
+    pairs = len >> 1;
+    if (!cas) {
+        for (k = 0; k < pairs; k++) {
+            float o1 = obuf[k] + F_LFTG_ALPHA * (eleft[k] + eleft[k + 1]);
+            data[2 * k]     = ebuf[k];
+            data[2 * k + 1] = o1;
+        }
+        if (len & 1)
+            data[len - 1] = ebuf[pairs];
+    } else {
+        for (k = 0; k < pairs; k++) {
+            float o1 = obuf[k] + F_LFTG_ALPHA * (eleft[k] + eleft[k + 1]);
+            data[2 * k]     = o1;
+            data[2 * k + 1] = ebuf[k];
+        }
+        if (len & 1)
+            data[len - 1] = obuf[pairs] + F_LFTG_ALPHA * (eleft[pairs] + eleft[pairs + 1]);
+    }
+}
+
+static void dwt_hor_97_int_c(int32_t *data, int32_t *tmp, int len, int cas)
+{
+    int n_even, n_odd, pairs, k;
+    int32_t *ebuf, *obuf;
+    const int32_t *oleft, *eleft;
+
+    if (len <= 1) {
+        if (len == 1) {
+            if (cas)
+                data[0] = (data[0] * I_LFTG_K + (1 << 16)) >> 17;
+            else
+                data[0] = (data[0] * I_LFTG_X + (1 << 15)) >> 16;
+        }
+        return;
+    }
+
+    n_even = (len + 1 - cas) >> 1;
+    n_odd  = (len + cas) >> 1;
+    ebuf   = tmp + 8;
+    obuf   = ebuf + ((n_even + 15) & ~7);
+
+    memcpy(obuf, data + n_even, n_odd * sizeof(*obuf));
+    obuf[-1]    = obuf[0];
+    obuf[n_odd] = obuf[n_odd - 1];
+    oleft = cas ? obuf : obuf - 1;
+
+    for (k = 0; k < n_even; k++)
+        ebuf[k] = (int32_t)((uint32_t)data[k] - (uint32_t)(int32_t)((I_LFTG_DELTA * (oleft[k] + (int64_t)oleft[k + 1]) + (1 << 15)) >> 16));
+
+    ebuf[-1]     = ebuf[0];
+    ebuf[n_even] = ebuf[n_even - 1];
+    eleft = cas ? ebuf - 1 : ebuf;
+
+    for (k = 0; k < n_odd; k++)
+        obuf[k] = (int32_t)((uint32_t)obuf[k] - (uint32_t)(int32_t)((I_LFTG_GAMMA * (eleft[k] + (int64_t)eleft[k + 1]) + (1 << 15)) >> 16));
+
+    obuf[-1]    = obuf[0];
+    obuf[n_odd] = obuf[n_odd - 1];
+
+    for (k = 0; k < n_even; k++)
+        ebuf[k] = (int32_t)((uint32_t)ebuf[k] + (uint32_t)(int32_t)((I_LFTG_BETA * (oleft[k] + (int64_t)oleft[k + 1]) + (1 << 15)) >> 16));
+
+    ebuf[-1]     = ebuf[0];
+    ebuf[n_even] = ebuf[n_even - 1];
+
+    pairs = len >> 1;
+    if (!cas) {
+        for (k = 0; k < pairs; k++) {
+            int64_t sum = eleft[k] + (int64_t)eleft[k + 1];
+            int32_t o1  = (int32_t)((uint32_t)obuf[k] + (uint32_t)(int32_t)sum + (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * sum + (1 << 15)) >> 16));
+            data[2 * k]     = ebuf[k];
+            data[2 * k + 1] = o1;
+        }
+        if (len & 1)
+            data[len - 1] = ebuf[pairs];
+    } else {
+        for (k = 0; k < pairs; k++) {
+            int64_t sum = eleft[k] + (int64_t)eleft[k + 1];
+            int32_t o1  = (int32_t)((uint32_t)obuf[k] + (uint32_t)(int32_t)sum + (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * sum + (1 << 15)) >> 16));
+            data[2 * k]     = o1;
+            data[2 * k + 1] = ebuf[k];
+        }
+        if (len & 1) {
+            int64_t sum = eleft[pairs] + (int64_t)eleft[pairs + 1];
+            data[len - 1] = (int32_t)((uint32_t)obuf[pairs] + (uint32_t)(int32_t)sum + (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * sum + (1 << 15)) >> 16));
+        }
+    }
+}
+
+static void dwt_ver_53_loop_c(const int32_t *src_e, const int32_t *src_o,
+                              ptrdiff_t src_stride, int32_t *dst,
+                              ptrdiff_t dst_stride, int32_t *state,
+                              int width, int n_iters)
+{
+    int32_t *st0 = state;
+    int32_t *st1 = state + FF_DWT_VER_STRIP_MAX;
+    ptrdiff_t s_step = src_stride / (ptrdiff_t)sizeof(int32_t);
+    ptrdiff_t d_step = dst_stride / (ptrdiff_t)sizeof(int32_t);
+
+    for (int k = 0; k < n_iters; k++) {
+        int32_t *dst1 = dst + d_step;
+        for (int x = 0; x < width; x++) {
+            uint32_t o_prev  = st0[x];
+            uint32_t e1_prev = st1[x];
+            uint32_t o_cur   = src_o[x];
+            uint32_t e1_cur  = (uint32_t)src_e[x] - ((int32_t)(o_prev + o_cur + 2U) >> 2);
+            uint32_t o1_prev = o_prev + ((int32_t)(e1_prev + e1_cur) >> 1);
+            dst[x]  = o1_prev;
+            dst1[x] = e1_cur;
+            st0[x]  = o_cur;
+            st1[x]  = e1_cur;
+        }
+        src_e += s_step;
+        src_o += s_step;
+        dst   += 2 * d_step;
+    }
+}
+
+static void dwt_ver_97_float_loop_c(const float *src_e, const float *src_o,
+                                    ptrdiff_t src_stride, float *dst,
+                                    ptrdiff_t dst_stride, float *state,
+                                    int width, int n_iters)
+{
+    float *st0 = state;
+    float *st1 = state + FF_DWT_VER_STRIP_MAX;
+    float *st2 = state + 2 * FF_DWT_VER_STRIP_MAX;
+    float *st3 = state + 3 * FF_DWT_VER_STRIP_MAX;
+    ptrdiff_t s_step = src_stride / (ptrdiff_t)sizeof(float);
+    ptrdiff_t d_step = dst_stride / (ptrdiff_t)sizeof(float);
+
+    for (int k = 0; k < n_iters; k++) {
+        float *dst1 = dst + d_step;
+        for (int x = 0; x < width; x++) {
+            float o_prev  = st0[x];
+            float e1_prev = st1[x];
+            float o1_prev = st2[x];
+            float e2_prev = st3[x];
+            float o_cur   = src_o[x];
+            float e1_cur  = src_e[x] - F_LFTG_DELTA * (o_prev  + o_cur);
+            float o1_cur  = o_prev   - F_LFTG_GAMMA * (e1_prev + e1_cur);
+            float e2_cur  = e1_prev  + F_LFTG_BETA  * (o1_prev + o1_cur);
+            float o2_prev = o1_prev  + F_LFTG_ALPHA * (e2_prev + e2_cur);
+            dst[x]  = o2_prev;
+            dst1[x] = e2_cur;
+            st0[x]  = o_cur;
+            st1[x]  = e1_cur;
+            st2[x]  = o1_cur;
+            st3[x]  = e2_cur;
+        }
+        src_e += s_step;
+        src_o += s_step;
+        dst   += 2 * d_step;
+    }
+}
+
+static void dwt_ver_97_int_loop_c(const int32_t *src_e, const int32_t *src_o,
+                                  ptrdiff_t src_stride, int32_t *dst,
+                                  ptrdiff_t dst_stride, int32_t *state,
+                                  int width, int n_iters)
+{
+    int32_t *st0 = state;
+    int32_t *st1 = state + FF_DWT_VER_STRIP_MAX;
+    int32_t *st2 = state + 2 * FF_DWT_VER_STRIP_MAX;
+    int32_t *st3 = state + 3 * FF_DWT_VER_STRIP_MAX;
+    ptrdiff_t s_step = src_stride / (ptrdiff_t)sizeof(int32_t);
+    ptrdiff_t d_step = dst_stride / (ptrdiff_t)sizeof(int32_t);
+
+    for (int k = 0; k < n_iters; k++) {
+        int32_t *dst1 = dst + d_step;
+        for (int x = 0; x < width; x++) {
+            int32_t o_prev  = st0[x];
+            int32_t e1_prev = st1[x];
+            int32_t o1_prev = st2[x];
+            int32_t e2_prev = st3[x];
+            int32_t o_cur   = src_o[x];
+            int32_t e1_cur  = (int32_t)((uint32_t)src_e[x] - (uint32_t)(int32_t)((I_LFTG_DELTA * (o_prev  + (int64_t)o_cur)  + (1 << 15)) >> 16));
+            int32_t o1_cur  = (int32_t)((uint32_t)o_prev   - (uint32_t)(int32_t)((I_LFTG_GAMMA * (e1_prev + (int64_t)e1_cur) + (1 << 15)) >> 16));
+            int32_t e2_cur  = (int32_t)((uint32_t)e1_prev  + (uint32_t)(int32_t)((I_LFTG_BETA  * (o1_prev + (int64_t)o1_cur) + (1 << 15)) >> 16));
+            int64_t sum     = e2_prev + (int64_t)e2_cur;
+            int32_t o2_prev = (int32_t)((uint32_t)o1_prev  + (uint32_t)(int32_t)sum + (uint32_t)(int32_t)((I_LFTG_ALPHA_PRIME * sum + (1 << 15)) >> 16));
+            dst[x]  = o2_prev;
+            dst1[x] = e2_cur;
+            st0[x]  = o_cur;
+            st1[x]  = e1_cur;
+            st2[x]  = o1_cur;
+            st3[x]  = e2_cur;
+        }
+        src_e += s_step;
+        src_o += s_step;
+        dst   += 2 * d_step;
+    }
+}
+
 av_cold void ff_jpeg2000dsp_init(Jpeg2000DSPContext *c)
 {
     c->mct_decode[FF_DWT97]     = ict_float;
     c->mct_decode[FF_DWT53]     = rct_int;
     c->mct_decode[FF_DWT97_INT] = ict_int;
 
-#if ARCH_RISCV
+    c->dwt_hor_53            = dwt_hor_53_c;
+    c->dwt_hor_97_float      = dwt_hor_97_float_c;
+    c->dwt_hor_97_int        = dwt_hor_97_int_c;
+    c->dwt_ver_53_loop       = dwt_ver_53_loop_c;
+    c->dwt_ver_97_float_loop = dwt_ver_97_float_loop_c;
+    c->dwt_ver_97_int_loop   = dwt_ver_97_int_loop_c;
+
+#if ARCH_AARCH64
+    ff_jpeg2000dsp_init_aarch64(c);
+#elif ARCH_RISCV
     ff_jpeg2000dsp_init_riscv(c);
 #elif ARCH_X86 && HAVE_X86ASM
     ff_jpeg2000dsp_init_x86(c);
