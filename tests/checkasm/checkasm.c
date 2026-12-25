@@ -103,7 +103,7 @@ static const CheckasmTest tests[] = {
     #if CONFIG_DNXHD_ENCODER
         { "dnxhdenc", checkasm_check_dnxhdenc },
     #endif
-    #if CONFIG_EXR_DECODER
+    #if CONFIG_EXR_DECODER || CONFIG_EXR_ENCODER
         { "exrdsp", checkasm_check_exrdsp },
     #endif
     #if CONFIG_FDCTDSP
@@ -389,6 +389,7 @@ static const CheckasmCpuInfo cpuflags[] = {
     { "CLMUL",      "clmul",     AV_CPU_FLAG_CLMUL },
     { "AVX",        "avx",       AV_CPU_FLAG_AVX },
     { "XOP",        "xop",       AV_CPU_FLAG_XOP },
+    { "F16C",       "f16c",      AV_CPU_FLAG_F16C },
     { "FMA3",       "fma3",      AV_CPU_FLAG_FMA3 },
     { "FMA4",       "fma4",      AV_CPU_FLAG_FMA4 },
     { "AVX2",       "avx2",      AV_CPU_FLAG_AVX2 },

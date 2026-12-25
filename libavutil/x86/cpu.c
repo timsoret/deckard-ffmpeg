@@ -140,6 +140,8 @@ int ff_get_cpu_flags_x86(void)
                 rval |= AV_CPU_FLAG_AVX;
                 if (ecx & 0x00001000)
                     rval |= AV_CPU_FLAG_FMA3;
+                if (ecx & 0x20000000)
+                    rval |= AV_CPU_FLAG_F16C;
             }
         }
 #endif /* HAVE_AVX */
@@ -268,6 +270,7 @@ size_t ff_get_cpu_max_align_x86(void)
                  AV_CPU_FLAG_XOP       |
                  AV_CPU_FLAG_FMA4      |
                  AV_CPU_FLAG_FMA3      |
+                 AV_CPU_FLAG_F16C      |
                  AV_CPU_FLAG_AVXSLOW))
         return 32;
     if (flags & (AV_CPU_FLAG_AESNI     |

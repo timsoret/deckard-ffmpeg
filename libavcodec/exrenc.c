@@ -24,18 +24,21 @@
  */
 
 #include <float.h>
+#include <string.h>
 #include <zlib.h>
 
 #include "libavutil/avassert.h"
+#include "libavutil/bswap.h"
 #include "libavutil/intfloat.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/imgutils.h"
-#include "libavutil/float2half.h"
 #include "avcodec.h"
 #include "bytestream.h"
 #include "codec_internal.h"
 #include "encode.h"
+#include "exrdsp.h"
 
 enum ExrCompr {
     EXR_RAW,
@@ -63,38 +66,59 @@ typedef struct EXRScanlineData {
     uint8_t *compressed_data;
     unsigned int compressed_size;
 
+    int64_t actual_size;
+    int ret;
+} EXRScanlineData;
+
+typedef struct EXRThreadData {
     uint8_t *uncompressed_data;
     unsigned int uncompressed_size;
 
     uint8_t *tmp;
     unsigned int tmp_size;
 
-    int64_t actual_size;
-} EXRScanlineData;
+    z_stream zstream;
+    int zstream_init;
+} EXRThreadData;
+
+typedef struct EXRRawSliceCtx {
+    const AVFrame *frame;
+    uint8_t *data_start;
+    int64_t line_stride;
+    int64_t line_payload;
+} EXRRawSliceCtx;
 
 typedef struct EXRContext {
     const AVClass *class;
 
     int compression;
+    int compression_level;
     int pixel_type;
     int planes;
     int nb_scanlines;
     int scanline_height;
+    int nb_threads;
     float gamma;
     const char *ch_names;
     const uint8_t *ch_order;
     PutByteContext pb;
 
     EXRScanlineData *scanline;
+    EXRThreadData *thread_data;
 
-    Float2HalfTables f2h_tables;
+    ExrDSPContext dsp;
 } EXRContext;
 
 static av_cold int encode_init(AVCodecContext *avctx)
 {
     EXRContext *s = avctx->priv_data;
 
-    ff_init_float2half_tables(&s->f2h_tables);
+    ff_exrdsp_init(&s->dsp);
+
+    if (avctx->compression_level == FF_COMPRESSION_DEFAULT)
+        s->compression_level = Z_DEFAULT_COMPRESSION;
+    else
+        s->compression_level = av_clip(avctx->compression_level, 0, 9);
 
     switch (avctx->pix_fmt) {
     case AV_PIX_FMT_GBRPF32:
@@ -131,9 +155,19 @@ static av_cold int encode_init(AVCodecContext *avctx)
         av_assert0(0);
     }
 
-    s->scanline = av_calloc(s->nb_scanlines, sizeof(*s->scanline));
-    if (!s->scanline)
-        return AVERROR(ENOMEM);
+    s->nb_threads = FFMAX(avctx->thread_count, 1);
+
+    if (s->compression != EXR_RAW) {
+        s->scanline = av_calloc(s->nb_scanlines, sizeof(*s->scanline));
+        if (!s->scanline)
+            return AVERROR(ENOMEM);
+
+        s->thread_data = av_calloc(s->nb_threads, sizeof(*s->thread_data));
+        if (!s->thread_data) {
+            av_freep(&s->scanline);
+            return AVERROR(ENOMEM);
+        }
+    }
 
     return 0;
 }
@@ -142,205 +176,243 @@ static av_cold int encode_close(AVCodecContext *avctx)
 {
     EXRContext *s = avctx->priv_data;
 
-    for (int y = 0; y < s->nb_scanlines && s->scanline; y++) {
-        EXRScanlineData *scanline = &s->scanline[y];
-
-        av_freep(&scanline->tmp);
-        av_freep(&scanline->compressed_data);
-        av_freep(&scanline->uncompressed_data);
+    if (s->scanline) {
+        for (int y = 0; y < s->nb_scanlines; y++)
+            av_freep(&s->scanline[y].compressed_data);
+        av_freep(&s->scanline);
     }
 
-    av_freep(&s->scanline);
+    if (s->thread_data) {
+        for (int i = 0; i < s->nb_threads; i++) {
+            EXRThreadData *td = &s->thread_data[i];
 
-    return 0;
-}
-
-static void reorder_pixels(uint8_t *dst, const uint8_t *src, ptrdiff_t size)
-{
-    const ptrdiff_t half_size = (size + 1) / 2;
-    uint8_t *t1 = dst;
-    uint8_t *t2 = dst + half_size;
-
-    for (ptrdiff_t i = 0; i < half_size; i++) {
-        t1[i] = *(src++);
-        t2[i] = *(src++);
-    }
-}
-
-static void predictor(uint8_t *src, ptrdiff_t size)
-{
-    int p = src[0];
-
-    for (ptrdiff_t i = 1; i < size; i++) {
-        int d = src[i] - p + 384;
-
-        p = src[i];
-        src[i] = d;
-    }
-}
-
-static int64_t rle_compress(uint8_t *out, int64_t out_size,
-                            const uint8_t *in, int64_t in_size)
-{
-    int64_t i = 0, o = 0, run = 1, copy = 0;
-
-    while (i < in_size) {
-        while (i + run < in_size && in[i] == in[i + run] && run < 128)
-            run++;
-
-        if (run >= 3) {
-            if (o + 2 >= out_size)
-                return -1;
-            out[o++] = run - 1;
-            out[o++] = in[i];
-            i += run;
-        } else {
-            if (i + run < in_size)
-                copy += run;
-            while (i + copy < in_size && copy < 127 && in[i + copy] != in[i + copy - 1])
-                copy++;
-
-            if (o + 1 + copy >= out_size)
-                return -1;
-            out[o++] = -copy;
-
-            for (int x = 0; x < copy; x++)
-                out[o + x] = in[i + x];
-
-            o += copy;
-            i += copy;
-            copy = 0;
-        }
-
-        run = 1;
-    }
-
-    return o;
-}
-
-static int encode_scanline_rle(EXRContext *s, const AVFrame *frame)
-{
-    const int64_t element_size = s->pixel_type == EXR_HALF ? 2LL : 4LL;
-
-    for (int y = 0; y < frame->height; y++) {
-        EXRScanlineData *scanline = &s->scanline[y];
-        int64_t tmp_size = element_size * s->planes * frame->width;
-        int64_t max_compressed_size = tmp_size * 3 / 2;
-
-        av_fast_padded_malloc(&scanline->uncompressed_data, &scanline->uncompressed_size, tmp_size);
-        if (!scanline->uncompressed_data)
-            return AVERROR(ENOMEM);
-
-        av_fast_padded_malloc(&scanline->tmp, &scanline->tmp_size, tmp_size);
-        if (!scanline->tmp)
-            return AVERROR(ENOMEM);
-
-        av_fast_padded_malloc(&scanline->compressed_data, &scanline->compressed_size, max_compressed_size);
-        if (!scanline->compressed_data)
-            return AVERROR(ENOMEM);
-
-        switch (s->pixel_type) {
-        case EXR_FLOAT:
-            for (int p = 0; p < s->planes; p++) {
-                int ch = s->ch_order[p];
-
-                memcpy(scanline->uncompressed_data + frame->width * 4 * p,
-                       frame->data[ch] + y * frame->linesize[ch], frame->width * 4);
+            av_freep(&td->tmp);
+            av_freep(&td->uncompressed_data);
+            if (td->zstream_init) {
+                deflateEnd(&td->zstream);
+                td->zstream_init = 0;
             }
-            break;
-        case EXR_HALF:
-            for (int p = 0; p < s->planes; p++) {
-                int ch = s->ch_order[p];
-                uint16_t *dst = (uint16_t *)(scanline->uncompressed_data + frame->width * 2 * p);
-                const uint32_t *src = (const uint32_t *)(frame->data[ch] + y * frame->linesize[ch]);
-
-                for (int x = 0; x < frame->width; x++)
-                    dst[x] = float2half(src[x], &s->f2h_tables);
-            }
-            break;
         }
-
-        reorder_pixels(scanline->tmp, scanline->uncompressed_data, tmp_size);
-        predictor(scanline->tmp, tmp_size);
-        scanline->actual_size = rle_compress(scanline->compressed_data,
-                                             max_compressed_size,
-                                             scanline->tmp, tmp_size);
-
-        if (scanline->actual_size <= 0 || scanline->actual_size >= tmp_size) {
-            FFSWAP(uint8_t *, scanline->uncompressed_data, scanline->compressed_data);
-            FFSWAP(int, scanline->uncompressed_size, scanline->compressed_size);
-            scanline->actual_size = tmp_size;
-        }
+        av_freep(&s->thread_data);
     }
 
     return 0;
 }
 
-static int encode_scanline_zip(EXRContext *s, const AVFrame *frame)
+static inline void convert_half_row(const EXRContext *s, uint8_t *dst_bytes,
+                                    const uint8_t *src_bytes, int width)
 {
+    uint16_t *dst = (uint16_t *)dst_bytes;
+    s->dsp.float_to_half(dst, (const float *)src_bytes, width);
+#if HAVE_BIGENDIAN
+    for (int x = 0; x < width; x++)
+        AV_WL16(dst_bytes + x * 2, dst[x]);
+#endif
+}
+
+static int encode_scanline_rle_slice(AVCodecContext *avctx, void *arg,
+                                     int y, int threadnr)
+{
+    EXRContext *s = avctx->priv_data;
+    const AVFrame *frame = arg;
+    EXRScanlineData *scanline = &s->scanline[y];
+    EXRThreadData *td = &s->thread_data[threadnr];
     const int64_t element_size = s->pixel_type == EXR_HALF ? 2LL : 4LL;
+    const int64_t tmp_size = element_size * s->planes * frame->width;
 
-    for (int y = 0; y < s->nb_scanlines; y++) {
-        EXRScanlineData *scanline = &s->scanline[y];
-        const int scanline_height = FFMIN(s->scanline_height, frame->height - y * s->scanline_height);
-        int64_t tmp_size = element_size * s->planes * frame->width * scanline_height;
-        int64_t max_compressed_size = tmp_size * 3 / 2;
-        unsigned long actual_size, source_size;
+    av_fast_padded_malloc(&td->uncompressed_data, &td->uncompressed_size, tmp_size);
+    if (!td->uncompressed_data) {
+        scanline->ret = AVERROR(ENOMEM);
+        return scanline->ret;
+    }
 
-        av_fast_padded_malloc(&scanline->uncompressed_data, &scanline->uncompressed_size, tmp_size);
-        if (!scanline->uncompressed_data)
-            return AVERROR(ENOMEM);
+    av_fast_padded_malloc(&td->tmp, &td->tmp_size, tmp_size);
+    if (!td->tmp) {
+        scanline->ret = AVERROR(ENOMEM);
+        return scanline->ret;
+    }
 
-        av_fast_padded_malloc(&scanline->tmp, &scanline->tmp_size, tmp_size);
-        if (!scanline->tmp)
-            return AVERROR(ENOMEM);
+    av_fast_padded_malloc(&scanline->compressed_data, &scanline->compressed_size, tmp_size);
+    if (!scanline->compressed_data) {
+        scanline->ret = AVERROR(ENOMEM);
+        return scanline->ret;
+    }
 
-        av_fast_padded_malloc(&scanline->compressed_data, &scanline->compressed_size, max_compressed_size);
-        if (!scanline->compressed_data)
-            return AVERROR(ENOMEM);
-
-        switch (s->pixel_type) {
-        case EXR_FLOAT:
-            for (int l = 0; l < scanline_height; l++) {
-                const int scanline_size = frame->width * 4 * s->planes;
-
-                for (int p = 0; p < s->planes; p++) {
-                    int ch = s->ch_order[p];
-
-                    memcpy(scanline->uncompressed_data + scanline_size * l + p * frame->width * 4,
-                           frame->data[ch] + (y * s->scanline_height + l) * frame->linesize[ch],
-                           frame->width * 4);
-                }
-            }
-            break;
-        case EXR_HALF:
-            for (int l = 0; l < scanline_height; l++) {
-                const int scanline_size = frame->width * 2 * s->planes;
-
-                for (int p = 0; p < s->planes; p++) {
-                    int ch = s->ch_order[p];
-                    uint16_t *dst = (uint16_t *)(scanline->uncompressed_data + scanline_size * l + p * frame->width * 2);
-                    const uint32_t *src = (const uint32_t *)(frame->data[ch] + (y * s->scanline_height + l) * frame->linesize[ch]);
-
-                    for (int x = 0; x < frame->width; x++)
-                        dst[x] = float2half(src[x], &s->f2h_tables);
-                }
-            }
-            break;
+    switch (s->pixel_type) {
+    case EXR_FLOAT:
+        for (int p = 0; p < s->planes; p++) {
+            int ch = s->ch_order[p];
+            memcpy(td->uncompressed_data + (ptrdiff_t)frame->width * 4 * p,
+                   frame->data[ch] + (ptrdiff_t)y * frame->linesize[ch],
+                   (size_t)frame->width * 4);
         }
+        break;
+    case EXR_HALF:
+        for (int p = 0; p < s->planes; p++) {
+            int ch = s->ch_order[p];
+            convert_half_row(s,
+                             td->uncompressed_data + (ptrdiff_t)frame->width * 2 * p,
+                             frame->data[ch] + (ptrdiff_t)y * frame->linesize[ch],
+                             frame->width);
+        }
+        break;
+    }
 
-        reorder_pixels(scanline->tmp, scanline->uncompressed_data, tmp_size);
-        predictor(scanline->tmp, tmp_size);
-        source_size = tmp_size;
-        actual_size = max_compressed_size;
-        compress(scanline->compressed_data, &actual_size,
-                 scanline->tmp, source_size);
+    s->dsp.reorder_and_predict(td->tmp, td->uncompressed_data, tmp_size);
+    scanline->actual_size = s->dsp.rle_compress(scanline->compressed_data,
+                                                tmp_size - 1,
+                                                td->tmp, tmp_size);
 
-        scanline->actual_size = actual_size;
-        if (scanline->actual_size >= tmp_size) {
-            FFSWAP(uint8_t *, scanline->uncompressed_data, scanline->compressed_data);
-            FFSWAP(int, scanline->uncompressed_size, scanline->compressed_size);
-            scanline->actual_size = tmp_size;
+    if (scanline->actual_size <= 0 || scanline->actual_size >= tmp_size) {
+        memcpy(scanline->compressed_data, td->uncompressed_data, tmp_size);
+        scanline->actual_size = tmp_size;
+    }
+
+    scanline->ret = 0;
+    return 0;
+}
+
+static int encode_scanline_rle(AVCodecContext *avctx, const AVFrame *frame)
+{
+    EXRContext *s = avctx->priv_data;
+
+    avctx->execute2(avctx, encode_scanline_rle_slice, (void *)frame, NULL, s->nb_scanlines);
+
+    for (int y = 0; y < s->nb_scanlines; y++)
+        if (s->scanline[y].ret < 0)
+            return s->scanline[y].ret;
+
+    return 0;
+}
+
+static int encode_scanline_zip_slice(AVCodecContext *avctx, void *arg,
+                                     int y, int threadnr)
+{
+    EXRContext *s = avctx->priv_data;
+    const AVFrame *frame = arg;
+    EXRScanlineData *scanline = &s->scanline[y];
+    EXRThreadData *td = &s->thread_data[threadnr];
+    const int64_t element_size = s->pixel_type == EXR_HALF ? 2LL : 4LL;
+    const int scanline_height = FFMIN(s->scanline_height, frame->height - y * s->scanline_height);
+    const int64_t tmp_size = element_size * s->planes * frame->width * scanline_height;
+    int zret;
+
+    av_fast_padded_malloc(&td->uncompressed_data, &td->uncompressed_size, tmp_size);
+    if (!td->uncompressed_data) {
+        scanline->ret = AVERROR(ENOMEM);
+        return scanline->ret;
+    }
+
+    av_fast_padded_malloc(&td->tmp, &td->tmp_size, tmp_size);
+    if (!td->tmp) {
+        scanline->ret = AVERROR(ENOMEM);
+        return scanline->ret;
+    }
+
+    av_fast_padded_malloc(&scanline->compressed_data, &scanline->compressed_size, tmp_size);
+    if (!scanline->compressed_data) {
+        scanline->ret = AVERROR(ENOMEM);
+        return scanline->ret;
+    }
+
+    if (!td->zstream_init) {
+        memset(&td->zstream, 0, sizeof(td->zstream));
+        if (deflateInit(&td->zstream, s->compression_level) != Z_OK) {
+            scanline->ret = AVERROR(ENOMEM);
+            return scanline->ret;
+        }
+        td->zstream_init = 1;
+    } else if (deflateReset(&td->zstream) != Z_OK) {
+        scanline->ret = AVERROR_EXTERNAL;
+        return scanline->ret;
+    }
+
+    switch (s->pixel_type) {
+    case EXR_FLOAT:
+        for (int l = 0; l < scanline_height; l++) {
+            const ptrdiff_t scanline_size = (ptrdiff_t)frame->width * 4 * s->planes;
+
+            for (int p = 0; p < s->planes; p++) {
+                int ch = s->ch_order[p];
+                memcpy(td->uncompressed_data + scanline_size * l + (ptrdiff_t)p * frame->width * 4,
+                       frame->data[ch] + (ptrdiff_t)(y * s->scanline_height + l) * frame->linesize[ch],
+                       (size_t)frame->width * 4);
+            }
+        }
+        break;
+    case EXR_HALF:
+        for (int l = 0; l < scanline_height; l++) {
+            const ptrdiff_t scanline_size = (ptrdiff_t)frame->width * 2 * s->planes;
+
+            for (int p = 0; p < s->planes; p++) {
+                int ch = s->ch_order[p];
+                convert_half_row(s,
+                                 td->uncompressed_data + scanline_size * l + (ptrdiff_t)p * frame->width * 2,
+                                 frame->data[ch] + (ptrdiff_t)(y * s->scanline_height + l) * frame->linesize[ch],
+                                 frame->width);
+            }
+        }
+        break;
+    }
+
+    s->dsp.reorder_and_predict(td->tmp, td->uncompressed_data, tmp_size);
+
+    td->zstream.next_in   = (Bytef *)td->tmp;
+    td->zstream.avail_in  = (uInt)tmp_size;
+    td->zstream.next_out  = scanline->compressed_data;
+    td->zstream.avail_out = (uInt)tmp_size;
+
+    zret = deflate(&td->zstream, Z_FINISH);
+    if (zret == Z_STREAM_END && (int64_t)td->zstream.total_out < tmp_size) {
+        scanline->actual_size = td->zstream.total_out;
+    } else {
+        memcpy(scanline->compressed_data, td->uncompressed_data, tmp_size);
+        scanline->actual_size = tmp_size;
+    }
+
+    scanline->ret = 0;
+    return 0;
+}
+
+static int encode_scanline_zip(AVCodecContext *avctx, const AVFrame *frame)
+{
+    EXRContext *s = avctx->priv_data;
+
+    avctx->execute2(avctx, encode_scanline_zip_slice, (void *)frame, NULL, s->nb_scanlines);
+
+    for (int y = 0; y < s->nb_scanlines; y++)
+        if (s->scanline[y].ret < 0)
+            return s->scanline[y].ret;
+
+    return 0;
+}
+
+static int encode_scanline_raw_slice(AVCodecContext *avctx, void *arg,
+                                     int y, int threadnr)
+{
+    EXRContext *s = avctx->priv_data;
+    const EXRRawSliceCtx *raw = arg;
+    const AVFrame *frame = raw->frame;
+    uint8_t *dst = raw->data_start + (int64_t)y * raw->line_stride;
+
+    AV_WL32(dst,     y);
+    AV_WL32(dst + 4, (uint32_t)raw->line_payload);
+    dst += 8;
+
+    if (s->pixel_type == EXR_FLOAT) {
+        for (int p = 0; p < s->planes; p++) {
+            int ch = s->ch_order[p];
+            memcpy(dst + (ptrdiff_t)p * avctx->width * 4,
+                   frame->data[ch] + (ptrdiff_t)y * frame->linesize[ch],
+                   (size_t)avctx->width * 4);
+        }
+    } else {
+        for (int p = 0; p < s->planes; p++) {
+            int ch = s->ch_order[p];
+            convert_half_row(s,
+                             dst + (ptrdiff_t)p * avctx->width * 2,
+                             frame->data[ch] + (ptrdiff_t)y * frame->linesize[ch],
+                             avctx->width);
         }
     }
 
@@ -434,14 +506,14 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
 
     switch (s->compression) {
     case EXR_RAW:
-        /* nothing to do */
+        /* encoded directly into pkt->data below */
         break;
     case EXR_RLE:
-        ret = encode_scanline_rle(s, frame);
+        ret = encode_scanline_rle(avctx, frame);
         break;
     case EXR_ZIP16:
     case EXR_ZIP1:
-        ret = encode_scanline_zip(s, frame);
+        ret = encode_scanline_zip(avctx, frame);
         break;
     default:
         av_assert0(0);
@@ -450,44 +522,31 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
         return ret;
 
     switch (s->compression) {
-    case EXR_RAW:
+    case EXR_RAW: {
+        const int64_t element_size = s->pixel_type == EXR_HALF ? 2LL : 4LL;
+        const int64_t line_payload = (int64_t)avctx->width * s->planes * element_size;
+        const int64_t line_stride  = line_payload + 8;
+        const int64_t total_raw    = (int64_t)avctx->height * line_stride;
+        EXRRawSliceCtx raw_ctx;
+
         offset = bytestream2_tell_p(pb) + avctx->height * 8LL;
-
-        if (s->pixel_type == EXR_FLOAT) {
-
-            for (int y = 0; y < avctx->height; y++) {
-                bytestream2_put_le64(pb, offset);
-                offset += avctx->width * s->planes * 4 + 8;
-            }
-
-            for (int y = 0; y < avctx->height; y++) {
-                bytestream2_put_le32(pb, y);
-                bytestream2_put_le32(pb, s->planes * avctx->width * 4);
-                for (int p = 0; p < s->planes; p++) {
-                    int ch = s->ch_order[p];
-                    bytestream2_put_buffer(pb, frame->data[ch] + y * frame->linesize[ch],
-                                           avctx->width * 4);
-                }
-            }
-        } else {
-            for (int y = 0; y < avctx->height; y++) {
-                bytestream2_put_le64(pb, offset);
-                offset += avctx->width * s->planes * 2 + 8;
-            }
-
-            for (int y = 0; y < avctx->height; y++) {
-                bytestream2_put_le32(pb, y);
-                bytestream2_put_le32(pb, s->planes * avctx->width * 2);
-                for (int p = 0; p < s->planes; p++) {
-                    int ch = s->ch_order[p];
-                    const uint32_t *src = (const uint32_t *)(frame->data[ch] + y * frame->linesize[ch]);
-
-                    for (int x = 0; x < frame->width; x++)
-                        bytestream2_put_le16(pb, float2half(src[x], &s->f2h_tables));
-                }
-            }
+        for (int y = 0; y < avctx->height; y++) {
+            bytestream2_put_le64(pb, offset);
+            offset += line_stride;
         }
+
+        if (bytestream2_get_bytes_left_p(pb) < total_raw)
+            return AVERROR_BUFFER_TOO_SMALL;
+
+        raw_ctx.frame        = frame;
+        raw_ctx.data_start   = pb->buffer;
+        raw_ctx.line_stride  = line_stride;
+        raw_ctx.line_payload = line_payload;
+
+        avctx->execute2(avctx, encode_scanline_raw_slice, &raw_ctx, NULL, avctx->height);
+        bytestream2_skip_p(pb, (unsigned int)total_raw);
         break;
+    }
     case EXR_ZIP16:
     case EXR_ZIP1:
     case EXR_RLE:
@@ -550,6 +609,7 @@ const FFCodec ff_exr_encoder = {
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_EXR,
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS |
+                      AV_CODEC_CAP_SLICE_THREADS |
                       AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE,
     .init           = encode_init,
     FF_CODEC_ENCODE_CB(encode_frame),

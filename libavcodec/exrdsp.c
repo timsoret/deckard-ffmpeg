@@ -20,9 +20,12 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "libavutil/attributes.h"
+#include "libavutil/intfloat.h"
 #include "libavutil/intreadwrite.h"
+#include "libavutil/macros.h"
 #include "libavutil/mathematics.h"
 #include "exrdsp.h"
 #include "config.h"
@@ -228,15 +231,129 @@ static void dwa_idct_8x8_c(float *block, const float coef[7])
     }
 }
 
+static void reorder_and_predict_c(uint8_t *dst, const uint8_t *src, ptrdiff_t size)
+{
+    if (size <= 0)
+        return;
+
+    const ptrdiff_t half  = (size + 1) >> 1;
+    const ptrdiff_t n_odd = size >> 1;
+    uint8_t *t1 = dst;
+    uint8_t *t2 = dst + half;
+    uint8_t prev_e = 0x80;
+    uint8_t prev_o = src[(half - 1) * 2];
+
+    for (ptrdiff_t i = 0; i < n_odd; i++) {
+        uint8_t ce = src[2 * i];
+        uint8_t co = src[2 * i + 1];
+        t1[i]  = (uint8_t)(ce - prev_e) ^ 0x80;
+        t2[i]  = (uint8_t)(co - prev_o) ^ 0x80;
+        prev_e = ce;
+        prev_o = co;
+    }
+
+    if (size & 1) {
+        uint8_t ce = src[size - 1];
+        t1[n_odd] = (uint8_t)(ce - prev_e) ^ 0x80;
+    }
+}
+
+static void float_to_half_c(uint16_t *dst, const float *src, ptrdiff_t n)
+{
+#if HAVE_FAST_FLOAT16
+    for (ptrdiff_t i = 0; i < n; i++) {
+        union {
+            _Float16 f;
+            uint16_t u;
+        } h;
+        h.f = src[i];
+        dst[i] = h.u;
+    }
+#else
+    for (ptrdiff_t i = 0; i < n; i++) {
+        uint32_t f    = av_float2int(src[i]);
+        uint32_t sign = (f >> 16) & 0x8000u;
+        uint32_t absf = f & 0x7FFFFFFFu;
+        uint16_t res;
+
+        if (absf >= 0x47800000u) {
+            if (absf > 0x7F800000u)
+                res = sign | 0x7E00u | ((absf & 0x007FFFFFu) >> 13);
+            else
+                res = sign | 0x7C00u;
+        } else if (absf < 0x38800000u) {
+            if (absf < 0x33000000u) {
+                res = sign;
+            } else {
+                uint32_t shift = 126u - (absf >> 23);
+                uint32_t sig   = 0x00800000u | (absf & 0x007FFFFFu);
+                uint32_t round = (1u << (shift - 1)) - 1u + ((sig >> shift) & 1u);
+                res = sign | ((sig + round) >> shift);
+            }
+        } else {
+            uint32_t h     = absf - 0x38000000u;
+            uint32_t round = 0x0FFFu + ((h >> 13) & 1u);
+            res = sign | ((h + round) >> 13);
+        }
+        dst[i] = res;
+    }
+#endif
+}
+
+static int64_t rle_compress_c(uint8_t *out, int64_t out_size,
+                              const uint8_t *in, int64_t in_size)
+{
+    int64_t i = 0, o = 0;
+
+    while (i < in_size) {
+        int64_t rem = in_size - i;
+        int64_t max_run = FFMIN(rem, 128);
+        int64_t run = 1;
+        uint8_t v = in[i];
+
+        while (run < max_run && in[i + run] == v)
+            run++;
+
+        if (run >= 3) {
+            if (o + 2 > out_size)
+                return -1;
+            out[o++] = (uint8_t)(run - 1);
+            out[o++] = v;
+            i += run;
+        } else {
+            int64_t max_lit = FFMIN(rem, 127);
+            int64_t lit = run;
+            while (lit < max_lit) {
+                if (i + lit + 2 < in_size &&
+                    in[i + lit] == in[i + lit + 1] &&
+                    in[i + lit] == in[i + lit + 2])
+                    break;
+                lit++;
+            }
+            if (o + 1 + lit > out_size)
+                return -1;
+            out[o++] = (uint8_t)(-lit);
+            memcpy(out + o, in + i, lit);
+            o += lit;
+            i += lit;
+        }
+    }
+
+    return o;
+}
+
 av_cold void ff_exrdsp_init(ExrDSPContext *c)
 {
-    c->reorder_pixels    = reorder_pixels_scalar;
-    c->predictor         = predictor_scalar;
-    c->b44_unpack_block  = b44_unpack_block_c;
-    c->wav_decode_14_p1  = wav_decode_14_p1_c;
-    c->wav_decode_16_p1  = wav_decode_16_p1_c;
-    c->pxr24_half        = pxr24_half_c;
-    c->dwa_idct_8x8      = dwa_idct_8x8_c;
+    c->reorder_pixels      = reorder_pixels_scalar;
+    c->predictor           = predictor_scalar;
+    c->b44_unpack_block    = b44_unpack_block_c;
+    c->wav_decode_14_p1    = wav_decode_14_p1_c;
+    c->wav_decode_16_p1    = wav_decode_16_p1_c;
+    c->pxr24_half          = pxr24_half_c;
+    c->dwa_idct_8x8        = dwa_idct_8x8_c;
+    c->reorder_and_predict = reorder_and_predict_c;
+    c->float_to_half       = float_to_half_c;
+    c->rle_compress        = rle_compress_c;
     c->dwa_idct_coefs[0] = .5f * cosf(    M_PI / 4.f);
     c->dwa_idct_coefs[1] = .5f * cosf(    M_PI / 16.f);
     c->dwa_idct_coefs[2] = .5f * cosf(    M_PI / 8.f);

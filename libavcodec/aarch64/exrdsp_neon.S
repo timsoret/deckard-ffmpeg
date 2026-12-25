@@ -680,3 +680,333 @@ function ff_dwa_idct_8x8_neon, export=1
         stp             q23, q31, [x0, #7*32]
         ret
 endfunc
+
+/* void ff_exr_reorder_and_predict_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t size);
+ * x0: dst (t1), x1: src, x2: size
+ */
+function ff_exr_reorder_and_predict_neon, export=1
+        cmp             x2, #0
+        b.le            6f
+        add             x3, x2, #1
+        lsr             x3, x3, #1                  // half = (size + 1) >> 1
+        add             x4, x0, x3                  // t2 = dst + half
+        lsr             x5, x2, #1                  // n_odd = size >> 1
+        sub             x6, x3, #1
+        add             x6, x1, x6, lsl #1
+        ldrb            w7, [x6]                    // prev_odd = src[2 * (half - 1)]
+        mov             w6, #0x80                   // prev_even = 0x80
+        cmp             x5, #16
+        b.lt            4f
+
+        movi            v30.16b, #0x80
+        mov             v28.16b, v30.16b            // v28.b[15] = 0x80
+        dup             v29.16b, w7                 // v29.b[15] = prev_odd
+        subs            x5, x5, #32
+        b.lt            20f
+        add             x8, x1, #32
+        .p2align 4
+1:
+        // 64B/iter (32 pairs): aligned dual-pointer ld2, zero mov, interleaved schedule!
+        ld2             {v0.16b, v1.16b}, [x1]
+        ld2             {v2.16b, v3.16b}, [x8]
+        add             x1, x1, #64
+        add             x8, x8, #64
+        ext             v4.16b, v28.16b, v0.16b, #15
+        ext             v5.16b, v0.16b,  v2.16b, #15
+        ext             v6.16b, v29.16b, v1.16b, #15
+        ext             v7.16b, v1.16b,  v3.16b, #15
+        mov             v28.16b, v2.16b
+        mov             v29.16b, v3.16b
+        sub             v0.16b, v0.16b, v4.16b
+        sub             v2.16b, v2.16b, v5.16b
+        sub             v1.16b, v1.16b, v6.16b
+        sub             v3.16b, v3.16b, v7.16b
+        eor             v0.16b, v0.16b, v30.16b
+        eor             v2.16b, v2.16b, v30.16b
+        eor             v1.16b, v1.16b, v30.16b
+        eor             v3.16b, v3.16b, v30.16b
+        stp             q0, q2, [x0], #32
+        stp             q1, q3, [x4], #32
+        subs            x5, x5, #32
+        b.ge            1b
+20:
+        add             x5, x5, #32
+        cmp             x5, #16
+        b.lt            3f
+        ld2             {v0.16b, v1.16b}, [x1], #32
+        ext             v4.16b, v28.16b, v0.16b, #15
+        ext             v6.16b, v29.16b, v1.16b, #15
+        mov             v28.16b, v0.16b
+        mov             v29.16b, v1.16b
+        sub             v0.16b, v0.16b, v4.16b
+        sub             v1.16b, v1.16b, v6.16b
+        eor             v0.16b, v0.16b, v30.16b
+        eor             v1.16b, v1.16b, v30.16b
+        str             q0, [x0], #16
+        str             q1, [x4], #16
+        sub             x5, x5, #16
+3:
+        umov            w6, v28.b[15]
+        umov            w7, v29.b[15]
+4:
+        cbz             x5, 5f
+7:
+        ldrb            w8, [x1], #1
+        ldrb            w9, [x1], #1
+        sub             w10, w8, w6
+        sub             w11, w9, w7
+        eor             w10, w10, #0x80
+        eor             w11, w11, #0x80
+        strb            w10, [x0], #1
+        strb            w11, [x4], #1
+        mov             w6, w8
+        mov             w7, w9
+        subs            x5, x5, #1
+        b.ne            7b
+5:
+        tbz             x2, #0, 6f
+        ldrb            w8, [x1]
+        sub             w10, w8, w6
+        eor             w10, w10, #0x80
+        strb            w10, [x0]
+6:
+        ret
+endfunc
+
+/* void ff_exr_float_to_half_neon(uint16_t *dst, const float *src, ptrdiff_t n);
+ * x0: dst, x1: src, x2: n
+ * Baseline ARMv8.0-A NEON (fcvtn/fcvtn2/fcvt — no +fp16 extension required).
+ */
+function ff_exr_float_to_half_neon, export=1
+        subs            x2, x2, #64
+        b.lt            20f
+1:
+        // 64 floats -> 64 halfs (256B in, 128B out), offset ldp/stp + interleaved fcvtn/fcvtn2
+        ldp             q0,  q1,  [x1]
+        ldp             q2,  q3,  [x1, #32]
+        ldp             q4,  q5,  [x1, #64]
+        ldp             q6,  q7,  [x1, #96]
+        fcvtn           v16.4h, v0.4s
+        fcvtn           v17.4h, v2.4s
+        fcvtn           v18.4h, v4.4s
+        fcvtn           v19.4h, v6.4s
+        ldp             q20, q21, [x1, #128]
+        ldp             q22, q23, [x1, #160]
+        fcvtn2          v16.8h, v1.4s
+        fcvtn2          v17.8h, v3.4s
+        fcvtn2          v18.8h, v5.4s
+        fcvtn2          v19.8h, v7.4s
+        ldp             q24, q25, [x1, #192]
+        ldp             q26, q27, [x1, #224]
+        add             x1, x1, #256
+        stp             q16, q17, [x0]
+        stp             q18, q19, [x0, #32]
+        fcvtn           v28.4h, v20.4s
+        fcvtn           v29.4h, v22.4s
+        fcvtn           v30.4h, v24.4s
+        fcvtn           v31.4h, v26.4s
+        fcvtn2          v28.8h, v21.4s
+        fcvtn2          v29.8h, v23.4s
+        fcvtn2          v30.8h, v25.4s
+        fcvtn2          v31.8h, v27.4s
+        stp             q28, q29, [x0, #64]
+        stp             q30, q31, [x0, #96]
+        add             x0, x0, #128
+        subs            x2, x2, #64
+        b.ge            1b
+20:
+        add             x2, x2, #64
+        cmp             x2, #8
+        b.lt            4f
+3:
+        ldp             q0, q1, [x1], #32
+        fcvtn           v16.4h, v0.4s
+        fcvtn2          v16.8h, v1.4s
+        str             q16, [x0], #16
+        sub             x2, x2, #8
+        cmp             x2, #8
+        b.ge            3b
+4:
+        cmp             x2, #4
+        b.lt            5f
+        ldr             q0, [x1], #16
+        fcvtn           v16.4h, v0.4s
+        str             d16, [x0], #8
+        sub             x2, x2, #4
+5:
+        cmp             x2, #0
+        b.le            7f
+6:
+        ldr             s0, [x1], #4
+        fcvt            h0, s0
+        str             h0, [x0], #2
+        subs            x2, x2, #1
+        b.ne            6b
+7:
+        ret
+endfunc
+
+/* int64_t ff_exr_rle_compress_neon(uint8_t *out, int64_t out_size,
+ *                                  const uint8_t *in, int64_t in_size);
+ * x0: out, x1: out_size, x2: in, x3: rem (in_size)
+ */
+function ff_exr_rle_compress_neon, export=1
+        mov             x4, #0                      // o = 0
+1: // main_loop
+        cmp             x3, #0
+        b.le            90f                         // done
+        cmp             x3, #3
+        b.lt            50f                         // short_lit (rem = 1 or 2)
+
+        ldrb            w8, [x2]
+        ldrb            w9, [x2, #1]
+        ldrb            w10, [x2, #2]
+        cmp             w8, w9
+        b.ne            20f                         // start_lit
+        cmp             w8, w10
+        b.ne            20f                         // start_lit
+
+        // Repeat run >= 3
+        mov             x6, #128
+        cmp             x3, x6
+        csel            x6, x3, x6, lt              // max_run = min(rem, 128)
+        mov             x5, #3
+        dup             v0.16b, w8
+10: // run_vec16
+        add             x9, x5, #16
+        cmp             x9, x6
+        b.gt            12f                         // run_scalar
+        add             x10, x2, x5
+        ldr             q1, [x10]
+        cmeq            v1.16b, v1.16b, v0.16b
+        mvn             v1.16b, v1.16b
+        shrn            v1.8b, v1.8h, #4
+        fmov            x11, d1
+        cbnz            x11, 11f                    // run_found
+        add             x5, x5, #16
+        b               10b
+11: // run_found
+        rbit            x11, x11
+        clz             x11, x11
+        add             x5, x5, x11, lsr #2
+        b               13f
+12: // run_scalar
+        cmp             x5, x6
+        b.ge            13f
+        ldrb            w9, [x2, x5]
+        cmp             w8, w9
+        b.ne            13f
+        add             x5, x5, #1
+        b               12b
+13: // emit_run
+        add             x9, x4, #2
+        cmp             x9, x1
+        b.gt            91f                         // overflow
+        sub             w10, w5, #1
+        add             x11, x4, #1
+        strb            w10, [x0, x4]
+        strb            w8, [x0, x11]
+        mov             x4, x9
+        add             x2, x2, x5
+        sub             x3, x3, x5
+        b               1b
+
+20: // start_lit
+        mov             x6, #127
+        cmp             x3, x6
+        csel            x6, x3, x6, lt              // max_lit = min(rem, 127)
+        sub             x7, x3, #2
+        cmp             x7, x6
+        csel            x7, x6, x7, gt              // lim = min(max_lit, rem - 2)
+        mov             x5, #1
+21: // lit_vec16
+        add             x9, x5, #16
+        cmp             x9, x7
+        b.gt            23f                         // lit_scalar
+        add             x10, x2, x5
+        ldr             q0, [x10]
+        ldur            q1, [x10, #1]
+        ldur            q2, [x10, #2]
+        cmeq            v3.16b, v0.16b, v1.16b
+        cmeq            v4.16b, v1.16b, v2.16b
+        and             v3.16b, v3.16b, v4.16b
+        shrn            v3.8b, v3.8h, #4
+        fmov            x11, d3
+        cbnz            x11, 22f                    // lit_found
+        add             x5, x5, #16
+        b               21b
+22: // lit_found
+        rbit            x11, x11
+        clz             x11, x11
+        add             x5, x5, x11, lsr #2
+        b               60f                         // emit_lit
+23: // lit_scalar
+        cmp             x5, x7
+        b.ge            25f                         // lit_reach_lim
+        add             x10, x2, x5
+        ldrb            w8, [x10]
+        ldrb            w9, [x10, #1]
+        ldrb            w11, [x10, #2]
+        cmp             w8, w9
+        b.ne            24f
+        cmp             w8, w11
+        b.eq            60f                         // emit_lit
+24:
+        add             x5, x5, #1
+        b               23b
+25: // lit_reach_lim
+        mov             x5, x6
+        b               60f
+50: // short_lit
+        mov             x5, x3
+60: // emit_lit
+        add             x9, x4, x5
+        add             x9, x9, #1
+        cmp             x9, x1
+        b.gt            91f                         // overflow
+        neg             w8, w5
+        strb            w8, [x0, x4]
+        add             x10, x0, x4
+        add             x10, x10, #1                // dstp
+        mov             x11, x2                     // srcp
+        mov             x4, x9
+        add             x2, x2, x5
+        sub             x3, x3, x5
+
+        cmp             x5, #32
+        b.lt            62f
+61: // copy32
+        ldp             q0, q1, [x11], #32
+        stp             q0, q1, [x10], #32
+        sub             x5, x5, #32
+        cmp             x5, #32
+        b.ge            61b
+62:
+        tbz             x5, #4, 63f
+        ldr             q0, [x11], #16
+        str             q0, [x10], #16
+63:
+        tbz             x5, #3, 64f
+        ldr             x8, [x11], #8
+        str             x8, [x10], #8
+64:
+        tbz             x5, #2, 65f
+        ldr             w8, [x11], #4
+        str             w8, [x10], #4
+65:
+        tbz             x5, #1, 66f
+        ldrh            w8, [x11], #2
+        strh            w8, [x10], #2
+66:
+        tbz             x5, #0, 1b
+        ldrb            w8, [x11]
+        strb            w8, [x10]
+        b               1b
+
+90: // done
+        mov             x0, x4
+        ret
+91: // overflow
+        mov             x0, #-1
+        ret
+endfunc

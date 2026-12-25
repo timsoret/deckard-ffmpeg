@@ -34,6 +34,7 @@ OBJS-$(CONFIG_DCA_DECODER)              += aarch64/dcadsp_init_aarch64.o \
                                            aarch64/synth_filter_init.o
 OBJS-$(CONFIG_DNXHD_ENCODER)            += aarch64/dnxhdenc_init_aarch64.o
 OBJS-$(CONFIG_EXR_DECODER)              += aarch64/exrdsp_init_aarch64.o
+OBJS-$(CONFIG_EXR_ENCODER)              += aarch64/exrdsp_init_aarch64.o
 OBJS-$(CONFIG_FLAC_DECODER)             += aarch64/flacdsp_init_aarch64.o
 OBJS-$(CONFIG_JPEG2000_DECODER)         += aarch64/jpeg2000dsp_init_aarch64.o
 OBJS-$(CONFIG_MLP_DECODER)              += aarch64/mlpdsp_init_aarch64.o
@@ -101,6 +102,7 @@ NEON-OBJS-$(CONFIG_DCA_DECODER)         += aarch64/dcadsp_neon.o             \
                                            aarch64/synth_filter_neon.o
 NEON-OBJS-$(CONFIG_DNXHD_ENCODER)       += aarch64/dnxhdenc_neon.o
 NEON-OBJS-$(CONFIG_EXR_DECODER)         += aarch64/exrdsp_neon.o
+NEON-OBJS-$(CONFIG_EXR_ENCODER)         += aarch64/exrdsp_neon.o
 NEON-OBJS-$(CONFIG_FLAC_DECODER)        += aarch64/flacdsp_neon.o
 NEON-OBJS-$(CONFIG_JPEG2000_DECODER)    += aarch64/jpeg2000dsp_neon.o
 NEON-OBJS-$(CONFIG_MLP_DECODER)         += aarch64/mlpdsp_neon.o
