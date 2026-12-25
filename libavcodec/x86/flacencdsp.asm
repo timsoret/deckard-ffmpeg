@@ -586,11 +586,10 @@ cglobal flac_rice_sum_top, 5, 11, 7, sums, res, n, pred, pmax, parts, psize, cnt
 ;
 ; uint64_t ff_flac_rice_count_exact_avx2(const int32_t *res, int n, int k)
 ; =============================================================================
-cglobal flac_rice_count_exact, 3, 7, 8, res, n, k, acc, tmp, t2, rem
+cglobal flac_rice_count_exact, 3, 7, 8, res, n, k, unused_c, acc, tmp, rem
     movsxd  nq, nd
-    xor     eax, eax
     test    nq, nq
-    jle     .ret
+    jle     .ret_zero
 
     ; Initial base = n * (1 + k)
     lea     accd, [kd + 1]
@@ -660,24 +659,28 @@ cglobal flac_rice_count_exact, 3, 7, 8, res, n, k, acc, tmp, t2, rem
 .scalar:
     test    remq, remq
     jle     .done
-    ; Move resq out of r0 (rcx on Win64) before using ecx for shift
-    mov     t2q, resq
-    mov     ecx, kd
+    ; Avoid clobbering live regs on BOTH Win64 (rcx=r0) and Unix64 (rcx=r3):
+    ; r1 (n) and r2 (k) are never rcx; r4 (acc), r5 (tmp), r6 (rem) are never rcx.
+    mov     nd, kd
+    mov     kq, resq
+    mov     ecx, nd
 .sloop:
-    mov     tmpd, [t2q]
+    mov     tmpd, [kq]
     mov     nd, tmpd
     add     tmpd, tmpd
     sar     nd, 31
     xor     tmpd, nd
     shr     tmpd, cl
     add     accq, tmpq
-    add     t2q, 4
+    add     kq, 4
     dec     remq
     jg      .sloop
 
 .done:
     mov     rax, accq
-.ret:
+    RET
+.ret_zero:
+    xor     eax, eax
     RET
 
 ; =============================================================================

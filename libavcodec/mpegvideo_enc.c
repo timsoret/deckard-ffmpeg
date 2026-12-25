@@ -1037,13 +1037,15 @@ av_cold int ff_mpv_encode_init(AVCodecContext *avctx)
 
     ff_dct_encode_init(s);
 
-    if (CONFIG_H263_ENCODER && s->c.out_format == FMT_H263) {
+#if CONFIG_H263_ENCODER
+    if (s->c.out_format == FMT_H263) {
         ff_h263_encode_init(m);
 #if CONFIG_MSMPEG4ENC
         if (s->c.msmpeg4_version != MSMP4_UNUSED)
             ff_msmpeg4_encode_init(m);
 #endif
     }
+#endif
 
     s->c.slice_ctx_size = sizeof(*s);
     ret = ff_mpv_common_init(&s->c);
@@ -2879,10 +2881,12 @@ static int mb_var_thread(AVCodecContext *c, void *arg){
 static void write_slice_end(MPVEncContext *const s)
 {
     if (CONFIG_MPEG4_ENCODER && s->c.codec_id == AV_CODEC_ID_MPEG4) {
+#if CONFIG_MPEG4_ENCODER
         if (s->partitioned_frame)
             ff_mpeg4_merge_partitions(s);
 
         ff_mpeg4_stuffing(&s->pb);
+#endif
 #if CONFIG_MJPEG_ENCODER || CONFIG_AMV_ENCODER
     } else if (s->c.out_format == FMT_MJPEG) {
         ff_mjpeg_encode_stuffing(s);
@@ -3107,8 +3111,10 @@ static int encode_thread(AVCodecContext *c, void *arg){
                     if (s->c.start_mb_y != mb_y || mb_x != 0) {
                         write_slice_end(s);
 
-                        if (CONFIG_MPEG4_ENCODER && s->c.codec_id == AV_CODEC_ID_MPEG4 && s->partitioned_frame)
+#if CONFIG_MPEG4_ENCODER
+                        if (s->c.codec_id == AV_CODEC_ID_MPEG4 && s->partitioned_frame)
                             ff_mpeg4_init_partitions(s);
+#endif
                     }
 
                     av_assert2((put_bits_count(&s->pb)&7) == 0);
@@ -3125,13 +3131,13 @@ static int encode_thread(AVCodecContext *c, void *arg){
                     }
 
                     switch (s->c.codec_id) {
+#if CONFIG_MPEG4_ENCODER
                     case AV_CODEC_ID_MPEG4:
-                        if (CONFIG_MPEG4_ENCODER) {
-                            ff_mpeg4_encode_video_packet_header(s);
-                            ff_mpeg4_clean_buffers(&s->c);
-                            ff_h263_mpeg4_reset_dc(s);
-                        }
-                    break;
+                        ff_mpeg4_encode_video_packet_header(s);
+                        ff_mpeg4_clean_buffers(&s->c);
+                        ff_h263_mpeg4_reset_dc(s);
+                        break;
+#endif
 #if CONFIG_MPEG1VIDEO_ENCODER || CONFIG_MPEG2VIDEO_ENCODER
                     case AV_CODEC_ID_MPEG1VIDEO:
                     case AV_CODEC_ID_MPEG2VIDEO:
@@ -3145,15 +3151,15 @@ static int encode_thread(AVCodecContext *c, void *arg){
                             ff_h263_mpeg4_reset_dc(s);
                         av_fallthrough;
 #endif
+#if CONFIG_H263_ENCODER
                     case AV_CODEC_ID_H263:
-                        if (CONFIG_H263_ENCODER) {
-                            if (s->mb_info && put_bytes_count(&s->pb, 0) - s->prev_mb_info >= s->mb_info)
-                                s->mb_info_size += 12;
+                        if (s->mb_info && put_bytes_count(&s->pb, 0) - s->prev_mb_info >= s->mb_info)
+                            s->mb_info_size += 12;
 
-                            ff_h263_encode_gob_header(s, mb_y);
-                            s->prev_mb_info = put_bits_count(&s->pb)/8;
-                        }
-                    break;
+                        ff_h263_encode_gob_header(s, mb_y);
+                        s->prev_mb_info = put_bits_count(&s->pb)/8;
+                        break;
+#endif
                     }
 
                     if (s->c.avctx->flags & AV_CODEC_FLAG_PASS1) {
@@ -3427,9 +3433,10 @@ static int encode_thread(AVCodecContext *c, void *arg){
                 }
                 s->last_bits= put_bits_count(&s->pb);
 
-                if (CONFIG_H263_ENCODER &&
-                    s->c.out_format == FMT_H263 && s->c.pict_type != AV_PICTURE_TYPE_B)
+#if CONFIG_H263_ENCODER
+                if (s->c.out_format == FMT_H263 && s->c.pict_type != AV_PICTURE_TYPE_B)
                     ff_h263_update_mb(s);
+#endif
 
                 if(next_block==0){ //FIXME 16 vs linesize16
                     s->c.hdsp.put_pixels_tab[0][0](s->c.dest[0], s->c.sc.rd_scratchpad                     , s->c.linesize  ,16);
@@ -3557,9 +3564,10 @@ static int encode_thread(AVCodecContext *c, void *arg){
                 // RAL: Update last macroblock type
                 s->last_mv_dir = s->c.mv_dir;
 
-                if (CONFIG_H263_ENCODER &&
-                    s->c.out_format == FMT_H263 && s->c.pict_type != AV_PICTURE_TYPE_B)
+#if CONFIG_H263_ENCODER
+                if (s->c.out_format == FMT_H263 && s->c.pict_type != AV_PICTURE_TYPE_B)
                     ff_h263_update_mb(s);
+#endif
 
                 mpv_reconstruct_mb(s, s->block);
             }
@@ -3669,16 +3677,18 @@ static int estimate_qp(MPVMainEncContext *const m, int dry_run)
         init_qscale_tab(s);
 
         switch (s->c.codec_id) {
+#if CONFIG_MPEG4_ENCODER
         case AV_CODEC_ID_MPEG4:
-            if (CONFIG_MPEG4_ENCODER)
-                ff_clean_mpeg4_qscales(s);
+            ff_clean_mpeg4_qscales(s);
             break;
+#endif
+#if CONFIG_H263_ENCODER
         case AV_CODEC_ID_H263:
         case AV_CODEC_ID_H263P:
         case AV_CODEC_ID_FLV1:
-            if (CONFIG_H263_ENCODER)
-                ff_clean_h263_qscales(s);
+            ff_clean_h263_qscales(s);
             break;
+#endif
         }
 
         s->lambda = s->lambda_table[0];
@@ -3712,10 +3722,12 @@ static int encode_picture(MPVMainEncContext *const m, const AVPacket *pkt)
     int bits;
     int context_count = s->c.slice_context_count;
 
-    if (CONFIG_MPEG4_ENCODER && s->c.codec_id == AV_CODEC_ID_MPEG4) {
+#if CONFIG_MPEG4_ENCODER
+    if (s->c.codec_id == AV_CODEC_ID_MPEG4) {
         set_frame_distances(s);
         ff_set_mpeg4_time(s);
     }
+#endif
 
 //    s->lambda = s->c.cur_pic.ptr->quality; //FIXME qscale / ... stuff for ME rate distortion
 
