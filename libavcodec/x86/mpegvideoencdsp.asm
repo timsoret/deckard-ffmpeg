@@ -202,3 +202,32 @@ cglobal pix_norm1, 2, 3, %1
 
 INIT_XMM sse2
 PIX_NORM1 6, 8
+
+%if HAVE_AVX2_EXTERNAL
+INIT_YMM avx2
+cglobal pix_norm1, 2, 4, 5, pix, stride, cnt, stride3
+    mov          cntd, 4
+    lea          stride3q, [strideq*3]
+    vpxor        m0, m0, m0
+.loop:
+    vpmovzxbw    m1, [pixq]
+    vpmovzxbw    m2, [pixq + strideq]
+    vpmovzxbw    m3, [pixq + strideq*2]
+    vpmovzxbw    m4, [pixq + stride3q]
+    vpmaddwd     m1, m1, m1
+    vpmaddwd     m2, m2, m2
+    vpmaddwd     m3, m3, m3
+    vpmaddwd     m4, m4, m4
+    vpaddd       m1, m1, m2
+    vpaddd       m3, m3, m4
+    vpaddd       m1, m1, m3
+    vpaddd       m0, m0, m1
+    lea          pixq, [pixq + strideq*4]
+    dec          cntd
+    jnz          .loop
+    vextracti128 xm1, m0, 1
+    vpaddd       xm0, xm0, xm1
+    HADDD        xm0, xm1
+    vmovd        eax, xm0
+    RET
+%endif

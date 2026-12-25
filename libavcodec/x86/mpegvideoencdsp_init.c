@@ -31,6 +31,7 @@
 int ff_pix_sum16_sse2(const uint8_t *pix, ptrdiff_t line_size);
 int ff_pix_sum16_xop(const uint8_t *pix, ptrdiff_t line_size);
 int ff_pix_norm1_sse2(const uint8_t *pix, ptrdiff_t line_size);
+int ff_pix_norm1_avx2(const uint8_t *pix, ptrdiff_t line_size);
 void ff_add_8x8basis_ssse3(int16_t rem[64], const int16_t basis[64], int scale);
 
 #if HAVE_SSSE3_INLINE
@@ -182,4 +183,9 @@ av_cold void ff_mpegvideoencdsp_init_x86(MpegvideoEncDSPContext *c,
 #endif
     }
 
+#if HAVE_AVX2_EXTERNAL
+    if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+        c->pix_norm1   = ff_pix_norm1_avx2;
+    }
+#endif
 }

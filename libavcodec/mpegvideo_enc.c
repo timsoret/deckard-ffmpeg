@@ -296,12 +296,18 @@ static av_cold void mpv_encode_defaults(MPVMainEncContext *const m)
     }
 }
 
+#if ARCH_AARCH64
+void ff_dct_encode_init_aarch64(MPVEncContext *const s);
+#endif
+
 av_cold void ff_dct_encode_init(MPVEncContext *const s)
 {
     s->dct_quantize = dct_quantize_c;
 
 #if ARCH_X86
     ff_dct_encode_init_x86(s);
+#elif ARCH_AARCH64
+    ff_dct_encode_init_aarch64(s);
 #endif
 
     if (s->c.avctx->trellis)

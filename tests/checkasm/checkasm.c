@@ -100,6 +100,9 @@ static const CheckasmTest tests[] = {
     #if CONFIG_DIRAC_DECODER
         { "diracdsp", checkasm_check_diracdsp },
     #endif
+    #if CONFIG_DNXHD_ENCODER
+        { "dnxhdenc", checkasm_check_dnxhdenc },
+    #endif
     #if CONFIG_EXR_DECODER
         { "exrdsp", checkasm_check_exrdsp },
     #endif

@@ -51,6 +51,7 @@ void checkasm_check_colorspace(void);
 void checkasm_check_crc(void);
 void checkasm_check_dcadsp(void);
 void checkasm_check_diracdsp(void);
+void checkasm_check_dnxhdenc(void);
 void checkasm_check_exrdsp(void);
 void checkasm_check_fdctdsp(void);
 void checkasm_check_fixed_dsp(void);

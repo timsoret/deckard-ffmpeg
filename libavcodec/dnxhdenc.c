@@ -25,6 +25,7 @@
 
 #include "libavutil/attributes.h"
 #include "libavutil/internal.h"
+#include "libavutil/intmath.h"
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
 #include "libavutil/opt.h"
@@ -101,10 +102,9 @@ static void dnxhd_8bit_get_pixels_8x4_sym(int16_t *restrict block,
     memcpy(block + 24, block - 32, sizeof(*block) * 8);
 }
 
-static av_always_inline
-void dnxhd_10bit_get_pixels_8x4_sym(int16_t *restrict block,
-                                    const uint8_t *pixels,
-                                    ptrdiff_t line_size)
+static void dnxhd_10bit_get_pixels_8x4_sym(int16_t *restrict block,
+                                           const uint8_t *pixels,
+                                           ptrdiff_t line_size)
 {
     memcpy(block + 0 * 8, pixels + 0 * line_size, 8 * sizeof(*block));
     memcpy(block + 7 * 8, pixels + 0 * line_size, 8 * sizeof(*block));
@@ -116,47 +116,138 @@ void dnxhd_10bit_get_pixels_8x4_sym(int16_t *restrict block,
     memcpy(block + 4 * 8, pixels + 3 * line_size, 8 * sizeof(*block));
 }
 
-static int dnxhd_10bit_dct_quantize_444(MPVEncContext *ctx, int16_t *block,
-                                        int n, int qscale, int *overflow)
+static uint64_t dnxhd_quantize_10bit_444_zz_c(int16_t *dst_zz,
+                                              const int16_t *src_dct,
+                                              const uint16_t *qmat16,
+                                              int bias, int max_qcoeff,
+                                              int *overflow)
 {
-    int i, j, level, last_non_zero, start_i;
-    const int *qmat;
-    const uint8_t *scantable = ctx->c.intra_scantable.scantable;
-    int bias;
+    int16_t tmp[64];
+    const int16_t *src = src_dct;
+    uint64_t nz_mask = 0;
+    unsigned int threshold1 = (1U << 16) - bias - 1;
+    unsigned int threshold2 = threshold1 << 1;
     int max = 0;
-    unsigned int threshold1, threshold2;
 
-    ctx->fdsp.fdct(block);
-
-    block[0] = (block[0] + 2) >> 2;
-    start_i = 1;
-    last_non_zero = 0;
-    qmat = n < 4 ? ctx->q_intra_matrix[qscale] : ctx->q_chroma_intra_matrix[qscale];
-    bias= ctx->intra_quant_bias * (1 << (16 - 8));
-    threshold1 = (1 << 16) - bias - 1;
-    threshold2 = (threshold1 << 1);
-
-    for (i = 63; i >= start_i; i--) {
-        j = scantable[i];
-        level = block[j] * qmat[j];
-
-        if (((unsigned)(level + threshold1)) > threshold2) {
-            last_non_zero = i;
-            break;
-        } else{
-            block[j]=0;
-        }
+    if (dst_zz == src_dct) {
+        memcpy(tmp, src_dct, sizeof(tmp));
+        src = tmp;
     }
 
-    for (i = start_i; i <= last_non_zero; i++) {
-        j = scantable[i];
-        level = block[j] * qmat[j];
+    dst_zz[0] = (src[0] + 2) >> 2;
+    for (int i = 1; i < 64; i++) {
+        int j = ff_zigzag_direct[i];
+        int level = src[j] * (int)qmat16[j];
 
-        if (((unsigned)(level + threshold1)) > threshold2) {
+        if ((unsigned)(level + threshold1) > threshold2) {
+            if (level > 0) {
+                level = (bias + level) >> 16;
+                dst_zz[i] = level;
+            } else {
+                level = (bias - level) >> 16;
+                dst_zz[i] = -level;
+            }
+            max |= level;
+            nz_mask |= UINT64_C(1) << i;
+        } else {
+            dst_zz[i] = 0;
+        }
+    }
+    *overflow = max_qcoeff < max;
+    return nz_mask;
+}
+
+static uint64_t dnxhd_quantize_10bit_zz_c(int16_t *dst_zz,
+                                          const int16_t *src_dct,
+                                          const uint16_t *qmat16)
+{
+    int16_t tmp[64];
+    const int16_t *src = src_dct;
+    uint64_t nz_mask = 0;
+
+    if (dst_zz == src_dct) {
+        memcpy(tmp, src_dct, sizeof(tmp));
+        src = tmp;
+    }
+
+    dst_zz[0] = (src[0] + 2) >> 2;
+    for (int i = 1; i < 64; i++) {
+        int j = ff_zigzag_direct[i];
+        int sign = FF_SIGNBIT(src[j]);
+        int level = (src[j] ^ sign) - sign;
+        level = (level * (int)qmat16[j]) >> DNX10BIT_QMAT_SHIFT;
+        dst_zz[i] = (level ^ sign) - sign;
+        if (level)
+            nz_mask |= UINT64_C(1) << i;
+    }
+    return nz_mask;
+}
+
+static uint64_t dnxhd_quantize_8bit_zz_c(int16_t *dst_zz,
+                                         const int16_t *src_dct,
+                                         const int *qmat, int bias)
+{
+    int16_t tmp[64];
+    const int16_t *src = src_dct;
+    uint64_t nz_mask = 0;
+    unsigned int threshold1 = (1U << 21) - bias - 1;
+    unsigned int threshold2 = threshold1 << 1;
+
+    if (dst_zz == src_dct) {
+        memcpy(tmp, src_dct, sizeof(tmp));
+        src = tmp;
+    }
+
+    dst_zz[0] = (src[0] + 4) / 8;
+    for (int i = 1; i < 64; i++) {
+        int j = ff_zigzag_direct[i];
+        int64_t level = (int64_t)src[j] * qmat[j];
+
+        if ((uint64_t)(level + threshold1) > threshold2) {
+            if (level > 0) {
+                level = (bias + level) >> 21;
+                dst_zz[i] = level;
+            } else {
+                level = (bias - level) >> 21;
+                dst_zz[i] = -level;
+            }
+            nz_mask |= UINT64_C(1) << i;
+        } else {
+            dst_zz[i] = 0;
+        }
+    }
+    return nz_mask;
+}
+
+static int dnxhd_quantize_10bit_444_perm_c(int16_t *block,
+                                           const uint16_t *qmat16,
+                                           int bias, int max_qcoeff,
+                                           int *overflow, int perm_type)
+{
+    int last_non_zero = 0;
+    int max = 0;
+    unsigned int threshold1 = (1U << 16) - bias - 1;
+    unsigned int threshold2 = threshold1 << 1;
+
+    block[0] = (block[0] + 2) >> 2;
+    for (int i = 63; i >= 1; i--) {
+        int j = ff_zigzag_direct[i];
+        int level = block[j] * (int)qmat16[j];
+        if ((unsigned)(level + threshold1) > threshold2) {
+            last_non_zero = i;
+            break;
+        } else {
+            block[j] = 0;
+        }
+    }
+    for (int i = 1; i <= last_non_zero; i++) {
+        int j = ff_zigzag_direct[i];
+        int level = block[j] * (int)qmat16[j];
+        if ((unsigned)(level + threshold1) > threshold2) {
             if (level > 0) {
                 level = (bias + level) >> 16;
                 block[j] = level;
-            } else{
+            } else {
                 level = (bias - level) >> 16;
                 block[j] = -level;
             }
@@ -165,51 +256,182 @@ static int dnxhd_10bit_dct_quantize_444(MPVEncContext *ctx, int16_t *block,
             block[j] = 0;
         }
     }
-    *overflow = ctx->max_qcoeff < max; //overflow might have happened
+    *overflow = max_qcoeff < max;
 
-    /* we need this permutation so that we correct the IDCT, we only permute the !=0 elements */
-    if (ctx->c.idsp.perm_type != FF_IDCT_PERM_NONE)
-        ff_block_permute(block, ctx->c.idsp.idct_permutation,
-                         scantable, last_non_zero);
-
+    if (perm_type == FF_IDCT_PERM_TRANSPOSE) {
+        int16_t tmp[64];
+        memcpy(tmp, block, sizeof(tmp));
+        for (int r = 0; r < 8; r++)
+            for (int c = 0; c < 8; c++)
+                block[c * 8 + r] = tmp[r * 8 + c];
+    }
     return last_non_zero;
 }
 
-static int dnxhd_10bit_dct_quantize(MPVEncContext *ctx, int16_t *block,
-                                    int n, int qscale, int *overflow)
+static int dnxhd_quantize_10bit_perm_c(int16_t *block, const uint16_t *qmat16,
+                                       int perm_type)
 {
-    const uint8_t *scantable = ctx->c.intra_scantable.scantable;
-    const int *qmat = n<4 ? ctx->q_intra_matrix[qscale] : ctx->q_chroma_intra_matrix[qscale];
     int last_non_zero = 0;
-    int i;
 
-    ctx->fdsp.fdct(block);
-
-    // Divide by 4 with rounding, to compensate scaling of DCT coefficients
     block[0] = (block[0] + 2) >> 2;
-
-    for (i = 1; i < 64; ++i) {
-        int j = scantable[i];
+    for (int i = 1; i < 64; i++) {
+        int j = ff_zigzag_direct[i];
         int sign = FF_SIGNBIT(block[j]);
         int level = (block[j] ^ sign) - sign;
-        level = level * qmat[j] >> DNX10BIT_QMAT_SHIFT;
+        level = (level * (int)qmat16[j]) >> DNX10BIT_QMAT_SHIFT;
         block[j] = (level ^ sign) - sign;
         if (level)
             last_non_zero = i;
     }
 
-    /* we need this permutation so that we correct the IDCT, we only permute the !=0 elements */
-    if (ctx->c.idsp.perm_type != FF_IDCT_PERM_NONE)
-        ff_block_permute(block, ctx->c.idsp.idct_permutation,
-                         scantable, last_non_zero);
-
+    if (perm_type == FF_IDCT_PERM_TRANSPOSE) {
+        int16_t tmp[64];
+        memcpy(tmp, block, sizeof(tmp));
+        for (int r = 0; r < 8; r++)
+            for (int c = 0; c < 8; c++)
+                block[c * 8 + r] = tmp[r * 8 + c];
+    }
     return last_non_zero;
+}
+
+static int dnxhd_mb_var_10_c(const uint16_t *pix, ptrdiff_t linesize)
+{
+    const ptrdiff_t stride = linesize >> 1;
+    int sum = 0, sqsum = 0;
+    for (int i = 0; i < 16; i++) {
+        for (int j = 0; j < 16; j++) {
+            const int sample = (unsigned)pix[j] >> 6;
+            sum   += sample;
+            sqsum += sample * sample;
+        }
+        pix += stride;
+    }
+    return (sqsum >> 8) - (sum >> 8) * (sum >> 8);
+}
+
+static int dnxhd_ssd_block_c(const int16_t *qblock, const int16_t *block)
+{
+    int score = 0;
+    for (int i = 0; i < 64; i++)
+        score += (block[i] - qblock[i]) * (block[i] - qblock[i]);
+    return score;
+}
+
+static int dnxhd_10bit_dct_quantize_444(MPVEncContext *ctx, int16_t *block,
+                                        int n, int qscale, int *overflow)
+{
+    DNXHDEncContext *dctx = (DNXHDEncContext *)((char *)ctx - offsetof(DNXHDEncContext, m));
+    const uint8_t *scantable = ctx->c.intra_scantable.scantable;
+    int bias = ctx->intra_quant_bias * (1 << (16 - 8));
+
+    ctx->fdsp.fdct(block);
+
+    if (scantable == ff_zigzag_direct && bias <= 65535 && bias > -(1 << 30)) {
+        const uint16_t *qmat16 = n < 4 ? ctx->q_intra_matrix16[qscale][0]
+                                       : ctx->q_chroma_intra_matrix16[qscale][0];
+        const enum idct_permutation_type perm = ctx->c.idsp.perm_type;
+        int simd_perm = (perm == FF_IDCT_PERM_NONE || perm == FF_IDCT_PERM_TRANSPOSE)
+                        ? (int)perm : FF_IDCT_PERM_NONE;
+        int last_non_zero = dctx->quantize_10bit_444_perm(block, qmat16, bias,
+                                                          ctx->max_qcoeff, overflow,
+                                                          simd_perm);
+        if (perm != FF_IDCT_PERM_NONE && simd_perm == FF_IDCT_PERM_NONE)
+            ff_block_permute(block, ctx->c.idsp.idct_permutation,
+                             scantable, last_non_zero);
+        return last_non_zero;
+    }
+
+    {
+        int i, j, level, last_non_zero = 0;
+        const int *qmat = n < 4 ? ctx->q_intra_matrix[qscale]
+                                : ctx->q_chroma_intra_matrix[qscale];
+        int max = 0;
+        unsigned int threshold1 = (1U << 16) - bias - 1;
+        unsigned int threshold2 = threshold1 << 1;
+
+        block[0] = (block[0] + 2) >> 2;
+        for (i = 63; i >= 1; i--) {
+            j = scantable[i];
+            level = block[j] * qmat[j];
+            if (((unsigned)(level + threshold1)) > threshold2) {
+                last_non_zero = i;
+                break;
+            } else {
+                block[j] = 0;
+            }
+        }
+        for (i = 1; i <= last_non_zero; i++) {
+            j = scantable[i];
+            level = block[j] * qmat[j];
+            if (((unsigned)(level + threshold1)) > threshold2) {
+                if (level > 0) {
+                    level = (bias + level) >> 16;
+                    block[j] = level;
+                } else {
+                    level = (bias - level) >> 16;
+                    block[j] = -level;
+                }
+                max |= level;
+            } else {
+                block[j] = 0;
+            }
+        }
+        *overflow = ctx->max_qcoeff < max;
+        if (ctx->c.idsp.perm_type != FF_IDCT_PERM_NONE)
+            ff_block_permute(block, ctx->c.idsp.idct_permutation,
+                             scantable, last_non_zero);
+        return last_non_zero;
+    }
+}
+
+static int dnxhd_10bit_dct_quantize(MPVEncContext *ctx, int16_t *block,
+                                    int n, int qscale, int *overflow)
+{
+    DNXHDEncContext *dctx = (DNXHDEncContext *)((char *)ctx - offsetof(DNXHDEncContext, m));
+    const uint8_t *scantable = ctx->c.intra_scantable.scantable;
+
+    ctx->fdsp.fdct(block);
+
+    if (scantable == ff_zigzag_direct) {
+        const uint16_t *qmat16 = n < 4 ? ctx->q_intra_matrix16[qscale][0]
+                                       : ctx->q_chroma_intra_matrix16[qscale][0];
+        const enum idct_permutation_type perm = ctx->c.idsp.perm_type;
+        int simd_perm = (perm == FF_IDCT_PERM_NONE || perm == FF_IDCT_PERM_TRANSPOSE)
+                        ? (int)perm : FF_IDCT_PERM_NONE;
+        int last_non_zero = dctx->quantize_10bit_perm(block, qmat16, simd_perm);
+        if (perm != FF_IDCT_PERM_NONE && simd_perm == FF_IDCT_PERM_NONE)
+            ff_block_permute(block, ctx->c.idsp.idct_permutation,
+                             scantable, last_non_zero);
+        return last_non_zero;
+    }
+
+    {
+        const int *qmat = n < 4 ? ctx->q_intra_matrix[qscale]
+                                : ctx->q_chroma_intra_matrix[qscale];
+        int last_non_zero = 0;
+
+        block[0] = (block[0] + 2) >> 2;
+        for (int i = 1; i < 64; ++i) {
+            int j = scantable[i];
+            int sign = FF_SIGNBIT(block[j]);
+            int level = (block[j] ^ sign) - sign;
+            level = level * qmat[j] >> DNX10BIT_QMAT_SHIFT;
+            block[j] = (level ^ sign) - sign;
+            if (level)
+                last_non_zero = i;
+        }
+        if (ctx->c.idsp.perm_type != FF_IDCT_PERM_NONE)
+            ff_block_permute(block, ctx->c.idsp.idct_permutation,
+                             scantable, last_non_zero);
+        return last_non_zero;
+    }
 }
 
 static av_cold int dnxhd_init_vlc(DNXHDEncContext *ctx)
 {
     int i, j, level, run;
     int max_level = 1 << (ctx->bit_depth + 2);
+    int16_t ac_lut[65][2][2];
 
     if (!FF_ALLOCZ_TYPED_ARRAY(ctx->orig_vlc_codes, max_level * 4) ||
         !FF_ALLOCZ_TYPED_ARRAY(ctx->orig_vlc_bits,  max_level * 4) ||
@@ -218,6 +440,23 @@ static av_cold int dnxhd_init_vlc(DNXHDEncContext *ctx)
         return AVERROR(ENOMEM);
     ctx->vlc_codes = ctx->orig_vlc_codes + max_level * 2;
     ctx->vlc_bits  = ctx->orig_vlc_bits + max_level * 2;
+
+    memset(ac_lut, -1, sizeof(ac_lut));
+    for (j = 0; j < 257; j++) {
+        int al    = ctx->cid_table->ac_info[2 * j + 0] >> 1;
+        int flags = ctx->cid_table->ac_info[2 * j + 1];
+        if ((unsigned)al > 64)
+            continue;
+        if (ac_lut[al][0][0] < 0)
+            ac_lut[al][0][0] = j;
+        if ((flags & 2) && ac_lut[al][0][1] < 0)
+            ac_lut[al][0][1] = j;
+        if ((flags & 1) && ac_lut[al][1][0] < 0)
+            ac_lut[al][1][0] = j;
+        if ((flags & 3) == 3 && ac_lut[al][1][1] < 0)
+            ac_lut[al][1][1] = j;
+    }
+
     for (level = -max_level; level < max_level; level++) {
         for (run = 0; run < 2; run++) {
             int index = level * (1 << 1) | run;
@@ -228,23 +467,19 @@ static av_cold int dnxhd_init_vlc(DNXHDEncContext *ctx)
                 offset  = (alevel - 1) >> 6;
                 alevel -= offset << 6;
             }
-            for (j = 0; j < 257; j++) {
-                if (ctx->cid_table->ac_info[2*j+0] >> 1 == alevel &&
-                    (!offset || (ctx->cid_table->ac_info[2*j+1] & 1) && offset) &&
-                    (!run    || (ctx->cid_table->ac_info[2*j+1] & 2) && run)) {
-                    av_assert1(!ctx->vlc_codes[index]);
-                    if (alevel) {
-                        ctx->vlc_codes[index] =
-                            (ctx->cid_table->ac_codes[j] << 1) | (sign & 1);
-                        ctx->vlc_bits[index] = ctx->cid_table->ac_bits[j] + 1;
-                    } else {
-                        ctx->vlc_codes[index] = ctx->cid_table->ac_codes[j];
-                        ctx->vlc_bits[index]  = ctx->cid_table->ac_bits[j];
-                    }
-                    break;
+            j = ac_lut[alevel][offset != 0][run];
+            if (j >= 0) {
+                av_assert1(!ctx->vlc_codes[index]);
+                if (alevel) {
+                    ctx->vlc_codes[index] =
+                        (ctx->cid_table->ac_codes[j] << 1) | (sign & 1);
+                    ctx->vlc_bits[index] = ctx->cid_table->ac_bits[j] + 1;
+                } else {
+                    ctx->vlc_codes[index] = ctx->cid_table->ac_codes[j];
+                    ctx->vlc_bits[index]  = ctx->cid_table->ac_bits[j];
                 }
             }
-            av_assert0(!alevel || j < 257);
+            av_assert0(!alevel || j >= 0);
             if (offset) {
                 ctx->vlc_codes[index] =
                     (ctx->vlc_codes[index] << ctx->cid_table->index_bits) | offset;
@@ -303,8 +538,11 @@ static av_cold int dnxhd_init_qmat(DNXHDEncContext *ctx, int lbias, int cbias)
     } else {
         // 10-bit
         for (int qscale = 1; qscale <= ctx->m.c.avctx->qmax; qscale++) {
+            ctx->qmatrix_l16[qscale][0][0] = 0;
+            ctx->qmatrix_c16[qscale][0][0] = 0;
             for (int i = 1; i < 64; i++) {
                 int j = ff_zigzag_direct[i];
+                int ql, qc;
 
                 /* The quantization formula from the VC-3 standard is:
                  * quantized = sign(block[i]) * floor(abs(block[i]/s) * p /
@@ -317,10 +555,12 @@ static av_cold int dnxhd_init_qmat(DNXHDEncContext *ctx, int lbias, int cbias)
                  *     ((1 << DNX10BIT_QMAT_SHIFT) * (p / s)) /
                  *     (qscale * weight_table[i])
                  * For 10-bit samples, p / s == 2 */
-                ctx->qmatrix_l[qscale][j] = (1 << (DNX10BIT_QMAT_SHIFT + 1)) /
-                                            (qscale * luma_weight_table[i]);
-                ctx->qmatrix_c[qscale][j] = (1 << (DNX10BIT_QMAT_SHIFT + 1)) /
-                                            (qscale * chroma_weight_table[i]);
+                ql = (1 << (DNX10BIT_QMAT_SHIFT + 1)) / (qscale * luma_weight_table[i]);
+                qc = (1 << (DNX10BIT_QMAT_SHIFT + 1)) / (qscale * chroma_weight_table[i]);
+                ctx->qmatrix_l[qscale][j]      = ql;
+                ctx->qmatrix_c[qscale][j]      = qc;
+                ctx->qmatrix_l16[qscale][0][j] = ql;
+                ctx->qmatrix_c16[qscale][0][j] = qc;
             }
         }
     }
@@ -335,12 +575,19 @@ static av_cold int dnxhd_init_qmat(DNXHDEncContext *ctx, int lbias, int cbias)
 
 static av_cold int dnxhd_init_rc(DNXHDEncContext *ctx)
 {
-    if (!FF_ALLOCZ_TYPED_ARRAY(ctx->mb_rc, (ctx->m.c.avctx->qmax + 1) * ctx->m.c.mb_num))
+    /* Avoid zero-filling 265+ MB of untouched qscale slots at init time;
+     * every evaluated qscale writes all mb_num entries before reading. */
+    ctx->mb_rc = av_malloc_array((size_t)(ctx->m.c.avctx->qmax + 1) * ctx->m.c.mb_num,
+                                 sizeof(*ctx->mb_rc));
+    if (!ctx->mb_rc)
         return AVERROR(ENOMEM);
+    ctx->mb_rc[0].bits = 0;
+    ctx->mb_rc[0].ssd  = 0;
 
     if (ctx->m.c.avctx->mb_decision != FF_MB_DECISION_RD) {
-        if (!FF_ALLOCZ_TYPED_ARRAY(ctx->mb_cmp,     ctx->m.c.mb_num) ||
-            !FF_ALLOCZ_TYPED_ARRAY(ctx->mb_cmp_tmp, ctx->m.c.mb_num))
+        ctx->mb_cmp     = av_malloc_array(ctx->m.c.mb_num, sizeof(*ctx->mb_cmp));
+        ctx->mb_cmp_tmp = av_malloc_array(ctx->m.c.mb_num, sizeof(*ctx->mb_cmp_tmp));
+        if (!ctx->mb_cmp || !ctx->mb_cmp_tmp)
             return AVERROR(ENOMEM);
     }
     ctx->frame_bits = (ctx->coding_unit_size -
@@ -554,6 +801,95 @@ static int dnxhd_write_header(AVCodecContext *avctx, uint8_t *buf)
     return 0;
 }
 
+typedef struct DNXHDBitWriter {
+    uint64_t bit_buf;
+    int      bit_left;
+    uint8_t *buf_ptr;
+    uint8_t *buf_end;
+} DNXHDBitWriter;
+
+static av_always_inline void dnxhd_bw_put63(DNXHDBitWriter *bw, int n, uint64_t val)
+{
+    uint64_t bit_buf = bw->bit_buf;
+    int bit_left = bw->bit_left;
+
+    av_assert2(n > 0 && n < 64 && val < (UINT64_C(1) << n));
+
+    if (n < bit_left) {
+        bit_buf   = (bit_buf << n) | val;
+        bit_left -= n;
+    } else {
+        bit_buf <<= bit_left;
+        bit_buf  |= val >> (n - bit_left);
+        av_assert2(bw->buf_end - bw->buf_ptr >= 8);
+        AV_WB64(bw->buf_ptr, bit_buf);
+        bw->buf_ptr += 8;
+        bit_left    += 64 - n;
+        bit_buf      = val;
+    }
+    bw->bit_buf  = bit_buf;
+    bw->bit_left = bit_left;
+}
+
+static av_always_inline void dnxhd_bw_flush(DNXHDBitWriter *bw)
+{
+    if (bw->bit_left < 64) {
+        uint64_t bit_buf = bw->bit_buf << bw->bit_left;
+        int bit_left = bw->bit_left;
+        while (bit_left < 64) {
+            av_assert0(bw->buf_ptr < bw->buf_end);
+            *bw->buf_ptr++ = bit_buf >> 56;
+            bit_buf  <<= 8;
+            bit_left  += 8;
+        }
+    }
+    if (bw->buf_ptr < bw->buf_end)
+        memset(bw->buf_ptr, 0, bw->buf_end - bw->buf_ptr);
+}
+
+static av_always_inline void dnxhd_encode_dc_bw(DNXHDBitWriter *bw,
+                                                const DNXHDEncContext *ctx, int diff)
+{
+    int nbits;
+    if (diff < 0) {
+        nbits = av_log2_16bit(-2 * diff);
+        diff--;
+    } else {
+        nbits = av_log2_16bit(2 * diff);
+    }
+    dnxhd_bw_put63(bw, ctx->cid_table->dc_bits[nbits] + nbits,
+                   ((uint64_t)ctx->cid_table->dc_codes[nbits] << nbits) +
+                   av_zero_extend(diff, nbits));
+}
+
+static av_always_inline
+void dnxhd_encode_block_zz(DNXHDBitWriter *bw, DNXHDEncContext *ctx,
+                           const int16_t *zz, uint64_t nz_mask, int n)
+{
+    const uint32_t *const vlc_codes = ctx->vlc_codes;
+    const uint8_t  *const vlc_bits  = ctx->vlc_bits;
+    const uint16_t *const run_codes = ctx->run_codes;
+    const uint8_t  *const run_bits  = ctx->run_bits;
+    int last_non_zero = 0;
+
+    dnxhd_encode_dc_bw(bw, ctx, zz[0] - ctx->m.last_dc[n]);
+    ctx->m.last_dc[n] = zz[0];
+
+    while (nz_mask) {
+        int i = ff_ctzll(nz_mask);
+        int slevel = zz[i];
+        int run_level = i - last_non_zero - 1;
+        int rlevel = slevel * 2 | (run_level != 0);
+        int nb = vlc_bits[rlevel];
+        int rb = run_bits[run_level];
+        uint64_t code = ((uint64_t)vlc_codes[rlevel] << rb) | run_codes[run_level];
+        nz_mask &= nz_mask - 1;
+        dnxhd_bw_put63(bw, nb + rb, code);
+        last_non_zero = i;
+    }
+    dnxhd_bw_put63(bw, vlc_bits[0], vlc_codes[0]); // EOB
+}
+
 static av_always_inline void dnxhd_encode_dc(PutBitContext *pb, DNXHDEncContext *ctx, int diff)
 {
     int nbits;
@@ -643,13 +979,64 @@ void dnxhd_unquantize_c(DNXHDEncContext *ctx, int16_t *block, int n,
     }
 }
 
-static av_always_inline int dnxhd_ssd_block(int16_t *qblock, int16_t *block)
+static av_always_inline
+int dnxhd_calc_ac_bits_zz(const DNXHDEncContext *ctx, const int16_t *zz,
+                          uint64_t nz_mask)
 {
-    int score = 0;
-    int i;
-    for (i = 0; i < 64; i++)
-        score += (block[i] - qblock[i]) * (block[i] - qblock[i]);
-    return score;
+    const uint8_t *const vlc_bits = ctx->vlc_bits;
+    const uint8_t *const run_bits = ctx->run_bits;
+    int last_non_zero = 0;
+    int bits = 0;
+
+    while (nz_mask) {
+        int i = ff_ctzll(nz_mask);
+        int level = zz[i];
+        int run_level = i - last_non_zero - 1;
+        nz_mask &= nz_mask - 1;
+        bits += vlc_bits[level * 2 | (run_level != 0)] + run_bits[run_level];
+        last_non_zero = i;
+    }
+    return bits;
+}
+
+static av_always_inline int dnxhd_can_use_zz_fastpath(const DNXHDEncContext *ctx)
+{
+    if (ctx->m.c.intra_scantable.scantable != ff_zigzag_direct)
+        return 0;
+    if (ctx->bit_depth == 10) {
+        if (ctx->is_444 || ctx->profile == AV_PROFILE_DNXHR_HQX) {
+            int bias = ctx->m.intra_quant_bias * (1 << 8);
+            return bias <= 65535 && bias > -(1 << 30);
+        }
+        return 1;
+    } else {
+        int bias = ctx->m.intra_quant_bias * (1 << (21 - 8));
+        return !ctx->m.c.avctx->trellis && !ctx->m.dct_error_sum &&
+               bias < (1 << 21) && bias > -(1 << 30);
+    }
+}
+
+static av_always_inline uint64_t
+dnxhd_quantize_block_zz(DNXHDEncContext *ctx, int16_t *dst_zz,
+                        const int16_t *src_dct, int is_chroma, int qscale)
+{
+    if (ctx->bit_depth == 10) {
+        const uint16_t *qmat16 = is_chroma ? ctx->qmatrix_c16[qscale][0]
+                                           : ctx->qmatrix_l16[qscale][0];
+        if (ctx->is_444 || ctx->profile == AV_PROFILE_DNXHR_HQX) {
+            int overflow;
+            int bias = ctx->m.intra_quant_bias * (1 << 8);
+            return ctx->quantize_10bit_444_zz(dst_zz, src_dct, qmat16, bias,
+                                              ctx->m.max_qcoeff, &overflow);
+        } else {
+            return ctx->quantize_10bit_zz(dst_zz, src_dct, qmat16);
+        }
+    } else {
+        const int *qmat = is_chroma ? ctx->qmatrix_c[qscale]
+                                    : ctx->qmatrix_l[qscale];
+        int bias = ctx->m.intra_quant_bias * (1 << (21 - 8));
+        return ctx->quantize_8bit_zz(dst_zz, src_dct, qmat, bias);
+    }
 }
 
 static av_always_inline
@@ -819,12 +1206,50 @@ static int dnxhd_calc_bits_thread(AVCodecContext *avctx, void *arg,
     DNXHDEncContext *ctx = avctx->priv_data;
     int mb_y = jobnr;
     int qscale = ctx->qscale;
-    LOCAL_ALIGNED_16(int16_t, block, [64]);
+    const int need_ssd = (avctx->mb_decision == FF_MB_DECISION_RD || !RC_VARIANCE);
+    const int use_zz = !need_ssd && dnxhd_can_use_zz_fastpath(ctx);
+    const int num_blocks = 8 + 4 * ctx->is_444;
+    const int eob_mb_bits = 12 + (1 + ctx->is_444) * 8 * ctx->vlc_bits[0];
+    LOCAL_ALIGNED_32(int16_t, block, [64]);
     ctx = ctx->thread[threadnr];
 
     ctx->m.last_dc[0] =
     ctx->m.last_dc[1] =
     ctx->m.last_dc[2] = 1 << (ctx->bit_depth + 2);
+
+    if (use_zz) {
+        for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
+            unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
+            int ac_bits = 0;
+            int dc_bits = 0;
+
+            dnxhd_get_blocks(ctx, mb_x, mb_y);
+
+            for (int i = 0; i < num_blocks; i++) {
+                int16_t *src_block = ctx->blocks[i];
+                int n = dnxhd_switch_matrix(ctx, i);
+                int diff, nbits;
+                uint64_t nz_mask;
+
+                ctx->m.fdsp.fdct(src_block);
+                nz_mask  = dnxhd_quantize_block_zz(ctx, block, src_block, n > 0, qscale);
+                ac_bits += dnxhd_calc_ac_bits_zz(ctx, block, nz_mask);
+
+                diff = block[0] - ctx->m.last_dc[n];
+                if (diff < 0)
+                    nbits = av_log2_16bit(-2 * diff);
+                else
+                    nbits = av_log2_16bit(2 * diff);
+
+                av_assert1(nbits < ctx->bit_depth + 4);
+                dc_bits += ctx->cid_table->dc_bits[nbits] + nbits;
+                ctx->m.last_dc[n] = block[0];
+            }
+            ctx->mb_rc[(qscale * ctx->m.c.mb_num) + mb].ssd  = 0;
+            ctx->mb_rc[(qscale * ctx->m.c.mb_num) + mb].bits = ac_bits + dc_bits + eob_mb_bits;
+        }
+        return 0;
+    }
 
     for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
         unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
@@ -835,18 +1260,20 @@ static int dnxhd_calc_bits_thread(AVCodecContext *avctx, void *arg,
 
         dnxhd_get_blocks(ctx, mb_x, mb_y);
 
-        for (i = 0; i < 8 + 4 * ctx->is_444; i++) {
+        for (i = 0; i < num_blocks; i++) {
             int16_t *src_block = ctx->blocks[i];
+            int16_t *work_block = need_ssd ? block : src_block;
             int overflow, nbits, diff, last_index;
             int n = dnxhd_switch_matrix(ctx, i);
 
-            memcpy(block, src_block, 64 * sizeof(*block));
-            last_index = ctx->m.dct_quantize(&ctx->m, block,
-                                             ctx->is_444 ? 4 * (n > 0): 4 & (2*i),
+            if (need_ssd)
+                memcpy(block, src_block, 64 * sizeof(*block));
+            last_index = ctx->m.dct_quantize(&ctx->m, work_block,
+                                             ctx->is_444 ? 4 * (n > 0) : 4 & (2 * i),
                                              qscale, &overflow);
-            ac_bits   += dnxhd_calc_ac_bits(ctx, block, last_index);
+            ac_bits   += dnxhd_calc_ac_bits(ctx, work_block, last_index);
 
-            diff = block[0] - ctx->m.last_dc[n];
+            diff = work_block[0] - ctx->m.last_dc[n];
             if (diff < 0)
                 nbits = av_log2_16bit(-2 * diff);
             else
@@ -855,17 +1282,283 @@ static int dnxhd_calc_bits_thread(AVCodecContext *avctx, void *arg,
             av_assert1(nbits < ctx->bit_depth + 4);
             dc_bits += ctx->cid_table->dc_bits[nbits] + nbits;
 
-            ctx->m.last_dc[n] = block[0];
+            ctx->m.last_dc[n] = work_block[0];
 
-            if (avctx->mb_decision == FF_MB_DECISION_RD || !RC_VARIANCE) {
-                dnxhd_unquantize_c(ctx, block, i, qscale, last_index);
-                ctx->m.c.idsp.idct(block);
-                ssd += dnxhd_ssd_block(block, src_block);
+            if (need_ssd) {
+                dnxhd_unquantize_c(ctx, work_block, i, qscale, last_index);
+                ctx->m.c.idsp.idct(work_block);
+                ssd += ctx->ssd_block(work_block, src_block);
             }
         }
         ctx->mb_rc[(qscale * ctx->m.c.mb_num) + mb].ssd  = ssd;
-        ctx->mb_rc[(qscale * ctx->m.c.mb_num) + mb].bits = ac_bits + dc_bits + 12 +
-                                     (1 + ctx->is_444) * 8 * ctx->vlc_bits[0];
+        ctx->mb_rc[(qscale * ctx->m.c.mb_num) + mb].bits = ac_bits + dc_bits + eob_mb_bits;
+    }
+    return 0;
+}
+
+static int dnxhd_calc_encode_q1_thread(AVCodecContext *avctx, void *arg,
+                                       int jobnr, int threadnr)
+{
+    DNXHDEncContext *main_ctx = avctx->priv_data;
+    DNXHDEncContext *ctx = main_ctx->thread[threadnr];
+    const int mb_y = jobnr;
+    const int num_blocks = 8 + 4 * ctx->is_444;
+    const int is_yuv444 = avctx->pix_fmt == AV_PIX_FMT_YUV444P10;
+    const int eob_extra_bits = ctx->is_444 ? 4 * ctx->vlc_bits[0] : 0;
+    const int eob_mb_bits = 12 + (1 + ctx->is_444) * 8 * ctx->vlc_bits[0];
+    uint8_t *const row_start = main_ctx->q1_buf + (size_t)mb_y * main_ctx->q1_row_cap;
+    DNXHDBitWriter bw;
+    int can_write = 1;
+    LOCAL_ALIGNED_32(int16_t, zz_block, [64]);
+
+    bw.bit_buf  = 0;
+    bw.bit_left = 64;
+    bw.buf_ptr  = row_start;
+    bw.buf_end  = row_start + main_ctx->q1_row_cap;
+
+    ctx->m.last_dc[0] =
+    ctx->m.last_dc[1] =
+    ctx->m.last_dc[2] = 1 << (ctx->bit_depth + 2);
+
+    for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
+        unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
+        /* Worst-case single MB is 12 blocks * (20 + 63*33 + 4) + 12 = 3156 bytes < 4096 */
+        if (can_write && bw.buf_end - bw.buf_ptr < 4096)
+            can_write = 0;
+
+        dnxhd_get_blocks(ctx, mb_x, mb_y);
+
+        if (can_write) {
+            int bits_before = (int)((bw.buf_ptr - row_start) * 8 + (64 - bw.bit_left));
+            int bits_after;
+            dnxhd_bw_put63(&bw, 12, (UINT64_C(1) << 1) | is_yuv444);
+
+            for (int i = 0; i < num_blocks; i++) {
+                int16_t *src_block = ctx->blocks[i];
+                int n = dnxhd_switch_matrix(ctx, i);
+                uint64_t nz_mask;
+
+                ctx->m.fdsp.fdct(src_block);
+                nz_mask = dnxhd_quantize_block_zz(ctx, zz_block, src_block, n > 0, 1);
+                dnxhd_encode_block_zz(&bw, ctx, zz_block, nz_mask, n);
+            }
+            bits_after = (int)((bw.buf_ptr - row_start) * 8 + (64 - bw.bit_left));
+            ctx->mb_rc[ctx->m.c.mb_num + mb].ssd  = 0;
+            ctx->mb_rc[ctx->m.c.mb_num + mb].bits = (bits_after - bits_before) + eob_extra_bits;
+        } else {
+            int ac_bits = 0, dc_bits = 0;
+            for (int i = 0; i < num_blocks; i++) {
+                int16_t *src_block = ctx->blocks[i];
+                int n = dnxhd_switch_matrix(ctx, i);
+                int diff, nbits;
+                uint64_t nz_mask;
+
+                ctx->m.fdsp.fdct(src_block);
+                nz_mask  = dnxhd_quantize_block_zz(ctx, zz_block, src_block, n > 0, 1);
+                ac_bits += dnxhd_calc_ac_bits_zz(ctx, zz_block, nz_mask);
+
+                diff = zz_block[0] - ctx->m.last_dc[n];
+                if (diff < 0)
+                    nbits = av_log2_16bit(-2 * diff);
+                else
+                    nbits = av_log2_16bit(2 * diff);
+                av_assert1(nbits < ctx->bit_depth + 4);
+                dc_bits += ctx->cid_table->dc_bits[nbits] + nbits;
+                ctx->m.last_dc[n] = zz_block[0];
+            }
+            ctx->mb_rc[ctx->m.c.mb_num + mb].ssd  = 0;
+            ctx->mb_rc[ctx->m.c.mb_num + mb].bits = ac_bits + dc_bits + eob_mb_bits;
+        }
+    }
+
+    if (can_write) {
+        if (bw.bit_left < 64) {
+            uint64_t bit_buf = bw.bit_buf << bw.bit_left;
+            int bit_left = bw.bit_left;
+            while (bit_left < 64) {
+                *bw.buf_ptr++ = bit_buf >> 56;
+                bit_buf  <<= 8;
+                bit_left  += 8;
+            }
+        }
+        main_ctx->q1_row_bytes[mb_y] = (uint32_t)(bw.buf_ptr - row_start);
+    } else {
+        main_ctx->q1_row_bytes[mb_y] = UINT32_MAX;
+    }
+    return 0;
+}
+
+static int dnxhd_copy_q1_thread(AVCodecContext *avctx, void *arg,
+                                int jobnr, int threadnr)
+{
+    DNXHDEncContext *ctx = avctx->priv_data;
+    uint8_t *buf = arg;
+    uint8_t *dst = buf + ctx->data_offset + ctx->slice_offs[jobnr];
+    uint32_t nb  = ctx->q1_row_bytes[jobnr];
+
+    memcpy(dst, ctx->q1_buf + (size_t)jobnr * ctx->q1_row_cap, nb);
+    if (nb < ctx->slice_size[jobnr])
+        memset(dst + nb, 0, ctx->slice_size[jobnr] - nb);
+    return 0;
+}
+
+static void dnxhd_calc_encode_q1_seq(DNXHDEncContext *ctx, uint8_t *buf)
+{
+    const int num_blocks = 8 + 4 * ctx->is_444;
+    const int is_yuv444 = ctx->m.c.avctx->pix_fmt == AV_PIX_FMT_YUV444P10;
+    const int eob_extra_bits = ctx->is_444 ? 4 * ctx->vlc_bits[0] : 0;
+    const int eob_mb_bits = 12 + (1 + ctx->is_444) * 8 * ctx->vlc_bits[0];
+    uint8_t *dst = buf + ctx->data_offset;
+    uint8_t *const dst_end = buf + ctx->coding_unit_size - 4;
+    int can_write = 1;
+    LOCAL_ALIGNED_32(int16_t, zz_block, [64]);
+
+    for (int mb_y = 0; mb_y < ctx->m.c.mb_height; mb_y++) {
+        uint8_t *const row_start = dst;
+        int row_rc_bits = 0;
+        DNXHDBitWriter bw;
+
+        bw.bit_buf  = 0;
+        bw.bit_left = 64;
+        bw.buf_ptr  = row_start;
+        bw.buf_end  = dst_end;
+
+        ctx->m.last_dc[0] =
+        ctx->m.last_dc[1] =
+        ctx->m.last_dc[2] = 1 << (ctx->bit_depth + 2);
+
+        for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
+            unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
+            if (can_write && bw.buf_end - bw.buf_ptr < 4096)
+                can_write = 0;
+
+            dnxhd_get_blocks(ctx, mb_x, mb_y);
+
+            if (can_write) {
+                int bits_before = (int)((bw.buf_ptr - row_start) * 8 + (64 - bw.bit_left));
+                int mb_bits;
+                dnxhd_bw_put63(&bw, 12, (UINT64_C(1) << 1) | is_yuv444);
+
+                for (int i = 0; i < num_blocks; i++) {
+                    int16_t *src_block = ctx->blocks[i];
+                    int n = dnxhd_switch_matrix(ctx, i);
+                    uint64_t nz_mask;
+
+                    ctx->m.fdsp.fdct(src_block);
+                    nz_mask = dnxhd_quantize_block_zz(ctx, zz_block, src_block, n > 0, 1);
+                    dnxhd_encode_block_zz(&bw, ctx, zz_block, nz_mask, n);
+                }
+                mb_bits = (int)((bw.buf_ptr - row_start) * 8 + (64 - bw.bit_left)) -
+                          bits_before + eob_extra_bits;
+                ctx->mb_rc[ctx->m.c.mb_num + mb].ssd  = 0;
+                ctx->mb_rc[ctx->m.c.mb_num + mb].bits = mb_bits;
+                row_rc_bits += mb_bits;
+            } else {
+                int ac_bits = 0, dc_bits = 0;
+                for (int i = 0; i < num_blocks; i++) {
+                    int16_t *src_block = ctx->blocks[i];
+                    int n = dnxhd_switch_matrix(ctx, i);
+                    int diff, nbits;
+                    uint64_t nz_mask;
+
+                    ctx->m.fdsp.fdct(src_block);
+                    nz_mask  = dnxhd_quantize_block_zz(ctx, zz_block, src_block, n > 0, 1);
+                    ac_bits += dnxhd_calc_ac_bits_zz(ctx, zz_block, nz_mask);
+
+                    diff = zz_block[0] - ctx->m.last_dc[n];
+                    if (diff < 0)
+                        nbits = av_log2_16bit(-2 * diff);
+                    else
+                        nbits = av_log2_16bit(2 * diff);
+                    av_assert1(nbits < ctx->bit_depth + 4);
+                    dc_bits += ctx->cid_table->dc_bits[nbits] + nbits;
+                    ctx->m.last_dc[n] = zz_block[0];
+                }
+                ctx->mb_rc[ctx->m.c.mb_num + mb].ssd  = 0;
+                ctx->mb_rc[ctx->m.c.mb_num + mb].bits = ac_bits + dc_bits + eob_mb_bits;
+            }
+        }
+
+        if (can_write) {
+            uint32_t written, expected_slice_size;
+            if (bw.bit_left < 64) {
+                uint64_t bit_buf = bw.bit_buf << bw.bit_left;
+                int bit_left = bw.bit_left;
+                while (bit_left < 64) {
+                    *bw.buf_ptr++ = bit_buf >> 56;
+                    bit_buf  <<= 8;
+                    bit_left  += 8;
+                }
+            }
+            written = (uint32_t)(bw.buf_ptr - row_start);
+            expected_slice_size = (uint32_t)(((row_rc_bits + 31) & ~31) >> 3);
+            if (written > expected_slice_size ||
+                (size_t)(dst_end - row_start) < expected_slice_size) {
+                can_write = 0;
+            } else {
+                if (written < expected_slice_size)
+                    memset(row_start + written, 0, expected_slice_size - written);
+                dst = row_start + expected_slice_size;
+            }
+        }
+    }
+
+    ctx->q1_encoded = can_write ? 2 : 0;
+}
+
+static int dnxhd_calc_bits_dual_thread(AVCodecContext *avctx, void *arg,
+                                       int jobnr, int threadnr)
+{
+    DNXHDEncContext *ctx = avctx->priv_data;
+    const int *qs = arg;
+    const int q0 = qs[0];
+    const int q1 = qs[1];
+    const int mb_y = jobnr;
+    const int num_blocks = 8 + 4 * ctx->is_444;
+    const int eob_mb_bits = 12 + (1 + ctx->is_444) * 8 * ctx->vlc_bits[0];
+    LOCAL_ALIGNED_32(int16_t, zz_block, [64]);
+    ctx = ctx->thread[threadnr];
+
+    ctx->m.last_dc[0] =
+    ctx->m.last_dc[1] =
+    ctx->m.last_dc[2] = 1 << (ctx->bit_depth + 2);
+
+    for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
+        unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
+        int ac_bits0 = 0;
+        int ac_bits1 = 0;
+        int dc_bits  = 0;
+
+        dnxhd_get_blocks(ctx, mb_x, mb_y);
+
+        for (int i = 0; i < num_blocks; i++) {
+            int16_t *src_block = ctx->blocks[i];
+            int n = dnxhd_switch_matrix(ctx, i);
+            int diff, nbits;
+            uint64_t nz0, nz1;
+
+            ctx->m.fdsp.fdct(src_block);
+
+            nz0       = dnxhd_quantize_block_zz(ctx, zz_block, src_block, n > 0, q0);
+            ac_bits0 += dnxhd_calc_ac_bits_zz(ctx, zz_block, nz0);
+
+            /* DC coefficient is identical across q0 and q1 */
+            diff = zz_block[0] - ctx->m.last_dc[n];
+            if (diff < 0)
+                nbits = av_log2_16bit(-2 * diff);
+            else
+                nbits = av_log2_16bit(2 * diff);
+            av_assert1(nbits < ctx->bit_depth + 4);
+            dc_bits += ctx->cid_table->dc_bits[nbits] + nbits;
+            ctx->m.last_dc[n] = zz_block[0];
+
+            nz1       = dnxhd_quantize_block_zz(ctx, zz_block, src_block, n > 0, q1);
+            ac_bits1 += dnxhd_calc_ac_bits_zz(ctx, zz_block, nz1);
+        }
+        ctx->mb_rc[(q0 * ctx->m.c.mb_num) + mb].ssd  = 0;
+        ctx->mb_rc[(q0 * ctx->m.c.mb_num) + mb].bits = ac_bits0 + dc_bits + eob_mb_bits;
+        ctx->mb_rc[(q1 * ctx->m.c.mb_num) + mb].ssd  = 0;
+        ctx->mb_rc[(q1 * ctx->m.c.mb_num) + mb].bits = ac_bits1 + dc_bits + eob_mb_bits;
     }
     return 0;
 }
@@ -874,37 +1567,72 @@ static int dnxhd_encode_thread(AVCodecContext *avctx, void *arg,
                                int jobnr, int threadnr)
 {
     DNXHDEncContext *ctx = avctx->priv_data;
-    PutBitContext pb0, *const pb = &pb0;
     int mb_y = jobnr;
+    const int num_blocks = 8 + 4 * ctx->is_444;
+    const int is_yuv444 = avctx->pix_fmt == AV_PIX_FMT_YUV444P10;
     ctx = ctx->thread[threadnr];
-    init_put_bits(pb, (uint8_t *)arg + ctx->data_offset + ctx->slice_offs[jobnr],
-                  ctx->slice_size[jobnr]);
 
     ctx->m.last_dc[0] =
     ctx->m.last_dc[1] =
     ctx->m.last_dc[2] = 1 << (ctx->bit_depth + 2);
-    for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
-        unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
-        int qscale = ctx->mb_qscale[mb];
-        int i;
 
-        put_bits(pb, 11, qscale);
-        put_bits(pb, 1, avctx->pix_fmt == AV_PIX_FMT_YUV444P10);
+    if (dnxhd_can_use_zz_fastpath(ctx)) {
+        DNXHDBitWriter bw;
+        LOCAL_ALIGNED_32(int16_t, zz_block, [64]);
+        bw.bit_buf  = 0;
+        bw.bit_left = 64;
+        bw.buf_ptr  = (uint8_t *)arg + ctx->data_offset + ctx->slice_offs[jobnr];
+        bw.buf_end  = bw.buf_ptr + ctx->slice_size[jobnr];
 
-        dnxhd_get_blocks(ctx, mb_x, mb_y);
+        for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
+            unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
+            int qscale = ctx->mb_qscale[mb];
 
-        for (i = 0; i < 8 + 4 * ctx->is_444; i++) {
-            int16_t *block = ctx->blocks[i];
-            int overflow, n = dnxhd_switch_matrix(ctx, i);
-            int last_index = ctx->m.dct_quantize(&ctx->m, block,
-                                                 ctx->is_444 ? (((i >> 1) % 3) < 1 ? 0 : 4): 4 & (2*i),
-                                                 qscale, &overflow);
+            dnxhd_bw_put63(&bw, 12, ((uint64_t)qscale << 1) | is_yuv444);
 
-            dnxhd_encode_block(pb, ctx, block, last_index, n);
+            dnxhd_get_blocks(ctx, mb_x, mb_y);
+
+            for (int i = 0; i < num_blocks; i++) {
+                int16_t *block = ctx->blocks[i];
+                int n = dnxhd_switch_matrix(ctx, i);
+                uint64_t nz_mask;
+
+                ctx->m.fdsp.fdct(block);
+                nz_mask = dnxhd_quantize_block_zz(ctx, zz_block, block, n > 0, qscale);
+                dnxhd_encode_block_zz(&bw, ctx, zz_block, nz_mask, n);
+            }
         }
+        dnxhd_bw_flush(&bw);
+        return 0;
     }
-    flush_put_bits(pb);
-    memset(put_bits_ptr(pb), 0, put_bytes_left(pb, 0));
+
+    {
+        PutBitContext pb0, *const pb = &pb0;
+        init_put_bits(pb, (uint8_t *)arg + ctx->data_offset + ctx->slice_offs[jobnr],
+                      ctx->slice_size[jobnr]);
+
+        for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
+            unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
+            int qscale = ctx->mb_qscale[mb];
+
+            put_bits(pb, 11, qscale);
+            put_bits(pb, 1, is_yuv444);
+
+            dnxhd_get_blocks(ctx, mb_x, mb_y);
+
+            for (int i = 0; i < num_blocks; i++) {
+                int16_t *block = ctx->blocks[i];
+                int overflow, n = dnxhd_switch_matrix(ctx, i);
+                int last_index = ctx->m.dct_quantize(&ctx->m, block,
+                                                     ctx->is_444 ? (((i >> 1) % 3) < 1 ? 0 : 4) : 4 & (2 * i),
+                                                     qscale, &overflow);
+
+                dnxhd_encode_block(pb, ctx, block, last_index, n);
+            }
+        }
+        flush_put_bits(pb);
+        memset(put_bits_ptr(pb), 0, put_bytes_left(pb, 0));
+    }
     return 0;
 }
 
@@ -967,27 +1695,27 @@ static int dnxhd_mb_var_thread(AVCodecContext *avctx, void *arg,
             const uint16_t *pix = (const uint16_t *)ctx->thread[0]->src[0] +
                                      ((mb_y << 4) * linesize) + (mb_x << 4);
             unsigned mb  = mb_y * ctx->m.c.mb_width + mb_x;
-            int sum = 0;
-            int sqsum = 0;
             int bw = FFMIN(avctx->width - 16 * mb_x, 16);
             int bh = FFMIN((avctx->height >> ctx->interlaced) - 16 * mb_y, 16);
-            int mean, sqmean;
-            int i, j;
-            // Macroblocks are 16x16 pixels, unlike DCT blocks which are 8x8.
-            for (i = 0; i < bh; ++i) {
-                for (j = 0; j < bw; ++j) {
-                    // Turn 16-bit pixels into 10-bit ones.
-                    const int sample = (unsigned) pix[j] >> 6;
-                    sum   += sample;
-                    sqsum += sample * sample;
-                    // 2^10 * 2^10 * 16 * 16 = 2^28, which is less than INT_MAX
+            if (bw == 16 && bh == 16) {
+                ctx->mb_cmp[mb].value = ctx->mb_var_10(pix, ctx->m.c.linesize);
+            } else {
+                int sum = 0;
+                int sqsum = 0;
+                int mean, sqmean;
+                for (int i = 0; i < bh; ++i) {
+                    for (int j = 0; j < bw; ++j) {
+                        const int sample = (unsigned) pix[j] >> 6;
+                        sum   += sample;
+                        sqsum += sample * sample;
+                    }
+                    pix += linesize;
                 }
-                pix += linesize;
+                mean = sum >> 8;
+                sqmean = sqsum >> 8;
+                ctx->mb_cmp[mb].value = sqmean - mean * mean;
             }
-            mean = sum >> 8; // 16*16 == 2^8
-            sqmean = sqsum >> 8;
-            ctx->mb_cmp[mb].value = sqmean - mean * mean;
-            ctx->mb_cmp[mb].mb    = mb;
+            ctx->mb_cmp[mb].mb = mb;
         }
     }
     return 0;
@@ -1077,14 +1805,84 @@ static int dnxhd_find_qscale(DNXHDEncContext *ctx)
     int last_higher = 0;
     int last_lower = INT_MAX;
     int qscale;
+    const int qmax = ctx->m.c.avctx->qmax;
+    const int use_dual = RC_VARIANCE && dnxhd_can_use_zz_fastpath(ctx);
+    uint8_t evaluated[1025] = { 0 };
 
     qscale = ctx->qscale;
+    ctx->q1_encoded = 0;
+
+    /* Speculative single-pass calc+encode when starting at qscale == 1:
+     * if qscale == 1 fits, avoids both wasted q==2 work and the entire 2nd encode pass!
+     * For 1T and frame-MT (non-slice-threaded), write directly into pkt->data with zero
+     * extra buffer allocation and zero memcpy. For slice-MT (single shared context),
+     * encode rows in parallel into lazily-allocated q1_buf. */
+    if (use_dual && qscale == 1) {
+        if (!(ctx->m.c.avctx->active_thread_type & FF_THREAD_SLICE) && ctx->cur_buf) {
+            dnxhd_calc_encode_q1_seq(ctx, ctx->cur_buf);
+            evaluated[1] = 1;
+        } else {
+            if (!ctx->q1_buf) {
+                int cap = FFALIGN((ctx->coding_unit_size / ctx->m.c.mb_height) * 2 + 8192, 64);
+                ctx->q1_buf       = av_malloc((size_t)cap * ctx->m.c.mb_height);
+                ctx->q1_row_bytes = av_malloc_array(ctx->m.c.mb_height, sizeof(*ctx->q1_row_bytes));
+                if (ctx->q1_buf && ctx->q1_row_bytes) {
+                    ctx->q1_row_cap = cap;
+                } else {
+                    av_freep(&ctx->q1_buf);
+                    av_freep(&ctx->q1_row_bytes);
+                }
+            }
+            if (ctx->q1_buf) {
+                ctx->m.c.avctx->execute2(ctx->m.c.avctx, dnxhd_calc_encode_q1_thread,
+                                         NULL, NULL, ctx->m.c.mb_height);
+                evaluated[1] = 1;
+                ctx->q1_encoded = 1;
+            }
+        }
+    }
+
     for (;;) {
         bits = 0;
         ctx->qscale = qscale;
-        // XXX avoid recalculating bits
-        ctx->m.c.avctx->execute2(ctx->m.c.avctx, dnxhd_calc_bits_thread,
-                               NULL, NULL, ctx->m.c.mb_height);
+
+        if (!use_dual || qscale > 1024 || !evaluated[qscale]) {
+            int qpartner = 0;
+            if (use_dual && qscale <= 1024) {
+                if (last_higher == 0 && last_lower == INT_MAX && qscale > 1) {
+                    /* Initial probe at q > 1: compute (q, q+1) in one single-FDCT pass */
+                    if (qscale + 1 < qmax && qscale + 1 <= 1024)
+                        qpartner = qscale + 1;
+                } else if (last_lower == INT_MAX && last_higher != 0 &&
+                           qscale - 1 > last_higher && !evaluated[qscale - 1]) {
+                    /* Stepping up: also evaluate the bisect midpoint q-1 */
+                    qpartner = qscale - 1;
+                } else if (last_higher == 0 && last_lower != INT_MAX &&
+                           qscale + 1 < last_lower && !evaluated[qscale + 1]) {
+                    /* Stepping down: also evaluate the bisect midpoint q+1 */
+                    qpartner = qscale + 1;
+                } else if (last_lower != INT_MAX && last_higher != 0 &&
+                           last_lower - last_higher == 3 &&
+                           qscale + 1 < last_lower && !evaluated[qscale + 1]) {
+                    /* Final bracket of width 3: evaluate both interior qscales */
+                    qpartner = qscale + 1;
+                }
+            }
+
+            if (qpartner) {
+                int qs[2] = { qscale, qpartner };
+                ctx->m.c.avctx->execute2(ctx->m.c.avctx, dnxhd_calc_bits_dual_thread,
+                                         qs, NULL, ctx->m.c.mb_height);
+                evaluated[qscale]   = 1;
+                evaluated[qpartner] = 1;
+            } else {
+                ctx->m.c.avctx->execute2(ctx->m.c.avctx, dnxhd_calc_bits_thread,
+                                         NULL, NULL, ctx->m.c.mb_height);
+                if (qscale <= 1024)
+                    evaluated[qscale] = 1;
+            }
+        }
+
         for (int y = 0; y < ctx->m.c.mb_height; y++) {
             for (int x = 0; x < ctx->m.c.mb_width; x++)
                 bits += ctx->mb_rc[(qscale*ctx->m.c.mb_num) + (y*ctx->m.c.mb_width+x)].bits;
@@ -1095,6 +1893,7 @@ static int dnxhd_find_qscale(DNXHDEncContext *ctx)
         if (bits < ctx->frame_bits) {
             if (qscale == 1)
                 return 1;
+            ctx->q1_encoded = 0;
             if (last_higher == qscale - 1) {
                 qscale = last_higher;
                 break;
@@ -1108,6 +1907,7 @@ static int dnxhd_find_qscale(DNXHDEncContext *ctx)
                 qscale = 1;
             up_step = 1;
         } else {
+            ctx->q1_encoded = 0;
             if (last_lower == qscale + 1)
                 break;
             last_higher = FFMAX(qscale, last_higher);
@@ -1116,7 +1916,7 @@ static int dnxhd_find_qscale(DNXHDEncContext *ctx)
             else
                 qscale += up_step++;
             down_step = 1;
-            if (qscale >= ctx->m.c.avctx->qmax)
+            if (qscale >= qmax)
                 return AVERROR(EINVAL);
         }
     }
@@ -1257,6 +2057,8 @@ static int dnxhd_encode_picture(AVCodecContext *avctx, AVPacket *pkt,
     dnxhd_load_picture(ctx, frame);
 
 encode_coding_unit:
+    ctx->q1_encoded = 0;
+    ctx->cur_buf    = buf;
     for (i = 0; i < 3; i++) {
         ctx->src[i] = frame->data[i];
         if (ctx->interlaced && ctx->cur_field)
@@ -1284,7 +2086,24 @@ encode_coding_unit:
         av_assert1(!(ctx->slice_size[i] & 3));
     }
 
-    avctx->execute2(avctx, dnxhd_encode_thread, buf, NULL, ctx->m.c.mb_height);
+    if (ctx->q1_encoded == 2) {
+        /* Rows were already written directly into buf + data_offset in pass 1. */
+    } else if (ctx->q1_encoded == 1) {
+        int all_valid = 1;
+        for (i = 0; i < ctx->m.c.mb_height; i++) {
+            if (ctx->q1_row_bytes[i] > ctx->slice_size[i]) {
+                all_valid = 0;
+                break;
+            }
+        }
+        if (all_valid) {
+            avctx->execute2(avctx, dnxhd_copy_q1_thread, buf, NULL, ctx->m.c.mb_height);
+        } else {
+            avctx->execute2(avctx, dnxhd_encode_thread, buf, NULL, ctx->m.c.mb_height);
+        }
+    } else {
+        avctx->execute2(avctx, dnxhd_encode_thread, buf, NULL, ctx->m.c.mb_height);
+    }
 
     av_assert1(ctx->data_offset + offset + 4 <= ctx->coding_unit_size);
     memset(buf + ctx->data_offset + offset, 0,
@@ -1322,6 +2141,8 @@ static av_cold int dnxhd_encode_end(AVCodecContext *avctx)
     av_freep(&ctx->mb_cmp_tmp);
     av_freep(&ctx->slice_size);
     av_freep(&ctx->slice_offs);
+    av_freep(&ctx->q1_buf);
+    av_freep(&ctx->q1_row_bytes);
 
     av_freep(&ctx->qmatrix_c);
     av_freep(&ctx->qmatrix_l);
@@ -1363,7 +2184,20 @@ const FFCodec ff_dnxhd_encoder = {
 
 void ff_dnxhdenc_init(DNXHDEncContext *ctx)
 {
+    if (!ctx->get_pixels_8x4_sym)
+        ctx->get_pixels_8x4_sym = ctx->bit_depth == 8 ? dnxhd_8bit_get_pixels_8x4_sym
+                                                      : dnxhd_10bit_get_pixels_8x4_sym;
+    ctx->quantize_10bit_444_zz   = dnxhd_quantize_10bit_444_zz_c;
+    ctx->quantize_10bit_zz       = dnxhd_quantize_10bit_zz_c;
+    ctx->quantize_8bit_zz        = dnxhd_quantize_8bit_zz_c;
+    ctx->quantize_10bit_444_perm = dnxhd_quantize_10bit_444_perm_c;
+    ctx->quantize_10bit_perm     = dnxhd_quantize_10bit_perm_c;
+    ctx->mb_var_10               = dnxhd_mb_var_10_c;
+    ctx->ssd_block               = dnxhd_ssd_block_c;
+
 #if ARCH_X86 && HAVE_X86ASM
     ff_dnxhdenc_init_x86(ctx);
+#elif ARCH_AARCH64
+    ff_dnxhdenc_init_aarch64(ctx);
 #endif
 }

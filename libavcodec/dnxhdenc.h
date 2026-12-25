@@ -104,11 +104,34 @@ typedef struct DNXHDEncContext {
     RCCMPEntry *mb_cmp_tmp;
     RCEntry    *mb_rc;
 
+    /* Lazily allocated speculative single-pass qscale==1 slice buffer */
+    uint8_t  *q1_buf;
+    uint32_t *q1_row_bytes;
+    uint8_t  *cur_buf;
+    int       q1_row_cap;
+    int       q1_encoded;
+
     void (*get_pixels_8x4_sym)(int16_t *restrict /* align 16 */ block,
                                const uint8_t *pixels, ptrdiff_t line_size);
+
+    uint64_t (*quantize_10bit_444_zz)(int16_t *dst_zz, const int16_t *src_dct,
+                                      const uint16_t *qmat16, int bias,
+                                      int max_qcoeff, int *overflow);
+    uint64_t (*quantize_10bit_zz)(int16_t *dst_zz, const int16_t *src_dct,
+                                  const uint16_t *qmat16);
+    uint64_t (*quantize_8bit_zz)(int16_t *dst_zz, const int16_t *src_dct,
+                                 const int *qmat, int bias);
+    int (*quantize_10bit_444_perm)(int16_t *block, const uint16_t *qmat16,
+                                   int bias, int max_qcoeff, int *overflow,
+                                   int perm_type);
+    int (*quantize_10bit_perm)(int16_t *block, const uint16_t *qmat16,
+                               int perm_type);
+    int (*mb_var_10)(const uint16_t *pix, ptrdiff_t linesize);
+    int (*ssd_block)(const int16_t *qblock, const int16_t *block);
 } DNXHDEncContext;
 
 void ff_dnxhdenc_init(DNXHDEncContext *ctx);
 void ff_dnxhdenc_init_x86(DNXHDEncContext *ctx);
+void ff_dnxhdenc_init_aarch64(DNXHDEncContext *ctx);
 
 #endif /* AVCODEC_DNXHDENC_H */

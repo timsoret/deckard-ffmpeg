@@ -76,6 +76,10 @@ static void v210_planar_pack_10_c(const uint16_t *y, const uint16_t *u,
     }
 }
 
+#if ARCH_AARCH64
+void ff_v210enc_init_aarch64(V210EncContext *s);
+#endif
+
 av_unused av_cold static void ff_v210enc_init(V210EncContext *s)
 {
     s->pack_line_8  = v210_planar_pack_8_c;
@@ -85,6 +89,8 @@ av_unused av_cold static void ff_v210enc_init(V210EncContext *s)
 
 #if ARCH_X86 && HAVE_X86ASM
     ff_v210enc_init_x86(s);
+#elif ARCH_AARCH64
+    ff_v210enc_init_aarch64(s);
 #endif
 }
 
