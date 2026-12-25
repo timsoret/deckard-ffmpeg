@@ -53,6 +53,8 @@ FFMPEG_X86_SUITES = [
     ("v210enc",      None,                   r"v210_planar_pack_10_avx2$"),
     # Wave 5 Same-ISA FMA3-vs-FMA3 Flagships
     ("opusdsp",      None,                   r"(postfilter_(15|512|1022)|deemphasis)_fma3$"),
+    # Wave 7 Same-ISA AVX2-vs-AVX2 Flagships (hevc_pel/vvc_alf/vp9dsp already above; add vf_nlmeans weights)
+    ("vf_nlmeans",   "compute_weights_line*", r"compute_weights_line_avx2$"),
 ]
 
 DAV1D_X86_SUITES = [
@@ -66,6 +68,8 @@ DAV1D_X86_SUITES = [
     ("looprestoration_8bpc",  "wiener*",           "avx2"),
     ("looprestoration_16bpc", "wiener*",           "avx2"),
     ("cdef_8bpc",       "cdef_filter_*",           "avx2"),
+    # Wave 7 Same-ISA AVX2-vs-AVX2 Flagship (MSAC adapt16 STLF elimination + BMI2)
+    ("msac",            "msac_decode_symbol_adapt16*", "avx2"),
 ]
 
 FFMPEG_ARM64_SUITES = [
@@ -81,6 +85,9 @@ FFMPEG_ARM64_SUITES = [
     ("hevc_idct",  "hevc_idct_*",            r"hevc_idct_(16x16|32x32)_(8|10)_neon$"),
     ("vp9dsp",     "*8tap_regular*",         r"vp9_(put|avg)_8tap_regular_(16|32|64)(h|v|hv)_8bpp_neon$"),
     ("vp8dsp",     "vp8_put_epel*",          r"vp8_put_epel(16|8|4)_(h6|v6|h6v6|h4|v4|h4v4)_neon$"),
+    # Wave 7 Same-ISA NEON-vs-NEON Flagships (HEVC 8-bit QPEL/EPEL H/HV + VVC DMVR)
+    ("hevc_pel",   "put_hevc_*_8",           r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|hv)(16|32|64)_8_neon$"),
+    ("vvc_mc",     "dmvr_*",                 r"dmvr_(8|12)_(12x20|20x12|20x20)_neon$"),
 ]
 
 DAV1D_ARM64_SUITES = [
@@ -96,6 +103,9 @@ DAV1D_ARM64_SUITES = [
     ("looprestoration_8bpc",  "sgr_*",             "neon"),
     ("looprestoration_16bpc", "sgr_*",             "neon"),
     ("refmvs",                "load_tmvs*",        "neon"),
+    # Wave 7 Same-ISA NEON-vs-NEON Flagships (8-bit Wiener & 16-bit Affine Warp)
+    ("looprestoration_8bpc",  "wiener_*",          "neon"),
+    ("mc_16bpc",              "warp_8x8*",         "neon"),
 ]
 
 
