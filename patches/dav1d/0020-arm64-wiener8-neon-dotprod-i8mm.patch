@@ -1,0 +1,2139 @@
+diff --git a/src/arm/64/looprestoration.S b/src/arm/64/looprestoration.S
+index d006017c..08167277 100644
+--- a/src/arm/64/looprestoration.S
++++ b/src/arm/64/looprestoration.S
+@@ -44,926 +44,1189 @@ right_ext_mask:
+         .byte 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+ endconst
+ 
+-// void dav1d_wiener_filter7_8bpc_neon(pixel *p, const ptrdiff_t stride,
+-//                                     const pixel (*left)[4], const pixel *lpf,
+-//                                     const int w, int h,
+-//                                     const int16_t filter[2][8],
+-//                                     const enum LrEdgeFlags edges);
+-function wiener_filter7_8bpc_neon, export=1
+-        AARCH64_SIGN_LINK_REGISTER
+-        stp             x29, x30, [sp, #-16]!
+-        mov             x29, sp
+-        ld1             {v0.8h, v1.8h},  [x6]
+-        tst             w7,  #4               // LR_HAVE_TOP
+-        sub_sp          384*2*6
+-
+-        mov             w17, #(1 << 14) - (1 << 2)
+-        dup             v30.8h,  w17
+-        movi            v31.8h,  #8, lsl #8
+-
+-        // x9  - t6
+-        // x10 - t5
+-        // x11 - t4
+-        // x12 - t3
+-        // x13 - t2
+-        // x14 - t1
+-        // x15 - t0
+-        mov             x14, sp               // t1
+-        b.eq            L(no_top_7)
+-
+-        mov             x16, x2               // backup left
+-        mov             x2,  #0
+-        bl              wiener_filter7_h_8bpc_neon
+-        add             x3,  x3,  x1          // lpf += stride
+-        mov             x9,  x14              // t6
+-        mov             x10, x14              // t5
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        bl              wiener_filter7_h_8bpc_neon
+-        add             x3,  x3,  x1,  lsl #2
+-        add             x3,  x3,  x1          // lpf += stride*5
+-        mov             x11, x14              // t4
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        mov             x2,  x16              // left
+-        mov             x16, x3               // backup lpf
+-        mov             x3,  x0               // lpf = p
+-        bl              wiener_filter7_h_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        mov             x12, x14              // t3
+-        mov             x13, x14              // t2
+-        b.eq            L(v1_7)
+-        add             x3,  x3,  x1          // src += stride
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        bl              wiener_filter7_h_8bpc_neon
+-        mov             x13, x14              // t2
+-        subs            w5,  w5,  #1          // h--
+-        b.eq            L(v2_7)
+-        add             x3,  x3,  x1          // src += stride
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        bl              wiener_filter7_h_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.eq            L(v3_7)
+-        add             x3,  x3,  x1          // src += stride
+-
+-L(main_7):
+-        add             x15, x14, #384*2      // t0 = t1 + 384*2
+-L(main_loop_7):
+-        bl              wiener_filter7_hv_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.ne            L(main_loop_7)
+-        tst             w7,  #8 // LR_HAVE_BOTTOM
+-        b.eq            L(v3_7)
+-
+-        mov             x3,  x16              // restore lpf
+-        mov             x2,  #0               // left = NULL
+-        bl              wiener_filter7_hv_8bpc_neon
+-        bl              wiener_filter7_hv_8bpc_neon
+-L(v1_7):
+-        bl              wiener_filter7_v_8bpc_neon
+-
+-        mov             sp,  x29
+-        ldp             x29, x30, [sp], #16
+-        AARCH64_VALIDATE_LINK_REGISTER
+-        ret
+-
+-L(no_top_7):
+-        add             x3,  x3,  x1,  lsl #2
+-        add             x16, x3,  x1,  lsl #1 // lpf += stride*6, backup
+-        mov             x3,  x0               // lpf = p
+-
+-        bl              wiener_filter7_h_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        mov             x9,  x14              // t6
+-        mov             x10, x14              // t5
+-        mov             x11, x14              // t4
+-        mov             x12, x14              // t3
+-        mov             x13, x14              // t2
+-        b.eq            L(v1_7)
+-        add             x3,  x3,  x1          // src += stride
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        bl              wiener_filter7_h_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        mov             x13, x14              // t2
+-        b.eq            L(v2_7)
+-        add             x3,  x3,  x1          // src += stride
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        bl              wiener_filter7_h_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.eq            L(v3_7)
+-        add             x3,  x3,  x1          // src += stride
+-        add             x15, x14, #384*2      // t0 = t1 + 384*2
+-        bl              wiener_filter7_hv_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.eq            L(v3_7)
+-        add             x15, x15, #384*2*4    // t0 += 384*2*4
+-        bl              wiener_filter7_hv_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.ne            L(main_7)
+-L(v3_7):
+-        bl              wiener_filter7_v_8bpc_neon
+-L(v2_7):
+-        bl              wiener_filter7_v_8bpc_neon
+-        b               L(v1_7)
+-endfunc
+-
+-
+-function wiener_filter7_h_8bpc_neon
+-        stp             x3,  x4,  [sp, #-32]!
+-        str             x14,      [sp, #16]
+-
+-        // Set up the src pointers to include the left edge, for LR_HAVE_LEFT, left == NULL
+-        tst             w7,  #1 // LR_HAVE_LEFT
+-        b.eq            1f
+-        // LR_HAVE_LEFT
+-        cbnz            x2,  0f
+-        // left == NULL
+-        sub             x3,  x3,  #3
+-        ld1             {v3.16b}, [x3], #16
+-        b               2f
+-
+-0:
+-        // LR_HAVE_LEFT, left != NULL
+-        ld1             {v3.16b},  [x3], #16
+-        ld1             {v2.s}[3], [x2], #4
+-        // Move x3 back to account for the last 3 bytes we loaded earlier,
+-        // which we'll shift out.
+-        sub             x3,  x3,  #3
+-        ext             v3.16b,  v2.16b,  v3.16b, #13
+-        b               2f
++const wiener_tbl_const, align=4
++        // 7-tap 8th-slot folded 1-reg TBL masks (offset 0, 16, 32, 48):
++        // m0: p0..3 group0 [f0, f1, f2, a] -> s[0,1,2,3], s[1,2,3,4], s[2,3,4,5], s[3,4,5,6]
++        .byte  0,  1,  2,  3,   1,  2,  3,  4,   2,  3,  4,  5,   3,  4,  5,  6
++        // m1: p0..3 group1 [f4, f5, f6, b] -> s[4,5,6,3], s[5,6,7,4], s[6,7,8,5], s[7,8,9,6]
++        .byte  4,  5,  6,  3,   5,  6,  7,  4,   6,  7,  8,  5,   7,  8,  9,  6
++        // m2: p4..7 group0 [f0, f1, f2, a] -> s[4,5,6,7], s[5,6,7,8], s[6,7,8,9], s[7,8,9,10]
++        .byte  4,  5,  6,  7,   5,  6,  7,  8,   6,  7,  8,  9,   7,  8,  9, 10
++        // m3: p4..7 group1 [f4, f5, f6, b] -> s[8,9,10,7], s[9,10,11,8], s[10,11,12,9], s[11,12,13,10]
++        .byte  8,  9, 10,  7,   9, 10, 11,  8,  10, 11, 12,  9,  11, 12, 13, 10
++
++        // 5-tap 8th-slot folded 1-reg TBL masks (offset 64, 80, 96, 112):
++        // m0_5: p0..3 group0 [f1, f2, a, f4] -> s[0,1,2,3], s[1,2,3,4], s[2,3,4,5], s[3,4,5,6]
++        .byte  0,  1,  2,  3,   1,  2,  3,  4,   2,  3,  4,  5,   3,  4,  5,  6
++        // m1_5: p0..3 group1 [f5, b, 0, 0]   -> s[4,2,0,0], s[5,3,0,0], s[6,4,0,0], s[7,5,0,0]
++        .byte  4,  2,  0,  0,   5,  3,  0,  0,   6,  4,  0,  0,   7,  5,  0,  0
++        // m2_5: p4..7 group0 [f1, f2, a, f4] -> s[4,5,6,7], s[5,6,7,8], s[6,7,8,9], s[7,8,9,10]
++        .byte  4,  5,  6,  7,   5,  6,  7,  8,   6,  7,  8,  9,   7,  8,  9, 10
++        // m3_5: p4..7 group1 [f5, b, 0, 0]   -> s[8,6,0,0], s[9,7,0,0], s[10,8,0,0], s[11,9,0,0]
++        .byte  8,  6,  0,  0,   9,  7,  0,  0,  10,  8,  0,  0,  11,  9,  0,  0
++endconst
+ 
++// Compute 16 horizontal filtered pixels (int16_t, pre-offset by -2048).
++// Preserves v0, v1, v16, v17, v22..v31.
++// For neon_dotprod:
++//   v0  = dup([f0,f1,f2,a]) (7t) or dup([f1,f2,a,f4]) (5t)  [16B]
++//   v16 = dup([f4,f5,f6,b]) (7t) or dup([f5,b, 0, 0]) (5t)  [16B]
++//   v17 = dup_i32(+4)
++//   v26 = dup_u8(0x80), v27 = dup_i16(2048), v22..v25 = 4x 1-reg TBL masks
++// For neon_i8mm:
++//   v0  = dup([f0,f1,f2,a]) / dup([f1,f2,a,f4])             [16B]
++//   v16 = dup([f4,f5,f6,b]) / dup([f5,b, 0, 0])             [16B]
++//   v17 = dup_i32(-16380)   (= 4 - 16384)
++//   v27 = dup_i16(2048), v22..v25 = 4x 1-reg TBL masks
++// For neon:
++//   v22..v25 = dup_i16(fh[3..6]), v26 = dup_u8(0x80), v27 = dup_i16(2048)
++.macro wiener_h_chunk taps, isa, vcur, vnxt, out_lo, out_hi
++.ifc \isa, neon_i8mm
++        ext             v6.16b,  \vcur\().16b, \vnxt\().16b, #8
++        mov             v2.16b,  v17.16b
++        mov             v3.16b,  v17.16b
++        mov             v4.16b,  v17.16b
++        mov             v5.16b,  v17.16b
++        tbl             v10.16b, {\vcur\().16b}, v22.16b
++        tbl             v11.16b, {\vcur\().16b}, v23.16b
++        tbl             v12.16b, {\vcur\().16b}, v24.16b
++        tbl             v13.16b, {\vcur\().16b}, v25.16b
++        usdot           v2.4s,   v10.16b, v0.16b
++        usdot           v3.4s,   v12.16b, v0.16b
++        usdot           v2.4s,   v11.16b, v16.16b
++        usdot           v3.4s,   v13.16b, v16.16b
++        tbl             v10.16b, {v6.16b}, v22.16b
++        tbl             v11.16b, {v6.16b}, v23.16b
++        tbl             v12.16b, {v6.16b}, v24.16b
++        tbl             v13.16b, {v6.16b}, v25.16b
++        usdot           v4.4s,   v10.16b, v0.16b
++        usdot           v5.4s,   v12.16b, v0.16b
++        usdot           v4.4s,   v11.16b, v16.16b
++        usdot           v5.4s,   v13.16b, v16.16b
++        sqxtn           \out_lo\().4h, v2.4s
++        sqxtn2          \out_lo\().8h, v3.4s
++        sqxtn           \out_hi\().4h, v4.4s
++        sqxtn2          \out_hi\().8h, v5.4s
++        sshr            \out_lo\().8h, \out_lo\().8h, #3
++        sshr            \out_hi\().8h, \out_hi\().8h, #3
++        add             \out_lo\().8h, \out_lo\().8h, v27.8h
++        add             \out_hi\().8h, \out_hi\().8h, v27.8h
++.else
++.ifc \isa, neon_dotprod
++        ext             v6.16b,  \vcur\().16b, \vnxt\().16b, #8
++        mov             v2.16b,  v17.16b
++        mov             v3.16b,  v17.16b
++        mov             v4.16b,  v17.16b
++        mov             v5.16b,  v17.16b
++        tbl             v10.16b, {\vcur\().16b}, v22.16b
++        tbl             v11.16b, {\vcur\().16b}, v23.16b
++        tbl             v12.16b, {\vcur\().16b}, v24.16b
++        tbl             v13.16b, {\vcur\().16b}, v25.16b
++        sdot            v2.4s,   v10.16b, v0.16b
++        sdot            v3.4s,   v12.16b, v0.16b
++        sdot            v2.4s,   v11.16b, v16.16b
++        sdot            v3.4s,   v13.16b, v16.16b
++        tbl             v10.16b, {v6.16b}, v22.16b
++        tbl             v11.16b, {v6.16b}, v23.16b
++        tbl             v12.16b, {v6.16b}, v24.16b
++        tbl             v13.16b, {v6.16b}, v25.16b
++        sdot            v4.4s,   v10.16b, v0.16b
++        sdot            v5.4s,   v12.16b, v0.16b
++        sdot            v4.4s,   v11.16b, v16.16b
++        sdot            v5.4s,   v13.16b, v16.16b
++        sqxtn           \out_lo\().4h, v2.4s
++        sqxtn2          \out_lo\().8h, v3.4s
++        sqxtn           \out_hi\().4h, v4.4s
++        sqxtn2          \out_hi\().8h, v5.4s
++        sshr            \out_lo\().8h, \out_lo\().8h, #3
++        sshr            \out_hi\().8h, \out_hi\().8h, #3
++        add             \out_lo\().8h, \out_lo\().8h, v27.8h
++        add             \out_hi\().8h, \out_hi\().8h, v27.8h
++.else
++        // Same-ISA baseline NEON: vector-by-vector mul/mla + orr #4
++.if \taps == 7
++        ext             v2.16b,  \vcur\().16b, \vnxt\().16b, #1
++        ext             v3.16b,  \vcur\().16b, \vnxt\().16b, #2
++        ext             v4.16b,  \vcur\().16b, \vnxt\().16b, #3
++        ext             v5.16b,  \vcur\().16b, \vnxt\().16b, #4
++        ext             v6.16b,  \vcur\().16b, \vnxt\().16b, #5
++        ext             v7.16b,  \vcur\().16b, \vnxt\().16b, #6
++        saddl           v10.8h,  v3.8b,        v5.8b
++        saddl2          v11.8h,  v3.16b,       v5.16b
++        saddl           v12.8h,  v2.8b,        v6.8b
++        saddl2          v13.8h,  v2.16b,       v6.16b
++        saddl           v2.8h,   \vcur\().8b,  v7.8b
++        saddl2          v3.8h,   \vcur\().16b, v7.16b
++        sxtl            v5.8h,   v4.8b
++        sxtl2           v6.8h,   v4.16b
++        mul             \out_lo\().8h, v5.8h,  v22.8h
++        mul             \out_hi\().8h, v6.8h,  v22.8h
++        mla             \out_lo\().8h, v10.8h, v23.8h
++        mla             \out_hi\().8h, v11.8h, v23.8h
++        mla             \out_lo\().8h, v12.8h, v24.8h
++        mla             \out_hi\().8h, v13.8h, v24.8h
++        mla             \out_lo\().8h, v2.8h,  v25.8h
++        mla             \out_hi\().8h, v3.8h,  v25.8h
++.else
++        ext             v2.16b,  \vcur\().16b, \vnxt\().16b, #1
++        ext             v4.16b,  \vcur\().16b, \vnxt\().16b, #2
++        ext             v5.16b,  \vcur\().16b, \vnxt\().16b, #3
++        ext             v6.16b,  \vcur\().16b, \vnxt\().16b, #4
++        saddl           v10.8h,  v2.8b,        v5.8b
++        saddl2          v11.8h,  v2.16b,       v5.16b
++        saddl           v12.8h,  \vcur\().8b,  v6.8b
++        saddl2          v13.8h,  \vcur\().16b, v6.16b
++        sxtl            v5.8h,   v4.8b
++        sxtl2           v6.8h,   v4.16b
++        mul             \out_lo\().8h, v5.8h,  v22.8h
++        mul             \out_hi\().8h, v6.8h,  v22.8h
++        mla             \out_lo\().8h, v10.8h, v23.8h
++        mla             \out_hi\().8h, v11.8h, v23.8h
++        mla             \out_lo\().8h, v12.8h, v24.8h
++        mla             \out_hi\().8h, v13.8h, v24.8h
++.endif
++        shl             v5.8h,   v5.8h,  #7
++        shl             v6.8h,   v6.8h,  #7
++        orr             v5.8h,   #4
++        orr             v6.8h,   #4
++        sqadd           \out_lo\().8h, \out_lo\().8h, v5.8h
++        sqadd           \out_hi\().8h, \out_hi\().8h, v6.8h
++        sshr            \out_lo\().8h, \out_lo\().8h, #3
++        sshr            \out_hi\().8h, \out_hi\().8h, #3
++        add             \out_lo\().8h, \out_lo\().8h, v27.8h
++        add             \out_hi\().8h, \out_hi\().8h, v27.8h
++.endif
++.endif
++.endm
++
++// Setup H constants in v17, v22..v27 (v0 and v16 hold packed filters for dotprod/i8mm)
++.macro wiener_h_const_setup taps, isa
++        movi            v27.8h,  #8, lsl #8             // 2048
++.ifc \isa, neon_i8mm
++        mov             w17,     #-16380                // 4 - 16384
++        dup             v17.4s,  w17
++.if \taps == 7
++        movrel          x17,     wiener_tbl_const
++.else
++        movrel          x17,     wiener_tbl_const, 64
++.endif
++        ldp             q22, q23, [x17]
++        ldp             q24, q25, [x17, #32]
++.else
++.ifc \isa, neon_dotprod
++        movi            v26.16b, #0x80
++        movi            v17.4s,  #4
++.if \taps == 7
++        movrel          x17,     wiener_tbl_const
++.else
++        movrel          x17,     wiener_tbl_const, 64
++.endif
++        ldp             q22, q23, [x17]
++        ldp             q24, q25, [x17, #32]
++.else
++        movi            v26.16b, #0x80
++        dup             v22.8h,  v0.h[3]
++        dup             v23.8h,  v0.h[4]
++        dup             v24.8h,  v0.h[5]
++.if \taps == 7
++        dup             v25.8h,  v0.h[6]
++.endif
++.endif
++.endif
++.endm
++
++// Load initial 16B for 1 row into v\vcur
++.macro wiener_load_left_1 taps, isa, sptr, lptr, vcur
++        tst             w7,  #1
++        b.eq            101f
++        cbnz            \lptr, 100f
++        sub             \sptr, \sptr, #(\taps - 1) / 2
++        ldr             q\vcur, [\sptr], #16
++        b               102f
++100:
++        ldr             q\vcur, [\sptr], #16 - (\taps - 1) / 2
++        ld1             {v2.s}[3], [\lptr], #4
++        ext             v\vcur\().16b, v2.16b, v\vcur\().16b, #16 - (\taps - 1) / 2
++        b               102f
++101:
++        ldr             q\vcur, [\sptr], #16 - (\taps - 1) / 2
++        dup             v2.16b, v\vcur\().b[0]
++        ext             v\vcur\().16b, v2.16b, v\vcur\().16b, #16 - (\taps - 1) / 2
++102:
++.ifnc \isa, neon_i8mm
++        eor             v\vcur\().16b, v\vcur\().16b, v26.16b
++.endif
++.endm
++
++// Load initial 16B for 2 rows into v\vcur0 and v\vcur1
++.macro wiener_load_left_2 taps, isa, sptr0, sptr1, lptr, vcur0, vcur1
++        tst             w7,  #1
++        b.eq            111f
++        cbnz            \lptr, 110f
++        sub             \sptr0, \sptr0, #(\taps - 1) / 2
++        sub             \sptr1, \sptr1, #(\taps - 1) / 2
++        ldr             q\vcur0, [\sptr0], #16
++        ldr             q\vcur1, [\sptr1], #16
++        b               112f
++110:
++        ldr             q\vcur0, [\sptr0], #16 - (\taps - 1) / 2
++        ldr             q\vcur1, [\sptr1], #16 - (\taps - 1) / 2
++        ld1             {v2.s}[3], [\lptr], #4
++        ld1             {v3.s}[3], [\lptr], #4
++        ext             v\vcur0\().16b, v2.16b, v\vcur0\().16b, #16 - (\taps - 1) / 2
++        ext             v\vcur1\().16b, v3.16b, v\vcur1\().16b, #16 - (\taps - 1) / 2
++        b               112f
++111:
++        ldr             q\vcur0, [\sptr0], #16 - (\taps - 1) / 2
++        ldr             q\vcur1, [\sptr1], #16 - (\taps - 1) / 2
++        dup             v2.16b, v\vcur0\().b[0]
++        dup             v3.16b, v\vcur1\().b[0]
++        ext             v\vcur0\().16b, v2.16b, v\vcur0\().16b, #16 - (\taps - 1) / 2
++        ext             v\vcur1\().16b, v3.16b, v\vcur1\().16b, #16 - (\taps - 1) / 2
++112:
++.ifnc \isa, neon_i8mm
++        eor             v\vcur0\().16b, v\vcur0\().16b, v26.16b
++        eor             v\vcur1\().16b, v\vcur1\().16b, v26.16b
++.endif
++.endm
++
++// Shared Vertical helpers: preserve v0, v1, v16, v28..v31!
++// Note: V1/V4 use v17..v27 for rows (10 rows = v17..v26 for 7-tap, 8 rows = v17..v24 for 5-tap)
++// so v16 (packed filter group 1) is NEVER clobbered!
++.macro make_wiener_v_helpers taps
++
++function wiener_filter\taps\()_v1_8bpc_common
++        mov             x6,  #0
++        mov             x8,  #16
++        mov             x27, x0
++        mov             w17, w4
++        .align 4
+ 1:
+-        ld1             {v3.16b}, [x3], #16
+-        // !LR_HAVE_LEFT, fill v2 with the leftmost byte
+-        // and shift v3 to have 3x the first byte at the front.
+-        dup             v2.16b,  v3.b[0]
+-        // Move x3 back to account for the last 3 bytes we loaded before,
+-        // which we shifted out.
+-        sub             x3,  x3,  #3
+-        ext             v3.16b,  v2.16b,  v3.16b, #13
+-
+-2:
+-        ld1             {v4.8b}, [x3], #8
+-        uxtl            v2.8h,   v3.8b
+-        uxtl2           v3.8h,   v3.16b
+-        uxtl            v4.8h,   v4.8b
+-
+-        tst             w7,  #2 // LR_HAVE_RIGHT
+-        b.ne            4f
+-
+-3:      // !LR_HAVE_RIGHT
+-
+-        // Check whether we need to pad the right edge
+-        cmp             w4,  #19
+-        b.ge            4f   // If w >= 19, all used input pixels are valid
+-
+-        // 1 <= w < 19, w+3 pixels valid in v2-v4. For w>=9,
+-        // this ends up called again; it's not strictly needed in those
+-        // cases (we pad enough here), but keeping the code as simple as possible.
+-
+-        // The padding pixel is v2/3/4.h[w+2]. x3 points at the next input, ie
+-        // v2/3/4.h[24]. Thus read from x3[w-22] to find the padding pixel.
+-        sub             w17, w4,  #22
+-        // Insert padding in v2/3/4.h[w+3] onwards; fuse the +3 (*2) into the
+-        // buffer pointer.
+-        movrel          x6,  right_ext_mask, -6
+-        ldr             b28, [x3,  w17, sxtw]
+-        sub             x6,  x6,  w4,  uxtw #1
+-        dup             v28.8h,  v28.h[0]
+-        ld1             {v25.16b, v26.16b, v27.16b}, [x6]
+-
+-        bit             v2.16b,  v28.16b, v25.16b
+-        bit             v3.16b,  v28.16b, v26.16b
+-        bit             v4.16b,  v28.16b, v27.16b
+-
+-4:      // Loop horizontally
+-        // Interleaving the mul/mla chains actually hurts performance
+-        // significantly on Cortex A53, thus keeping mul/mla tightly
+-        // chained like this.
+-        ext             v17.16b, v2.16b,  v3.16b, #4
+-        ext             v19.16b, v2.16b,  v3.16b, #8
+-        ext             v16.16b, v2.16b,  v3.16b, #2
+-        ext             v20.16b, v2.16b,  v3.16b, #10
+-        ext             v21.16b, v2.16b,  v3.16b, #12
+-        ext             v18.16b, v2.16b,  v3.16b, #6
+-        add             v19.8h,  v19.8h,  v17.8h
+-        add             v20.8h,  v20.8h,  v16.8h
+-        add             v21.8h,  v21.8h,  v2.8h
+-        shl             v22.8h,  v18.8h,  #7
+-        mul             v6.8h,   v18.8h,  v0.h[3]
+-        mla             v6.8h,   v19.8h,  v0.h[4]
+-        mla             v6.8h,   v20.8h,  v0.h[5]
+-        mla             v6.8h,   v21.8h,  v0.h[6]
+-
+-        ext             v17.16b, v3.16b,  v4.16b, #4
+-        ext             v19.16b, v3.16b,  v4.16b, #8
+-        ext             v16.16b, v3.16b,  v4.16b, #2
+-        ext             v20.16b, v3.16b,  v4.16b, #10
+-        ext             v21.16b, v3.16b,  v4.16b, #12
+-        ext             v18.16b, v3.16b,  v4.16b, #6
+-
+-        add             v19.8h,  v19.8h,  v17.8h
+-        add             v20.8h,  v20.8h,  v16.8h
+-        add             v21.8h,  v21.8h,  v3.8h
+-        shl             v23.8h,  v18.8h,  #7
+-        mul             v7.8h,   v18.8h,  v0.h[3]
+-        mla             v7.8h,   v19.8h,  v0.h[4]
+-        mla             v7.8h,   v20.8h,  v0.h[5]
+-        mla             v7.8h,   v21.8h,  v0.h[6]
+-
+-        sub             v22.8h,  v22.8h,  v30.8h
+-        sub             v23.8h,  v23.8h,  v30.8h
+-        sqadd           v6.8h,   v6.8h,   v22.8h
+-        sqadd           v7.8h,   v7.8h,   v23.8h
+-        sshr            v6.8h,   v6.8h,   #3
+-        sshr            v7.8h,   v7.8h,   #3
+-        add             v6.8h,   v6.8h,   v31.8h
+-        add             v7.8h,   v7.8h,   v31.8h
+-
+-        subs            w4,  w4,  #16
+-
+-        st1             {v6.8h, v7.8h}, [x14], #32
+-
+-        b.le            0f
+-        mov             v2.16b,  v4.16b
+-        ld1             {v4.16b}, [x3], #16
+-        tst             w7,  #2 // LR_HAVE_RIGHT
+-        uxtl            v3.8h,   v4.8b
+-        uxtl2           v4.8h,   v4.16b
+-        b.ne            4b // If we don't need to pad, just keep filtering.
+-        b               3b // If we need to pad, check how many pixels we have left.
+-
+-0:
+-        ldr             x14,      [sp, #16]
+-        ldp             x3,  x4,  [sp], #32
++.if \taps == 7
++        ldr             q17, [x9,  x6]
++        ldr             q18, [x10, x6]
++        ldr             q19, [x11, x6]
++        ldr             q20, [x12, x6]
++        ldr             q21, [x13, x6]
++        ldr             q22, [x14, x6]
++        ldr             q23, [x15, x6]
++        add             v10.8h, v19.8h, v21.8h
++        add             v11.8h, v18.8h, v22.8h
++        add             v12.8h, v17.8h, v23.8h
++        smull           v2.4s,  v20.4h, v28.4h
++        smull2          v3.4s,  v20.8h, v28.8h
++        smlal           v2.4s,  v10.4h, v29.4h
++        smlal2          v3.4s,  v10.8h, v29.8h
++        smlal           v2.4s,  v11.4h, v30.4h
++        smlal2          v3.4s,  v11.8h, v30.8h
++        smlal           v2.4s,  v12.4h, v31.4h
++        smlal2          v3.4s,  v12.8h, v31.8h
++
++        ldr             q17, [x9,  x8]
++        ldr             q18, [x10, x8]
++        ldr             q19, [x11, x8]
++        ldr             q20, [x12, x8]
++        ldr             q21, [x13, x8]
++        ldr             q22, [x14, x8]
++        ldr             q23, [x15, x8]
++        add             v10.8h, v19.8h, v21.8h
++        add             v11.8h, v18.8h, v22.8h
++        add             v12.8h, v17.8h, v23.8h
++        smull           v4.4s,  v20.4h, v28.4h
++        smull2          v5.4s,  v20.8h, v28.8h
++        smlal           v4.4s,  v10.4h, v29.4h
++        smlal2          v5.4s,  v10.8h, v29.8h
++        smlal           v4.4s,  v11.4h, v30.4h
++        smlal2          v5.4s,  v11.8h, v30.8h
++        smlal           v4.4s,  v12.4h, v31.4h
++        smlal2          v5.4s,  v12.8h, v31.8h
++.else
++        ldr             q19, [x11, x6]
++        ldr             q20, [x12, x6]
++        ldr             q21, [x13, x6]
++        ldr             q22, [x14, x6]
++        ldr             q23, [x15, x6]
++        add             v10.8h, v20.8h, v22.8h
++        add             v11.8h, v19.8h, v23.8h
++        smull           v2.4s,  v21.4h, v28.4h
++        smull2          v3.4s,  v21.8h, v28.8h
++        smlal           v2.4s,  v10.4h, v29.4h
++        smlal2          v3.4s,  v10.8h, v29.8h
++        smlal           v2.4s,  v11.4h, v30.4h
++        smlal2          v3.4s,  v11.8h, v30.8h
++
++        ldr             q19, [x11, x8]
++        ldr             q20, [x12, x8]
++        ldr             q21, [x13, x8]
++        ldr             q22, [x14, x8]
++        ldr             q23, [x15, x8]
++        add             v10.8h, v20.8h, v22.8h
++        add             v11.8h, v19.8h, v23.8h
++        smull           v4.4s,  v21.4h, v28.4h
++        smull2          v5.4s,  v21.8h, v28.8h
++        smlal           v4.4s,  v10.4h, v29.4h
++        smlal2          v5.4s,  v10.8h, v29.8h
++        smlal           v4.4s,  v11.4h, v30.4h
++        smlal2          v5.4s,  v11.8h, v30.8h
++.endif
++        sqrshrun        v2.4h,  v2.4s,  #11
++        sqrshrun2       v2.8h,  v3.4s,  #11
++        sqrshrun        v4.4h,  v4.4s,  #11
++        sqrshrun2       v4.8h,  v5.4s,  #11
++        sqxtun          v2.8b,  v2.8h
++        sqxtun2         v2.16b, v4.8h
++        str             q2,     [x27], #16
++        add             x6,  x6,  #32
++        add             x8,  x8,  #32
++        subs            w17, w17, #16
++        b.gt            1b
++        add             x0,  x0,  x1
+         ret
+ endfunc
+ 
+-function wiener_filter7_v_8bpc_neon
+-        // Backing up/restoring registers shifted, so that x9 gets the value
+-        // of x10, etc, afterwards.
+-        stp             x10, x11, [sp, #-64]!
+-        stp             x12, x13, [sp, #16]
+-        stp             x14, x14, [sp, #32]
+-        stp             x0,  x4,  [sp, #48]
++// V4: preserves v0, v1, v16, v28..v31! Uses v17..v26 for 10 rows, v2..v9 accs, v10..v13 sums,
++// v14/v15/v27/v17(after dead!) -> wait: store low 8 bytes directly with str d!
++// Actually 16-byte stores use v14, v15, v27, and v17 (r0 is dead after tap6 of low 8px? No, v17 is overwritten in high 8px!
++// Better: for 4 rows x 8px -> str d0, str d2, str d4, str d6! Wait: check str d vs str q!
++// Even better: v1 is fv (only needed once in prologue!), v1 is FREE inside V4!
++// So v14, v15, v27, v1 hold the 4 low-8px 8h vectors -> 16-byte str q stores, and v0, v16, v28..v31 are 100% preserved!)
++function wiener_filter\taps\()_v4_8bpc_common
++        mov             x6,  #0
++        mov             x8,  #16
++        mov             x15, x0
++        add             x27, x0,  x1
++        add             x28, x27, x1
++        mov             w17, w4
++        .align 4
+ 1:
+-        ld1             {v20.8h, v21.8h}, [x11], #32
+-        ld1             {v24.8h, v25.8h}, [x13], #32
+-
+-        ld1             {v18.8h, v19.8h}, [x10], #32
+-        add             v24.8h,  v24.8h,  v20.8h
+-        ld1             {v26.8h, v27.8h}, [x14], #32
+-
+-        ld1             {v16.8h, v17.8h}, [x9],  #32
+-        add             v28.8h,  v26.8h,  v18.8h
+-        ld1             {v22.8h, v23.8h}, [x12], #32
+-
+-        add             v16.8h,  v26.8h,  v16.8h
+-        add             v25.8h,  v25.8h,  v21.8h
+-
+-        smull           v2.4s,   v22.4h,  v1.h[3]
+-        smlal           v2.4s,   v24.4h,  v1.h[4]
+-        smlal           v2.4s,   v28.4h,  v1.h[5]
+-        smlal           v2.4s,   v16.4h,  v1.h[6]
+-        add             v29.8h,  v27.8h,  v19.8h
+-        smull2          v3.4s,   v22.8h,  v1.h[3]
+-        smlal2          v3.4s,   v24.8h,  v1.h[4]
+-        smlal2          v3.4s,   v28.8h,  v1.h[5]
+-        smlal2          v3.4s,   v16.8h,  v1.h[6]
+-        add             v17.8h,  v27.8h,  v17.8h
+-        smull           v4.4s,   v23.4h,  v1.h[3]
+-        smlal           v4.4s,   v25.4h,  v1.h[4]
+-        smlal           v4.4s,   v29.4h,  v1.h[5]
+-        smlal           v4.4s,   v17.4h,  v1.h[6]
+-        smull2          v5.4s,   v23.8h,  v1.h[3]
+-        smlal2          v5.4s,   v25.8h,  v1.h[4]
+-        smlal2          v5.4s,   v29.8h,  v1.h[5]
+-        smlal2          v5.4s,   v17.8h,  v1.h[6]
+-        sqrshrun        v2.4h,   v2.4s,   #11
+-        sqrshrun2       v2.8h,   v3.4s,   #11
+-        sqrshrun        v3.4h,   v4.4s,   #11
+-        sqrshrun2       v3.8h,   v5.4s,   #11
+-        sqxtun          v2.8b,   v2.8h
+-        sqxtun2         v2.16b,  v3.8h
+-        subs            w4,  w4,  #16
+-        st1             {v2.16b}, [x0], #16
++.if \taps == 7
++        ldr             q17, [x9,  x6]                  // r0
++        ldr             q18, [x10, x6]                  // r1
++        ldr             q19, [x11, x6]                  // r2
++        ldr             q20, [x12, x6]                  // r3
++        ldr             q21, [x13, x6]                  // r4
++        ldr             q22, [x14, x6]                  // r5
++        ldr             q23, [x23, x6]                  // r6
++        ldr             q24, [x24, x6]                  // r7
++        ldr             q25, [x25, x6]                  // r8
++        ldr             q26, [x26, x6]                  // r9
++
++        add             v10.8h, v19.8h, v21.8h          // y0: r2 + r4
++        add             v11.8h, v20.8h, v22.8h          // y1: r3 + r5
++        add             v12.8h, v21.8h, v23.8h          // y2: r4 + r6
++        add             v13.8h, v22.8h, v24.8h          // y3: r5 + r7
++
++        smull           v2.4s,  v20.4h, v28.4h
++        smull2          v3.4s,  v20.8h, v28.8h
++        smull           v4.4s,  v21.4h, v28.4h
++        smull2          v5.4s,  v21.8h, v28.8h
++        smull           v6.4s,  v22.4h, v28.4h
++        smull2          v7.4s,  v22.8h, v28.8h
++        smull           v8.4s,  v23.4h, v28.4h
++        smull2          v9.4s,  v23.8h, v28.8h
++
++        smlal           v2.4s,  v10.4h, v29.4h
++        smlal2          v3.4s,  v10.8h, v29.8h
++        smlal           v4.4s,  v11.4h, v29.4h
++        smlal2          v5.4s,  v11.8h, v29.8h
++        smlal           v6.4s,  v12.4h, v29.4h
++        smlal2          v7.4s,  v12.8h, v29.8h
++        smlal           v8.4s,  v13.4h, v29.4h
++        smlal2          v9.4s,  v13.8h, v29.8h
++
++        add             v10.8h, v18.8h, v22.8h          // y0: r1 + r5
++        add             v11.8h, v19.8h, v23.8h          // y1: r2 + r6
++        add             v12.8h, v20.8h, v24.8h          // y2: r3 + r7
++        add             v13.8h, v21.8h, v25.8h          // y3: r4 + r8
++
++        smlal           v2.4s,  v10.4h, v30.4h
++        smlal2          v3.4s,  v10.8h, v30.8h
++        smlal           v4.4s,  v11.4h, v30.4h
++        smlal2          v5.4s,  v11.8h, v30.8h
++        smlal           v6.4s,  v12.4h, v30.4h
++        smlal2          v7.4s,  v12.8h, v30.8h
++        smlal           v8.4s,  v13.4h, v30.4h
++        smlal2          v9.4s,  v13.8h, v30.8h
++
++        add             v10.8h, v17.8h, v23.8h          // y0: r0 + r6
++        add             v11.8h, v18.8h, v24.8h          // y1: r1 + r7
++        add             v12.8h, v19.8h, v25.8h          // y2: r2 + r8
++        add             v13.8h, v20.8h, v26.8h          // y3: r3 + r9
++
++        smlal           v2.4s,  v10.4h, v31.4h
++        smlal2          v3.4s,  v10.8h, v31.8h
++        smlal           v4.4s,  v11.4h, v31.4h
++        smlal2          v5.4s,  v11.8h, v31.8h
++        smlal           v6.4s,  v12.4h, v31.4h
++        smlal2          v7.4s,  v12.8h, v31.8h
++        smlal           v8.4s,  v13.4h, v31.4h
++        smlal2          v9.4s,  v13.8h, v31.8h
++
++        sqrshrun        v14.4h, v2.4s,  #11
++        sqrshrun2       v14.8h, v3.4s,  #11
++        sqrshrun        v15.4h, v4.4s,  #11
++        sqrshrun2       v15.8h, v5.4s,  #11
++        sqrshrun        v27.4h, v6.4s,  #11
++        sqrshrun2       v27.8h, v7.4s,  #11
++        sqrshrun        v1.4h,  v8.4s,  #11
++        sqrshrun2       v1.8h,  v9.4s,  #11
++
++        ldr             q17, [x9,  x8]
++        ldr             q18, [x10, x8]
++        ldr             q19, [x11, x8]
++        ldr             q20, [x12, x8]
++        ldr             q21, [x13, x8]
++        ldr             q22, [x14, x8]
++        ldr             q23, [x23, x8]
++        ldr             q24, [x24, x8]
++        ldr             q25, [x25, x8]
++        ldr             q26, [x26, x8]
++
++        add             v10.8h, v19.8h, v21.8h
++        add             v11.8h, v20.8h, v22.8h
++        add             v12.8h, v21.8h, v23.8h
++        add             v13.8h, v22.8h, v24.8h
++
++        smull           v2.4s,  v20.4h, v28.4h
++        smull2          v3.4s,  v20.8h, v28.8h
++        smull           v4.4s,  v21.4h, v28.4h
++        smull2          v5.4s,  v21.8h, v28.8h
++        smull           v6.4s,  v22.4h, v28.4h
++        smull2          v7.4s,  v22.8h, v28.8h
++        smull           v8.4s,  v23.4h, v28.4h
++        smull2          v9.4s,  v23.8h, v28.8h
++
++        smlal           v2.4s,  v10.4h, v29.4h
++        smlal2          v3.4s,  v10.8h, v29.8h
++        smlal           v4.4s,  v11.4h, v29.4h
++        smlal2          v5.4s,  v11.8h, v29.8h
++        smlal           v6.4s,  v12.4h, v29.4h
++        smlal2          v7.4s,  v12.8h, v29.8h
++        smlal           v8.4s,  v13.4h, v29.4h
++        smlal2          v9.4s,  v13.8h, v29.8h
++
++        add             v10.8h, v18.8h, v22.8h
++        add             v11.8h, v19.8h, v23.8h
++        add             v12.8h, v20.8h, v24.8h
++        add             v13.8h, v21.8h, v25.8h
++
++        smlal           v2.4s,  v10.4h, v30.4h
++        smlal2          v3.4s,  v10.8h, v30.8h
++        smlal           v4.4s,  v11.4h, v30.4h
++        smlal2          v5.4s,  v11.8h, v30.8h
++        smlal           v6.4s,  v12.4h, v30.4h
++        smlal2          v7.4s,  v12.8h, v30.8h
++        smlal           v8.4s,  v13.4h, v30.4h
++        smlal2          v9.4s,  v13.8h, v30.8h
++
++        add             v10.8h, v17.8h, v23.8h
++        add             v11.8h, v18.8h, v24.8h
++        add             v12.8h, v19.8h, v25.8h
++        add             v13.8h, v20.8h, v26.8h
++
++        smlal           v2.4s,  v10.4h, v31.4h
++        smlal2          v3.4s,  v10.8h, v31.8h
++        smlal           v4.4s,  v11.4h, v31.4h
++        smlal2          v5.4s,  v11.8h, v31.8h
++        smlal           v6.4s,  v12.4h, v31.4h
++        smlal2          v7.4s,  v12.8h, v31.8h
++        smlal           v8.4s,  v13.4h, v31.4h
++        smlal2          v9.4s,  v13.8h, v31.8h
++.else
++        ldr             q17, [x11, x6]                  // r0
++        ldr             q18, [x12, x6]                  // r1
++        ldr             q19, [x13, x6]                  // r2
++        ldr             q20, [x14, x6]                  // r3
++        ldr             q21, [x23, x6]                  // r4
++        ldr             q22, [x24, x6]                  // r5
++        ldr             q23, [x25, x6]                  // r6
++        ldr             q24, [x26, x6]                  // r7
++
++        add             v10.8h, v18.8h, v20.8h          // y0: r1 + r3
++        add             v11.8h, v19.8h, v21.8h          // y1: r2 + r4
++        add             v12.8h, v20.8h, v22.8h          // y2: r3 + r5
++        add             v13.8h, v21.8h, v23.8h          // y3: r4 + r6
++
++        smull           v2.4s,  v19.4h, v28.4h
++        smull2          v3.4s,  v19.8h, v28.8h
++        smull           v4.4s,  v20.4h, v28.4h
++        smull2          v5.4s,  v20.8h, v28.8h
++        smull           v6.4s,  v21.4h, v28.4h
++        smull2          v7.4s,  v21.8h, v28.8h
++        smull           v8.4s,  v22.4h, v28.4h
++        smull2          v9.4s,  v22.8h, v28.8h
++
++        smlal           v2.4s,  v10.4h, v29.4h
++        smlal2          v3.4s,  v10.8h, v29.8h
++        smlal           v4.4s,  v11.4h, v29.4h
++        smlal2          v5.4s,  v11.8h, v29.8h
++        smlal           v6.4s,  v12.4h, v29.4h
++        smlal2          v7.4s,  v12.8h, v29.8h
++        smlal           v8.4s,  v13.4h, v29.4h
++        smlal2          v9.4s,  v13.8h, v29.8h
++
++        add             v10.8h, v17.8h, v21.8h          // y0: r0 + r4
++        add             v11.8h, v18.8h, v22.8h          // y1: r1 + r5
++        add             v12.8h, v19.8h, v23.8h          // y2: r2 + r6
++        add             v13.8h, v20.8h, v24.8h          // y3: r3 + r7
++
++        smlal           v2.4s,  v10.4h, v30.4h
++        smlal2          v3.4s,  v10.8h, v30.8h
++        smlal           v4.4s,  v11.4h, v30.4h
++        smlal2          v5.4s,  v11.8h, v30.8h
++        smlal           v6.4s,  v12.4h, v30.4h
++        smlal2          v7.4s,  v12.8h, v30.8h
++        smlal           v8.4s,  v13.4h, v30.4h
++        smlal2          v9.4s,  v13.8h, v30.8h
++
++        sqrshrun        v14.4h, v2.4s,  #11
++        sqrshrun2       v14.8h, v3.4s,  #11
++        sqrshrun        v15.4h, v4.4s,  #11
++        sqrshrun2       v15.8h, v5.4s,  #11
++        sqrshrun        v27.4h, v6.4s,  #11
++        sqrshrun2       v27.8h, v7.4s,  #11
++        sqrshrun        v1.4h,  v8.4s,  #11
++        sqrshrun2       v1.8h,  v9.4s,  #11
++
++        ldr             q17, [x11, x8]
++        ldr             q18, [x12, x8]
++        ldr             q19, [x13, x8]
++        ldr             q20, [x14, x8]
++        ldr             q21, [x23, x8]
++        ldr             q22, [x24, x8]
++        ldr             q23, [x25, x8]
++        ldr             q24, [x26, x8]
++
++        add             v10.8h, v18.8h, v20.8h
++        add             v11.8h, v19.8h, v21.8h
++        add             v12.8h, v20.8h, v22.8h
++        add             v13.8h, v21.8h, v23.8h
++
++        smull           v2.4s,  v19.4h, v28.4h
++        smull2          v3.4s,  v19.8h, v28.8h
++        smull           v4.4s,  v20.4h, v28.4h
++        smull2          v5.4s,  v20.8h, v28.8h
++        smull           v6.4s,  v21.4h, v28.4h
++        smull2          v7.4s,  v21.8h, v28.8h
++        smull           v8.4s,  v22.4h, v28.4h
++        smull2          v9.4s,  v22.8h, v28.8h
++
++        smlal           v2.4s,  v10.4h, v29.4h
++        smlal2          v3.4s,  v10.8h, v29.8h
++        smlal           v4.4s,  v11.4h, v29.4h
++        smlal2          v5.4s,  v11.8h, v29.8h
++        smlal           v6.4s,  v12.4h, v29.4h
++        smlal2          v7.4s,  v12.8h, v29.8h
++        smlal           v8.4s,  v13.4h, v29.4h
++        smlal2          v9.4s,  v13.8h, v29.8h
++
++        add             v10.8h, v17.8h, v21.8h
++        add             v11.8h, v18.8h, v22.8h
++        add             v12.8h, v19.8h, v23.8h
++        add             v13.8h, v20.8h, v24.8h
++
++        smlal           v2.4s,  v10.4h, v30.4h
++        smlal2          v3.4s,  v10.8h, v30.8h
++        smlal           v4.4s,  v11.4h, v30.4h
++        smlal2          v5.4s,  v11.8h, v30.8h
++        smlal           v6.4s,  v12.4h, v30.4h
++        smlal2          v7.4s,  v12.8h, v30.8h
++        smlal           v8.4s,  v13.4h, v30.4h
++        smlal2          v9.4s,  v13.8h, v30.8h
++.endif
++        sqrshrun        v2.4h,  v2.4s,  #11
++        sqrshrun2       v2.8h,  v3.4s,  #11
++        sqrshrun        v4.4h,  v4.4s,  #11
++        sqrshrun2       v4.8h,  v5.4s,  #11
++        sqrshrun        v6.4h,  v6.4s,  #11
++        sqrshrun2       v6.8h,  v7.4s,  #11
++        sqrshrun        v8.4h,  v8.4s,  #11
++        sqrshrun2       v8.8h,  v9.4s,  #11
++
++        sqxtun          v14.8b, v14.8h
++        sqxtun2         v14.16b, v2.8h
++        sqxtun          v15.8b, v15.8h
++        sqxtun2         v15.16b, v4.8h
++        sqxtun          v27.8b, v27.8h
++        sqxtun2         v27.16b, v6.8h
++        sqxtun          v1.8b,  v1.8h
++        sqxtun2         v1.16b, v8.8h
++
++        str             q14,    [x15], #16
++        str             q15,    [x27], #16
++        str             q1,     [x28, x1]
++        str             q27,    [x28], #16
++
++        add             x6,  x6,  #32
++        add             x8,  x8,  #32
++        subs            w17, w17, #16
+         b.gt            1b
+ 
+-        ldp             x0,  x4,  [sp, #48]
+-        ldp             x13, x14, [sp, #32]
+-        ldp             x11, x12, [sp, #16]
+-        ldp             x9,  x10, [sp], #64
+-
+-        add             x0,  x0,  x1
++        add             x0,  x0,  x1, lsl #2
+         ret
+ endfunc
++.endm
+ 
+-function wiener_filter7_hv_8bpc_neon
+-        // Backing up/restoring registers shifted, so that x9 gets the value
+-        // of x10, etc, and x15==x9, afterwards.
+-        stp             x10, x11, [sp, #-80]!
+-        stp             x12, x13, [sp, #16]
+-        stp             x14, x15, [sp, #32]
+-        stp             x10, x0,  [sp, #48]
+-        stp             x3,  x4,  [sp, #64]
++make_wiener_v_helpers 7
++make_wiener_v_helpers 5
+ 
+-        // Set up the src pointers to include the left edge, for LR_HAVE_LEFT, left == NULL
+-        tst             w7,  #1 // LR_HAVE_LEFT
+-        b.eq            1f
+-        // LR_HAVE_LEFT
+-        cbnz            x2,  0f
+-        // left == NULL
+-        sub             x3,  x3,  #3
+-        ld1             {v3.16b}, [x3], #16
+-        b               2f
++.macro make_wiener_8bpc taps, isa
+ 
+-0:
+-        // LR_HAVE_LEFT, left != NULL
+-        ld1             {v3.16b},  [x3], #16
+-        ld1             {v2.s}[3], [x2], #4
+-        // Move x3 back to account for the last 3 bytes we loaded earlier,
+-        // which we'll shift out.
+-        sub             x3,  x3,  #3
+-        ext             v3.16b,  v2.16b,  v3.16b, #13
+-        b               2f
++function wiener_filter\taps\()_h1_8bpc_\isa
++        wiener_h_const_setup \taps, \isa
++        mov             x17, x3
++        mov             x27, x15
++        wiener_load_left_1 \taps, \isa, x17, x2, 18
++        mov             x6,  #0
++        cbz             x19, 2f
++        .align 4
+ 1:
+-        ld1             {v3.16b}, [x3], #16
+-        // !LR_HAVE_LEFT, fill v2 with the leftmost byte
+-        // and shift v3 to have 3x the first byte at the front.
+-        dup             v2.16b,  v3.b[0]
+-        // Move x3 back to account for the last 3 bytes we loaded before,
+-        // which we shifted out.
+-        sub             x3,  x3,  #3
+-        ext             v3.16b,  v2.16b,  v3.16b, #13
+-
++        ldr             q19, [x17], #16
++.ifnc \isa, neon_i8mm
++        eor             v19.16b, v19.16b, v26.16b
++.endif
++        wiener_h_chunk  \taps, \isa, v18, v19, v8, v9
++        stp             q8,  q9,  [x27], #32
++        mov             v18.16b, v19.16b
++        add             x6,  x6,  #32
++        cmp             x6,  x19
++        b.lo            1b
+ 2:
+-        ld1             {v4.8b}, [x3], #8
+-        uxtl            v2.8h,   v3.8b
+-        uxtl2           v3.8h,   v3.16b
+-        uxtl            v4.8h,   v4.8b
+-
+-        tst             w7,  #2 // LR_HAVE_RIGHT
+-        b.ne            4f
+-
+-3:      // !LR_HAVE_RIGHT
+-
+-        // Check whether we need to pad the right edge
+-        cmp             w4,  #19
+-        b.ge            4f   // If w >= 19, all used input pixels are valid
+-
+-        // 1 <= w < 19, w+3 pixels valid in v2-v4. For w>=9,
+-        // this ends up called again; it's not strictly needed in those
+-        // cases (we pad enough here), but keeping the code as simple as possible.
+-
+-        // The padding pixel is v2/3/4.h[w+2]. x3 points at the next input, ie
+-        // v2/3/4.h[24]. Thus read from x3[w-22] to find the padding pixel.
+-        sub             w17, w4,  #22
+-        // Insert padding in v2/3/4.h[w+3] onwards; fuse the +3 (*2) into the
+-        // buffer pointer.
+-        movrel          x6,  right_ext_mask, -6
+-        ldr             b28, [x3,  w17, sxtw]
+-        sub             x6,  x6,  w4,  uxtw #1
+-        dup             v28.8h,  v28.h[0]
+-        ld1             {v25.16b, v26.16b, v27.16b}, [x6]
+-
+-        bit             v2.16b,  v28.16b, v25.16b
+-        bit             v3.16b,  v28.16b, v26.16b
+-        bit             v4.16b,  v28.16b, v27.16b
+-
+-4:      // Loop horizontally
+-        ext             v17.16b, v2.16b,  v3.16b, #4
+-        ext             v19.16b, v2.16b,  v3.16b, #8
+-        ext             v16.16b, v2.16b,  v3.16b, #2
+-        ext             v20.16b, v2.16b,  v3.16b, #10
+-        ext             v21.16b, v2.16b,  v3.16b, #12
+-        ext             v18.16b, v2.16b,  v3.16b, #6
+-        add             v19.8h,  v19.8h,  v17.8h
+-        add             v20.8h,  v20.8h,  v16.8h
+-        add             v21.8h,  v21.8h,  v2.8h
+-        shl             v22.8h,  v18.8h,  #7
+-        mul             v6.8h,   v18.8h,  v0.h[3]
+-        mla             v6.8h,   v19.8h,  v0.h[4]
+-        mla             v6.8h,   v20.8h,  v0.h[5]
+-        mla             v6.8h,   v21.8h,  v0.h[6]
+-
+-        ext             v17.16b, v3.16b,  v4.16b, #4
+-        ext             v19.16b, v3.16b,  v4.16b, #8
+-        ext             v16.16b, v3.16b,  v4.16b, #2
+-        ext             v20.16b, v3.16b,  v4.16b, #10
+-        ext             v21.16b, v3.16b,  v4.16b, #12
+-        ext             v18.16b, v3.16b,  v4.16b, #6
+-
+-        add             v19.8h,  v19.8h,  v17.8h
+-        add             v20.8h,  v20.8h,  v16.8h
+-        add             v21.8h,  v21.8h,  v3.8h
+-        shl             v23.8h,  v18.8h,  #7
+-        mul             v7.8h,   v18.8h,  v0.h[3]
+-        mla             v7.8h,   v19.8h,  v0.h[4]
+-        mla             v7.8h,   v20.8h,  v0.h[5]
+-        mla             v7.8h,   v21.8h,  v0.h[6]
+-
+-        ld1             {v20.8h, v21.8h}, [x11], #32
+-
+-        sub             v22.8h,  v22.8h,  v30.8h
+-        sub             v23.8h,  v23.8h,  v30.8h
+-        ld1             {v26.8h, v27.8h}, [x13], #32
+-        sqadd           v6.8h,   v6.8h,   v22.8h
+-        sqadd           v7.8h,   v7.8h,   v23.8h
+-        ld1             {v18.8h, v19.8h}, [x10], #32
+-        sshr            v6.8h,   v6.8h,   #3
+-        sshr            v7.8h,   v7.8h,   #3
+-        ld1             {v28.8h, v29.8h}, [x14], #32
+-        add             v6.8h,   v6.8h,   v31.8h
+-        add             v7.8h,   v7.8h,   v31.8h
+-
+-        ld1             {v16.8h, v17.8h}, [x9],  #32
+-        add             v26.8h,  v20.8h,  v26.8h
+-
+-        ld1             {v24.8h, v25.8h}, [x12], #32
+-        add             v28.8h,  v18.8h,  v28.8h
+-
+-        add             v16.8h,  v16.8h,  v6.8h
+-        add             v27.8h,  v21.8h,  v27.8h
+-
+-        smull           v18.4s,  v24.4h,  v1.h[3]
+-        smlal           v18.4s,  v26.4h,  v1.h[4]
+-        smlal           v18.4s,  v28.4h,  v1.h[5]
+-        smlal           v18.4s,  v16.4h,  v1.h[6]
+-        add             v29.8h,  v19.8h,  v29.8h
+-        smull2          v19.4s,  v24.8h,  v1.h[3]
+-        smlal2          v19.4s,  v26.8h,  v1.h[4]
+-        smlal2          v19.4s,  v28.8h,  v1.h[5]
+-        smlal2          v19.4s,  v16.8h,  v1.h[6]
+-        add             v17.8h,  v17.8h,  v7.8h
+-        smull           v20.4s,  v25.4h,  v1.h[3]
+-        smlal           v20.4s,  v27.4h,  v1.h[4]
+-        smlal           v20.4s,  v29.4h,  v1.h[5]
+-        smlal           v20.4s,  v17.4h,  v1.h[6]
+-        smull2          v21.4s,  v25.8h,  v1.h[3]
+-        smlal2          v21.4s,  v27.8h,  v1.h[4]
+-        smlal2          v21.4s,  v29.8h,  v1.h[5]
+-        smlal2          v21.4s,  v17.8h,  v1.h[6]
+-        sqrshrun        v18.4h,  v18.4s,  #11
+-        sqrshrun2       v18.8h,  v19.4s,  #11
+-        sqrshrun        v19.4h,  v20.4s,  #11
+-        sqrshrun2       v19.8h,  v21.4s,  #11
+-        st1             {v6.8h, v7.8h}, [x15], #32
+-        sqxtun          v18.8b,  v18.8h
+-        sqxtun2         v18.16b, v19.8h
+-        subs            w4,  w4,  #16
+-
+-        st1             {v18.16b}, [x0], #16
+-
+-        b.le            0f
+-        mov             v2.16b,  v4.16b
+-        ld1             {v4.16b}, [x3], #16
+-        tst             w7,  #2 // LR_HAVE_RIGHT
+-        uxtl            v3.8h,   v4.8b
+-        uxtl2           v4.8h,   v4.16b
+-        b.ne            4b // If we don't need to pad, just keep filtering.
+-        b               3b // If we need to pad, check how many pixels we have left.
+-
+-0:
+-        ldp             x3,  x4,  [sp, #64]
+-        ldp             x15, x0,  [sp, #48]
+-        ldp             x13, x14, [sp, #32]
+-        ldp             x11, x12, [sp, #16]
+-        ldp             x9,  x10, [sp], #80
+-
++        ldr             d19, [x17]
++.ifnc \isa, neon_i8mm
++        eor             v19.16b, v19.16b, v26.16b
++.endif
++        tst             w7,  #2
++        b.ne            3f
++        ldrb            w17, [x3, x22]
++.ifnc \isa, neon_i8mm
++        eor             w17, w17, #0x80
++.endif
++        dup             v14.16b, w17
++        ldp             q12, q13, [x21]
++        bit             v18.16b, v14.16b, v12.16b
++        bit             v19.16b, v14.16b, v13.16b
++3:
++        wiener_h_chunk  \taps, \isa, v18, v19, v8, v9
++        stp             q8,  q9,  [x27], #32
++        cmp             w20, #16
++        b.le            4f
++        mov             v18.16b, v19.16b
++        mov             v19.16b, v14.16b
++        wiener_h_chunk  \taps, \isa, v18, v19, v8, v9
++        stp             q8,  q9,  [x27], #32
++4:
+         add             x3,  x3,  x1
+-        add             x0,  x0,  x1
+-
+-        ret
+-endfunc
+-
+-// void dav1d_wiener_filter5_8bpc_neon(pixel *p, const ptrdiff_t stride,
+-//                                     const pixel (*left)[4], const pixel *lpf,
+-//                                     const int w, int h,
+-//                                     const int16_t filter[2][8],
+-//                                     const enum LrEdgeFlags edges);
+-function wiener_filter5_8bpc_neon, export=1
+-        AARCH64_SIGN_LINK_REGISTER
+-        stp             x29, x30, [sp, #-16]!
+-        mov             x29, sp
+-        ld1             {v0.8h, v1.8h},  [x6]
+-        tst             w7,  #4               // LR_HAVE_TOP
+-        sub_sp          384*2*4
+-
+-        mov             w17, #(1 << 14) - (1 << 2)
+-        dup             v30.8h,  w17
+-        movi            v31.8h,  #8, lsl #8
+-
+-        // x11 - t4
+-        // x12 - t3
+-        // x13 - t2
+-        // x14 - t1
+-        // x15 - t0
+-        mov             x14, sp               // t1
+-        b.eq            L(no_top_5)
+-
+-        mov             x16, x2               // backup left
+-        mov             x2,  #0
+-        bl              wiener_filter5_h_8bpc_neon
+-        add             x3,  x3,  x1          // lpf += stride
+-        mov             x11, x14              // t4
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        bl              wiener_filter5_h_8bpc_neon
+-        add             x3,  x3,  x1,  lsl #2
+-        add             x3,  x3,  x1          // lpf += stride*5
+-        mov             x12, x14              // t3
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        mov             x2,  x16              // left
+-        mov             x16, x3               // backup lpf
+-        mov             x3,  x0               // lpf = p
+-        bl              wiener_filter5_h_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        mov             x13, x14              // t2
+-        b.eq            L(v1_5)
+-        add             x3,  x3,  x1          // src += stride
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        bl              wiener_filter5_h_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.eq            L(v2_5)
+-        add             x3,  x3,  x1          // src += stride
+-
+-L(main_5):
+-        mov             x15, x11              // t0 = t4
+-L(main_loop_5):
+-        bl              wiener_filter5_hv_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.ne            L(main_loop_5)
+-        tst             w7,  #8 // LR_HAVE_BOTTOM
+-        b.eq            L(v2_5)
+-
+-        mov             x3,  x16              // restore lpf
+-        mov             x2,  #0               // left = NULL
+-        bl              wiener_filter5_hv_8bpc_neon
+-        bl              wiener_filter5_hv_8bpc_neon
+-L(end_5):
+-
+-        mov             sp,  x29
+-        ldp             x29, x30, [sp], #16
+-        AARCH64_VALIDATE_LINK_REGISTER
+         ret
+-
+-L(no_top_5):
+-        add             x3,  x3,  x1,  lsl #2
+-        add             x16, x3,  x1,  lsl #1 // lpf += stride*6, backup
+-        mov             x3,  x0               // lpf = p
+-
+-        bl              wiener_filter5_h_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        mov             x11, x14              // t4
+-        mov             x12, x14              // t3
+-        mov             x13, x14              // t2
+-        b.eq            L(v1_5)
+-        add             x3,  x3,  x1          // src += stride
+-        add             x14, x14, #384*2      // t1 += 384*2
+-        bl              wiener_filter5_h_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.eq            L(v2_5)
+-        add             x3,  x3,  x1          // src += stride
+-        add             x15, x14, #384*2      // t0 = t1 + 384*2
+-        bl              wiener_filter5_hv_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.eq            L(v2_5)
+-        add             x15, x15, #384*2*3    // t0 += 384*2*3
+-        bl              wiener_filter5_hv_8bpc_neon
+-        subs            w5,  w5,  #1          // h--
+-        b.ne            L(main_5)
+-L(v2_5):
+-        bl              wiener_filter5_v_8bpc_neon
+-        add             x0,  x0,  x1
+-        mov             x11, x12
+-        mov             x12, x13
+-        mov             x13, x14
+-L(v1_5):
+-        bl              wiener_filter5_v_8bpc_neon
+-        b               L(end_5)
+ endfunc
+ 
+-
+-function wiener_filter5_h_8bpc_neon
+-        stp             x3,  x4,  [sp, #-32]!
+-        str             x14,      [sp, #16]
+-
+-        // Set up the src pointers to include the left edge, for LR_HAVE_LEFT, left == NULL
+-        tst             w7,  #1 // LR_HAVE_LEFT
+-        b.eq            1f
+-        // LR_HAVE_LEFT
+-        cbnz            x2,  0f
+-        // left == NULL
+-        sub             x3,  x3,  #2
+-        ld1             {v3.16b}, [x3], #16
+-        b               2f
+-
+-0:
+-        // LR_HAVE_LEFT, left != NULL
+-        ld1             {v3.16b},  [x3], #16
+-        ld1             {v2.s}[3], [x2], #4
+-        // Move x3 back to account for the last 2 bytes we loaded earlier,
+-        // which we'll shift out.
+-        sub             x3,  x3,  #2
+-        ext             v3.16b,  v2.16b,  v3.16b, #14
+-        b               2f
+-
++function wiener_filter\taps\()_h2_8bpc_\isa
++        wiener_h_const_setup \taps, \isa
++        mov             x17, x3
++        add             x8,  x3,  x1
++        mov             x27, x15
++        wiener_load_left_2 \taps, \isa, x17, x8, x2, 18, 20
++        mov             x6,  #0
++        cbz             x19, 2f
++        .align 4
+ 1:
+-        ld1             {v3.16b}, [x3], #16
+-        // !LR_HAVE_LEFT, fill v2 with the leftmost byte
+-        // and shift v3 to have 3x the first byte at the front.
+-        dup             v2.16b,  v3.b[0]
+-        // Move x3 back to account for the last 2 bytes we loaded before,
+-        // which we shifted out.
+-        sub             x3,  x3,  #2
+-        ext             v3.16b,  v2.16b,  v3.16b, #14
+-
++        ldr             q19, [x17], #16
++        ldr             q21, [x8],  #16
++.ifnc \isa, neon_i8mm
++        eor             v19.16b, v19.16b, v26.16b
++        eor             v21.16b, v21.16b, v26.16b
++.endif
++        wiener_h_chunk  \taps, \isa, v18, v19, v8, v9
++        stp             q8,  q9,  [x27], #32
++        mov             v18.16b, v19.16b
++        wiener_h_chunk  \taps, \isa, v20, v21, v8, v9
++        stp             q8,  q9,  [x28], #32
++        mov             v20.16b, v21.16b
++        add             x6,  x6,  #32
++        cmp             x6,  x19
++        b.lo            1b
+ 2:
+-        ld1             {v4.8b}, [x3], #8
+-        uxtl            v2.8h,   v3.8b
+-        uxtl2           v3.8h,   v3.16b
+-        uxtl            v4.8h,   v4.8b
+-
+-        tst             w7,  #2 // LR_HAVE_RIGHT
+-        b.ne            4f
+-
+-3:      // !LR_HAVE_RIGHT
+-
+-        // Check whether we need to pad the right edge
+-        cmp             w4,  #18
+-        b.ge            4f   // If w >= 18, all used input pixels are valid
+-
+-        // 1 <= w < 18, w+2 pixels valid in v2-v4. For w>=9,
+-        // this ends up called again; it's not strictly needed in those
+-        // cases (we pad enough here), but keeping the code as simple as possible.
+-
+-        // The padding pixel is v2/3/4.h[w+2]. x3 points at the next input, ie
+-        // v2/3/4.h[24]. Thus read from x3[w-23] to find the padding pixel.
+-        sub             w17, w4,  #23
+-        // Insert padding in v2/3/4.h[w+2] onwards; fuse the +2 (*2) into the
+-        // buffer pointer.
+-        movrel          x6,  right_ext_mask, -4
+-        ldr             b28, [x3,  w17, sxtw]
+-        sub             x6,  x6,  w4,  uxtw #1
+-        dup             v28.8h,  v28.h[0]
+-        ld1             {v25.16b, v26.16b, v27.16b}, [x6]
+-
+-        bit             v2.16b,  v28.16b, v25.16b
+-        bit             v3.16b,  v28.16b, v26.16b
+-        bit             v4.16b,  v28.16b, v27.16b
+-
+-4:      // Loop horizontally
+-        // Interleaving the mul/mla chains actually hurts performance
+-        // significantly on Cortex A53, thus keeping mul/mla tightly
+-        // chained like this.
+-        ext             v16.16b, v2.16b,  v3.16b, #2
+-        ext             v18.16b, v2.16b,  v3.16b, #6
+-        ext             v19.16b, v2.16b,  v3.16b, #8
+-        ext             v17.16b, v2.16b,  v3.16b, #4
+-        add             v18.8h,  v18.8h,  v16.8h
+-        add             v19.8h,  v19.8h,  v2.8h
+-        shl             v22.8h,  v17.8h,  #7
+-        mul             v6.8h,   v17.8h,  v0.h[3]
+-        mla             v6.8h,   v18.8h,  v0.h[4]
+-        mla             v6.8h,   v19.8h,  v0.h[5]
+-
+-        ext             v16.16b, v3.16b,  v4.16b, #2
+-        ext             v18.16b, v3.16b,  v4.16b, #6
+-        ext             v19.16b, v3.16b,  v4.16b, #8
+-        ext             v17.16b, v3.16b,  v4.16b, #4
+-        add             v18.8h,  v18.8h,  v16.8h
+-        add             v19.8h,  v19.8h,  v3.8h
+-        shl             v23.8h,  v17.8h,  #7
+-        mul             v7.8h,   v17.8h,  v0.h[3]
+-        mla             v7.8h,   v18.8h,  v0.h[4]
+-        mla             v7.8h,   v19.8h,  v0.h[5]
+-
+-        sub             v22.8h,  v22.8h,  v30.8h
+-        sub             v23.8h,  v23.8h,  v30.8h
+-        sqadd           v6.8h,   v6.8h,   v22.8h
+-        sqadd           v7.8h,   v7.8h,   v23.8h
+-        sshr            v6.8h,   v6.8h,   #3
+-        sshr            v7.8h,   v7.8h,   #3
+-        add             v6.8h,   v6.8h,   v31.8h
+-        add             v7.8h,   v7.8h,   v31.8h
+-
+-        subs            w4,  w4,  #16
+-
+-        st1             {v6.8h, v7.8h}, [x14], #32
+-
+-        b.le            0f
+-        mov             v2.16b,  v4.16b
+-        ld1             {v4.16b}, [x3], #16
+-        tst             w7,  #2 // LR_HAVE_RIGHT
+-        uxtl            v3.8h,   v4.8b
+-        uxtl2           v4.8h,   v4.16b
+-        b.ne            4b // If we don't need to pad, just keep filtering.
+-        b               3b // If we need to pad, check how many pixels we have left.
+-
+-0:
+-        ldr             x14,      [sp, #16]
+-        ldp             x3,  x4,  [sp], #32
+-        ret
+-endfunc
+-
+-function wiener_filter5_v_8bpc_neon
+-        stp             x11, x12, [sp, #-48]!
+-        stp             x13, x14, [sp, #16]
+-        stp             x0,  x4,  [sp, #32]
+-1:
+-        ld1             {v18.8h, v19.8h}, [x12], #32
+-        ld1             {v22.8h, v23.8h}, [x14], #32
+-        ld1             {v16.8h, v17.8h}, [x11], #32
+-
+-        add             v24.8h,  v22.8h,  v18.8h
+-        ld1             {v20.8h, v21.8h}, [x13], #32
+-        add             v16.8h,  v22.8h,  v16.8h
+-        add             v25.8h,  v23.8h,  v19.8h
+-
+-        smull           v2.4s,   v20.4h,  v1.h[3]
+-        smlal           v2.4s,   v24.4h,  v1.h[4]
+-        smlal           v2.4s,   v16.4h,  v1.h[5]
+-        add             v17.8h,  v23.8h,  v17.8h
+-        smull2          v3.4s,   v20.8h,  v1.h[3]
+-        smlal2          v3.4s,   v24.8h,  v1.h[4]
+-        smlal2          v3.4s,   v16.8h,  v1.h[5]
+-        smull           v4.4s,   v21.4h,  v1.h[3]
+-        smlal           v4.4s,   v25.4h,  v1.h[4]
+-        smlal           v4.4s,   v17.4h,  v1.h[5]
+-        smull2          v5.4s,   v21.8h,  v1.h[3]
+-        smlal2          v5.4s,   v25.8h,  v1.h[4]
+-        smlal2          v5.4s,   v17.8h,  v1.h[5]
+-        sqrshrun        v2.4h,   v2.4s,   #11
+-        sqrshrun2       v2.8h,   v3.4s,   #11
+-        sqrshrun        v3.4h,   v4.4s,   #11
+-        sqrshrun2       v3.8h,   v5.4s,   #11
+-        sqxtun          v2.8b,   v2.8h
+-        sqxtun2         v2.16b,  v3.8h
+-        subs            w4,  w4,  #16
+-        st1             {v2.16b}, [x0], #16
+-        b.gt            1b
+-
+-        ldp             x0,  x4,  [sp, #32]
+-        ldp             x13, x14, [sp, #16]
+-        ldp             x11, x12, [sp], #48
+-
++        ldr             d19, [x17]
++        ldr             d21, [x8]
++.ifnc \isa, neon_i8mm
++        eor             v19.16b, v19.16b, v26.16b
++        eor             v21.16b, v21.16b, v26.16b
++.endif
++        tst             w7,  #2
++        b.ne            3f
++        ldrb            w17, [x3, x22]
++        add             x8,  x3,  x1
++        ldrb            w8,  [x8, x22]
++.ifnc \isa, neon_i8mm
++        eor             w17, w17, #0x80
++        eor             w8,  w8,  #0x80
++.endif
++        dup             v14.16b, w17
++        dup             v15.16b, w8
++        ldp             q12, q13, [x21]
++        bit             v18.16b, v14.16b, v12.16b
++        bit             v19.16b, v14.16b, v13.16b
++        bit             v20.16b, v15.16b, v12.16b
++        bit             v21.16b, v15.16b, v13.16b
++3:
++        wiener_h_chunk  \taps, \isa, v18, v19, v8, v9
++        stp             q8,  q9,  [x27], #32
++        mov             v18.16b, v19.16b
++        wiener_h_chunk  \taps, \isa, v20, v21, v8, v9
++        stp             q8,  q9,  [x28], #32
++        cmp             w20, #16
++        b.le            4f
++        mov             v20.16b, v21.16b
++        ldrb            w17, [x3, x22]
++        add             x8,  x3,  x1
++        ldrb            w8,  [x8, x22]
++.ifnc \isa, neon_i8mm
++        eor             w17, w17, #0x80
++        eor             w8,  w8,  #0x80
++.endif
++        dup             v19.16b, w17
++        dup             v21.16b, w8
++        wiener_h_chunk  \taps, \isa, v18, v19, v8, v9
++        stp             q8,  q9,  [x27], #32
++        wiener_h_chunk  \taps, \isa, v20, v21, v8, v9
++        stp             q8,  q9,  [x28], #32
++4:
++        add             x3,  x3,  x1, lsl #1
+         ret
+ endfunc
+ 
+-function wiener_filter5_hv_8bpc_neon
+-        // Backing up/restoring registers shifted, so that x11 gets the value
+-        // of x12, etc, and x15==x11, afterwards.
+-        stp             x12, x13, [sp, #-64]!
+-        stp             x14, x15, [sp, #16]
+-        stp             x12, x0,  [sp, #32]
+-        stp             x3,  x4,  [sp, #48]
+-
+-        // Set up the src pointers to include the left edge, for LR_HAVE_LEFT, left == NULL
+-        tst             w7,  #1 // LR_HAVE_LEFT
+-        b.eq            1f
+-        // LR_HAVE_LEFT
+-        cbnz            x2,  0f
+-        // left == NULL
+-        sub             x3,  x3,  #2
+-        ld1             {v3.16b}, [x3], #16
+-        b               2f
+-
+-0:
+-        // LR_HAVE_LEFT, left != NULL
+-        ld1             {v3.16b},  [x3], #16
+-        ld1             {v2.s}[3], [x2], #4
+-        // Move x3 back to account for the last 2 bytes we loaded earlier,
+-        // which we'll shift out.
+-        sub             x3,  x3,  #2
+-        ext             v3.16b,  v2.16b,  v3.16b, #14
++function wiener_filter\taps\()_8bpc_\isa, export=1
++        AARCH64_SIGN_LINK_REGISTER
++        stp             x29, x30, [sp, #-160]!
++        mov             x29, sp
++        stp             x19, x20, [sp, #16]
++        stp             x21, x22, [sp, #32]
++        stp             x23, x24, [sp, #48]
++        stp             x25, x26, [sp, #64]
++        stp             x27, x28, [sp, #80]
++        stp             d8,  d9,  [sp, #96]
++        stp             d10, d11, [sp, #112]
++        stp             d12, d13, [sp, #128]
++        stp             d14, d15, [sp, #144]
++
++        ld1             {v0.8h, v1.8h}, [x6]
++.if \taps == 7
++        sub_sp          384*2*10
++.else
++        sub_sp          384*2*8
++.endif
++
++        // Pre-dup vertical filter taps into v28..v31 for fast vector-by-vector smull/smlal!
++        dup             v28.8h,  v1.h[3]
++        dup             v29.8h,  v1.h[4]
++        dup             v30.8h,  v1.h[5]
++.if \taps == 7
++        dup             v31.8h,  v1.h[6]
++.endif
++
++        // Prepare horizontal 8th-slot folded filters in v0 (group0) and v16 (group1) for dotprod/i8mm
++.ifnc \isa, neon
++        // Load fh[3] (signed int16 in [-128, +90]), split c = fh[3] + 128 into a = c>>1, b = c-a (both in [0, 109])
++        ldrsh           w17,     [x6, #6]
++        add             w17,     w17, #128
++        lsr             w15,     w17, #1                // a = (fh[3] + 128) >> 1
++        sub             w17,     w17, w15               // b = (fh[3] + 128) - a
++        xtn             v0.8b,   v0.8h
++.if \taps == 7
++        // group0 = [f0, f1, f2, a], group1 = [f4, f5, f6, b]
++        mov             v0.b[3],  w15
++        mov             v0.b[7],  w17
++        dup             v16.4s,   v0.s[1]
++        dup             v0.4s,    v0.s[0]
++.else
++        // 5-tap: v0.b[0..6] = [0, f1, f2, f3, f4, f5, 0]
++        // group0 = [f1, f2, a, f4], group1 = [f5, b, 0, 0]
++        mov             v0.b[3],  w15
++        mov             v0.b[6],  w17
++        mov             v0.b[7],  wzr
++        movi            v2.16b,   #0
++        ext             v0.8b,    v0.8b, v2.8b, #1      // [f1, f2, a, f4, f5, b, 0, 0]
++        dup             v16.4s,   v0.s[1]
++        dup             v0.4s,    v0.s[0]
++.endif
++.endif
++
++        // Precompute bulk_bytes (x19), tail_rem (w20), mask_ptr (x21), w-1 (x22)
++        sub             w22, w4,  #1
++        tst             w7,  #2
++        b.ne            1f
++        subs            w19, w4,  #(\taps - 1) / 2
++        csel            w19, w19, wzr, gt
++        lsr             w19, w19, #4
++        sub             w20, w4,  w19, lsl #4
++        movrel          x21, right_ext_mask, -((\taps - 1) / 2)
++        sub             x21, x21, w20, uxtw
++        lsl             x19, x19, #5
+         b               2f
+ 1:
+-        ld1             {v3.16b}, [x3], #16
+-        // !LR_HAVE_LEFT, fill v2 with the leftmost byte
+-        // and shift v3 to have 2x the first byte at the front.
+-        dup             v2.16b,  v3.b[0]
+-        // Move x3 back to account for the last 2 bytes we loaded before,
+-        // which we shifted out.
+-        sub             x3,  x3,  #2
+-        ext             v3.16b, v2.16b, v3.16b, #14
+-
++        lsr             w19, w22, #4
++        sub             w20, w4,  w19, lsl #4
++        lsl             x19, x19, #5
+ 2:
+-        ld1             {v4.8b}, [x3], #8
+-        uxtl            v2.8h,  v3.8b
+-        uxtl2           v3.8h,  v3.16b
+-        uxtl            v4.8h,  v4.8b
+-
+-        tst             w7,  #2 // LR_HAVE_RIGHT
+-        b.ne            4f
+-
+-3:      // !LR_HAVE_RIGHT
+-
+-        // Check whether we need to pad the right edge
+-        cmp             w4,  #18
+-        b.ge            4f   // If w >= 18, all used input pixels are valid
+-
+-        // 1 <= w < 18, w+2 pixels valid in v2-v4. For w>=9,
+-        // this ends up called again; it's not strictly needed in those
+-        // cases (we pad enough here), but keeping the code as simple as possible.
+-
+-        // The padding pixel is v2/3/4.h[w+1]. x3 points at the next input, ie
+-        // v2/3/4.h[24]. Thus read from x3[w-23] to find the padding pixel.
+-        sub             w17, w4,  #23
+-        // Insert padding in v2/3/4.h[w+2] onwards; fuse the +2 (*2) into the
+-        // buffer pointer.
+-        movrel          x6,  right_ext_mask, -4
+-        ldr             b28, [x3,  w17, sxtw]
+-        sub             x6,  x6,  w4,  uxtw #1
+-        dup             v28.8h,  v28.h[0]
+-        ld1             {v25.16b, v26.16b, v27.16b}, [x6]
+-
+-        bit             v2.16b,  v28.16b, v25.16b
+-        bit             v3.16b,  v28.16b, v26.16b
+-        bit             v4.16b,  v28.16b, v27.16b
+-
+-4:      // Loop horizontally
++        mov             x15, sp
++        tst             w7,  #4
++        b.eq            L(no_top_\taps\()_\isa)
+ 
+-        ext             v16.16b, v2.16b,  v3.16b, #2
+-        ext             v18.16b, v2.16b,  v3.16b, #6
+-        ext             v19.16b, v2.16b,  v3.16b, #8
+-        ext             v17.16b, v2.16b,  v3.16b, #4
+-        add             v18.8h,  v18.8h,  v16.8h
+-        add             v19.8h,  v19.8h,  v2.8h
+-        shl             v22.8h,  v17.8h,  #7
+-        mul             v6.8h,   v17.8h,  v0.h[3]
+-        mla             v6.8h,   v18.8h,  v0.h[4]
+-        mla             v6.8h,   v19.8h,  v0.h[5]
+-
+-        ext             v16.16b, v3.16b,  v4.16b, #2
+-        ext             v18.16b, v3.16b,  v4.16b, #6
+-        ext             v19.16b, v3.16b,  v4.16b, #8
+-        ext             v17.16b, v3.16b,  v4.16b, #4
+-        add             v18.8h,  v18.8h,  v16.8h
+-        add             v19.8h,  v19.8h,  v3.8h
+-        shl             v23.8h,  v17.8h,  #7
+-        mul             v7.8h,   v17.8h,  v0.h[3]
+-        mla             v7.8h,   v18.8h,  v0.h[4]
+-        mla             v7.8h,   v19.8h,  v0.h[5]
+-
+-        ld1             {v18.8h, v19.8h}, [x12], #32
+-
+-        sub             v22.8h,  v22.8h,  v30.8h
+-        sub             v23.8h,  v23.8h,  v30.8h
+-        ld1             {v24.8h, v25.8h}, [x14], #32
+-        sqadd           v6.8h,   v6.8h,   v22.8h
+-        sqadd           v7.8h,   v7.8h,   v23.8h
+-        ld1             {v16.8h, v17.8h}, [x11], #32
+-        sshr            v6.8h,   v6.8h,   #3
+-        sshr            v7.8h,   v7.8h,   #3
+-        ld1             {v20.8h, v21.8h}, [x13], #32
+-        add             v6.8h,   v6.8h,   v31.8h
+-        add             v7.8h,   v7.8h,   v31.8h
+-
+-        add             v24.8h,  v24.8h,  v18.8h
+-        add             v16.8h,  v16.8h,  v6.8h
+-
+-        smull           v18.4s,  v20.4h,  v1.h[3]
+-        smlal           v18.4s,  v24.4h,  v1.h[4]
+-        smlal           v18.4s,  v16.4h,  v1.h[5]
+-        add             v25.8h,  v25.8h,  v19.8h
+-        smull2          v19.4s,  v20.8h,  v1.h[3]
+-        smlal2          v19.4s,  v24.8h,  v1.h[4]
+-        smlal2          v19.4s,  v16.8h,  v1.h[5]
+-        add             v17.8h,  v17.8h,  v7.8h
+-        smull           v20.4s,  v21.4h,  v1.h[3]
+-        smlal           v20.4s,  v25.4h,  v1.h[4]
+-        smlal           v20.4s,  v17.4h,  v1.h[5]
+-        smull2          v21.4s,  v21.8h,  v1.h[3]
+-        smlal2          v21.4s,  v25.8h,  v1.h[4]
+-        smlal2          v21.4s,  v17.8h,  v1.h[5]
+-        sqrshrun        v18.4h,  v18.4s,  #11
+-        sqrshrun2       v18.8h,  v19.4s,  #11
+-        sqrshrun        v19.4h,  v20.4s,  #11
+-        sqrshrun2       v19.8h,  v21.4s,  #11
+-        st1             {v6.8h, v7.8h}, [x15], #32
+-        sqxtun          v18.8b,  v18.8h
+-        sqxtun2         v18.16b, v19.8h
+-        subs            w4,  w4,  #16
+-
+-        st1             {v18.16b}, [x0], #16
++.if \taps == 7
++        mov             x16, x2
++        mov             x2,  #0
++        mov             x9,  x15
++        mov             x10, x15
++        bl              wiener_filter7_h1_8bpc_\isa
++        add             x11, x9,  #384*2
++        mov             x15, x11
++        bl              wiener_filter7_h1_8bpc_\isa
++        add             x3,  x3,  x1, lsl #2
++        mov             x2,  x16
++        mov             x16, x3
++        mov             x3,  x0
++
++        add             x12, x11, #384*2
++        mov             x15, x12
++        bl              wiener_filter7_h1_8bpc_\isa
++        mov             x13, x12
++        mov             x14, x12
++        subs            w5,  w5,  #1
++        b.eq            L(v1_7_\isa)
++
++        add             x13, x12, #384*2
++        mov             x15, x13
++        bl              wiener_filter7_h1_8bpc_\isa
++        mov             x14, x13
++        subs            w5,  w5,  #1
++        b.eq            L(v2_7_\isa)
++
++        add             x14, x13, #384*2
++        mov             x15, x14
++        bl              wiener_filter7_h1_8bpc_\isa
++        subs            w5,  w5,  #1
++        b.eq            L(v3_7_\isa)
++
++        add             x15, x14, #384*2
++        bl              wiener_filter7_h1_8bpc_\isa
++        bl              wiener_filter7_v1_8bpc_common
++        mov             x9,  x10
++        mov             x10, x11
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x15
++        sub             w5,  w5,  #1
++
++L(main_7_\isa):
++        add             x23, x14, #384*2
++        add             x24, x23, #384*2
++        add             x25, x24, #384*2
++        add             x26, x25, #384*2
++.else
++        mov             x16, x2
++        mov             x2,  #0
++        mov             x11, x15
++        bl              wiener_filter5_h1_8bpc_\isa
++        add             x12, x11, #384*2
++        mov             x15, x12
++        bl              wiener_filter5_h1_8bpc_\isa
++        add             x3,  x3,  x1, lsl #2
++        mov             x2,  x16
++        mov             x16, x3
++        mov             x3,  x0
++
++        add             x13, x12, #384*2
++        mov             x15, x13
++        bl              wiener_filter5_h1_8bpc_\isa
++        mov             x14, x13
++        subs            w5,  w5,  #1
++        b.eq            L(v1_5_\isa)
++
++        add             x14, x13, #384*2
++        mov             x15, x14
++        bl              wiener_filter5_h1_8bpc_\isa
++        subs            w5,  w5,  #1
++        b.eq            L(v2_5_\isa)
++
++L(main_5_\isa):
++        add             x23, x14, #384*2
++        add             x24, x23, #384*2
++        add             x25, x24, #384*2
++        add             x26, x25, #384*2
++.endif
++        cmp             w5,  #4
++        b.lt            L(rem_\taps\()_\isa)
++
++        .align 4
++L(main4_loop_\taps\()_\isa):
++        mov             x15, x23
++        mov             x28, x24
++        bl              wiener_filter\taps\()_h2_8bpc_\isa
++        mov             x15, x25
++        mov             x28, x26
++        bl              wiener_filter\taps\()_h2_8bpc_\isa
++        bl              wiener_filter\taps\()_v4_8bpc_common
++.if \taps == 7
++        mov             x15, x9
++        mov             x27, x10
++        mov             x28, x11
++        mov             x17, x12
++        mov             x9,  x13
++        mov             x10, x14
++        mov             x11, x23
++        mov             x12, x24
++        mov             x13, x25
++        mov             x14, x26
++        mov             x23, x15
++        mov             x24, x27
++        mov             x25, x28
++        mov             x26, x17
++.else
++        mov             x15, x11
++        mov             x27, x12
++        mov             x28, x13
++        mov             x17, x14
++        mov             x11, x23
++        mov             x12, x24
++        mov             x13, x25
++        mov             x14, x26
++        mov             x23, x15
++        mov             x24, x27
++        mov             x25, x28
++        mov             x26, x17
++.endif
++        subs            w5,  w5,  #4
++        cmp             w5,  #4
++        b.ge            L(main4_loop_\taps\()_\isa)
++
++L(rem_\taps\()_\isa):
++        cbz             w5,  L(bottom_\taps\()_\isa)
++L(rem1_loop_\taps\()_\isa):
++        mov             x15, x23
++        bl              wiener_filter\taps\()_h1_8bpc_\isa
++        bl              wiener_filter\taps\()_v1_8bpc_common
++.if \taps == 7
++        mov             x27, x9
++        mov             x9,  x10
++        mov             x10, x11
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x23
++        mov             x23, x27
++.else
++        mov             x27, x11
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x23
++        mov             x23, x27
++.endif
++        subs            w5,  w5,  #1
++        b.ne            L(rem1_loop_\taps\()_\isa)
++
++L(bottom_\taps\()_\isa):
++        tst             w7,  #8
++.if \taps == 7
++        b.eq            L(v3_7_\isa)
++.else
++        b.eq            L(v2_5_\isa)
++.endif
++        mov             x3,  x16
++        mov             x2,  #0
++        mov             x15, x23
++        mov             x28, x24
++        bl              wiener_filter\taps\()_h2_8bpc_\isa
++        mov             x15, x23
++        bl              wiener_filter\taps\()_v1_8bpc_common
++.if \taps == 7
++        mov             x9,  x10
++        mov             x10, x11
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x23
++        mov             x15, x24
++        bl              wiener_filter7_v1_8bpc_common
++        mov             x9,  x10
++        mov             x10, x11
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x24
++        b               L(v1_7_\isa)
++.else
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x23
++        mov             x15, x24
++        bl              wiener_filter5_v1_8bpc_common
++        b               L(end_\taps\()_\isa)
++.endif
++
++.if \taps == 7
++L(v3_7_\isa):
++        mov             x15, x14
++        bl              wiener_filter7_v1_8bpc_common
++        mov             x9,  x10
++        mov             x10, x11
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++L(v2_7_\isa):
++        mov             x15, x14
++        bl              wiener_filter7_v1_8bpc_common
++        mov             x9,  x10
++        mov             x10, x11
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++L(v1_7_\isa):
++        mov             x15, x14
++        bl              wiener_filter7_v1_8bpc_common
++.else
++L(v2_5_\isa):
++        mov             x15, x14
++        bl              wiener_filter5_v1_8bpc_common
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++L(v1_5_\isa):
++        mov             x15, x14
++        bl              wiener_filter5_v1_8bpc_common
++.endif
+ 
+-        b.le            0f
+-        mov             v2.16b,  v4.16b
+-        ld1             {v4.16b}, [x3], #16
+-        tst             w7,  #2 // LR_HAVE_RIGHT
+-        uxtl            v3.8h,   v4.8b
+-        uxtl2           v4.8h,   v4.16b
+-        b.ne            4b // If we don't need to pad, just keep filtering.
+-        b               3b // If we need to pad, check how many pixels we have left.
++L(end_\taps\()_\isa):
++        mov             sp,  x29
++        ldp             d14, d15, [sp, #144]
++        ldp             d12, d13, [sp, #128]
++        ldp             d10, d11, [sp, #112]
++        ldp             d8,  d9,  [sp, #96]
++        ldp             x27, x28, [sp, #80]
++        ldp             x25, x26, [sp, #64]
++        ldp             x23, x24, [sp, #48]
++        ldp             x21, x22, [sp, #32]
++        ldp             x19, x20, [sp, #16]
++        ldp             x29, x30, [sp], #160
++        AARCH64_VALIDATE_LINK_REGISTER
++        ret
+ 
+-0:
+-        ldp             x3,  x4,  [sp, #48]
+-        ldp             x15, x0,  [sp, #32]
+-        ldp             x13, x14, [sp, #16]
+-        ldp             x11, x12, [sp], #64
++L(no_top_\taps\()_\isa):
++        add             x3,  x3,  x1, lsl #2
++        add             x16, x3,  x1, lsl #1
++        mov             x3,  x0
++.if \taps == 7
++        mov             x9,  x15
++        bl              wiener_filter7_h1_8bpc_\isa
++        mov             x10, x9
++        mov             x11, x9
++        mov             x12, x9
++        mov             x13, x9
++        mov             x14, x9
++        subs            w5,  w5,  #1
++        b.eq            L(v1_7_\isa)
++
++        add             x13, x9,  #384*2
++        mov             x15, x13
++        bl              wiener_filter7_h1_8bpc_\isa
++        mov             x14, x13
++        subs            w5,  w5,  #1
++        b.eq            L(v2_7_\isa)
++
++        add             x14, x13, #384*2
++        mov             x15, x14
++        bl              wiener_filter7_h1_8bpc_\isa
++        subs            w5,  w5,  #1
++        b.eq            L(v3_7_\isa)
++
++        add             x15, x14, #384*2
++        bl              wiener_filter7_h1_8bpc_\isa
++        bl              wiener_filter7_v1_8bpc_common
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x15
++        subs            w5,  w5,  #1
++        b.eq            L(v3_7_\isa)
+ 
+-        add             x3,  x3,  x1
+-        add             x0,  x0,  x1
++        add             x15, x14, #384*2
++        bl              wiener_filter7_h1_8bpc_\isa
++        bl              wiener_filter7_v1_8bpc_common
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x15
++        subs            w5,  w5,  #1
++        b.eq            L(v3_7_\isa)
++
++        add             x15, x14, #384*2
++        bl              wiener_filter7_h1_8bpc_\isa
++        bl              wiener_filter7_v1_8bpc_common
++        mov             x10, x11
++        mov             x11, x12
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x15
++        subs            w5,  w5,  #1
++        b.ne            L(main_7_\isa)
++        add             x23, x14, #384*2
++        add             x24, x23, #384*2
++        b               L(bottom_7_\isa)
++.else
++        mov             x11, x15
++        bl              wiener_filter5_h1_8bpc_\isa
++        mov             x12, x11
++        mov             x13, x11
++        mov             x14, x11
++        subs            w5,  w5,  #1
++        b.eq            L(v1_5_\isa)
++
++        add             x14, x11, #384*2
++        mov             x15, x14
++        bl              wiener_filter5_h1_8bpc_\isa
++        subs            w5,  w5,  #1
++        b.eq            L(v2_5_\isa)
++
++        add             x15, x14, #384*2
++        bl              wiener_filter5_h1_8bpc_\isa
++        bl              wiener_filter5_v1_8bpc_common
++        mov             x13, x14
++        mov             x14, x15
++        subs            w5,  w5,  #1
++        b.eq            L(v2_5_\isa)
+ 
+-        ret
++        add             x15, x14, #384*2
++        bl              wiener_filter5_h1_8bpc_\isa
++        bl              wiener_filter5_v1_8bpc_common
++        mov             x12, x13
++        mov             x13, x14
++        mov             x14, x15
++        subs            w5,  w5,  #1
++        b.ne            L(main_5_\isa)
++        add             x23, x14, #384*2
++        add             x24, x23, #384*2
++        b               L(bottom_5_\isa)
++.endif
+ endfunc
++.endm
++
++make_wiener_8bpc 7, neon
++make_wiener_8bpc 5, neon
++
++#if HAVE_DOTPROD
++ENABLE_DOTPROD
++make_wiener_8bpc 7, neon_dotprod
++make_wiener_8bpc 5, neon_dotprod
++DISABLE_DOTPROD
++#endif
++
++#if HAVE_I8MM
++ENABLE_I8MM
++make_wiener_8bpc 7, neon_i8mm
++make_wiener_8bpc 5, neon_i8mm
++DISABLE_I8MM
++#endif
+ 
+ #include "looprestoration_tmpl.S"
+ 
+diff --git a/src/arm/looprestoration.h b/src/arm/looprestoration.h
+index 2348b5a0..117111d2 100644
+--- a/src/arm/looprestoration.h
++++ b/src/arm/looprestoration.h
+@@ -41,6 +41,32 @@ void BF(dav1d_wiener_filter5, neon)(pixel *p, const ptrdiff_t stride,
+                                     const LooprestorationParams *const params,
+                                     const enum LrEdgeFlags edges
+                                     HIGHBD_DECL_SUFFIX);
++#if BITDEPTH == 8
++#if HAVE_DOTPROD
++void dav1d_wiener_filter7_8bpc_neon_dotprod(pixel *p, const ptrdiff_t stride,
++                                            const pixel (*left)[4], const pixel *lpf,
++                                            const int w, int h,
++                                            const LooprestorationParams *const params,
++                                            const enum LrEdgeFlags edges);
++void dav1d_wiener_filter5_8bpc_neon_dotprod(pixel *p, const ptrdiff_t stride,
++                                            const pixel (*left)[4], const pixel *lpf,
++                                            const int w, int h,
++                                            const LooprestorationParams *const params,
++                                            const enum LrEdgeFlags edges);
++#endif
++#if HAVE_I8MM
++void dav1d_wiener_filter7_8bpc_neon_i8mm(pixel *p, const ptrdiff_t stride,
++                                         const pixel (*left)[4], const pixel *lpf,
++                                         const int w, int h,
++                                         const LooprestorationParams *const params,
++                                         const enum LrEdgeFlags edges);
++void dav1d_wiener_filter5_8bpc_neon_i8mm(pixel *p, const ptrdiff_t stride,
++                                         const pixel (*left)[4], const pixel *lpf,
++                                         const int w, int h,
++                                         const LooprestorationParams *const params,
++                                         const enum LrEdgeFlags edges);
++#endif
++#endif
+ #else
+ 
+ // The 8bpc version calculates things slightly differently than the reference
+@@ -1161,6 +1187,20 @@ static ALWAYS_INLINE void loop_restoration_dsp_init_arm(Dav1dLoopRestorationDSPC
+ #if ARCH_AARCH64
+     c->wiener[0] = BF(dav1d_wiener_filter7, neon);
+     c->wiener[1] = BF(dav1d_wiener_filter5, neon);
++#if BITDEPTH == 8
++#if HAVE_DOTPROD
++    if (flags & DAV1D_ARM_CPU_FLAG_DOTPROD) {
++        c->wiener[0] = dav1d_wiener_filter7_8bpc_neon_dotprod;
++        c->wiener[1] = dav1d_wiener_filter5_8bpc_neon_dotprod;
++    }
++#endif
++#if HAVE_I8MM
++    if (flags & DAV1D_ARM_CPU_FLAG_I8MM) {
++        c->wiener[0] = dav1d_wiener_filter7_8bpc_neon_i8mm;
++        c->wiener[1] = dav1d_wiener_filter5_8bpc_neon_i8mm;
++    }
++#endif
++#endif
+ #else
+     c->wiener[0] = c->wiener[1] = wiener_filter_neon;
+ #endif

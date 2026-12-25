@@ -1,0 +1,1012 @@
+diff --git a/src/x86/cpu.c b/src/x86/cpu.c
+index 80f91e1..991eb4b 100644
+--- a/src/x86/cpu.c
++++ b/src/x86/cpu.c
+@@ -35,6 +35,23 @@
+ #include "src/cpu.h"
+ #include "src/x86/cpu.h"
+ 
++#if ARCH_X86_64
++struct MsacContext;
++unsigned dav1d_msac_decode_symbol_adapt4_sse2(struct MsacContext *s, uint16_t *cdf, size_t n_symbols);
++unsigned dav1d_msac_decode_symbol_adapt8_sse2(struct MsacContext *s, uint16_t *cdf, size_t n_symbols);
++unsigned dav1d_msac_decode_hi_tok_sse2(struct MsacContext *s, uint16_t *cdf);
++unsigned dav1d_msac_decode_symbol_adapt4_avx2(struct MsacContext *s, uint16_t *cdf, size_t n_symbols);
++unsigned dav1d_msac_decode_symbol_adapt8_avx2(struct MsacContext *s, uint16_t *cdf, size_t n_symbols);
++unsigned dav1d_msac_decode_hi_tok_avx2(struct MsacContext *s, uint16_t *cdf);
++
++unsigned (*dav1d_msac_decode_symbol_adapt4_fn)(struct MsacContext *s, uint16_t *cdf, size_t n_symbols) =
++    dav1d_msac_decode_symbol_adapt4_sse2;
++unsigned (*dav1d_msac_decode_symbol_adapt8_fn)(struct MsacContext *s, uint16_t *cdf, size_t n_symbols) =
++    dav1d_msac_decode_symbol_adapt8_sse2;
++unsigned (*dav1d_msac_decode_hi_tok_fn)(struct MsacContext *s, uint16_t *cdf) =
++    dav1d_msac_decode_hi_tok_sse2;
++#endif
++
+ typedef struct {
+     uint32_t eax, ebx, edx, ecx;
+ } CpuidRegisters;
+@@ -77,6 +94,9 @@ COLD unsigned dav1d_get_cpu_flags_x86(void) {
+                     dav1d_cpu_cpuid(&r, 7, 0);
+                     if (X(r.ebx, 0x00000128)) /* BMI1/BMI2/AVX2 */ {
+                         flags |= DAV1D_X86_CPU_FLAG_AVX2;
++                        dav1d_msac_decode_symbol_adapt4_fn = dav1d_msac_decode_symbol_adapt4_avx2;
++                        dav1d_msac_decode_symbol_adapt8_fn = dav1d_msac_decode_symbol_adapt8_avx2;
++                        dav1d_msac_decode_hi_tok_fn        = dav1d_msac_decode_hi_tok_avx2;
+                         if (X(xcr0, 0x000000e0)) /* ZMM/OPMASK */ {
+                             if (X(r.ebx, 0xd0230000) && X(r.ecx, 0x00005f42))
+                                 flags |= DAV1D_X86_CPU_FLAG_AVX512ICL;
+diff --git a/src/x86/msac.asm b/src/x86/msac.asm
+index afc9019..8b2cbfb 100644
+--- a/src/x86/msac.asm
++++ b/src/x86/msac.asm
+@@ -28,12 +28,24 @@
+ 
+ SECTION_RODATA 64 ; avoids cacheline splits
+ 
+-min_prob:  dw 60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0
+-pw_0xff00: times 8 dw 0xff00
+-pw_32:     times 8 dw 32
+-pw_cnt_inc: times 8 dw 0
+-            dw 1
+-            times 7 dw 0
++min_prob:     dw 60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0
++pw_0xff00:    times 16 dw 0xff00
++pw_32:        times 8 dw 32
++pw_cnt_inc:   times 8 dw 0
++              dw 1
++              times 7 dw 0
++pw_cnt_inc16: times 16 dw 0
++              dw 1
++              times 15 dw 0
++pw_32768:     dw 32768, 32768, 32768, 0, 0, 0, 0, 0
++pb_shuf_w:    db  0,  1, -1, -1
++              db  2,  3, -1, -1
++              db  4,  5, -1, -1
++              db  6,  7, -1, -1
++              db  8,  9, -1, -1
++              db 10, 11, -1, -1
++              db 12, 13, -1, -1
++              db 14, 15, -1, -1
+ 
+ %if ARCH_X86_64
+ %define resp   resq
+@@ -307,6 +319,38 @@ cglobal msac_decode_symbol_adapt16, 0, 6, 6
+     pcmpeqw        m2, m4
+     pcmpeqw        m3, m4
+     packsswb       m5, m2, m3
++%if ARCH_X86_64
++    pmovmskb      t5d, m5
++    test          t3d, t3d
++    jz .renorm
++    movzx         t3d, word [t1+t4*2]
++    lea            t2, [rax+t2*2+34]
++    pcmpeqw        m4, m4
++    cmp           t3d, 32
++    cmovb         rax, t2
++    mova           m5, m4
++    lea           t2d, [t3+80] ; only support n_symbols > 2
++    shr           t2d, 4
++    pavgw          m4, m2
++    pavgw          m5, m3
++    psubw          m4, m0
++    psubw          m0, m2
++    movd           m2, t2d
++    psubw          m5, m1
++    psubw          m1, m3
++    psraw          m4, m2
++    psraw          m5, m2
++    movu           m2, [rax-pw_0xff00+pw_cnt_inc16]
++    movu           m3, [rax-pw_0xff00+pw_cnt_inc16+16]
++    paddw          m0, m4
++    paddw          m1, m5
++    paddw          m0, m2
++    paddw          m1, m3
++    mova         [t1], m0
++    mova      [t1+16], m1
++.renorm:
++    tzcnt         eax, t5d
++%else
+     pmovmskb      eax, m5
+     test          t3d, t3d
+     jz .renorm
+@@ -333,6 +377,7 @@ cglobal msac_decode_symbol_adapt16, 0, 6, 6
+     mov     [t1+t4*2], t3w
+ .renorm:
+     tzcnt         eax, eax
++%endif
+     mov            t4, [t0+msac.dif]
+     movzx         t1d, word [buf+rax*2]
+     movzx         t2d, word [buf+rax*2-2]
+@@ -458,9 +503,223 @@ cglobal msac_decode_bool, 0, 6, 0
+     jmp m(msac_decode_symbol_adapt4, SUFFIX).renorm3
+ 
+ %macro HI_TOK 1 ; update_cdf
+-%if ARCH_X86_64 == 0
+-    mov           eax, -24
++%if ARCH_X86_64
++%%loop:
++    ; Fast scalar v2 check: v2 = (((rng >> 8) * (cdf2 & ~63)) >> 7) + 4
++    mov           eax, t2d
++    mov           ecx, t8d
++    shr           eax, 8
++    and           ecx, ~63
++    imul          eax, ecx
++    mov           rcx, t4
++    shr           eax, 7
++    shr           rcx, 48
++    add           eax, 4        ; v2
++    cmp           ecx, eax      ; c >= v2?
++    jae %%lt3                   ; val < 3 -> final iteration
++
++    ; val == 3: v = 0, u = v2 -> new_rng = v2, new_dif = dif
++    mov           t2d, eax
++    bsr           ecx, eax
++    xor           ecx, 15
++    shl           t2d, cl
++    shl            t4, cl
++    sub           t5d, ecx
++    jb %%refill_tok3
++%%after_refill_tok3:
++%if %1
++    mov           ecx, t6d
++    shr           ecx, 16       ; count
++    lea           eax, [rcx+80]
++    cmp           ecx, 32
++    sbb           ecx, ecx
++    and           ecx, 0x10000
++    add           t6d, ecx      ; count += (count < 32)
++    mov           ecx, eax
++    shr           ecx, 4        ; rate = (count + 80) >> 4
++    movd           m3, ecx
++    mova           m2, m4       ; [32768, 32768, 32768, 0]
++    psubw          m2, m0
++    psrlw          m2, m3
++    paddw          m0, m2
++    mov           eax, 32768
++    sub           eax, t8d
++    sar           eax, cl
++    add           t8d, eax      ; cdf2_new
+ %endif
++    add           t6d, 3
++    cmp           t6b, 15
++    jb %%loop
++%if %1
++    shr           t6d, 16
++    pinsrw         m0, t6d, 3
++    movq         [t1], m0
++%endif
++    mov           eax, 15
++    mov [t7+msac.rng], t2d
++    mov [t7+msac.dif], t4
++    mov [t7+msac.cnt], t5d
++    RET
++
++%%refill_tok3:
++    movd           m2, t2d
++    movd           m5, t8d
++    mov            t2, [t7+msac.buf]
++    mov            t8, [t7+msac.end]
++    lea           rcx, [t2+8]
++    sub           rcx, t8
++    ja %%refill_eob_tok3
++    mov            t8, [t2]
++    lea           ecx, [t5+16-64]
++    not            t8
++    bswap          t8
++    shr            t8, cl
++    neg           ecx
++    shr           ecx, 3
++    or             t4, t8
++%%refill_end_tok3:
++    add            t2, rcx
++    lea           t5d, [t5+rcx*8]
++    mov [t7+msac.buf], t2
++%%refill_end2_tok3:
++    movd          t2d, m2
++    movd          t8d, m5
++    jmp %%after_refill_tok3
++%%pad_with_ones_tok3:
++    lea           ecx, [t5-16]
++    ror           rcx, cl
++    or             t4, rcx
++    jmp %%refill_end2_tok3
++%%refill_eob_tok3:
++    cmp            t2, t8
++    jae %%pad_with_ones_tok3
++    mov            t8, [t8-8]
++    shl           ecx, 3
++    shr            t8, cl
++    lea           ecx, [t5+16-64]
++    not            t8
++    bswap          t8
++    shr            t8, cl
++    neg           ecx
++    or             t4, t8
++    mov           t8d, [t7+msac.end]
++    shr           ecx, 3
++    sub           t8d, t2d
++    cmp           ecx, t8d
++    cmovae        ecx, t8d
++    jmp %%refill_end_tok3
++
++%%lt3:
++    ; c >= v2: val is 0, 1, or 2 (final iteration)
++    movd           m5, t2d
++    mova           m1, m0
++    pshuflw        m2, m5, q0000
++    psrlw          m1, 6
++    pand           m2, [pw_0xff00]
++    psllw          m1, 7
++    pmulhuw        m1, m2
++    movq           m2, [min_prob+12*2]
++    movq           m3, t4
++    paddw          m1, m2              ; V = [v0, v1, v2, 0]
++    pshuflw        m3, m3, c_shuf
++    pslldq         m2, m1, 2
++    por            m5, m2              ; U = [rng, v0, v1, v2]
++    psubw          m5, m1              ; D = [d0, d1, d2, d3]
++    mova           m2, m1
++    punpcklwd      m2, m5              ; [v0,d0, v1,d1 | v2,d2, v3,d3]
++    psubusw        m1, m3
++    pxor           m3, m3
++    pcmpeqw        m1, m3              ; M = (c >= V)
++    pmovmskb      eax, m1
++    movq           t2, m2              ; [vd1 : vd0]
++    punpckhqdq     m2, m2
++    movd          t8d, m2              ; vd2
++%if %1
++    mov           ecx, t6d
++    shr           ecx, 16              ; count
++    movd           m5, t8d
++    lea           t8d, [rcx+80]
++    pcmpeqw        m2, m2
++    shr           t8d, 4               ; rate
++    cmp           ecx, 32
++    adc           ecx, 0               ; count_new
++    movd           m3, t8d
++    pavgw          m2, m1
++    psubw          m2, m0
++    psubw          m0, m1
++    psraw          m2, m3
++    paddw          m0, m2
++    pinsrw         m0, ecx, 3
++    movq         [t1], m0
++    movd          t8d, m5
++%endif
++    tzcnt         eax, eax             ; 2 * val (0, 2, or 4)
++    mov           rcx, t2
++    shr           rcx, 32              ; vd1
++    test           al, 2
++    cmovnz        t2d, ecx
++    test           al, 4
++    cmovnz        t2d, t8d             ; t2d = (new_rng << 16) | v
++    bsr           ecx, t2d
++    mov           t8d, t2d
++    shl            t2, 48
++    shr           t8d, 16
++    xor           ecx, 31
++    sub            t4, t2
++    shl           t8d, cl
++    shl            t4, cl
++    shr           eax, 1
++    movzx         t6d, t6b
++    add           eax, t6d             ; tok + val
++    mov [t7+msac.rng], t8d
++    sub           t5d, ecx
++    jae %%lt3_end
++    mov            t2, [t7+msac.buf]
++    mov            t8, [t7+msac.end]
++    lea           rcx, [t2+8]
++    sub           rcx, t8
++    ja %%refill_eob_lt3
++    mov            t8, [t2]
++    lea           ecx, [t5+16-64]
++    not            t8
++    bswap          t8
++    shr            t8, cl
++    neg           ecx
++    shr           ecx, 3
++    or             t4, t8
++%%refill_end_lt3:
++    add            t2, rcx
++    lea           t5d, [t5+rcx*8]
++    mov [t7+msac.buf], t2
++%%lt3_end:
++    mov [t7+msac.dif], t4
++    mov [t7+msac.cnt], t5d
++    RET
++%%pad_with_ones_lt3:
++    lea           ecx, [t5-16]
++    ror           rcx, cl
++    or             t4, rcx
++    jmp %%lt3_end
++%%refill_eob_lt3:
++    cmp            t2, t8
++    jae %%pad_with_ones_lt3
++    mov            t8, [t8-8]
++    shl           ecx, 3
++    shr            t8, cl
++    lea           ecx, [t5+16-64]
++    not            t8
++    bswap          t8
++    shr            t8, cl
++    neg           ecx
++    or             t4, t8
++    mov           t8d, [t7+msac.end]
++    shr           ecx, 3
++    sub           t8d, t2d
++    cmp           ecx, t8d
++    cmovae        ecx, t8d
++    jmp %%refill_end_lt3
++%else
++    mov           eax, -24
+ %%loop:
+ %if %1
+     movzx         t2d, word [t1+3*2]
+@@ -472,10 +731,8 @@ cglobal msac_decode_bool, 0, 6, 0
+     pand           m2, m4
+     psllw          m1, 7
+     pmulhuw        m1, m2
+-%if ARCH_X86_64 == 0
+     add           eax, 5
+     mov       [buf+8], eax
+-%endif
+     pshuflw        m3, m3, c_shuf
+     paddw          m1, m5
+     movq     [buf+16], m1
+@@ -501,9 +758,6 @@ cglobal msac_decode_bool, 0, 6, 0
+     tzcnt         eax, eax
+     movzx         ecx, word [buf+rax+16]
+     movzx         t2d, word [buf+rax+14]
+-%if ARCH_X86_64
+-    add           t6d, 5
+-%endif
+     sub           eax, 5   ; setup for merging the tok_br and tok branches
+     sub           t2d, ecx
+     shl           rcx, gprsize*8-16
+@@ -516,9 +770,7 @@ cglobal msac_decode_bool, 0, 6, 0
+     mov [t7+msac.rng], t2d
+     sub           t5d, ecx
+     jae %%end
+-%if UNIX64 == 0
+     push           t8
+-%endif
+     mov            t2, [t7+msac.buf]
+     mov            t8, [t7+msac.end]
+     lea           rcx, [t2+gprsize]
+@@ -537,16 +789,9 @@ cglobal msac_decode_bool, 0, 6, 0
+     lea           t5d, [t5+rcx*8]
+     mov [t7+msac.buf], t2
+ %%refill_end2:
+-%if UNIX64 == 0
+     pop            t8
+-%endif
+ %%end:
+     movp           m3, t4
+-%if ARCH_X86_64
+-    add           t6d, eax ; CF = tok_br < 3 || tok == 15
+-    jnc %%loop
+-    lea           eax, [t6+30]
+-%else
+     add           eax, [buf+8]
+     jnc %%loop
+     add           eax, 30
+@@ -554,7 +799,6 @@ cglobal msac_decode_bool, 0, 6, 0
+     add           esp, 36
+ %else
+     mov           esp, [esp]
+-%endif
+ %endif
+     mov [t7+msac.dif], t4
+     shr           eax, 1
+@@ -563,11 +807,7 @@ cglobal msac_decode_bool, 0, 6, 0
+ %%pad_with_ones:
+     ; ensure that dif is padded with at least 15 bits of ones at the end
+     lea           ecx, [t5-16]
+-%if ARCH_X86_64
+-    ror           rcx, cl
+-%else
+     shr           ecx, cl
+-%endif
+     or             t4, rcx
+     jmp %%refill_end2
+ %%refill_eob:
+@@ -588,9 +828,10 @@ cglobal msac_decode_bool, 0, 6, 0
+     cmp           ecx, t8d
+     cmovae        ecx, t8d
+     jmp %%refill_end
++%endif
+ %endmacro
+ 
+-cglobal msac_decode_hi_tok, 0, 7 + ARCH_X86_64, 6
++cglobal msac_decode_hi_tok, 0, 7 + 2*ARCH_X86_64, 6
+     DECODE_SYMBOL_ADAPT_INIT 1
+ %if ARCH_X86_64 == 0 && PIC
+     LEA            t2, min_prob+12*2
+@@ -599,6 +840,17 @@ cglobal msac_decode_hi_tok, 0, 7 + ARCH_X86_64, 6
+     %define base 0
+ %endif
+     movq           m0, [t1]
++%if ARCH_X86_64
++    mov           t2d, [t0+msac.rng]
++    mov           eax, [t0+msac.update_cdf]
++    movzx         t8d, word [t1+2*2]
++    movzx         t6d, word [t1+3*2]
++    shl           t6d, 16
++    or            t6d, 3
++    movq           m4, [pw_32768]
++    mov            t4, [t0+msac.dif]
++    mov           t5d, [t0+msac.cnt]
++%else
+     movd           m2, [t0+msac.rng]
+     mov           eax, [t0+msac.update_cdf]
+     movq           m4, [base+pw_0xff00]
+@@ -606,8 +858,6 @@ cglobal msac_decode_hi_tok, 0, 7 + ARCH_X86_64, 6
+     movq           m5, [base+min_prob+12*2]
+     mov            t4, [t0+msac.dif]
+     mov           t5d, [t0+msac.cnt]
+-%if ARCH_X86_64
+-    mov           t6d, -24
+ %endif
+     movifnidn      t7, t0
+     test          eax, eax
+@@ -617,13 +867,395 @@ cglobal msac_decode_hi_tok, 0, 7 + ARCH_X86_64, 6
+     HI_TOK          0
+ 
+ %if ARCH_X86_64
++INIT_XMM avx2
++cglobal msac_decode_symbol_adapt4, 0, 6, 6
++    lea           rax, [pw_0xff00]
++    vpbroadcastw   m2, [t0+msac.rng]
++    movq           m0, [t1]
++    vpbroadcastw   m3, [t0+msac.dif+6]
++    mov           t3d, [t0+msac.update_cdf]
++    mov           t4d, t2d
++    not            t2     ; -(n_symbols + 1)
++    pand           m4, m2, [rax]
++    psrlw          m1, m0, 6
++    psllw          m1, 7
++    pmulhuw        m1, m4
++    paddw          m1, [rax+t2*2] ; V = [v0, v1, v2, v3, ...]
++    movq           t5, m1         ; V_q = [v3:v2:v1:v0]
++    vpalignr       m5, m1, m2, 14 ; U = [rng, v0, v1, v2, ...]
++    psubw          m5, m1         ; D = U - V
++    pmaxuw         m1, m3
++    pcmpeqw        m1, m3         ; c >= v
++    test          t3d, t3d
++    jz .renorm
++    movzx         t3d, word [t1+t4*2]
++    lea            t2, [rax+t2*2+18]
++    pcmpeqw        m2, m2
++    cmp           t3d, 32
++    cmovb         rax, t2
++    shr           t3d, 4
++    cmp           t4d, 3
++    sbb           t3d, -5
++    movd           m3, t3d
++    pavgw          m2, m1
++    psubw          m2, m0
++    psubw          m0, m1
++    psraw          m2, m3
++    paddw          m0, m2
++    paddw          m0, [rax-pw_0xff00+pw_cnt_inc]
++    movq         [t1], m0
++.renorm:
++    pmovmskb      eax, m1
++    movq           t2, m5 ; D_q = [d3:d2:d1:d0]
++    tzcnt         eax, eax
++    lea           t3d, [rax*8]
++    shrx           t5, t5, t3 ; low16 = v
++    shrx           t2, t2, t3 ; low16 = u - v
++    mov            t4, [t0+msac.dif]
++    mov           t1d, [t0+msac.cnt]
++    xor           t3d, t3d
++    lzcnt         t3w, t2w ; d = clz16(rng)
++    movzx         t2d, t2w ; rng = u - v
++    shl            t5, 48  ; v << 48
++    sub            t4, t5  ; dif - v
++    shr           eax, 1
++ALIGN 16
++.renorm5:
++    shlx          t2d, t2d, t3d
++    shlx           t4, t4, t3
++    mov [t0+msac.rng], t2d
++    sub           t1d, t3d
++    jae .end
++    mov            t2, [t0+msac.buf]
++    mov            t5, [t0+msac.end]
++    lea            t3, [t2+8]
++    sub            t3, t5
++    ja .refill_eob
++    mov            t5, [t2]
++    lea           t3d, [t1+16-64]
++    not            t5
++    bswap          t5
++    shrx           t5, t5, t3
++    neg           t3d
++    shr           t3d, 3
++    or             t4, t5
++.refill_end:
++    add            t2, t3
++    lea           t1d, [t1+t3*8]
++    mov [t0+msac.buf], t2
++.end:
++    mov [t0+msac.cnt], t1d
++    mov [t0+msac.dif], t4
++    RET
++.pad_with_ones:
++    lea           t2d, [t1+16]
++    mov            t3, -1
++    shrx           t3, t3, t2
++    or             t4, t3
++    jmp .end
++.refill_eob:
++    cmp            t2, t5
++    jae .pad_with_ones
++    mov            t5, [t5-8]
++    shl           t3d, 3
++    shrx           t5, t5, t3
++    lea           t3d, [t1+16-64]
++    not            t5
++    bswap          t5
++    shrx           t5, t5, t3
++    neg           t3d
++    or             t4, t5
++    mov           t5d, [t0+msac.end]
++    shr           t3d, 3
++    sub           t5d, t2d
++    cmp           t3d, t5d
++    cmovae        t3d, t5d
++    jmp .refill_end
++
++cglobal msac_decode_symbol_adapt8, 0, 6, 6
++    lea           rax, [pw_0xff00]
++    vpbroadcastw   m2, [t0+msac.rng]
++    mova           m0, [t1]
++    vpbroadcastw   m3, [t0+msac.dif+6]
++    mov           t3d, [t0+msac.update_cdf]
++    mov           t4d, t2d
++    not            t2
++    pand           m4, m2, [rax]
++    psrlw          m1, m0, 6
++    psllw          m1, 7
++    pmulhuw        m1, m4
++    paddw          m5, m1, [rax+t2*2] ; V = [v0..v7]
++    vpalignr       m4, m5, m2, 14     ; U = [rng, v0..v6]
++    pmaxuw         m1, m5, m3
++    psubw          m4, m5             ; D = U - V (preserved across update_cdf!)
++    pcmpeqw        m1, m3
++    pmovmskb      t5d, m1
++    tzcnt         t5d, t5d
++    test          t3d, t3d
++    jz .renorm
++    movzx         t3d, word [t1+t4*2]
++    lea            t2, [rax+t2*2+18]
++    pcmpeqw        m2, m2
++    cmp           t3d, 32
++    cmovb         rax, t2
++    shr           t3d, 4
++    cmp           t4d, 3
++    sbb           t3d, -5
++    movd           m3, t3d
++    pavgw          m2, m1
++    psubw          m2, m0
++    psubw          m0, m1
++    psraw          m2, m3
++    paddw          m0, m2
++    paddw          m0, [rax-pw_0xff00+pw_cnt_inc]
++    mova         [t1], m0
++.renorm:
++    lea            t2, [pb_shuf_w]
++    movd           m3, [t2+t5*2]
++    mov           eax, t5d
++    pshufb         m5, m3 ; dword 0 = zero-ext v
++    pshufb         m4, m3 ; dword 0 = zero-ext new_rng
++    mov            t4, [t0+msac.dif]
++    mov           t1d, [t0+msac.cnt]
++    movd          t5d, m5 ; t5 = v (zero-ext 64-bit)
++    movd          t2d, m4 ; t2d = new_rng
++    xor           t3d, t3d
++    lzcnt         t3w, t2w
++    shl            t5, 48
++    sub            t4, t5
++    shr           eax, 1
++    jmp m(msac_decode_symbol_adapt4, _avx2).renorm5
++
++%macro HI_TOK_AVX2 1 ; update_cdf
++%%loop:
++    mov           eax, t2d
++    mov           ecx, t8d
++    shr           eax, 8
++    and           ecx, ~63
++    imul          eax, ecx
++    mov           rcx, t4
++    shr           eax, 7
++    shr           rcx, 48
++    add           eax, 4        ; v2
++    cmp           ecx, eax      ; c >= v2?
++    jae %%lt3
++
++    ; val == 3: new_rng = v2, new_dif = dif
++    xor           ecx, ecx
++    lzcnt          cx, ax       ; d = clz16(v2)
++    shlx          t2d, eax, ecx
++    shlx           t4, t4, rcx
++    sub           t5d, ecx
++    jb %%refill_tok3
++%%after_refill_tok3:
++%if %1
++    mov           ecx, t6d
++    shr           ecx, 16       ; count
++    lea           eax, [rcx+80]
++    cmp           ecx, 32
++    sbb           ecx, ecx
++    and           ecx, 0x10000
++    add           t6d, ecx      ; count += (count < 32)
++    mov           ecx, eax
++    shr           ecx, 4        ; rate = (count + 80) >> 4
++    movd           m3, ecx
++    psubw          m2, m4, m0
++    psrlw          m2, m3
++    paddw          m0, m2
++    mov           eax, 32768
++    sub           eax, t8d
++    sarx          eax, eax, ecx
++    add           t8d, eax      ; cdf2_new
++%endif
++    add           t6d, 3
++    cmp           t6b, 15
++    jb %%loop
++%if %1
++    shr           t6d, 16
++    pinsrw         m0, t6d, 3
++    movq         [t1], m0
++%endif
++    mov           eax, 15
++    mov [t7+msac.rng], t2d
++    mov [t7+msac.dif], t4
++    mov [t7+msac.cnt], t5d
++    RET
++
++%%refill_tok3:
++    movd           m2, t2d
++    movd           m5, t8d
++    mov            t2, [t7+msac.buf]
++    mov            t8, [t7+msac.end]
++    lea           rcx, [t2+8]
++    sub           rcx, t8
++    ja %%refill_eob_tok3
++    mov            t8, [t2]
++    lea           ecx, [t5+16-64]
++    not            t8
++    bswap          t8
++    shrx           t8, t8, rcx
++    neg           ecx
++    shr           ecx, 3
++    or             t4, t8
++%%refill_end_tok3:
++    add            t2, rcx
++    lea           t5d, [t5+rcx*8]
++    mov [t7+msac.buf], t2
++%%refill_end2_tok3:
++    movd          t2d, m2
++    movd          t8d, m5
++    jmp %%after_refill_tok3
++%%pad_with_ones_tok3:
++    lea           ecx, [t5+16]
++    mov            t8, -1
++    shrx           t8, t8, rcx
++    or             t4, t8
++    jmp %%refill_end2_tok3
++%%refill_eob_tok3:
++    cmp            t2, t8
++    jae %%pad_with_ones_tok3
++    mov            t8, [t8-8]
++    shl           ecx, 3
++    shrx           t8, t8, rcx
++    lea           ecx, [t5+16-64]
++    not            t8
++    bswap          t8
++    shrx           t8, t8, rcx
++    neg           ecx
++    or             t4, t8
++    mov           t8d, [t7+msac.end]
++    shr           ecx, 3
++    sub           t8d, t2d
++    cmp           ecx, t8d
++    cmovae        ecx, t8d
++    jmp %%refill_end_tok3
++
++%%lt3:
++    movd           m5, t2d
++    pshuflw        m2, m5, q0000
++    pand           m2, [pw_0xff00]
++    psrlw          m1, m0, 6
++    psllw          m1, 7
++    pmulhuw        m1, m2
++    movq           m2, [min_prob+12*2]
++    movq           m3, t4
++    paddw          m1, m2              ; V = [v0, v1, v2, 0]
++    pshuflw        m3, m3, c_shuf
++    movq           t2, m1              ; V_q
++    pslldq         m2, m1, 2
++    por            m5, m2              ; U = [rng, v0, v1, v2]
++    psubw          m5, m1              ; D = U - V
++    pmaxuw         m1, m3
++    pcmpeqw        m1, m3              ; M = (c >= V)
++    pmovmskb      eax, m1
++    movq           t8, m5              ; D_q
++%if %1
++    mov           ecx, t6d
++    shr           ecx, 16
++    movd           m5, eax
++    lea           eax, [rcx+80]
++    pcmpeqw        m2, m2
++    shr           eax, 4
++    cmp           ecx, 32
++    adc           ecx, 0
++    movd           m3, eax
++    pavgw          m2, m1
++    psubw          m2, m0
++    psubw          m0, m1
++    psraw          m2, m3
++    paddw          m0, m2
++    pinsrw         m0, ecx, 3
++    movq         [t1], m0
++    movd          eax, m5
++%endif
++    tzcnt         eax, eax
++    lea           ecx, [rax*8]
++    shrx           t2, t2, rcx         ; low16 = v
++    shrx           t8, t8, rcx         ; low16 = new_rng
++    xor           ecx, ecx
++    lzcnt          cx, t8w
++    movzx         t8d, t8w
++    shl            t2, 48
++    sub            t4, t2
++    shlx          t8d, t8d, ecx
++    shlx           t4, t4, rcx
++    shr           eax, 1
++    movzx         t6d, t6b
++    add           eax, t6d
++    mov [t7+msac.rng], t8d
++    sub           t5d, ecx
++    jae %%lt3_end
++    mov            t2, [t7+msac.buf]
++    mov            t8, [t7+msac.end]
++    lea           rcx, [t2+8]
++    sub           rcx, t8
++    ja %%refill_eob_lt3
++    mov            t8, [t2]
++    lea           ecx, [t5+16-64]
++    not            t8
++    bswap          t8
++    shrx           t8, t8, rcx
++    neg           ecx
++    shr           ecx, 3
++    or             t4, t8
++%%refill_end_lt3:
++    add            t2, rcx
++    lea           t5d, [t5+rcx*8]
++    mov [t7+msac.buf], t2
++%%lt3_end:
++    mov [t7+msac.dif], t4
++    mov [t7+msac.cnt], t5d
++    RET
++%%pad_with_ones_lt3:
++    lea           ecx, [t5+16]
++    mov            t8, -1
++    shrx           t8, t8, rcx
++    or             t4, t8
++    jmp %%lt3_end
++%%refill_eob_lt3:
++    cmp            t2, t8
++    jae %%pad_with_ones_lt3
++    mov            t8, [t8-8]
++    shl           ecx, 3
++    shrx           t8, t8, rcx
++    lea           ecx, [t5+16-64]
++    not            t8
++    bswap          t8
++    shrx           t8, t8, rcx
++    neg           ecx
++    or             t4, t8
++    mov           t8d, [t7+msac.end]
++    shr           ecx, 3
++    sub           t8d, t2d
++    cmp           ecx, t8d
++    cmovae        ecx, t8d
++    jmp %%refill_end_lt3
++%endmacro
++
++cglobal msac_decode_hi_tok, 0, 9, 6
++    movq           m0, [t1]
++    mov           t2d, [t0+msac.rng]
++    mov           eax, [t0+msac.update_cdf]
++    movzx         t8d, word [t1+2*2]
++    movzx         t6d, word [t1+3*2]
++    shl           t6d, 16
++    or            t6d, 3
++    movq           m4, [pw_32768]
++    mov            t4, [t0+msac.dif]
++    mov           t5d, [t0+msac.cnt]
++    movifnidn      t7, t0
++    test          eax, eax
++    jz .no_update_cdf
++    HI_TOK_AVX2     1
++.no_update_cdf:
++    HI_TOK_AVX2     0
++
+ INIT_YMM avx2
+ cglobal msac_decode_symbol_adapt16, 3, 6, 6
+     lea           rax, [pw_0xff00]
+     vpbroadcastw   m2, [t0+msac.rng]
+     mova           m0, [t1]
+     vpbroadcastw   m3, [t0+msac.dif+6]
+-    vbroadcasti128 m4, [rax]
+     mov           t3d, [t0+msac.update_cdf]
+     mov           t4d, t2d
+     not            t2
+@@ -637,7 +1269,7 @@ cglobal msac_decode_symbol_adapt16, 3, 6, 6
+ %endif
+     psrlw          m1, m0, 6
+     movd      [buf-4], xm2
+-    pand           m2, m4
++    pand           m2, [rax]
+     psllw          m1, 7
+     pmulhuw        m1, m2
+     paddw          m1, [rax+t2*2]
+@@ -645,24 +1277,26 @@ cglobal msac_decode_symbol_adapt16, 3, 6, 6
+     pmaxuw         m1, m3
+     pcmpeqw        m1, m3
+     pmovmskb      eax, m1
++    tzcnt         eax, eax
+     test          t3d, t3d
+     jz .renorm
+     movzx         t3d, word [t1+t4*2]
++    lea            t4, [pw_cnt_inc16]
++    lea            t2, [t4+t2*2+34]
+     pcmpeqw        m2, m2
++    cmp           t3d, 32
++    cmovb          t4, t2
+     lea           t2d, [t3+80]
+     shr           t2d, 4
+-    cmp           t3d, 32
+-    adc           t3d, 0
+     movd          xm3, t2d
+     pavgw          m2, m1
+     psubw          m2, m0
+     psubw          m0, m1
+     psraw          m2, xm3
+     paddw          m0, m2
++    paddw          m0, [t4]
+     mova         [t1], m0
+-    mov     [t1+t4*2], t3w
+ .renorm:
+-    tzcnt         eax, eax
+     mov            t4, [t0+msac.dif]
+     movzx         t1d, word [buf+rax-0]
+     movzx         t2d, word [buf+rax-2]
+@@ -670,6 +1304,60 @@ cglobal msac_decode_symbol_adapt16, 3, 6, 6
+ %if WIN64
+     mov           rsp, r5
+ %endif
+-    vzeroupper
+-    jmp m(msac_decode_symbol_adapt4, _sse2).renorm2
++    sub           t2d, t1d ; rng
++    shl            t1, 48
++    sub            t4, t1  ; dif - v
++    mov           t1d, [t0+msac.cnt]
++    xor           t3d, t3d
++    lzcnt         t3w, t2w
++    shlx          t2d, t2d, t3d
++    shlx           t4, t4, t3
++    mov [t0+msac.rng], t2d
++    sub           t1d, t3d
++    jae .end
++    mov            t2, [t0+msac.buf]
++    mov            t5, [t0+msac.end]
++    lea            t3, [t2+8]
++    sub            t3, t5
++    ja .refill_eob
++    mov            t5, [t2]
++    lea           t3d, [t1+16-64]
++    not            t5
++    bswap          t5
++    shrx           t5, t5, t3
++    neg           t3d
++    shr           t3d, 3
++    or             t4, t5
++.refill_end:
++    add            t2, t3
++    lea           t1d, [t1+t3*8]
++    mov [t0+msac.buf], t2
++.end:
++    mov [t0+msac.cnt], t1d
++    mov [t0+msac.dif], t4
++    RET
++.pad_with_ones:
++    lea           t2d, [t1+16]
++    mov            t3, -1
++    shrx           t3, t3, t2
++    or             t4, t3
++    jmp .end
++.refill_eob:
++    cmp            t2, t5
++    jae .pad_with_ones
++    mov            t5, [t5-8]
++    shl           t3d, 3
++    shrx           t5, t5, t3
++    lea           t3d, [t1+16-64]
++    not            t5
++    bswap          t5
++    shrx           t5, t5, t3
++    neg           t3d
++    or             t4, t5
++    mov           t5d, [t0+msac.end]
++    shr           t3d, 3
++    sub           t5d, t2d
++    cmp           t3d, t5d
++    cmovae        t3d, t5d
++    jmp .refill_end
+ %endif
+diff --git a/src/x86/msac.h b/src/x86/msac.h
+index 06bf746..1be761a 100644
+--- a/src/x86/msac.h
++++ b/src/x86/msac.h
+@@ -36,14 +36,28 @@ unsigned dav1d_msac_decode_symbol_adapt8_sse2(MsacContext *s, uint16_t *cdf,
+                                               size_t n_symbols);
+ unsigned dav1d_msac_decode_symbol_adapt16_sse2(MsacContext *s, uint16_t *cdf,
+                                                size_t n_symbols);
++unsigned dav1d_msac_decode_symbol_adapt4_avx2(MsacContext *s, uint16_t *cdf,
++                                              size_t n_symbols);
++unsigned dav1d_msac_decode_symbol_adapt8_avx2(MsacContext *s, uint16_t *cdf,
++                                              size_t n_symbols);
+ unsigned dav1d_msac_decode_symbol_adapt16_avx2(MsacContext *s, uint16_t *cdf,
+                                                size_t n_symbols);
+ unsigned dav1d_msac_decode_bool_adapt_sse2(MsacContext *s, uint16_t *cdf);
+ unsigned dav1d_msac_decode_bool_equi_sse2(MsacContext *s);
+ unsigned dav1d_msac_decode_bool_sse2(MsacContext *s, unsigned f);
+ unsigned dav1d_msac_decode_hi_tok_sse2(MsacContext *s, uint16_t *cdf);
++unsigned dav1d_msac_decode_hi_tok_avx2(MsacContext *s, uint16_t *cdf);
+ 
+-#if ARCH_X86_64 || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
++#if ARCH_X86_64
++extern unsigned (*dav1d_msac_decode_symbol_adapt4_fn)(MsacContext *s, uint16_t *cdf,
++                                                      size_t n_symbols);
++extern unsigned (*dav1d_msac_decode_symbol_adapt8_fn)(MsacContext *s, uint16_t *cdf,
++                                                      size_t n_symbols);
++extern unsigned (*dav1d_msac_decode_hi_tok_fn)(MsacContext *s, uint16_t *cdf);
++#define dav1d_msac_decode_symbol_adapt4  dav1d_msac_decode_symbol_adapt4_fn
++#define dav1d_msac_decode_symbol_adapt8  dav1d_msac_decode_symbol_adapt8_fn
++#define dav1d_msac_decode_hi_tok         dav1d_msac_decode_hi_tok_fn
++#elif defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+ #define dav1d_msac_decode_symbol_adapt4  dav1d_msac_decode_symbol_adapt4_sse2
+ #define dav1d_msac_decode_symbol_adapt8  dav1d_msac_decode_symbol_adapt8_sse2
+ #define dav1d_msac_decode_hi_tok         dav1d_msac_decode_hi_tok_sse2
+@@ -63,12 +77,20 @@ unsigned dav1d_msac_decode_hi_tok_sse2(MsacContext *s, uint16_t *cdf);
+ static ALWAYS_INLINE void msac_init_x86(MsacContext *const s) {
+     const unsigned flags = dav1d_get_cpu_flags();
+ 
+-    if (flags & DAV1D_X86_CPU_FLAG_SSE2) {
+-        s->symbol_adapt16 = dav1d_msac_decode_symbol_adapt16_sse2;
+-    }
+-
+     if (flags & DAV1D_X86_CPU_FLAG_AVX2) {
+         s->symbol_adapt16 = dav1d_msac_decode_symbol_adapt16_avx2;
++        if (dav1d_msac_decode_symbol_adapt4_fn != dav1d_msac_decode_symbol_adapt4_avx2) {
++            dav1d_msac_decode_symbol_adapt4_fn = dav1d_msac_decode_symbol_adapt4_avx2;
++            dav1d_msac_decode_symbol_adapt8_fn = dav1d_msac_decode_symbol_adapt8_avx2;
++            dav1d_msac_decode_hi_tok_fn        = dav1d_msac_decode_hi_tok_avx2;
++        }
++    } else if (flags & DAV1D_X86_CPU_FLAG_SSE2) {
++        s->symbol_adapt16 = dav1d_msac_decode_symbol_adapt16_sse2;
++        if (dav1d_msac_decode_symbol_adapt4_fn != dav1d_msac_decode_symbol_adapt4_sse2) {
++            dav1d_msac_decode_symbol_adapt4_fn = dav1d_msac_decode_symbol_adapt4_sse2;
++            dav1d_msac_decode_symbol_adapt8_fn = dav1d_msac_decode_symbol_adapt8_sse2;
++            dav1d_msac_decode_hi_tok_fn        = dav1d_msac_decode_hi_tok_sse2;
++        }
+     }
+ }
+ 

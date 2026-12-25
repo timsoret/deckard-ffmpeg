@@ -1,0 +1,1204 @@
+diff --git a/src/arm/64/mc16.S b/src/arm/64/mc16.S
+index 9b3c7169..20b068c7 100644
+--- a/src/arm/64/mc16.S
++++ b/src/arm/64/mc16.S
+@@ -1559,6 +1559,377 @@ endfunc
+ #define SMOOTH  ((1*15<<7)|4*15)
+ #define SHARP   ((2*15<<7)|3*15)
+ 
++
++// Inlined 2-row horizontal 6tap filter (100% vector-by-vector smull/smlal using v8..v13, immediate rshrn)
++.macro hv16_h2_6tap sr2, src, s_strd, dst0, dst1, hsh
++        ldp             q4,  q5,  [\sr2]
++        add             \sr2, \sr2, \s_strd
++        ldp             q6,  q7,  [\src]
++        add             \src, \src, \s_strd
++        smull           v25.4s,  v4.4h,  v8.4h
++        smull2          v26.4s,  v4.8h,  v8.8h
++        smull           v27.4s,  v6.4h,  v8.4h
++        smull2          v28.4s,  v6.8h,  v8.8h
++        ext             v2.16b,  v4.16b, v5.16b, #2
++        ext             v3.16b,  v6.16b, v7.16b, #2
++        smlal           v25.4s,  v2.4h,  v9.4h
++        smlal2          v26.4s,  v2.8h,  v9.8h
++        smlal           v27.4s,  v3.4h,  v9.4h
++        smlal2          v28.4s,  v3.8h,  v9.8h
++        ext             v2.16b,  v4.16b, v5.16b, #4
++        ext             v3.16b,  v6.16b, v7.16b, #4
++        smlal           v25.4s,  v2.4h,  v10.4h
++        smlal2          v26.4s,  v2.8h,  v10.8h
++        smlal           v27.4s,  v3.4h,  v10.4h
++        smlal2          v28.4s,  v3.8h,  v10.8h
++        ext             v2.16b,  v4.16b, v5.16b, #6
++        ext             v3.16b,  v6.16b, v7.16b, #6
++        smlal           v25.4s,  v2.4h,  v11.4h
++        smlal2          v26.4s,  v2.8h,  v11.8h
++        smlal           v27.4s,  v3.4h,  v11.4h
++        smlal2          v28.4s,  v3.8h,  v11.8h
++        ext             v2.16b,  v4.16b, v5.16b, #8
++        ext             v3.16b,  v6.16b, v7.16b, #8
++        smlal           v25.4s,  v2.4h,  v12.4h
++        smlal2          v26.4s,  v2.8h,  v12.8h
++        smlal           v27.4s,  v3.4h,  v12.4h
++        smlal2          v28.4s,  v3.8h,  v12.8h
++        ext             v2.16b,  v4.16b, v5.16b, #10
++        ext             v3.16b,  v6.16b, v7.16b, #10
++        smlal           v25.4s,  v2.4h,  v13.4h
++        smlal2          v26.4s,  v2.8h,  v13.8h
++        smlal           v27.4s,  v3.4h,  v13.4h
++        smlal2          v28.4s,  v3.8h,  v13.8h
++        rshrn           \dst0\().4h, v25.4s, #\hsh
++        rshrn2          \dst0\().8h, v26.4s, #\hsh
++        rshrn           \dst1\().4h, v27.4s, #\hsh
++        rshrn2          \dst1\().8h, v28.4s, #\hsh
++.endm
++
++// Inlined 2-row vertical 6tap filter (100% vector-by-vector smull/smlal using v14..v17, v29, v30)
++.macro hv16_v2_6tap type, dst, ds2, d_strd, vsh, r0, r1, r2, r3, r4, r5, r6
++        smull           v2.4s,   \r0\().4h, v14.4h
++        smull2          v3.4s,   \r0\().8h, v14.8h
++        smull           v4.4s,   \r1\().4h, v14.4h
++        smull2          v5.4s,   \r1\().8h, v14.8h
++        smlal           v2.4s,   \r1\().4h, v15.4h
++        smlal2          v3.4s,   \r1\().8h, v15.8h
++        smlal           v4.4s,   \r2\().4h, v15.4h
++        smlal2          v5.4s,   \r2\().8h, v15.8h
++        smlal           v2.4s,   \r2\().4h, v16.4h
++        smlal2          v3.4s,   \r2\().8h, v16.8h
++        smlal           v4.4s,   \r3\().4h, v16.4h
++        smlal2          v5.4s,   \r3\().8h, v16.8h
++        smlal           v2.4s,   \r3\().4h, v17.4h
++        smlal2          v3.4s,   \r3\().8h, v17.8h
++        smlal           v4.4s,   \r4\().4h, v17.4h
++        smlal2          v5.4s,   \r4\().8h, v17.8h
++        smlal           v2.4s,   \r4\().4h, v29.4h
++        smlal2          v3.4s,   \r4\().8h, v29.8h
++        smlal           v4.4s,   \r5\().4h, v29.4h
++        smlal2          v5.4s,   \r5\().8h, v29.8h
++        smlal           v2.4s,   \r5\().4h, v30.4h
++        smlal2          v3.4s,   \r5\().8h, v30.8h
++        smlal           v4.4s,   \r6\().4h, v30.4h
++        smlal2          v5.4s,   \r6\().8h, v30.8h
++.ifc \type, put
++        sqrshrun        v2.4h,   v2.4s,  #\vsh
++        sqrshrun2       v2.8h,   v3.4s,  #\vsh
++        sqrshrun        v4.4h,   v4.4s,  #\vsh
++        sqrshrun2       v4.8h,   v5.4s,  #\vsh
++        umin            v2.8h,   v2.8h,  v31.8h
++        umin            v4.8h,   v4.8h,  v31.8h
++.else
++        rshrn           v2.4h,   v2.4s,  #6
++        rshrn2          v2.8h,   v3.4s,  #6
++        rshrn           v4.4h,   v4.4s,  #6
++        rshrn2          v4.8h,   v5.4s,  #6
++        sub             v2.8h,   v2.8h,  v31.8h
++        sub             v4.8h,   v4.8h,  v31.8h
++.endif
++        str             q2,      [\dst]
++        str             q4,      [\ds2]
++        add             \dst,    \dst,   \d_strd
++        add             \ds2,    \ds2,   \d_strd
++.endm
++
++// Fused register-resident 6tap HV (w>=8, h>=6): 4-step (8-row) zero-mov unroll!
++.macro hv16_fused_6tap_body type, dst, d_strd, src, s_strd, w, h, my, ds2, sr2, hsh, vsh
++        .align 4
++168:
++        add             \ds2, \dst, \d_strd
++        add             \sr2, \src, \s_strd
++        mov             x11,  \dst                      // save col dst
++        mov             x12,  \src                      // save col src
++        lsl             x13,  \d_strd, #1               // 2 * d_strd
++        lsl             x14,  \s_strd, #1               // 2 * s_strd
++        mov             \h,   \my
++
++        // Row 0 -> v18
++        ldp             q4,  q5,  [\src]
++        add             \src, \src, x14
++        smull           v25.4s,  v4.4h,  v8.4h
++        smull2          v26.4s,  v4.8h,  v8.8h
++        ext             v2.16b,  v4.16b, v5.16b, #2
++        smlal           v25.4s,  v2.4h,  v9.4h
++        smlal2          v26.4s,  v2.8h,  v9.8h
++        ext             v2.16b,  v4.16b, v5.16b, #4
++        smlal           v25.4s,  v2.4h,  v10.4h
++        smlal2          v26.4s,  v2.8h,  v10.8h
++        ext             v2.16b,  v4.16b, v5.16b, #6
++        smlal           v25.4s,  v2.4h,  v11.4h
++        smlal2          v26.4s,  v2.8h,  v11.8h
++        ext             v2.16b,  v4.16b, v5.16b, #8
++        smlal           v25.4s,  v2.4h,  v12.4h
++        smlal2          v26.4s,  v2.8h,  v12.8h
++        ext             v2.16b,  v4.16b, v5.16b, #10
++        smlal           v25.4s,  v2.4h,  v13.4h
++        smlal2          v26.4s,  v2.8h,  v13.8h
++        rshrn           v18.4h,  v25.4s, #\hsh
++        rshrn2          v18.8h,  v26.4s, #\hsh
++
++        // Rows 1..4 -> v19..v22
++        hv16_h2_6tap    \sr2, \src, x14, v19, v20, \hsh
++        hv16_h2_6tap    \sr2, \src, x14, v21, v22, \hsh
++
++        cmp             \h, #8
++        b.lt            12f
++
++        .align 4
++11:
++        hv16_h2_6tap    \sr2, \src, x14, v23, v24, \hsh
++        hv16_v2_6tap    \type, \dst, \ds2, x13, \vsh, v18, v19, v20, v21, v22, v23, v24
++        hv16_h2_6tap    \sr2, \src, x14, v0,  v18, \hsh
++        hv16_v2_6tap    \type, \dst, \ds2, x13, \vsh, v20, v21, v22, v23, v24, v0,  v18
++        hv16_h2_6tap    \sr2, \src, x14, v19, v20, \hsh
++        hv16_v2_6tap    \type, \dst, \ds2, x13, \vsh, v22, v23, v24, v0,  v18, v19, v20
++        hv16_h2_6tap    \sr2, \src, x14, v21, v22, \hsh
++        hv16_v2_6tap    \type, \dst, \ds2, x13, \vsh, v24, v0,  v18, v19, v20, v21, v22
++        sub             \h, \h, #8
++        cmp             \h, #8
++        b.ge            11b
++
++12:
++        cbz             \h, 13f
++        hv16_h2_6tap    \sr2, \src, x14, v23, v24, \hsh
++        hv16_v2_6tap    \type, \dst, \ds2, x13, \vsh, v18, v19, v20, v21, v22, v23, v24
++        subs            \h, \h, #2
++        b.le            13f
++        hv16_h2_6tap    \sr2, \src, x14, v0,  v18, \hsh
++        hv16_v2_6tap    \type, \dst, \ds2, x13, \vsh, v20, v21, v22, v23, v24, v0,  v18
++        subs            \h, \h, #2
++        b.le            13f
++        hv16_h2_6tap    \sr2, \src, x14, v19, v20, \hsh
++        hv16_v2_6tap    \type, \dst, \ds2, x13, \vsh, v22, v23, v24, v0,  v18, v19, v20
++
++13:
++        subs            \w, \w, #8
++        b.le            14f
++        add             \dst, x11, #16
++        add             \src, x12, #16
++        b               168b
++14:
++        ldp             d14, d15, [sp, #48]
++        ldp             d12, d13, [sp, #32]
++        ldp             d10, d11, [sp, #16]
++        ldp             d8,  d9,  [sp], #64
++        ret
++.endm
++
++// Inlined 2-row horizontal 8tap filter (immediate rshrn, pre-dupped fh[2..5] in v1,v29,v30? No, use v0.h[0..7] or v1/v29/v30)
++.macro hv16_h2_8tap sr2, src, s_strd, dst0, dst1, hsh
++        ldp             q4,  q5,  [\sr2]
++        add             \sr2, \sr2, \s_strd
++        ldp             q6,  q7,  [\src]
++        add             \src, \src, \s_strd
++        smull           v25.4s,  v4.4h,  v0.h[0]
++        smull2          v26.4s,  v4.8h,  v0.h[0]
++        smull           v27.4s,  v6.4h,  v0.h[0]
++        smull2          v28.4s,  v6.8h,  v0.h[0]
++        ext             v2.16b,  v4.16b, v5.16b, #2
++        ext             v3.16b,  v6.16b, v7.16b, #2
++        smlal           v25.4s,  v2.4h,  v0.h[1]
++        smlal2          v26.4s,  v2.8h,  v0.h[1]
++        smlal           v27.4s,  v3.4h,  v0.h[1]
++        smlal2          v28.4s,  v3.8h,  v0.h[1]
++        ext             v2.16b,  v4.16b, v5.16b, #4
++        ext             v3.16b,  v6.16b, v7.16b, #4
++        smlal           v25.4s,  v2.4h,  v1.4h
++        smlal2          v26.4s,  v2.8h,  v1.8h
++        smlal           v27.4s,  v3.4h,  v1.4h
++        smlal2          v28.4s,  v3.8h,  v1.8h
++        ext             v2.16b,  v4.16b, v5.16b, #6
++        ext             v3.16b,  v6.16b, v7.16b, #6
++        smlal           v25.4s,  v2.4h,  v29.4h
++        smlal2          v26.4s,  v2.8h,  v29.8h
++        smlal           v27.4s,  v3.4h,  v29.4h
++        smlal2          v28.4s,  v3.8h,  v29.8h
++        ext             v2.16b,  v4.16b, v5.16b, #8
++        ext             v3.16b,  v6.16b, v7.16b, #8
++        smlal           v25.4s,  v2.4h,  v30.4h
++        smlal2          v26.4s,  v2.8h,  v30.8h
++        smlal           v27.4s,  v3.4h,  v30.4h
++        smlal2          v28.4s,  v3.8h,  v30.8h
++        ext             v2.16b,  v4.16b, v5.16b, #10
++        ext             v3.16b,  v6.16b, v7.16b, #10
++        smlal           v25.4s,  v2.4h,  v0.h[5]
++        smlal2          v26.4s,  v2.8h,  v0.h[5]
++        smlal           v27.4s,  v3.4h,  v0.h[5]
++        smlal2          v28.4s,  v3.8h,  v0.h[5]
++        ext             v2.16b,  v4.16b, v5.16b, #12
++        ext             v3.16b,  v6.16b, v7.16b, #12
++        smlal           v25.4s,  v2.4h,  v0.h[6]
++        smlal2          v26.4s,  v2.8h,  v0.h[6]
++        smlal           v27.4s,  v3.4h,  v0.h[6]
++        smlal2          v28.4s,  v3.8h,  v0.h[6]
++        ext             v2.16b,  v4.16b, v5.16b, #14
++        ext             v3.16b,  v6.16b, v7.16b, #14
++        smlal           v25.4s,  v2.4h,  v0.h[7]
++        smlal2          v26.4s,  v2.8h,  v0.h[7]
++        smlal           v27.4s,  v3.4h,  v0.h[7]
++        smlal2          v28.4s,  v3.8h,  v0.h[7]
++        rshrn           \dst0\().4h, v25.4s, #\hsh
++        rshrn2          \dst0\().8h, v26.4s, #\hsh
++        rshrn           \dst1\().4h, v27.4s, #\hsh
++        rshrn2          \dst1\().8h, v28.4s, #\hsh
++.endm
++
++// Inlined 2-row vertical 8tap filter (100% vector-by-vector smull/smlal using v8..v15)
++.macro hv16_v2_8tap type, dst, ds2, d_strd, vsh, r0, r1, r2, r3, r4, r5, r6, r7, r8
++        smull           v2.4s,   \r0\().4h, v8.4h
++        smull2          v3.4s,   \r0\().8h, v8.8h
++        smull           v4.4s,   \r1\().4h, v8.4h
++        smull2          v5.4s,   \r1\().8h, v8.8h
++        smlal           v2.4s,   \r1\().4h, v9.4h
++        smlal2          v3.4s,   \r1\().8h, v9.8h
++        smlal           v4.4s,   \r2\().4h, v9.4h
++        smlal2          v5.4s,   \r2\().8h, v9.8h
++        smlal           v2.4s,   \r2\().4h, v10.4h
++        smlal2          v3.4s,   \r2\().8h, v10.8h
++        smlal           v4.4s,   \r3\().4h, v10.4h
++        smlal2          v5.4s,   \r3\().8h, v10.8h
++        smlal           v2.4s,   \r3\().4h, v11.4h
++        smlal2          v3.4s,   \r3\().8h, v11.8h
++        smlal           v4.4s,   \r4\().4h, v11.4h
++        smlal2          v5.4s,   \r4\().8h, v11.8h
++        smlal           v2.4s,   \r4\().4h, v12.4h
++        smlal2          v3.4s,   \r4\().8h, v12.8h
++        smlal           v4.4s,   \r5\().4h, v12.4h
++        smlal2          v5.4s,   \r5\().8h, v12.8h
++        smlal           v2.4s,   \r5\().4h, v13.4h
++        smlal2          v3.4s,   \r5\().8h, v13.8h
++        smlal           v4.4s,   \r6\().4h, v13.4h
++        smlal2          v5.4s,   \r6\().8h, v13.8h
++        smlal           v2.4s,   \r6\().4h, v14.4h
++        smlal2          v3.4s,   \r6\().8h, v14.8h
++        smlal           v4.4s,   \r7\().4h, v14.4h
++        smlal2          v5.4s,   \r7\().8h, v14.8h
++        smlal           v2.4s,   \r7\().4h, v15.4h
++        smlal2          v3.4s,   \r7\().8h, v15.8h
++        smlal           v4.4s,   \r8\().4h, v15.4h
++        smlal2          v5.4s,   \r8\().8h, v15.8h
++.ifc \type, put
++        sqrshrun        v2.4h,   v2.4s,  #\vsh
++        sqrshrun2       v2.8h,   v3.4s,  #\vsh
++        sqrshrun        v4.4h,   v4.4s,  #\vsh
++        sqrshrun2       v4.8h,   v5.4s,  #\vsh
++        umin            v2.8h,   v2.8h,  v31.8h
++        umin            v4.8h,   v4.8h,  v31.8h
++.else
++        rshrn           v2.4h,   v2.4s,  #6
++        rshrn2          v2.8h,   v3.4s,  #6
++        rshrn           v4.4h,   v4.4s,  #6
++        rshrn2          v4.8h,   v5.4s,  #6
++        sub             v2.8h,   v2.8h,  v31.8h
++        sub             v4.8h,   v4.8h,  v31.8h
++.endif
++        str             q2,      [\dst]
++        str             q4,      [\ds2]
++        add             \dst,    \dst,   \d_strd
++        add             \ds2,    \ds2,   \d_strd
++.endm
++
++// Fused register-resident 8tap HV (w>=8, h>=6): 2x unrolled, 100% vector-by-vector V, zero bl!
++.macro hv16_fused_8tap_body type, dst, d_strd, src, s_strd, w, h, my, ds2, sr2, hsh, vsh
++        .align 4
++168:
++        add             \ds2, \dst, \d_strd
++        add             \sr2, \src, \s_strd
++        mov             x11,  \dst
++        mov             x12,  \src
++        lsl             x13,  \d_strd, #1
++        lsl             x14,  \s_strd, #1
++        mov             \h,   \my
++
++        // Row 0 -> v16
++        ldp             q4,  q5,  [\src]
++        add             \src, \src, x14
++        smull           v25.4s,  v4.4h,  v0.h[0]
++        smull2          v26.4s,  v4.8h,  v0.h[0]
++        ext             v2.16b,  v4.16b, v5.16b, #2
++        smlal           v25.4s,  v2.4h,  v0.h[1]
++        smlal2          v26.4s,  v2.8h,  v0.h[1]
++        ext             v2.16b,  v4.16b, v5.16b, #4
++        smlal           v25.4s,  v2.4h,  v1.4h
++        smlal2          v26.4s,  v2.8h,  v1.8h
++        ext             v2.16b,  v4.16b, v5.16b, #6
++        smlal           v25.4s,  v2.4h,  v29.4h
++        smlal2          v26.4s,  v2.8h,  v29.8h
++        ext             v2.16b,  v4.16b, v5.16b, #8
++        smlal           v25.4s,  v2.4h,  v30.4h
++        smlal2          v26.4s,  v2.8h,  v30.8h
++        ext             v2.16b,  v4.16b, v5.16b, #10
++        smlal           v25.4s,  v2.4h,  v0.h[5]
++        smlal2          v26.4s,  v2.8h,  v0.h[5]
++        ext             v2.16b,  v4.16b, v5.16b, #12
++        smlal           v25.4s,  v2.4h,  v0.h[6]
++        smlal2          v26.4s,  v2.8h,  v0.h[6]
++        ext             v2.16b,  v4.16b, v5.16b, #14
++        smlal           v25.4s,  v2.4h,  v0.h[7]
++        smlal2          v26.4s,  v2.8h,  v0.h[7]
++        rshrn           v16.4h,  v25.4s, #\hsh
++        rshrn2          v16.8h,  v26.4s, #\hsh
++
++        // Rows 1..6 -> v17..v22
++        hv16_h2_8tap    \sr2, \src, x14, v17, v18, \hsh
++        hv16_h2_8tap    \sr2, \src, x14, v19, v20, \hsh
++        hv16_h2_8tap    \sr2, \src, x14, v21, v22, \hsh
++
++        .align 4
++11:
++        hv16_h2_8tap    \sr2, \src, x14, v23, v24, \hsh
++        hv16_v2_8tap    \type, \dst, \ds2, x13, \vsh, v16, v17, v18, v19, v20, v21, v22, v23, v24
++        subs            \h, \h, #2
++        b.le            13f
++        hv16_h2_8tap    \sr2, \src, x14, v16, v17, \hsh
++        hv16_v2_8tap    \type, \dst, \ds2, x13, \vsh, v18, v19, v20, v21, v22, v23, v24, v16, v17
++        subs            \h, \h, #2
++        b.le            13f
++        mov             v25.16b, v16.16b
++        mov             v26.16b, v17.16b
++        mov             v16.16b, v20.16b
++        mov             v17.16b, v21.16b
++        mov             v18.16b, v22.16b
++        mov             v19.16b, v23.16b
++        mov             v20.16b, v24.16b
++        mov             v21.16b, v25.16b
++        mov             v22.16b, v26.16b
++        b               11b
++
++13:
++        subs            \w, \w, #8
++        b.le            14f
++        add             \dst, x11, #16
++        add             \src, x12, #16
++        b               168b
++14:
++        ldp             d14, d15, [sp, #48]
++        ldp             d12, d13, [sp, #32]
++        ldp             d10, d11, [sp, #16]
++        ldp             d8,  d9,  [sp], #64
++        ret
++.endm
++
+ .macro filter_fn type, dst, d_strd, src, s_strd, w, h, mx, my, bdmax, ds2, sr2, taps
+ function \type\()_\taps\()_neon
+ .ifc \bdmax, w8
+@@ -2599,181 +2970,67 @@ L(\type\()_\taps\()_filter_4):
+         add             \dst,  \dst,  #16
+         b               164b
+ 
+-880:    // 8x8, 8x16, ..., 16x8, ..., 32x8, ... hv
++880:    // 8x8, 8x16, ..., 16x8, ..., 32x8, ..., 64x*, 128x* hv
+ 640:
+ 1280:
+         AARCH64_VALID_JUMP_TARGET
++        stp             d8,  d9,  [sp, #-64]!
++        stp             d10, d11, [sp, #16]
++        stp             d12, d13, [sp, #32]
++        stp             d14, d15, [sp, #48]
+         ld1             {v0.8b},  [x(\mx)]
+         ld1             {v1.8b},  [x(\my)]
++.ifc \type, prep
++        mov             v31.16b,  v29.16b               // PREP_BIAS
++.endif
+ .ifc \taps, 6tap
+         sub             \src,  \src,  #4
++        sub             \src,  \src,  \s_strd, lsl #1
++        sxtl            v0.8h,   v0.8b
++        sxtl            v1.8h,   v1.8b
++        dup             v8.8h,   v0.h[1]
++        dup             v9.8h,   v0.h[2]
++        dup             v10.8h,  v0.h[3]
++        dup             v11.8h,  v0.h[4]
++        dup             v12.8h,  v0.h[5]
++        dup             v13.8h,  v0.h[6]
++        dup             v14.8h,  v1.h[1]
++        dup             v15.8h,  v1.h[2]
++        dup             v16.8h,  v1.h[3]
++        dup             v17.8h,  v1.h[4]
++        dup             v29.8h,  v1.h[5]
++        dup             v30.8h,  v1.h[6]
++        mov             \my,  \h
++        cmp             \bdmax, #4
++        b.ne            L(\type\()_\taps\()_hv12)
++        hv16_fused_6tap_body \type, \dst, \d_strd, \src, \s_strd, \w, \h, \my, \ds2, \sr2, 2, 10
++L(\type\()_\taps\()_hv12):
++        hv16_fused_6tap_body \type, \dst, \d_strd, \src, \s_strd, \w, \h, \my, \ds2, \sr2, 4, 8
+ .else
+         sub             \src,  \src,  #6
+         sub             \src,  \src,  \s_strd
+-.endif
+         sub             \src,  \src,  \s_strd, lsl #1
+         sxtl            v0.8h,   v0.8b
+         sxtl            v1.8h,   v1.8b
+-        mov             x15, x30
+-        mov             \my, \h
+-
+-168:
+-        add             \ds2,  \dst,  \d_strd
+-        add             \sr2,  \src,  \s_strd
+-        lsl             \d_strd, \d_strd, #1
+-        lsl             \s_strd, \s_strd, #1
+-
+-        ld1             {v27.8h, v28.8h},  [\src], \s_strd
+-.ifc \taps, 6tap
+-        smull           v24.4s,  v27.4h,  v0.h[1]
+-        smull2          v25.4s,  v27.8h,  v0.h[1]
+-    .irpc i, 23456
+-        ext             v26.16b, v27.16b, v28.16b, #(2*\i-2)
+-        smlal           v24.4s,  v26.4h,  v0.h[\i]
+-        smlal2          v25.4s,  v26.8h,  v0.h[\i]
+-    .endr
+-.else   // 8tap
+-        smull           v24.4s,  v27.4h,  v0.h[0]
+-        smull2          v25.4s,  v27.8h,  v0.h[0]
+-    .irpc i, 1234567
+-        ext             v26.16b, v27.16b, v28.16b, #(2*\i)
+-        smlal           v24.4s,  v26.4h,  v0.h[\i]
+-        smlal2          v25.4s,  v26.8h,  v0.h[\i]
+-    .endr
+-.endif
+-        srshl           v24.4s,  v24.4s,  v30.4s // -(6-intermediate_bits)
+-        srshl           v25.4s,  v25.4s,  v30.4s // -(6-intermediate_bits)
+-        // The intermediates from the horizontal pass fit in 16 bit without
+-        // any bias; we could just as well keep them as .4s, but narrowing
+-        // them to .4h gives a significant speedup on out of order cores
+-        // (at the cost of a smaller slowdown on in-order cores such as A53),
+-        // and conserves register space (no need to clobber v8-v15).
+-.ifc \taps, 6tap
+-        uzp1            v18.8h,  v24.8h,  v25.8h // Same as xtn, xtn2
+-.else
+-        uzp1            v16.8h,  v24.8h,  v25.8h // Same as xtn, xtn2
+-
+-        bl              L(\type\()_\taps\()_filter_8)
+-        mov             v17.16b, v23.16b
+-        mov             v18.16b, v24.16b
++        dup             v8.8h,   v1.h[0]
++        dup             v9.8h,   v1.h[1]
++        dup             v10.8h,  v1.h[2]
++        dup             v11.8h,  v1.h[3]
++        dup             v12.8h,  v1.h[4]
++        dup             v13.8h,  v1.h[5]
++        dup             v14.8h,  v1.h[6]
++        dup             v15.8h,  v1.h[7]
++        dup             v1.8h,   v0.h[2]
++        dup             v29.8h,  v0.h[3]
++        dup             v30.8h,  v0.h[4]
++        mov             \my,  \h
++        cmp             \bdmax, #4
++        b.ne            L(\type\()_\taps\()_hv12)
++        hv16_fused_8tap_body \type, \dst, \d_strd, \src, \s_strd, \w, \h, \my, \ds2, \sr2, 2, 10
++L(\type\()_\taps\()_hv12):
++        hv16_fused_8tap_body \type, \dst, \d_strd, \src, \s_strd, \w, \h, \my, \ds2, \sr2, 4, 8
+ .endif
+-        bl              L(\type\()_\taps\()_filter_8)
+-        mov             v19.16b, v23.16b
+-        mov             v20.16b, v24.16b
+-        bl              L(\type\()_\taps\()_filter_8)
+-        mov             v21.16b, v23.16b
+-        mov             v22.16b, v24.16b
+ 
+-88:
+-.ifc \taps, 6tap
+-        smull           v2.4s,   v18.4h,  v1.h[1]
+-        smull2          v3.4s,   v18.8h,  v1.h[1]
+-        bl              L(\type\()_\taps\()_filter_8)
+-        smull           v4.4s,   v19.4h,  v1.h[1]
+-        smull2          v5.4s,   v19.8h,  v1.h[1]
+-        smlal           v2.4s,   v19.4h,  v1.h[2]
+-        smlal2          v3.4s,   v19.8h,  v1.h[2]
+-        smlal           v4.4s,   v20.4h,  v1.h[2]
+-        smlal2          v5.4s,   v20.8h,  v1.h[2]
+-        smlal           v2.4s,   v20.4h,  v1.h[3]
+-        smlal2          v3.4s,   v20.8h,  v1.h[3]
+-        smlal           v4.4s,   v21.4h,  v1.h[3]
+-        smlal2          v5.4s,   v21.8h,  v1.h[3]
+-        smlal           v2.4s,   v21.4h,  v1.h[4]
+-        smlal2          v3.4s,   v21.8h,  v1.h[4]
+-        smlal           v4.4s,   v22.4h,  v1.h[4]
+-        smlal2          v5.4s,   v22.8h,  v1.h[4]
+-        smlal           v2.4s,   v22.4h,  v1.h[5]
+-        smlal2          v3.4s,   v22.8h,  v1.h[5]
+-        smlal           v4.4s,   v23.4h,  v1.h[5]
+-        smlal2          v5.4s,   v23.8h,  v1.h[5]
+-        smlal           v2.4s,   v23.4h,  v1.h[6]
+-        smlal2          v3.4s,   v23.8h,  v1.h[6]
+-        smlal           v4.4s,   v24.4h,  v1.h[6]
+-        smlal2          v5.4s,   v24.8h,  v1.h[6]
+-.else   // 8tap
+-        smull           v2.4s,   v16.4h,  v1.h[0]
+-        smull2          v3.4s,   v16.8h,  v1.h[0]
+-        bl              L(\type\()_\taps\()_filter_8)
+-        smull           v4.4s,   v17.4h,  v1.h[0]
+-        smull2          v5.4s,   v17.8h,  v1.h[0]
+-        smlal           v2.4s,   v17.4h,  v1.h[1]
+-        smlal2          v3.4s,   v17.8h,  v1.h[1]
+-        smlal           v4.4s,   v18.4h,  v1.h[1]
+-        smlal2          v5.4s,   v18.8h,  v1.h[1]
+-        smlal           v2.4s,   v18.4h,  v1.h[2]
+-        smlal2          v3.4s,   v18.8h,  v1.h[2]
+-        smlal           v4.4s,   v19.4h,  v1.h[2]
+-        smlal2          v5.4s,   v19.8h,  v1.h[2]
+-        smlal           v2.4s,   v19.4h,  v1.h[3]
+-        smlal2          v3.4s,   v19.8h,  v1.h[3]
+-        smlal           v4.4s,   v20.4h,  v1.h[3]
+-        smlal2          v5.4s,   v20.8h,  v1.h[3]
+-        smlal           v2.4s,   v20.4h,  v1.h[4]
+-        smlal2          v3.4s,   v20.8h,  v1.h[4]
+-        smlal           v4.4s,   v21.4h,  v1.h[4]
+-        smlal2          v5.4s,   v21.8h,  v1.h[4]
+-        smlal           v2.4s,   v21.4h,  v1.h[5]
+-        smlal2          v3.4s,   v21.8h,  v1.h[5]
+-        smlal           v4.4s,   v22.4h,  v1.h[5]
+-        smlal2          v5.4s,   v22.8h,  v1.h[5]
+-        smlal           v2.4s,   v22.4h,  v1.h[6]
+-        smlal2          v3.4s,   v22.8h,  v1.h[6]
+-        smlal           v4.4s,   v23.4h,  v1.h[6]
+-        smlal2          v5.4s,   v23.8h,  v1.h[6]
+-        smlal           v2.4s,   v23.4h,  v1.h[7]
+-        smlal2          v3.4s,   v23.8h,  v1.h[7]
+-        smlal           v4.4s,   v24.4h,  v1.h[7]
+-        smlal2          v5.4s,   v24.8h,  v1.h[7]
+-.endif
+-.ifc \type, put
+-        srshl           v2.4s,   v2.4s,   v29.4s // -(6+intermediate_bits)
+-        srshl           v3.4s,   v3.4s,   v29.4s // -(6+intermediate_bits)
+-        srshl           v4.4s,   v4.4s,   v29.4s // -(6+intermediate_bits)
+-        srshl           v5.4s,   v5.4s,   v29.4s // -(6+intermediate_bits)
+-        sqxtun          v2.4h,   v2.4s
+-        sqxtun2         v2.8h,   v3.4s
+-        sqxtun          v3.4h,   v4.4s
+-        sqxtun2         v3.8h,   v5.4s
+-        umin            v2.8h,   v2.8h,   v31.8h
+-        umin            v3.8h,   v3.8h,   v31.8h
+-.else
+-        rshrn           v2.4h,   v2.4s,   #6
+-        rshrn2          v2.8h,   v3.4s,   #6
+-        rshrn           v3.4h,   v4.4s,   #6
+-        rshrn2          v3.8h,   v5.4s,   #6
+-        sub             v2.8h,   v2.8h,   v29.8h // PREP_BIAS
+-        sub             v3.8h,   v3.8h,   v29.8h // PREP_BIAS
+-.endif
+-        subs            \h,  \h,  #2
+-        st1             {v2.8h}, [\dst], \d_strd
+-        st1             {v3.8h}, [\ds2], \d_strd
+-        b.le            9f
+-.ifc \taps, 8tap
+-        mov             v16.16b, v18.16b
+-        mov             v17.16b, v19.16b
+-.endif
+-        mov             v18.16b, v20.16b
+-        mov             v19.16b, v21.16b
+-        mov             v20.16b, v22.16b
+-        mov             v21.16b, v23.16b
+-        mov             v22.16b, v24.16b
+-        b               88b
+-9:
+-        subs            \w,  \w,  #8
+-        b.le            0f
+-        asr             \s_strd,  \s_strd,  #1
+-        asr             \d_strd,  \d_strd,  #1
+-        msub            \src,  \s_strd,  x(\my),  \src
+-        msub            \dst,  \d_strd,  x(\my),  \dst
+-        sub             \src,  \src,  \s_strd,  lsl #3
+-        mov             \h,  \my
+-        add             \src,  \src,  #16
+-        add             \dst,  \dst,  #16
+-.ifc \taps, 6tap
+-        add             \src,  \src,  \s_strd,  lsl #1
+-.endif
+-        b               168b
+ 0:
+         ret             x15
+ 
+@@ -3461,80 +3718,133 @@ filter_fn       prep,  x0, x8, x1, x2, w3, w4, w5, w6, w7, x9, x10, 6tap
+ filter_bilin_fn prep,  x0, x8, x1, x2, w3, w4, w5, w6, w7, x9, x10
+ 
+ 
+-.macro load_filter_row dst, src, inc
+-        asr             w13, \src, #10
+-        add             \src, \src, \inc
+-        ldr             \dst, [x11, w13, sxtw #3]
++// Load 8 filter rows into d0..d7 using 2-way parallel address generation
++.macro warp16_load_filters base_m, inc1, inc2
++        add             w12, \base_m, #512
++        add             w13, w12, \inc1
++        asr             w14, w12, #10
++        add             w12, w12, \inc2
++        ldr             d0,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        add             w13, w13, \inc2
++        ldr             d1,  [x11, w15, sxtw #3]
++        asr             w14, w12, #10
++        add             w12, w12, \inc2
++        ldr             d2,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        add             w13, w13, \inc2
++        ldr             d3,  [x11, w15, sxtw #3]
++        asr             w14, w12, #10
++        add             w12, w12, \inc2
++        ldr             d4,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        add             w13, w13, \inc2
++        ldr             d5,  [x11, w15, sxtw #3]
++        asr             w14, w12, #10
++        ldr             d6,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        ldr             d7,  [x11, w15, sxtw #3]
+ .endm
+ 
+-function warp_filter_horz_neon
+-        add             w12, w5,  #512
++// Inlined 16bpc transposed column-parallel horizontal warp filter -> \dst.8h
++.macro warp16_horz_neon dst, hsh
++        ldp             q16, q17, [x2]
++        add             x2,  x2,  x3
++        warp16_load_filters w5, w7, w16
++        add             w5,  w5,  w8
++        transpose_8x8b_xtl v0, v1, v2, v3, v4, v5, v6, v7, sxtl
+ 
+-        ld1             {v16.8h, v17.8h}, [x2], x3
++        ext             v20.16b, v16.16b, v17.16b, #2
++        smull           v18.4s,  v16.4h,  v0.4h
++        smull2          v19.4s,  v16.8h,  v0.8h
++        ext             v21.16b, v16.16b, v17.16b, #4
++        smlal           v18.4s,  v20.4h,  v1.4h
++        smlal2          v19.4s,  v20.8h,  v1.8h
++        ext             v22.16b, v16.16b, v17.16b, #6
++        smlal           v18.4s,  v21.4h,  v2.4h
++        smlal2          v19.4s,  v21.8h,  v2.8h
++        ext             v20.16b, v16.16b, v17.16b, #8
++        smlal           v18.4s,  v22.4h,  v3.4h
++        smlal2          v19.4s,  v22.8h,  v3.8h
++        ext             v21.16b, v16.16b, v17.16b, #10
++        smlal           v18.4s,  v20.4h,  v4.4h
++        smlal2          v19.4s,  v20.8h,  v4.8h
++        ext             v22.16b, v16.16b, v17.16b, #12
++        smlal           v18.4s,  v21.4h,  v5.4h
++        smlal2          v19.4s,  v21.8h,  v5.8h
++        ext             v20.16b, v16.16b, v17.16b, #14
++        smlal           v18.4s,  v22.4h,  v6.4h
++        smlal2          v19.4s,  v22.8h,  v6.8h
++        smlal           v18.4s,  v20.4h,  v7.4h
++        smlal2          v19.4s,  v20.8h,  v7.8h
++
++        rshrn           \dst\().4h, v18.4s, #\hsh
++        rshrn2          \dst\().8h, v19.4s, #\hsh
++.endm
+ 
+-        load_filter_row d0, w12, w7
+-        load_filter_row d1, w12, w7
+-        load_filter_row d2, w12, w7
+-        sxtl            v0.8h,   v0.8b
+-        load_filter_row d3, w12, w7
+-        sxtl            v1.8h,   v1.8b
+-        load_filter_row d4, w12, w7
+-        sxtl            v2.8h,   v2.8b
+-        load_filter_row d5, w12, w7
+-        sxtl            v3.8h,   v3.8b
+-        load_filter_row d6, w12, w7
+-        sxtl            v4.8h,   v4.8b
+-        load_filter_row d7, w12, w7
+-        sxtl            v5.8h,   v5.8b
+-        ext             v18.16b, v16.16b, v17.16b, #2*1
+-        smull           v8.4s,   v16.4h,  v0.4h
+-        smull2          v9.4s,   v16.8h,  v0.8h
+-        sxtl            v6.8h,   v6.8b
+-        ext             v19.16b, v16.16b, v17.16b, #2*2
+-        smull           v10.4s,  v18.4h,  v1.4h
+-        smull2          v11.4s,  v18.8h,  v1.8h
+-        sxtl            v7.8h,   v7.8b
+-        ext             v20.16b, v16.16b, v17.16b, #2*3
+-        smull           v0.4s,   v19.4h,  v2.4h
+-        smull2          v1.4s,   v19.8h,  v2.8h
+-        ext             v21.16b, v16.16b, v17.16b, #2*4
+-        addp            v8.4s,   v8.4s,   v9.4s
+-        smull           v2.4s,   v20.4h,  v3.4h
+-        smull2          v3.4s,   v20.8h,  v3.8h
+-        ext             v22.16b, v16.16b, v17.16b, #2*5
+-        addp            v9.4s,   v10.4s,  v11.4s
+-        smull           v10.4s,  v21.4h,  v4.4h
+-        smull2          v11.4s,  v21.8h,  v4.8h
+-        ext             v23.16b, v16.16b, v17.16b, #2*6
+-        addp            v0.4s,   v0.4s,   v1.4s
+-        smull           v18.4s,  v22.4h,  v5.4h
+-        smull2          v19.4s,  v22.8h,  v5.8h
+-        ext             v16.16b, v16.16b, v17.16b, #2*7
+-        addp            v1.4s,   v2.4s,   v3.4s
+-        addp            v2.4s,   v10.4s,  v11.4s
+-        smull           v20.4s,  v23.4h,  v6.4h
+-        smull2          v21.4s,  v23.8h,  v6.8h
+-        addp            v3.4s,   v18.4s,  v19.4s
+-        smull           v22.4s,  v16.4h,  v7.4h
+-        smull2          v23.4s,  v16.8h,  v7.8h
+-        addp            v4.4s,   v20.4s,  v21.4s
+-        addp            v5.4s,   v22.4s,  v23.4s
+-
+-        addp            v8.4s,   v8.4s,   v9.4s
+-        addp            v0.4s,   v0.4s,   v1.4s
+-        addp            v2.4s,   v2.4s,   v3.4s
+-        addp            v4.4s,   v4.4s,   v5.4s
+-
+-        addp            v16.4s,  v8.4s,   v0.4s
+-        addp            v17.4s,  v2.4s,   v4.4s
++// Inlined 16bpc vertical warp filter
++.macro warp16_vert_neon t, vsh, r0, r1, r2, r3, r4, r5, r6, r7
++        warp16_load_filters w6, w9, w17
++        add             w6,  w6,  w4
++        transpose_8x8b_xtl v0, v1, v2, v3, v4, v5, v6, v7, sxtl
+ 
+-        add             w5,  w5,  w8
++        smull           v18.4s,  \r0\().4h, v0.4h
++        smull2          v19.4s,  \r0\().8h, v0.8h
++        smlal           v18.4s,  \r1\().4h, v1.4h
++        smlal2          v19.4s,  \r1\().8h, v1.8h
++        smlal           v18.4s,  \r2\().4h, v2.4h
++        smlal2          v19.4s,  \r2\().8h, v2.8h
++        smlal           v18.4s,  \r3\().4h, v3.4h
++        smlal2          v19.4s,  \r3\().8h, v3.8h
++        smlal           v18.4s,  \r4\().4h, v4.4h
++        smlal2          v19.4s,  \r4\().8h, v4.8h
++        smlal           v18.4s,  \r5\().4h, v5.4h
++        smlal2          v19.4s,  \r5\().8h, v5.8h
++        smlal           v18.4s,  \r6\().4h, v6.4h
++        smlal2          v19.4s,  \r6\().8h, v6.8h
++        smlal           v18.4s,  \r7\().4h, v7.4h
++        smlal2          v19.4s,  \r7\().8h, v7.8h
+ 
+-        srshl           v16.4s,  v16.4s,  v14.4s // -(7 - intermediate_bits)
+-        srshl           v17.4s,  v17.4s,  v14.4s // -(7 - intermediate_bits)
++.ifb \t
++        sqrshrun        v18.4h,  v18.4s,   #\vsh
++        sqrshrun2       v18.8h,  v19.4s,   #\vsh
++        umin            v18.8h,  v18.8h,   v23.8h
++.else
++        rshrn           v18.4h,  v18.4s,   #7
++        rshrn2          v18.8h,  v19.4s,   #7
++        sub             v18.8h,  v18.8h,   v23.8h
++.endif
++        str             q18,     [x0]
++        add             x0,  x0,  x1
++.endm
+ 
++.macro warp16_body t, hsh, vsh
++        warp16_horz_neon v24, \hsh
++        warp16_horz_neon v25, \hsh
++        warp16_horz_neon v26, \hsh
++        warp16_horz_neon v27, \hsh
++        warp16_horz_neon v28, \hsh
++        warp16_horz_neon v29, \hsh
++        warp16_horz_neon v30, \hsh
++
++        warp16_horz_neon v31, \hsh
++        warp16_vert_neon \t, \vsh, v24, v25, v26, v27, v28, v29, v30, v31
++        warp16_horz_neon v24, \hsh
++        warp16_vert_neon \t, \vsh, v25, v26, v27, v28, v29, v30, v31, v24
++        warp16_horz_neon v25, \hsh
++        warp16_vert_neon \t, \vsh, v26, v27, v28, v29, v30, v31, v24, v25
++        warp16_horz_neon v26, \hsh
++        warp16_vert_neon \t, \vsh, v27, v28, v29, v30, v31, v24, v25, v26
++        warp16_horz_neon v27, \hsh
++        warp16_vert_neon \t, \vsh, v28, v29, v30, v31, v24, v25, v26, v27
++        warp16_horz_neon v28, \hsh
++        warp16_vert_neon \t, \vsh, v29, v30, v31, v24, v25, v26, v27, v28
++        warp16_horz_neon v29, \hsh
++        warp16_vert_neon \t, \vsh, v30, v31, v24, v25, v26, v27, v28, v29
++        warp16_horz_neon v30, \hsh
++        warp16_vert_neon \t, \vsh, v31, v24, v25, v26, v27, v28, v29, v30
+         ret
+-endfunc
++.endm
+ 
+ // void dav1d_warp_affine_8x8_16bpc_neon(
+ //         pixel *dst, const ptrdiff_t dst_stride,
+@@ -3543,129 +3853,31 @@ endfunc
+ //         const int bitdepth_max)
+ .macro warp t
+ function warp_affine_8x8\t\()_16bpc_neon, export=1
+-        stp             d8,  d9,  [sp, #-0x40]!
+-        stp             d10, d11, [sp, #0x10]
+-        stp             d12, d13, [sp, #0x20]
+-        stp             d14, d15, [sp, #0x30]
+-
++        mov             w10, w7
+ .ifb \t
+-        dup             v15.8h,  w7        // bitdepth_max
++        dup             v23.8h,  w7
+ .else
+-        movi            v15.8h,  #(PREP_BIAS >> 8), lsl #8
++        movi            v23.8h,  #(PREP_BIAS >> 8), lsl #8
+ .endif
+-        clz             w7,  w7
+-                                           // intermediate_bits = clz(bitdepth_max) - 18
+-.ifb \t
+-        sub             w8,  w7,  #11      // 7 + intermediate_bits = clz(bitdepth_max) - 18 + 7
+-.endif
+-        sub             w7,  w7,  #25      // -(7 - intermediate_bits)
+-.ifb \t
+-        neg             w8,  w8            // -(7 + intermediate_bits)
+-.endif
+-        dup             v14.4s,  w7        // -(7 - intermediate_bits)
+-.ifb \t
+-        dup             v13.4s,  w8        // -(7 + intermediate_bits)
+-.endif
+-
+         ldr             x4,  [x4]
+         sbfx            x7,  x4, #0,  #16
+         sbfx            x8,  x4, #16, #16
+         sbfx            x9,  x4, #32, #16
+         sbfx            x4,  x4, #48, #16
+-        mov             w10, #8
++        lsl             w16, w7, #1
++        lsl             w17, w9, #1
+         sub             x2,  x2,  x3, lsl #1
+         sub             x2,  x2,  x3
+         sub             x2,  x2,  #6
+         movrel          x11, X(mc_warp_filter), 64*8
+-        mov             x15, x30
+ .ifnb \t
+         lsl             x1,  x1,  #1
+ .endif
++        tbnz            w10, #10, L(warp16\t\()_12bpc)
++        warp16_body     \t, 3, 11
+ 
+-        bl              warp_filter_horz_neon
+-        uzp1            v24.8h,  v16.8h,  v17.8h // Same as xtn, xtn2
+-        bl              warp_filter_horz_neon
+-        uzp1            v25.8h,  v16.8h,  v17.8h // Ditto
+-        bl              warp_filter_horz_neon
+-        uzp1            v26.8h,  v16.8h,  v17.8h // Ditto
+-        bl              warp_filter_horz_neon
+-        uzp1            v27.8h,  v16.8h,  v17.8h // Ditto
+-        bl              warp_filter_horz_neon
+-        uzp1            v28.8h,  v16.8h,  v17.8h // Ditto
+-        bl              warp_filter_horz_neon
+-        uzp1            v29.8h,  v16.8h,  v17.8h // Ditto
+-        bl              warp_filter_horz_neon
+-        uzp1            v30.8h,  v16.8h,  v17.8h // Ditto
+-
+-1:
+-        add             w14, w6,  #512
+-        bl              warp_filter_horz_neon
+-        uzp1            v31.8h,  v16.8h,  v17.8h // Same as xtn, xtn2
+-
+-        load_filter_row d0, w14, w9
+-        load_filter_row d1, w14, w9
+-        load_filter_row d2, w14, w9
+-        load_filter_row d3, w14, w9
+-        load_filter_row d4, w14, w9
+-        load_filter_row d5, w14, w9
+-        load_filter_row d6, w14, w9
+-        load_filter_row d7, w14, w9
+-        transpose_8x8b_xtl v0, v1, v2, v3, v4, v5, v6, v7, sxtl
+-
+-        // This ordering of smull/smlal/smull2/smlal2 is highly
+-        // beneficial for Cortex A53 here.
+-        smull           v16.4s,  v24.4h,  v0.4h
+-        smlal           v16.4s,  v25.4h,  v1.4h
+-        smlal           v16.4s,  v26.4h,  v2.4h
+-        smlal           v16.4s,  v27.4h,  v3.4h
+-        smlal           v16.4s,  v28.4h,  v4.4h
+-        smlal           v16.4s,  v29.4h,  v5.4h
+-        smlal           v16.4s,  v30.4h,  v6.4h
+-        smlal           v16.4s,  v31.4h,  v7.4h
+-        smull2          v17.4s,  v24.8h,  v0.8h
+-        smlal2          v17.4s,  v25.8h,  v1.8h
+-        smlal2          v17.4s,  v26.8h,  v2.8h
+-        smlal2          v17.4s,  v27.8h,  v3.8h
+-        smlal2          v17.4s,  v28.8h,  v4.8h
+-        smlal2          v17.4s,  v29.8h,  v5.8h
+-        smlal2          v17.4s,  v30.8h,  v6.8h
+-        smlal2          v17.4s,  v31.8h,  v7.8h
+-
+-        mov             v24.16b, v25.16b
+-        mov             v25.16b, v26.16b
+-.ifb \t
+-        srshl           v16.4s,  v16.4s,  v13.4s // -(7 + intermediate_bits)
+-        srshl           v17.4s,  v17.4s,  v13.4s // -(7 + intermediate_bits)
+-.else
+-        rshrn           v16.4h,  v16.4s,  #7
+-        rshrn2          v16.8h,  v17.4s,  #7
+-.endif
+-        mov             v26.16b, v27.16b
+-.ifb \t
+-        sqxtun          v16.4h,  v16.4s
+-        sqxtun2         v16.8h,  v17.4s
+-.else
+-        sub             v16.8h,  v16.8h,  v15.8h // PREP_BIAS
+-.endif
+-        mov             v27.16b, v28.16b
+-        mov             v28.16b, v29.16b
+-.ifb \t
+-        umin            v16.8h,  v16.8h,  v15.8h // bitdepth_max
+-.endif
+-        mov             v29.16b, v30.16b
+-        mov             v30.16b, v31.16b
+-        subs            w10, w10, #1
+-        st1             {v16.8h}, [x0], x1
+-
+-        add             w6,  w6,  w4
+-        b.gt            1b
+-
+-        ldp             d14, d15, [sp, #0x30]
+-        ldp             d12, d13, [sp, #0x20]
+-        ldp             d10, d11, [sp, #0x10]
+-        ldp             d8,  d9,  [sp], 0x40
+-
+-        ret             x15
++L(warp16\t\()_12bpc):
++        warp16_body     \t, 5, 9
+ endfunc
+ .endm
+ 
+diff --git a/src/arm/64/mc_dotprod.S b/src/arm/64/mc_dotprod.S
+index 8d709639..d23373da 100644
+--- a/src/arm/64/mc_dotprod.S
++++ b/src/arm/64/mc_dotprod.S
+@@ -1860,6 +1860,201 @@ filter_8tap_fn prep, sdot, neon_dotprod, x0, x7, x1, x2, w3, w4, w5, w6, x5, x6
+ // dst(x0) d_strd(x1) src(x2) s_strd(x3) w(w4) h(w5) mx(w6) my(w7), ldst(x6), lsrc(x7)
+ filter_8tap_fn  put, sdot, neon_dotprod, x0, x1, x2, x3, w4, w5, w6, w7, x6, x7
+ 
++
++// ============================================================================
++// Affine Warp 8x8 / 8x8t (8bpc DOTPROD sdot & I8MM usdot)
++// Leaf function, zero stack, zero bl, zero mov rotations
++// ============================================================================
++.macro warp_dp_load_hfilters base_m, inc1, inc2
++        add             w12, \base_m, #512
++        add             w13, w12, \inc1
++        asr             w14, w12, #10
++        add             w12, w12, \inc2
++        ldr             d0,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        add             w13, w13, \inc2
++        ldr             d4,  [x11, w15, sxtw #3]
++        asr             w14, w12, #10
++        add             w12, w12, \inc2
++        ldr             d1,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        add             w13, w13, \inc2
++        ldr             d5,  [x11, w15, sxtw #3]
++        ins             v0.d[1], v4.d[0]
++        ins             v1.d[1], v5.d[0]
++        asr             w14, w12, #10
++        add             w12, w12, \inc2
++        ldr             d2,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        add             w13, w13, \inc2
++        ldr             d6,  [x11, w15, sxtw #3]
++        asr             w14, w12, #10
++        ldr             d3,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        ldr             d7,  [x11, w15, sxtw #3]
++        ins             v2.d[1], v6.d[0]
++        ins             v3.d[1], v7.d[0]
++.endm
++
++.macro warp_dp_load_vfilters base_m, inc1, inc2
++        add             w12, \base_m, #512
++        add             w13, w12, \inc1
++        asr             w14, w12, #10
++        add             w12, w12, \inc2
++        ldr             d0,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        add             w13, w13, \inc2
++        ldr             d1,  [x11, w15, sxtw #3]
++        asr             w14, w12, #10
++        add             w12, w12, \inc2
++        ldr             d2,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        add             w13, w13, \inc2
++        ldr             d3,  [x11, w15, sxtw #3]
++        asr             w14, w12, #10
++        add             w12, w12, \inc2
++        ldr             d4,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        add             w13, w13, \inc2
++        ldr             d5,  [x11, w15, sxtw #3]
++        asr             w14, w12, #10
++        ldr             d6,  [x11, w14, sxtw #3]
++        asr             w15, w13, #10
++        ldr             d7,  [x11, w15, sxtw #3]
++.endm
++
++.macro warp_dp_horz dot, dst
++        ldr             q16, [x2]
++        add             x2,  x2,  x3
++        warp_dp_load_hfilters w5, w7, w16
++.ifc \dot, sdot
++        eor             v16.16b, v16.16b, v23.16b
++.endif
++        add             w5,  w5,  w8
++        uzp1            v4.4s,   v0.4s,   v1.4s
++        uzp2            v5.4s,   v0.4s,   v1.4s
++        uzp1            v6.4s,   v2.4s,   v3.4s
++        uzp2            v7.4s,   v2.4s,   v3.4s
++        tbl             v17.16b, {v16.16b}, v20.16b
++        tbl             v18.16b, {v16.16b}, v21.16b
++        tbl             v19.16b, {v16.16b}, v22.16b
++        movi            v0.4s,   #0
++        movi            v1.4s,   #0
++        \dot            v0.4s,   v17.16b, v4.16b
++        \dot            v1.4s,   v18.16b, v6.16b
++        \dot            v0.4s,   v18.16b, v5.16b
++        \dot            v1.4s,   v19.16b, v7.16b
++        rshrn           \dst\().4h, v0.4s, #3
++        rshrn2          \dst\().8h, v1.4s, #3
++.endm
++
++.macro warp_dp_vert dot, t, r0, r1, r2, r3, r4, r5, r6, r7
++        warp_dp_load_vfilters w6, w9, w17
++        add             w6,  w6,  w4
++        transpose_8x8b_xtl v0, v1, v2, v3, v4, v5, v6, v7, sxtl
++
++        smull           v16.4s,  \r0\().4h, v0.4h
++        smull2          v17.4s,  \r0\().8h, v0.8h
++        smlal           v16.4s,  \r1\().4h, v1.4h
++        smlal2          v17.4s,  \r1\().8h, v1.8h
++        smlal           v16.4s,  \r2\().4h, v2.4h
++        smlal2          v17.4s,  \r2\().8h, v2.8h
++        smlal           v16.4s,  \r3\().4h, v3.4h
++        smlal2          v17.4s,  \r3\().8h, v3.8h
++        smlal           v16.4s,  \r4\().4h, v4.4h
++        smlal2          v17.4s,  \r4\().8h, v4.8h
++        smlal           v16.4s,  \r5\().4h, v5.4h
++        smlal2          v17.4s,  \r5\().8h, v5.8h
++        smlal           v16.4s,  \r6\().4h, v6.4h
++        smlal2          v17.4s,  \r6\().8h, v6.8h
++        smlal           v16.4s,  \r7\().4h, v7.4h
++        smlal2          v17.4s,  \r7\().8h, v7.8h
++
++.ifc \dot, sdot
++    .ifb \t
++        movi            v0.8h,   #128
++        sqrshrn         v16.4h,  v16.4s,   #11
++        sqrshrn2        v16.8h,  v17.4s,   #11
++        add             v16.8h,  v16.8h,   v0.8h
++        sqxtun          v16.8b,  v16.8h
++        str             d16,     [x0]
++    .else
++        movi            v0.8h,   #8, lsl #8
++        sqrshrn         v16.4h,  v16.4s,   #7
++        sqrshrn2        v16.8h,  v17.4s,   #7
++        add             v16.8h,  v16.8h,   v0.8h
++        str             q16,     [x0]
++    .endif
++.else
++    .ifb \t
++        sqrshrun        v16.4h,  v16.4s,   #11
++        sqrshrun2       v16.8h,  v17.4s,   #11
++        sqxtun          v16.8b,  v16.8h
++        str             d16,     [x0]
++    .else
++        rshrn           v16.4h,  v16.4s,   #7
++        rshrn2          v16.8h,  v17.4s,   #7
++        str             q16,     [x0]
++    .endif
++.endif
++        add             x0,  x0,  x1
++.endm
++
++.macro make_warp_dp_fn dot, isa, t
++function warp_affine_8x8\t\()_8bpc_\isa, export=1, align=FUNC_ALIGN
++        ldr             x4,  [x4]
++        sbfx            x7,  x4, #0,  #16
++        sbfx            x8,  x4, #16, #16
++        sbfx            x9,  x4, #32, #16
++        sbfx            x4,  x4, #48, #16
++        lsl             w16, w7, #1
++        lsl             w17, w9, #1
++        sub             x2,  x2,  x3, lsl #1
++        sub             x2,  x2,  x3
++        sub             x2,  x2,  #3
++        movrel          x11, X(mc_warp_filter), 64*8
++        movrel          x10, h_tbl_neon_dotprod
++        ldp             q20, q21, [x10]
++        ldr             q22, [x10, #32]
++.ifc \dot, sdot
++        movi            v23.16b, #128
++.endif
++.ifnb \t
++        lsl             x1,  x1,  #1
++.endif
++
++        warp_dp_horz    \dot, v24
++        warp_dp_horz    \dot, v25
++        warp_dp_horz    \dot, v26
++        warp_dp_horz    \dot, v27
++        warp_dp_horz    \dot, v28
++        warp_dp_horz    \dot, v29
++        warp_dp_horz    \dot, v30
++
++        warp_dp_horz    \dot, v31
++        warp_dp_vert    \dot, \t, v24, v25, v26, v27, v28, v29, v30, v31
++        warp_dp_horz    \dot, v24
++        warp_dp_vert    \dot, \t, v25, v26, v27, v28, v29, v30, v31, v24
++        warp_dp_horz    \dot, v25
++        warp_dp_vert    \dot, \t, v26, v27, v28, v29, v30, v31, v24, v25
++        warp_dp_horz    \dot, v26
++        warp_dp_vert    \dot, \t, v27, v28, v29, v30, v31, v24, v25, v26
++        warp_dp_horz    \dot, v27
++        warp_dp_vert    \dot, \t, v28, v29, v30, v31, v24, v25, v26, v27
++        warp_dp_horz    \dot, v28
++        warp_dp_vert    \dot, \t, v29, v30, v31, v24, v25, v26, v27, v28
++        warp_dp_horz    \dot, v29
++        warp_dp_vert    \dot, \t, v30, v31, v24, v25, v26, v27, v28, v29
++        warp_dp_horz    \dot, v30
++        warp_dp_vert    \dot, \t, v31, v24, v25, v26, v27, v28, v29, v30
++
++        ret
++endfunc
++.endm
++
++make_warp_dp_fn sdot, neon_dotprod,
++make_warp_dp_fn sdot, neon_dotprod, t
++
+ #if HAVE_I8MM
+ ENABLE_I8MM
+ 
+@@ -1869,6 +2064,10 @@ filter_8tap_fn prep, usdot, neon_i8mm, x0, x7, x1, x2, w3, w4, w5, w6, x5, x6
+ // dst(x0) d_strd(x1) src(x2) s_strd(x3) w(w4) h(w5) mx(w6) my(w7), ldst(x6), lsrc(x7)
+ filter_8tap_fn  put, usdot, neon_i8mm, x0, x1, x2, x3, w4, w5, w6, w7, x6, x7
+ 
++
++make_warp_dp_fn usdot, neon_i8mm,
++make_warp_dp_fn usdot, neon_i8mm, t
++
+ DISABLE_I8MM
+ #endif  // HAVE_I8MM
+ 
+diff --git a/src/arm/mc.h b/src/arm/mc.h
+index a00dbdbd..ebe6fcac 100644
+--- a/src/arm/mc.h
++++ b/src/arm/mc.h
+@@ -51,6 +51,16 @@ decl_w_mask_fn(BF(dav1d_w_mask_420, neon));
+ 
+ decl_warp8x8_fn(BF(dav1d_warp_affine_8x8, neon));
+ decl_warp8x8t_fn(BF(dav1d_warp_affine_8x8t, neon));
++#if ARCH_AARCH64 && BITDEPTH == 8
++#if HAVE_DOTPROD
++decl_warp8x8_fn(dav1d_warp_affine_8x8_8bpc_neon_dotprod);
++decl_warp8x8t_fn(dav1d_warp_affine_8x8t_8bpc_neon_dotprod);
++#endif
++#if HAVE_I8MM
++decl_warp8x8_fn(dav1d_warp_affine_8x8_8bpc_neon_i8mm);
++decl_warp8x8t_fn(dav1d_warp_affine_8x8t_8bpc_neon_i8mm);
++#endif
++#endif
+ 
+ decl_emu_edge_fn(BF(dav1d_emu_edge, neon));
+ 
+@@ -86,12 +96,16 @@ static ALWAYS_INLINE void mc_dsp_init_arm(Dav1dMCDSPContext *const c) {
+ #if HAVE_DOTPROD
+     if (flags & DAV1D_ARM_CPU_FLAG_DOTPROD) {
+         init_8tap_fns(neon_dotprod);
++        c->warp8x8 = dav1d_warp_affine_8x8_8bpc_neon_dotprod;
++        c->warp8x8t = dav1d_warp_affine_8x8t_8bpc_neon_dotprod;
+     }
+ #endif  // HAVE_DOTPROD
+ 
+ #if HAVE_I8MM
+     if (flags & DAV1D_ARM_CPU_FLAG_I8MM) {
+         init_8tap_fns(neon_i8mm);
++        c->warp8x8 = dav1d_warp_affine_8x8_8bpc_neon_i8mm;
++        c->warp8x8t = dav1d_warp_affine_8x8t_8bpc_neon_i8mm;
+     }
+ #endif  // HAVE_I8MM
+ #endif  // BITDEPTH == 8
