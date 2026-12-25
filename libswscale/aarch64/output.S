@@ -29,169 +29,260 @@ function ff_yuv2planeX_10_neon, export=1
 // w5 = big_endian
 // w6 = output_bits
 
+        cmp             w4, #0
+        b.le            12f
+
         mov             w8, #27
         sub             w8, w8, w6                      // shift = 11 + 16 - output_bits
 
         sub             w9, w8, #1
         mov             w10, #1
         lsl             w9, w10, w9                     // val = 1 << (shift - 1)
-
-        dup             v1.4s, w9
-        dup             v2.4s, w9                       // Create vectors with val
+        dup             v28.4s, w9
 
         neg             w16, w8
-        dup             v20.4s, w16                     // Create (-shift) vector for right shift
+        dup             v29.4s, w16                     // (-shift) vector for right shift
 
         mov             w10, #1
         lsl             w10, w10, w6
         sub             w10, w10, #1                    // (1U << output_bits) - 1
-        dup             v21.4s, w10                     // Create Clip vector for upper bound
-        dup             v27.8h, w10
+        dup             v30.8h, w10
 
         mov             x7, #0                          // i = 0
 
+        cmp             w4, #32                         // Process 32 pixels/iter (8 independent accumulators)
+        b.lt            3f
 1:
-        cmp             w4, #16                         // Process 16-pixels if available
-        blt             4f
-
-        mov             v3.16b, v1.16b
-        mov             v4.16b, v2.16b
-        mov             v5.16b, v1.16b
-        mov             v6.16b, v2.16b
+        mov             v16.16b, v28.16b
+        mov             v17.16b, v28.16b
+        mov             v18.16b, v28.16b
+        mov             v19.16b, v28.16b
+        mov             v20.16b, v28.16b
+        mov             v21.16b, v28.16b
+        mov             v22.16b, v28.16b
+        mov             v23.16b, v28.16b
 
         mov             w11, w1                         // tmpfilterSize = filterSize
         mov             x12, x2                         // srcp = src
         mov             x13, x0                         // filterp = filter
-
-2:                                                      // Filter loop
-        ldp             x14, x15, [x12], #16            // get 2 pointers: src[j] and src[j+1]
-        ldr             s7, [x13], #4                   // load filter coefficients
+        cmp             w11, #2
+        b.lt            21f
+2:
+        ldp             x14, x15, [x12], #16            // src[j], src[j+1]
+        ldr             s7, [x13], #4                   // filter[j], filter[j+1]
         add             x14, x14, x7, lsl #1
         add             x15, x15, x7, lsl #1
-        ld1             {v16.8h, v17.8h}, [x14]
-        ld1             {v18.8h, v19.8h}, [x15]
+        ldp             q0, q1, [x14]                   // row j: px 0..15
+        ldp             q2, q3, [x14, #32]              // row j: px 16..31
+        smlal           v16.4s, v0.4h, v7.h[0]
+        smlal2          v17.4s, v0.8h, v7.h[0]
+        smlal           v18.4s, v1.4h, v7.h[0]
+        smlal2          v19.4s, v1.8h, v7.h[0]
+        ldp             q4, q5, [x15]                   // row j+1: px 0..15
+        ldp             q6, q24, [x15, #32]             // row j+1: px 16..31
+        smlal           v20.4s, v2.4h, v7.h[0]
+        smlal2          v21.4s, v2.8h, v7.h[0]
+        smlal           v22.4s, v3.4h, v7.h[0]
+        smlal2          v23.4s, v3.8h, v7.h[0]
+        sub             w11, w11, #2
+        smlal           v16.4s, v4.4h, v7.h[1]
+        smlal2          v17.4s, v4.8h, v7.h[1]
+        smlal           v18.4s, v5.4h, v7.h[1]
+        smlal2          v19.4s, v5.8h, v7.h[1]
+        cmp             w11, #2
+        smlal           v20.4s, v6.4h, v7.h[1]
+        smlal2          v21.4s, v6.8h, v7.h[1]
+        smlal           v22.4s, v24.4h, v7.h[1]
+        smlal2          v23.4s, v24.8h, v7.h[1]
+        b.ge            2b
+21:
+        cbz             w11, 22f
+        ldr             x14, [x12]
+        ldr             h7, [x13]
+        add             x14, x14, x7, lsl #1
+        ldp             q0, q1, [x14]
+        ldp             q2, q3, [x14, #32]
+        smlal           v16.4s, v0.4h, v7.h[0]
+        smlal2          v17.4s, v0.8h, v7.h[0]
+        smlal           v18.4s, v1.4h, v7.h[0]
+        smlal2          v19.4s, v1.8h, v7.h[0]
+        smlal           v20.4s, v2.4h, v7.h[0]
+        smlal2          v21.4s, v2.8h, v7.h[0]
+        smlal           v22.4s, v3.4h, v7.h[0]
+        smlal2          v23.4s, v3.8h, v7.h[0]
+22:
+        sshl            v16.4s, v16.4s, v29.4s
+        sshl            v17.4s, v17.4s, v29.4s
+        sshl            v18.4s, v18.4s, v29.4s
+        sshl            v19.4s, v19.4s, v29.4s
+        sshl            v20.4s, v20.4s, v29.4s
+        sshl            v21.4s, v21.4s, v29.4s
+        sshl            v22.4s, v22.4s, v29.4s
+        sshl            v23.4s, v23.4s, v29.4s
 
-        subs            w11, w11, #2                    // tmpfilterSize -= 2
+        sqxtun          v0.4h,  v16.4s
+        sqxtun2         v0.8h,  v17.4s
+        sqxtun          v1.4h,  v18.4s
+        sqxtun2         v1.8h,  v19.4s
+        sqxtun          v2.4h,  v20.4s
+        sqxtun2         v2.8h,  v21.4s
+        sqxtun          v3.4h,  v22.4s
+        sqxtun2         v3.8h,  v23.4s
 
-        smlal           v3.4s,  v16.4h, v7.h[0]         // Multiply-accumulate
-        smlal2          v4.4s,  v16.8h, v7.h[0]
-        smlal           v5.4s,  v17.4h, v7.h[0]
-        smlal2          v6.4s,  v17.8h, v7.h[0]
+        umin            v0.8h,  v0.8h,  v30.8h
+        umin            v1.8h,  v1.8h,  v30.8h
+        umin            v2.8h,  v2.8h,  v30.8h
+        umin            v3.8h,  v3.8h,  v30.8h
 
-        smlal           v3.4s,  v18.4h, v7.h[1]
-        smlal2          v4.4s,  v18.8h, v7.h[1]
-        smlal           v5.4s,  v19.4h, v7.h[1]
-        smlal2          v6.4s,  v19.8h, v7.h[1]
+        cbz             w5, 23f
+        rev16           v0.16b, v0.16b
+        rev16           v1.16b, v1.16b
+        rev16           v2.16b, v2.16b
+        rev16           v3.16b, v3.16b
+23:
+        stp             q0, q1, [x3], #32
+        stp             q2, q3, [x3], #32
+        sub             w4, w4, #32
+        add             x7, x7, #32
+        cmp             w4, #32
+        b.ge            1b
 
-        b.gt            2b                              // continue filter loop
-
-        sshl            v3.4s,  v3.4s, v20.4s           // Shift results
-        sshl            v4.4s,  v4.4s, v20.4s
-        sshl            v5.4s,  v5.4s, v20.4s
-        sshl            v6.4s,  v6.4s, v20.4s
-
-        sqxtun          v23.4h, v3.4s                   // Narrow and clamp to 0
-        sqxtun2         v23.8h, v4.4s
-        sqxtun          v24.4h, v5.4s
-        sqxtun2         v24.8h, v6.4s
-
-        umin            v23.8h, v23.8h, v27.8h
-        umin            v24.8h, v24.8h, v27.8h
-
-        cbz             w5, 3f                          // Check if big endian
-        rev16           v23.16b, v23.16b
-        rev16           v24.16b, v24.16b                // Swap bits for big endian
 3:
-        st1             {v23.8h, v24.8h}, [x3], #32
+        cmp             w4, #16                         // 16-pixel tail
+        b.lt            5f
 
-        subs            w4, w4, #16                     // dstW = dstW - 16
-        add             x7, x7, #16                     // i = i + 16
-        b               1b                              // Continue loop
+        mov             v16.16b, v28.16b
+        mov             v17.16b, v28.16b
+        mov             v18.16b, v28.16b
+        mov             v19.16b, v28.16b
 
-4:
-        cmp             w4, #8                          // Process 8-pixels if available
-        blt             8f
-5:
-        mov             v3.16b, v1.16b
-        mov             v4.16b, v2.16b
-
-        mov             w11, w1                         // tmpfilterSize = filterSize
-        mov             x12, x2                         // srcp = src
-        mov             x13, x0                         // filterp = filter
-
-6:                                                      // Filter loop
+        mov             w11, w1
+        mov             x12, x2
+        mov             x13, x0
+        cmp             w11, #2
+        b.lt            31f
+30:
         ldp             x14, x15, [x12], #16
         ldr             s7, [x13], #4
         add             x14, x14, x7, lsl #1
         add             x15, x15, x7, lsl #1
-        ld1             {v5.8h}, [x14]
-        ld1             {v6.8h}, [x15]
+        ldp             q0, q1, [x14]
+        ldp             q2, q3, [x15]
+        sub             w11, w11, #2
+        smlal           v16.4s, v0.4h, v7.h[0]
+        smlal2          v17.4s, v0.8h, v7.h[0]
+        smlal           v18.4s, v1.4h, v7.h[0]
+        smlal2          v19.4s, v1.8h, v7.h[0]
+        cmp             w11, #2
+        smlal           v16.4s, v2.4h, v7.h[1]
+        smlal2          v17.4s, v2.8h, v7.h[1]
+        smlal           v18.4s, v3.4h, v7.h[1]
+        smlal2          v19.4s, v3.8h, v7.h[1]
+        b.ge            30b
+31:
+        cbz             w11, 32f
+        ldr             x14, [x12]
+        ldr             h7, [x13]
+        add             x14, x14, x7, lsl #1
+        ldp             q0, q1, [x14]
+        smlal           v16.4s, v0.4h, v7.h[0]
+        smlal2          v17.4s, v0.8h, v7.h[0]
+        smlal           v18.4s, v1.4h, v7.h[0]
+        smlal2          v19.4s, v1.8h, v7.h[0]
+32:
+        sshl            v16.4s, v16.4s, v29.4s
+        sshl            v17.4s, v17.4s, v29.4s
+        sshl            v18.4s, v18.4s, v29.4s
+        sshl            v19.4s, v19.4s, v29.4s
+        sqxtun          v0.4h,  v16.4s
+        sqxtun2         v0.8h,  v17.4s
+        sqxtun          v1.4h,  v18.4s
+        sqxtun2         v1.8h,  v19.4s
+        umin            v0.8h,  v0.8h,  v30.8h
+        umin            v1.8h,  v1.8h,  v30.8h
+        cbz             w5, 33f
+        rev16           v0.16b, v0.16b
+        rev16           v1.16b, v1.16b
+33:
+        stp             q0, q1, [x3], #32
+        sub             w4, w4, #16
+        add             x7, x7, #16
 
-        subs            w11, w11, #2                    // tmpfilterSize -= 2
+5:
+        cmp             w4, #8                          // 8-pixel tail
+        b.lt            8f
 
-        smlal           v3.4s, v5.4h, v7.h[0]           // Multiply-accumulate
-        smlal2          v4.4s, v5.8h, v7.h[0]
-        smlal           v3.4s, v6.4h, v7.h[1]
-        smlal2          v4.4s, v6.8h, v7.h[1]
+        mov             v16.16b, v28.16b
+        mov             v17.16b, v28.16b
 
-        b.gt            6b                              // loop until filterSize consumed
-
-        sshl            v3.4s, v3.4s, v20.4s            // Shift results
-        sshl            v4.4s, v4.4s, v20.4s
-
-        sqxtun          v25.4h, v3.4s                   // Narrow and clamp to 0
-        sqxtun2         v25.8h, v4.4s
-
-        umin            v25.8h, v25.8h, v27.8h
-
-        cbz             w5, 7f                          // Check if big endian
-        rev16           v25.16b, v25.16b
-
+        mov             w11, w1
+        mov             x12, x2
+        mov             x13, x0
+        cmp             w11, #2
+        b.lt            61f
+6:
+        ldp             x14, x15, [x12], #16
+        ldr             s7, [x13], #4
+        add             x14, x14, x7, lsl #1
+        add             x15, x15, x7, lsl #1
+        ldr             q0, [x14]
+        ldr             q1, [x15]
+        sub             w11, w11, #2
+        smlal           v16.4s, v0.4h, v7.h[0]
+        smlal2          v17.4s, v0.8h, v7.h[0]
+        cmp             w11, #2
+        smlal           v16.4s, v1.4h, v7.h[1]
+        smlal2          v17.4s, v1.8h, v7.h[1]
+        b.ge            6b
+61:
+        cbz             w11, 62f
+        ldr             x14, [x12]
+        ldr             h7, [x13]
+        add             x14, x14, x7, lsl #1
+        ldr             q0, [x14]
+        smlal           v16.4s, v0.4h, v7.h[0]
+        smlal2          v17.4s, v0.8h, v7.h[0]
+62:
+        sshl            v16.4s, v16.4s, v29.4s
+        sshl            v17.4s, v17.4s, v29.4s
+        sqxtun          v0.4h,  v16.4s
+        sqxtun2         v0.8h,  v17.4s
+        umin            v0.8h,  v0.8h,  v30.8h
+        cbz             w5, 7f
+        rev16           v0.16b, v0.16b
 7:
-        st1             {v25.8h}, [x3], #16             // Store 8 pixels
+        str             q0, [x3], #16
+        sub             w4, w4, #8
+        add             x7, x7, #8
 
-        subs            w4, w4, #8                      // dstW = dstW - 8
-        add             x7, x7, #8                      // i = i + 8
 8:
         cbz             w4, 12f                         // Scalar loop for remaining pixels
 9:
-        mov             w11, w1                         // tmpfilterSize = filterSize
-        mov             x12, x2                         // srcp = src
-        mov             x13, x0                         // filterp = filter
-        sxtw            x9, w9
-        mov             x17, x9
-
-10:                                                     // Filter loop
-        ldr             x14, [x12], #8                  // Load src pointer
-        ldrsh           w15, [x13], #2                  // Load filter coefficient
-        add             x14, x14, x7, lsl #1            // Add pixel offset
+        mov             w11, w1
+        mov             x12, x2
+        mov             x13, x0
+        mov             w17, w9
+10:
+        ldr             x14, [x12], #8
+        ldrsh           w15, [x13], #2
+        add             x14, x14, x7, lsl #1
         ldrsh           w16, [x14]
+        madd            w17, w16, w15, w17
+        subs            w11, w11, #1
+        b.gt            10b
 
-        sxtw            x16, w16
-        sxtw            x15, w15
-        madd            x17, x16, x15, x17
-
-        subs            w11, w11, #1                    // tmpfilterSize -= 1
-        b.gt            10b                             // loop until filterSize consumed
-
-        sxtw            x8, w8
-        asr             x17, x17, x8
-        cmp             x17, #0
-        csel            x17, x17, xzr, ge               // Clamp to 0 if negative
-
-        sxtw            x10, w10
-        cmp             x17, x10
-        csel            x17, x10, x17, gt               // Clamp to max if greater than max
-
-        cbz             w5, 11f                         // Check if big endian
-        rev16           x17, x17                        // Swap bits for big endian
+        asr             w17, w17, w8
+        cmp             w17, #0
+        csel            w17, w17, wzr, ge
+        cmp             w17, w10
+        csel            w17, w10, w17, gt
+        cbz             w5, 11f
+        rev16           w17, w17
 11:
         strh            w17, [x3], #2
-
-        subs            w4, w4, #1                      // dstW = dstW - 1
-        add             x7, x7, #1                      // i = i + 1
-        b.gt            9b                              // Loop if more pixels
-
+        subs            w4, w4, #1
+        add             x7, x7, #1
+        b.gt            9b
 12:
         ret
 endfunc
@@ -631,90 +722,1166 @@ function ff_yuv2nv12cX_neon_asm, export=1
 endfunc
 
 //-----------------------------------------------------------------------------
-// Deckard AArch64 NEON P010LE vertical scalers (l1, lX, cX)
-// Bit-exact against libswscale/output.c yuv2p010{l1,lX,cX}_LE_c.
+// AArch64 NEON yuv2plane1 for 9/10/12/14-bit (LE & BE), 16-bit (LE & BE),
+// yuv2planeX for 16-bit (LE & BE), and yuv2nv12cX for 16-bit (LE & BE).
+// Bit-exact against libswscale/output.c C templates for all widths & flags.
 //-----------------------------------------------------------------------------
 
-// void ff_yuv2p010l1_le_neon(const int16_t *src, uint8_t *dest, int dstW,
-//                            const uint8_t *dither, int offset)
-function ff_yuv2p010l1_le_neon, export=1
+// void ff_yuv2plane1_10_neon(const int16_t *src, uint16_t *dest, int dstW,
+//                            int big_endian, int output_bits)
+function ff_yuv2plane1_10_neon, export=1
         cmp             w2, #0
-        b.le            4f
-        movi            v16.8h, #16
-        movi            v17.8h, #0
-        mov             w5, #1023
-        dup             v18.8h, w5
+        b.le            99f
 
+        mov             w5, #15
+        sub             w5, w5, w4                      // shift = 15 - output_bits
+        neg             w6, w5
+        dup             v16.8h, w6                      // (-shift) for srshl
+        movi            v17.8h, #0                      // lower bound = 0
+        mov             w7, #1
+        lsl             w7, w7, w4
+        sub             w7, w7, #1                      // upper bound = (1 << output_bits) - 1
+        dup             v18.8h, w7
+        cbnz            w3, 50f                         // big_endian != 0 -> BE path
+
+        cmp             w2, #640                        // >= 1280B row: 128B streaming stnp avoids write-allocate
+        b.lt            10f
+100:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        ldp             q4, q5, [x0, #64]
+        ldp             q6, q7, [x0, #96]
+        add             x0, x0, #128
+        srshl           v0.8h, v0.8h, v16.8h
+        srshl           v1.8h, v1.8h, v16.8h
+        srshl           v2.8h, v2.8h, v16.8h
+        srshl           v3.8h, v3.8h, v16.8h
+        srshl           v4.8h, v4.8h, v16.8h
+        srshl           v5.8h, v5.8h, v16.8h
+        srshl           v6.8h, v6.8h, v16.8h
+        srshl           v7.8h, v7.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smax            v1.8h, v1.8h, v17.8h
+        smax            v2.8h, v2.8h, v17.8h
+        smax            v3.8h, v3.8h, v17.8h
+        smax            v4.8h, v4.8h, v17.8h
+        smax            v5.8h, v5.8h, v17.8h
+        smax            v6.8h, v6.8h, v17.8h
+        smax            v7.8h, v7.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        smin            v1.8h, v1.8h, v18.8h
+        smin            v2.8h, v2.8h, v18.8h
+        smin            v3.8h, v3.8h, v18.8h
+        smin            v4.8h, v4.8h, v18.8h
+        smin            v5.8h, v5.8h, v18.8h
+        smin            v6.8h, v6.8h, v18.8h
+        smin            v7.8h, v7.8h, v18.8h
+        sub             w2, w2, #64
+        stnp            q0, q1, [x1]
+        stnp            q2, q3, [x1, #32]
+        stnp            q4, q5, [x1, #64]
+        stnp            q6, q7, [x1, #96]
+        add             x1, x1, #128
+        cmp             w2, #64
+        b.ge            100b
+10:
+        cmp             w2, #32
+        b.lt            2f
+1:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        add             x0, x0, #64
+        srshl           v0.8h, v0.8h, v16.8h
+        srshl           v1.8h, v1.8h, v16.8h
+        srshl           v2.8h, v2.8h, v16.8h
+        srshl           v3.8h, v3.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smax            v1.8h, v1.8h, v17.8h
+        smax            v2.8h, v2.8h, v17.8h
+        smax            v3.8h, v3.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        smin            v1.8h, v1.8h, v18.8h
+        smin            v2.8h, v2.8h, v18.8h
+        smin            v3.8h, v3.8h, v18.8h
+        sub             w2, w2, #32
+        stp             q0, q1, [x1]
+        stp             q2, q3, [x1, #32]
+        add             x1, x1, #64
+        cmp             w2, #32
+        b.ge            1b
+2:
+        cmp             w2, #16
+        b.lt            3f
+        ldp             q0, q1, [x0], #32
+        srshl           v0.8h, v0.8h, v16.8h
+        srshl           v1.8h, v1.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smax            v1.8h, v1.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        smin            v1.8h, v1.8h, v18.8h
+        stp             q0, q1, [x1], #32
+        sub             w2, w2, #16
+3:
+        cmp             w2, #8
+        b.lt            4f
+        ldr             q0, [x0], #16
+        srshl           v0.8h, v0.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        str             q0, [x1], #16
+        sub             w2, w2, #8
+4:
+        cbz             w2, 99f
+        sub             w9, w5, #1
+        mov             w8, #1
+        lsl             w8, w8, w9                      // 1 << (shift - 1)
+40:
+        ldrsh           w9, [x0], #2
+        add             w9, w9, w8
+        asr             w9, w9, w5
+        cmp             w9, #0
+        csel            w9, w9, wzr, ge
+        cmp             w9, w7
+        csel            w9, w7, w9, gt
+        strh            w9, [x1], #2
+        subs            w2, w2, #1
+        b.gt            40b
+        ret
+
+50:                                                     // Big-endian path
+        cmp             w2, #640
+        b.lt            500f
+510:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        ldp             q4, q5, [x0, #64]
+        ldp             q6, q7, [x0, #96]
+        add             x0, x0, #128
+        srshl           v0.8h, v0.8h, v16.8h
+        srshl           v1.8h, v1.8h, v16.8h
+        srshl           v2.8h, v2.8h, v16.8h
+        srshl           v3.8h, v3.8h, v16.8h
+        srshl           v4.8h, v4.8h, v16.8h
+        srshl           v5.8h, v5.8h, v16.8h
+        srshl           v6.8h, v6.8h, v16.8h
+        srshl           v7.8h, v7.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smax            v1.8h, v1.8h, v17.8h
+        smax            v2.8h, v2.8h, v17.8h
+        smax            v3.8h, v3.8h, v17.8h
+        smax            v4.8h, v4.8h, v17.8h
+        smax            v5.8h, v5.8h, v17.8h
+        smax            v6.8h, v6.8h, v17.8h
+        smax            v7.8h, v7.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        smin            v1.8h, v1.8h, v18.8h
+        smin            v2.8h, v2.8h, v18.8h
+        smin            v3.8h, v3.8h, v18.8h
+        smin            v4.8h, v4.8h, v18.8h
+        smin            v5.8h, v5.8h, v18.8h
+        smin            v6.8h, v6.8h, v18.8h
+        smin            v7.8h, v7.8h, v18.8h
+        rev16           v0.16b, v0.16b
+        rev16           v1.16b, v1.16b
+        rev16           v2.16b, v2.16b
+        rev16           v3.16b, v3.16b
+        rev16           v4.16b, v4.16b
+        rev16           v5.16b, v5.16b
+        rev16           v6.16b, v6.16b
+        rev16           v7.16b, v7.16b
+        sub             w2, w2, #64
+        stnp            q0, q1, [x1]
+        stnp            q2, q3, [x1, #32]
+        stnp            q4, q5, [x1, #64]
+        stnp            q6, q7, [x1, #96]
+        add             x1, x1, #128
+        cmp             w2, #64
+        b.ge            510b
+500:
+        cmp             w2, #32
+        b.lt            52f
+51:
+        ldp             q0, q1, [x0], #32
+        ldp             q2, q3, [x0], #32
+        srshl           v0.8h, v0.8h, v16.8h
+        srshl           v1.8h, v1.8h, v16.8h
+        srshl           v2.8h, v2.8h, v16.8h
+        srshl           v3.8h, v3.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smax            v1.8h, v1.8h, v17.8h
+        smax            v2.8h, v2.8h, v17.8h
+        smax            v3.8h, v3.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        smin            v1.8h, v1.8h, v18.8h
+        smin            v2.8h, v2.8h, v18.8h
+        smin            v3.8h, v3.8h, v18.8h
+        rev16           v0.16b, v0.16b
+        rev16           v1.16b, v1.16b
+        rev16           v2.16b, v2.16b
+        rev16           v3.16b, v3.16b
+        sub             w2, w2, #32
+        stp             q0, q1, [x1], #32
+        stp             q2, q3, [x1], #32
+        cmp             w2, #32
+        b.ge            51b
+52:
+        cmp             w2, #16
+        b.lt            53f
+        ldp             q0, q1, [x0], #32
+        srshl           v0.8h, v0.8h, v16.8h
+        srshl           v1.8h, v1.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smax            v1.8h, v1.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        smin            v1.8h, v1.8h, v18.8h
+        rev16           v0.16b, v0.16b
+        rev16           v1.16b, v1.16b
+        stp             q0, q1, [x1], #32
+        sub             w2, w2, #16
+53:
+        cmp             w2, #8
+        b.lt            54f
+        ldr             q0, [x0], #16
+        srshl           v0.8h, v0.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        rev16           v0.16b, v0.16b
+        str             q0, [x1], #16
+        sub             w2, w2, #8
+54:
+        cbz             w2, 99f
+        sub             w9, w5, #1
+        mov             w8, #1
+        lsl             w8, w8, w9
+55:
+        ldrsh           w9, [x0], #2
+        add             w9, w9, w8
+        asr             w9, w9, w5
+        cmp             w9, #0
+        csel            w9, w9, wzr, ge
+        cmp             w9, w7
+        csel            w9, w7, w9, gt
+        rev16           w9, w9
+        strh            w9, [x1], #2
+        subs            w2, w2, #1
+        b.gt            55b
+99:
+        ret
+endfunc
+
+// void ff_yuv2plane1_16_neon(const int32_t *src, uint16_t *dest, int dstW,
+//                            int big_endian)
+function ff_yuv2plane1_16_neon, export=1
+        cmp             w2, #0
+        b.le            99f
+        cbnz            w3, 50f
+
+        cmp             w2, #640                        // >= 1280B row: 128B streaming stnp avoids write-allocate
+        b.lt            10f
+100:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        ldp             q4, q5, [x0, #64]
+        ldp             q6, q7, [x0, #96]
+        sqrshrun        v0.4h, v0.4s, #3
+        sqrshrun2       v0.8h, v1.4s, #3
+        sqrshrun        v2.4h, v2.4s, #3
+        sqrshrun2       v2.8h, v3.4s, #3
+        sqrshrun        v4.4h, v4.4s, #3
+        sqrshrun2       v4.8h, v5.4s, #3
+        sqrshrun        v6.4h, v6.4s, #3
+        sqrshrun2       v6.8h, v7.4s, #3
+        stnp            q0, q2, [x1]
+        stnp            q4, q6, [x1, #32]
+        ldp             q16, q17, [x0, #128]
+        ldp             q18, q19, [x0, #160]
+        ldp             q20, q21, [x0, #192]
+        ldp             q22, q23, [x0, #224]
+        add             x0, x0, #256
+        sqrshrun        v16.4h, v16.4s, #3
+        sqrshrun2       v16.8h, v17.4s, #3
+        sqrshrun        v18.4h, v18.4s, #3
+        sqrshrun2       v18.8h, v19.4s, #3
+        sqrshrun        v20.4h, v20.4s, #3
+        sqrshrun2       v20.8h, v21.4s, #3
+        sqrshrun        v22.4h, v22.4s, #3
+        sqrshrun2       v22.8h, v23.4s, #3
+        sub             w2, w2, #64
+        stnp            q16, q18, [x1, #64]
+        stnp            q20, q22, [x1, #96]
+        add             x1, x1, #128
+        cmp             w2, #64
+        b.ge            100b
+10:
         cmp             w2, #16
         b.lt            2f
 1:
-        ld1             {v0.8h, v1.8h}, [x0], #32
-        sqadd           v0.8h,  v0.8h,  v16.8h
-        sqadd           v1.8h,  v1.8h,  v16.8h
-        sshr            v0.8h,  v0.8h,  #5
-        sshr            v1.8h,  v1.8h,  #5
-        smax            v0.8h,  v0.8h,  v17.8h
-        smax            v1.8h,  v1.8h,  v17.8h
-        smin            v0.8h,  v0.8h,  v18.8h
-        smin            v1.8h,  v1.8h,  v18.8h
-        shl             v0.8h,  v0.8h,  #6
-        shl             v1.8h,  v1.8h,  #6
-        st1             {v0.8h, v1.8h}, [x1], #32
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        add             x0, x0, #64
+        sqrshrun        v0.4h, v0.4s, #3
+        sqrshrun2       v0.8h, v1.4s, #3
+        sqrshrun        v2.4h, v2.4s, #3
+        sqrshrun2       v2.8h, v3.4s, #3
         sub             w2, w2, #16
+        stp             q0, q2, [x1], #32
         cmp             w2, #16
         b.ge            1b
 2:
         cmp             w2, #8
         b.lt            3f
-        ld1             {v0.8h}, [x0], #16
-        sqadd           v0.8h,  v0.8h,  v16.8h
-        sshr            v0.8h,  v0.8h,  #5
-        smax            v0.8h,  v0.8h,  v17.8h
-        smin            v0.8h,  v0.8h,  v18.8h
-        shl             v0.8h,  v0.8h,  #6
-        st1             {v0.8h}, [x1], #16
+        ldp             q0, q1, [x0], #32
+        sqrshrun        v0.4h, v0.4s, #3
+        sqrshrun2       v0.8h, v1.4s, #3
+        str             q0, [x1], #16
+        sub             w2, w2, #8
+3:
+        cmp             w2, #4
+        b.lt            4f
+        ldr             q0, [x0], #16
+        sqrshrun        v0.4h, v0.4s, #3
+        str             d0, [x1], #8
+        sub             w2, w2, #4
+4:
+        cbz             w2, 99f
+        mov             w5, #65535
+40:
+        ldr             w4, [x0], #4
+        add             w4, w4, #4
+        asr             w4, w4, #3
+        cmp             w4, #0
+        csel            w4, w4, wzr, ge
+        cmp             w4, w5
+        csel            w4, w5, w4, gt
+        strh            w4, [x1], #2
+        subs            w2, w2, #1
+        b.gt            40b
+        ret
+
+50:                                                     // Big-endian path
+        cmp             w2, #640
+        b.lt            500f
+510:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        ldp             q4, q5, [x0, #64]
+        ldp             q6, q7, [x0, #96]
+        sqrshrun        v0.4h, v0.4s, #3
+        sqrshrun2       v0.8h, v1.4s, #3
+        sqrshrun        v2.4h, v2.4s, #3
+        sqrshrun2       v2.8h, v3.4s, #3
+        sqrshrun        v4.4h, v4.4s, #3
+        sqrshrun2       v4.8h, v5.4s, #3
+        sqrshrun        v6.4h, v6.4s, #3
+        sqrshrun2       v6.8h, v7.4s, #3
+        rev16           v0.16b, v0.16b
+        rev16           v2.16b, v2.16b
+        rev16           v4.16b, v4.16b
+        rev16           v6.16b, v6.16b
+        stnp            q0, q2, [x1]
+        stnp            q4, q6, [x1, #32]
+        ldp             q16, q17, [x0, #128]
+        ldp             q18, q19, [x0, #160]
+        ldp             q20, q21, [x0, #192]
+        ldp             q22, q23, [x0, #224]
+        add             x0, x0, #256
+        sqrshrun        v16.4h, v16.4s, #3
+        sqrshrun2       v16.8h, v17.4s, #3
+        sqrshrun        v18.4h, v18.4s, #3
+        sqrshrun2       v18.8h, v19.4s, #3
+        sqrshrun        v20.4h, v20.4s, #3
+        sqrshrun2       v20.8h, v21.4s, #3
+        sqrshrun        v22.4h, v22.4s, #3
+        sqrshrun2       v22.8h, v23.4s, #3
+        rev16           v16.16b, v16.16b
+        rev16           v18.16b, v18.16b
+        rev16           v20.16b, v20.16b
+        rev16           v22.16b, v22.16b
+        sub             w2, w2, #64
+        stnp            q16, q18, [x1, #64]
+        stnp            q20, q22, [x1, #96]
+        add             x1, x1, #128
+        cmp             w2, #64
+        b.ge            510b
+500:
+        cmp             w2, #16
+        b.lt            52f
+51:
+        ldp             q0, q1, [x0], #32
+        ldp             q2, q3, [x0], #32
+        sqrshrun        v0.4h, v0.4s, #3
+        sqrshrun2       v0.8h, v1.4s, #3
+        sqrshrun        v2.4h, v2.4s, #3
+        sqrshrun2       v2.8h, v3.4s, #3
+        rev16           v0.16b, v0.16b
+        rev16           v2.16b, v2.16b
+        sub             w2, w2, #16
+        stp             q0, q2, [x1], #32
+        cmp             w2, #16
+        b.ge            51b
+52:
+        cmp             w2, #8
+        b.lt            53f
+        ldp             q0, q1, [x0], #32
+        sqrshrun        v0.4h, v0.4s, #3
+        sqrshrun2       v0.8h, v1.4s, #3
+        rev16           v0.16b, v0.16b
+        str             q0, [x1], #16
+        sub             w2, w2, #8
+53:
+        cmp             w2, #4
+        b.lt            54f
+        ldr             q0, [x0], #16
+        sqrshrun        v0.4h, v0.4s, #3
+        rev16           v0.8b, v0.8b
+        str             d0, [x1], #8
+        sub             w2, w2, #4
+54:
+        cbz             w2, 99f
+        mov             w5, #65535
+55:
+        ldr             w4, [x0], #4
+        add             w4, w4, #4
+        asr             w4, w4, #3
+        cmp             w4, #0
+        csel            w4, w4, wzr, ge
+        cmp             w4, w5
+        csel            w4, w5, w4, gt
+        rev16           w4, w4
+        strh            w4, [x1], #2
+        subs            w2, w2, #1
+        b.gt            55b
+99:
+        ret
+endfunc
+
+// void ff_yuv2planeX_16_neon(const int16_t *filter, int filterSize,
+//                            const int32_t **src, uint16_t *dest, int dstW,
+//                            int big_endian)
+function ff_yuv2planeX_16_neon, export=1
+        cmp             w4, #0
+        b.le            12f
+
+        mov             w8, #0x4000
+        movk            w8, #0xc000, lsl #16            // (1 << 14) - 0x40000000
+        dup             v25.4s, w8
+        movi            v26.8h, #0x80, lsl #8           // 0x8000 bias
+        mov             x7, #0                          // i = 0
+
+        cmp             w4, #32                         // 32 pixels/iter (128B/row, 8 accs)
+        b.lt            3f
+1:
+        mov             v16.16b, v25.16b
+        mov             v17.16b, v25.16b
+        mov             v18.16b, v25.16b
+        mov             v19.16b, v25.16b
+        mov             v20.16b, v25.16b
+        mov             v21.16b, v25.16b
+        mov             v22.16b, v25.16b
+        mov             v23.16b, v25.16b
+
+        mov             w11, w1
+        mov             x12, x2
+        mov             x13, x0
+        cmp             w11, #2
+        b.lt            21f
+2:
+        ldp             x14, x15, [x12], #16
+        ldr             s0, [x13], #4
+        add             x14, x14, x7, lsl #2
+        add             x15, x15, x7, lsl #2
+        sxtl            v0.4s, v0.4h
+        ldp             q1, q2, [x14]
+        ldp             q3, q4, [x14, #32]
+        mla             v16.4s, v1.4s, v0.s[0]
+        mla             v17.4s, v2.4s, v0.s[0]
+        mla             v18.4s, v3.4s, v0.s[0]
+        mla             v19.4s, v4.4s, v0.s[0]
+        ldp             q5, q6, [x14, #64]
+        ldp             q7, q24, [x14, #96]
+        mla             v20.4s, v5.4s, v0.s[0]
+        mla             v21.4s, v6.4s, v0.s[0]
+        mla             v22.4s, v7.4s, v0.s[0]
+        mla             v23.4s, v24.4s, v0.s[0]
+        ldp             q1, q2, [x15]
+        ldp             q3, q4, [x15, #32]
+        sub             w11, w11, #2
+        mla             v16.4s, v1.4s, v0.s[1]
+        mla             v17.4s, v2.4s, v0.s[1]
+        mla             v18.4s, v3.4s, v0.s[1]
+        mla             v19.4s, v4.4s, v0.s[1]
+        ldp             q5, q6, [x15, #64]
+        ldp             q7, q24, [x15, #96]
+        cmp             w11, #2
+        mla             v20.4s, v5.4s, v0.s[1]
+        mla             v21.4s, v6.4s, v0.s[1]
+        mla             v22.4s, v7.4s, v0.s[1]
+        mla             v23.4s, v24.4s, v0.s[1]
+        b.ge            2b
+21:
+        cbz             w11, 22f
+        ldr             x14, [x12]
+        ldr             h0, [x13]
+        add             x14, x14, x7, lsl #2
+        sxtl            v0.4s, v0.4h
+        ldp             q1, q2, [x14]
+        ldp             q3, q4, [x14, #32]
+        mla             v16.4s, v1.4s, v0.s[0]
+        mla             v17.4s, v2.4s, v0.s[0]
+        mla             v18.4s, v3.4s, v0.s[0]
+        mla             v19.4s, v4.4s, v0.s[0]
+        ldp             q5, q6, [x14, #64]
+        ldp             q7, q24, [x14, #96]
+        mla             v20.4s, v5.4s, v0.s[0]
+        mla             v21.4s, v6.4s, v0.s[0]
+        mla             v22.4s, v7.4s, v0.s[0]
+        mla             v23.4s, v24.4s, v0.s[0]
+22:
+        sqshrn          v0.4h,  v16.4s, #15
+        sqshrn2         v0.8h,  v17.4s, #15
+        sqshrn          v1.4h,  v18.4s, #15
+        sqshrn2         v1.8h,  v19.4s, #15
+        sqshrn          v2.4h,  v20.4s, #15
+        sqshrn2         v2.8h,  v21.4s, #15
+        sqshrn          v3.4h,  v22.4s, #15
+        sqshrn2         v3.8h,  v23.4s, #15
+        eor             v0.16b, v0.16b, v26.16b
+        eor             v1.16b, v1.16b, v26.16b
+        eor             v2.16b, v2.16b, v26.16b
+        eor             v3.16b, v3.16b, v26.16b
+        cbz             w5, 23f
+        rev16           v0.16b, v0.16b
+        rev16           v1.16b, v1.16b
+        rev16           v2.16b, v2.16b
+        rev16           v3.16b, v3.16b
+23:
+        stp             q0, q1, [x3], #32
+        stp             q2, q3, [x3], #32
+        sub             w4, w4, #32
+        add             x7, x7, #32
+        cmp             w4, #32
+        b.ge            1b
+
+3:
+        cmp             w4, #16
+        b.lt            5f
+        mov             v16.16b, v25.16b
+        mov             v17.16b, v25.16b
+        mov             v18.16b, v25.16b
+        mov             v19.16b, v25.16b
+        mov             w11, w1
+        mov             x12, x2
+        mov             x13, x0
+        cmp             w11, #2
+        b.lt            31f
+30:
+        ldp             x14, x15, [x12], #16
+        ldr             s0, [x13], #4
+        add             x14, x14, x7, lsl #2
+        add             x15, x15, x7, lsl #2
+        sxtl            v0.4s, v0.4h
+        ldp             q1, q2, [x14]
+        ldp             q3, q4, [x14, #32]
+        mla             v16.4s, v1.4s, v0.s[0]
+        mla             v17.4s, v2.4s, v0.s[0]
+        mla             v18.4s, v3.4s, v0.s[0]
+        mla             v19.4s, v4.4s, v0.s[0]
+        ldp             q5, q6, [x15]
+        ldp             q7, q24, [x15, #32]
+        sub             w11, w11, #2
+        mla             v16.4s, v5.4s, v0.s[1]
+        mla             v17.4s, v6.4s, v0.s[1]
+        mla             v18.4s, v7.4s, v0.s[1]
+        mla             v19.4s, v24.4s, v0.s[1]
+        cmp             w11, #2
+        b.ge            30b
+31:
+        cbz             w11, 32f
+        ldr             x14, [x12]
+        ldr             h0, [x13]
+        add             x14, x14, x7, lsl #2
+        sxtl            v0.4s, v0.4h
+        ldp             q1, q2, [x14]
+        ldp             q3, q4, [x14, #32]
+        mla             v16.4s, v1.4s, v0.s[0]
+        mla             v17.4s, v2.4s, v0.s[0]
+        mla             v18.4s, v3.4s, v0.s[0]
+        mla             v19.4s, v4.4s, v0.s[0]
+32:
+        sqshrn          v0.4h,  v16.4s, #15
+        sqshrn2         v0.8h,  v17.4s, #15
+        sqshrn          v1.4h,  v18.4s, #15
+        sqshrn2         v1.8h,  v19.4s, #15
+        eor             v0.16b, v0.16b, v26.16b
+        eor             v1.16b, v1.16b, v26.16b
+        cbz             w5, 33f
+        rev16           v0.16b, v0.16b
+        rev16           v1.16b, v1.16b
+33:
+        stp             q0, q1, [x3], #32
+        sub             w4, w4, #16
+        add             x7, x7, #16
+
+5:
+        cmp             w4, #8
+        b.lt            7f
+        mov             v16.16b, v25.16b
+        mov             v17.16b, v25.16b
+        mov             w11, w1
+        mov             x12, x2
+        mov             x13, x0
+        cmp             w11, #2
+        b.lt            51f
+50:
+        ldp             x14, x15, [x12], #16
+        ldr             s0, [x13], #4
+        add             x14, x14, x7, lsl #2
+        add             x15, x15, x7, lsl #2
+        sxtl            v0.4s, v0.4h
+        ldp             q1, q2, [x14]
+        ldp             q3, q4, [x15]
+        sub             w11, w11, #2
+        mla             v16.4s, v1.4s, v0.s[0]
+        mla             v17.4s, v2.4s, v0.s[0]
+        cmp             w11, #2
+        mla             v16.4s, v3.4s, v0.s[1]
+        mla             v17.4s, v4.4s, v0.s[1]
+        b.ge            50b
+51:
+        cbz             w11, 52f
+        ldr             x14, [x12]
+        ldr             h0, [x13]
+        add             x14, x14, x7, lsl #2
+        sxtl            v0.4s, v0.4h
+        ldp             q1, q2, [x14]
+        mla             v16.4s, v1.4s, v0.s[0]
+        mla             v17.4s, v2.4s, v0.s[0]
+52:
+        sqshrn          v0.4h,  v16.4s, #15
+        sqshrn2         v0.8h,  v17.4s, #15
+        eor             v0.16b, v0.16b, v26.16b
+        cbz             w5, 53f
+        rev16           v0.16b, v0.16b
+53:
+        str             q0, [x3], #16
+        sub             w4, w4, #8
+        add             x7, x7, #8
+
+7:
+        cmp             w4, #4
+        b.lt            8f
+        mov             v16.16b, v25.16b
+        mov             w11, w1
+        mov             x12, x2
+        mov             x13, x0
+70:
+        ldr             x14, [x12], #8
+        ldr             h0, [x13], #2
+        add             x14, x14, x7, lsl #2
+        sxtl            v0.4s, v0.4h
+        ldr             q1, [x14]
+        mla             v16.4s, v1.4s, v0.s[0]
+        subs            w11, w11, #1
+        b.gt            70b
+        sqshrn          v0.4h,  v16.4s, #15
+        eor             v0.8b,  v0.8b,  v26.8b
+        cbz             w5, 71f
+        rev16           v0.8b,  v0.8b
+71:
+        str             d0, [x3], #8
+        sub             w4, w4, #4
+        add             x7, x7, #4
+
+8:
+        cbz             w4, 12f
+        mov             w9, #-32768
+        mov             w10, #32767
+9:
+        mov             w11, w1
+        mov             x12, x2
+        mov             x13, x0
+        mov             w17, w8
+10:
+        ldr             x14, [x12], #8
+        ldrsh           w15, [x13], #2
+        add             x14, x14, x7, lsl #2
+        ldr             w16, [x14]
+        madd            w17, w16, w15, w17
+        subs            w11, w11, #1
+        b.gt            10b
+
+        asr             w17, w17, #15
+        cmp             w17, w9
+        csel            w17, w9, w17, lt
+        cmp             w17, w10
+        csel            w17, w10, w17, gt
+        add             w17, w17, #0x8000
+        cbz             w5, 11f
+        rev16           w17, w17
+11:
+        strh            w17, [x3], #2
+        subs            w4, w4, #1
+        add             x7, x7, #1
+        b.gt            9b
+12:
+        ret
+endfunc
+
+// void ff_yuv2nv12cX_16_neon(int big_endian, const int16_t *chrFilter,
+//                            int chrFilterSize, const int32_t **chrUSrc,
+//                            const int32_t **chrVSrc, uint16_t *dest,
+//                            int chrDstW)
+function ff_yuv2nv12cX_16_neon, export=1
+        cmp             w6, #0
+        b.le            12f
+
+        mov             w8, #0x4000
+        movk            w8, #0xc000, lsl #16            // (1 << 14) - 0x40000000
+        dup             v28.4s, w8
+        movi            v29.8h, #0x80, lsl #8           // 0x8000 bias
+        mov             x7, #0                          // i = 0
+
+        cmp             w6, #16
+        b.lt            4f
+1:
+        mov             v16.16b, v28.16b                // U[0..3]
+        mov             v17.16b, v28.16b                // U[4..7]
+        mov             v18.16b, v28.16b                // U[8..11]
+        mov             v19.16b, v28.16b                // U[12..15]
+        mov             v20.16b, v28.16b                // V[0..3]
+        mov             v21.16b, v28.16b                // V[4..7]
+        mov             v22.16b, v28.16b                // V[8..11]
+        mov             v23.16b, v28.16b                // V[12..15]
+
+        mov             w9,  w2
+        mov             x10, x1
+        mov             x11, x3
+        mov             x12, x4
+        cmp             w9, #2
+        b.lt            3f
+2:
+        ldr             s0, [x10], #4
+        sxtl            v0.4s, v0.4h
+        ldp             x13, x14, [x11], #16            // chrUSrc[j], chrUSrc[j+1]
+        add             x13, x13, x7, lsl #2
+        add             x14, x14, x7, lsl #2
+        ldp             q1, q2, [x13]
+        ldp             q3, q4, [x13, #32]
+        mla             v16.4s, v1.4s, v0.s[0]
+        mla             v17.4s, v2.4s, v0.s[0]
+        mla             v18.4s, v3.4s, v0.s[0]
+        mla             v19.4s, v4.4s, v0.s[0]
+        ldp             q1, q2, [x14]
+        ldp             q3, q4, [x14, #32]
+        mla             v16.4s, v1.4s, v0.s[1]
+        mla             v17.4s, v2.4s, v0.s[1]
+        mla             v18.4s, v3.4s, v0.s[1]
+        mla             v19.4s, v4.4s, v0.s[1]
+
+        ldp             x15, x16, [x12], #16            // chrVSrc[j], chrVSrc[j+1]
+        add             x15, x15, x7, lsl #2
+        add             x16, x16, x7, lsl #2
+        ldp             q1, q2, [x15]
+        ldp             q3, q4, [x15, #32]
+        mla             v20.4s, v1.4s, v0.s[0]
+        mla             v21.4s, v2.4s, v0.s[0]
+        mla             v22.4s, v3.4s, v0.s[0]
+        mla             v23.4s, v4.4s, v0.s[0]
+        ldp             q1, q2, [x16]
+        ldp             q3, q4, [x16, #32]
+        sub             w9, w9, #2
+        mla             v20.4s, v1.4s, v0.s[1]
+        mla             v21.4s, v2.4s, v0.s[1]
+        mla             v22.4s, v3.4s, v0.s[1]
+        mla             v23.4s, v4.4s, v0.s[1]
+        cmp             w9, #2
+        b.ge            2b
+3:
+        cbz             w9, 31f
+        ldr             h0, [x10]
+        sxtl            v0.4s, v0.4h
+        ldr             x13, [x11]
+        ldr             x15, [x12]
+        add             x13, x13, x7, lsl #2
+        add             x15, x15, x7, lsl #2
+        ldp             q1, q2, [x13]
+        ldp             q3, q4, [x13, #32]
+        mla             v16.4s, v1.4s, v0.s[0]
+        mla             v17.4s, v2.4s, v0.s[0]
+        mla             v18.4s, v3.4s, v0.s[0]
+        mla             v19.4s, v4.4s, v0.s[0]
+        ldp             q1, q2, [x15]
+        ldp             q3, q4, [x15, #32]
+        mla             v20.4s, v1.4s, v0.s[0]
+        mla             v21.4s, v2.4s, v0.s[0]
+        mla             v22.4s, v3.4s, v0.s[0]
+        mla             v23.4s, v4.4s, v0.s[0]
+31:
+        sqshrn          v24.4h, v16.4s, #15
+        sqshrn2         v24.8h, v17.4s, #15
+        sqshrn          v25.4h, v20.4s, #15
+        sqshrn2         v25.8h, v21.4s, #15
+        sqshrn          v26.4h, v18.4s, #15
+        sqshrn2         v26.8h, v19.4s, #15
+        sqshrn          v27.4h, v22.4s, #15
+        sqshrn2         v27.8h, v23.4s, #15
+        eor             v24.16b, v24.16b, v29.16b
+        eor             v25.16b, v25.16b, v29.16b
+        eor             v26.16b, v26.16b, v29.16b
+        eor             v27.16b, v27.16b, v29.16b
+        cbz             w0, 32f
+        rev16           v24.16b, v24.16b
+        rev16           v25.16b, v25.16b
+        rev16           v26.16b, v26.16b
+        rev16           v27.16b, v27.16b
+32:
+        st2             {v24.8h, v25.8h}, [x5], #32
+        st2             {v26.8h, v27.8h}, [x5], #32
+        sub             w6, w6, #16
+        add             x7, x7, #16
+        cmp             w6, #16
+        b.ge            1b
+
+4:
+        cmp             w6, #8
+        b.lt            8f
+        mov             v16.16b, v28.16b
+        mov             v17.16b, v28.16b
+        mov             v20.16b, v28.16b
+        mov             v21.16b, v28.16b
+        mov             w9,  w2
+        mov             x10, x1
+        mov             x11, x3
+        mov             x12, x4
+5:
+        ldr             h0, [x10], #2
+        sxtl            v0.4s, v0.4h
+        ldr             x13, [x11], #8
+        ldr             x15, [x12], #8
+        add             x13, x13, x7, lsl #2
+        add             x15, x15, x7, lsl #2
+        ldp             q1, q2, [x13]
+        ldp             q3, q4, [x15]
+        mla             v16.4s, v1.4s, v0.s[0]
+        mla             v17.4s, v2.4s, v0.s[0]
+        mla             v20.4s, v3.4s, v0.s[0]
+        mla             v21.4s, v4.4s, v0.s[0]
+        subs            w9, w9, #1
+        b.gt            5b
+
+        sqshrn          v24.4h, v16.4s, #15
+        sqshrn2         v24.8h, v17.4s, #15
+        sqshrn          v25.4h, v20.4s, #15
+        sqshrn2         v25.8h, v21.4s, #15
+        eor             v24.16b, v24.16b, v29.16b
+        eor             v25.16b, v25.16b, v29.16b
+        cbz             w0, 7f
+        rev16           v24.16b, v24.16b
+        rev16           v25.16b, v25.16b
+7:
+        st2             {v24.8h, v25.8h}, [x5], #32
+        sub             w6, w6, #8
+        add             x7, x7, #8
+
+8:
+        cbz             w6, 12f
+9:
+        mov             w9,  w2
+        mov             x10, x1
+        mov             x11, x3
+        mov             x12, x4
+        mov             w13, w8
+        mov             w14, w8
+10:
+        ldrsh           w17, [x10], #2
+        ldr             x15, [x11], #8
+        ldr             x16, [x12], #8
+        add             x15, x15, x7, lsl #2
+        add             x16, x16, x7, lsl #2
+        ldr             w15, [x15]
+        ldr             w16, [x16]
+        madd            w13, w15, w17, w13
+        madd            w14, w16, w17, w14
+        subs            w9, w9, #1
+        b.gt            10b
+
+        mov             w15, #-32768
+        mov             w16, #32767
+        asr             w13, w13, #15
+        asr             w14, w14, #15
+        cmp             w13, w15
+        csel            w13, w15, w13, lt
+        cmp             w13, w16
+        csel            w13, w16, w13, gt
+        cmp             w14, w15
+        csel            w14, w15, w14, lt
+        cmp             w14, w16
+        csel            w14, w16, w14, gt
+        add             w13, w13, #0x8000
+        add             w14, w14, #0x8000
+        cbz             w0, 11f
+        rev16           w13, w13
+        rev16           w14, w14
+11:
+        strh            w13, [x5], #2
+        strh            w14, [x5], #2
+        add             x7, x7, #1
+        subs            w6, w6, #1
+        b.gt            9b
+12:
+        ret
+endfunc
+
+//-----------------------------------------------------------------------------
+// Deckard AArch64 NEON P010LE / P012LE / NV20LE vertical scalers (l1, lX, cX)
+// Bit-exact against libswscale/output.c yuv2{p010,p012,nv20}{l1,lX,cX}_LE_c.
+//-----------------------------------------------------------------------------
+
+.macro YUV2P01X_L1_LE_NEON fmt, rshift, round1, maxval, lshift
+// void ff_yuv2\fmt\()l1_le_neon(const int16_t *src, uint8_t *dest, int dstW,
+//                               const uint8_t *dither, int offset)
+function ff_yuv2\fmt\()l1_le_neon, export=1
+        cmp             w2, #0
+        b.le            4f
+        mov             w6, #-\rshift
+        dup             v16.8h, w6
+        movi            v17.8h, #0
+        mov             w5, #\maxval
+        dup             v18.8h, w5
+
+        cmp             w2, #640
+        b.lt            10f
+100:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        ldp             q4, q5, [x0, #64]
+        ldp             q6, q7, [x0, #96]
+        add             x0, x0, #128
+        srshl           v0.8h, v0.8h, v16.8h
+        srshl           v1.8h, v1.8h, v16.8h
+        srshl           v2.8h, v2.8h, v16.8h
+        srshl           v3.8h, v3.8h, v16.8h
+        srshl           v4.8h, v4.8h, v16.8h
+        srshl           v5.8h, v5.8h, v16.8h
+        srshl           v6.8h, v6.8h, v16.8h
+        srshl           v7.8h, v7.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smax            v1.8h, v1.8h, v17.8h
+        smax            v2.8h, v2.8h, v17.8h
+        smax            v3.8h, v3.8h, v17.8h
+        smax            v4.8h, v4.8h, v17.8h
+        smax            v5.8h, v5.8h, v17.8h
+        smax            v6.8h, v6.8h, v17.8h
+        smax            v7.8h, v7.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        smin            v1.8h, v1.8h, v18.8h
+        smin            v2.8h, v2.8h, v18.8h
+        smin            v3.8h, v3.8h, v18.8h
+        smin            v4.8h, v4.8h, v18.8h
+        smin            v5.8h, v5.8h, v18.8h
+        smin            v6.8h, v6.8h, v18.8h
+        smin            v7.8h, v7.8h, v18.8h
+        shl             v0.8h, v0.8h, #\lshift
+        shl             v1.8h, v1.8h, #\lshift
+        shl             v2.8h, v2.8h, #\lshift
+        shl             v3.8h, v3.8h, #\lshift
+        shl             v4.8h, v4.8h, #\lshift
+        shl             v5.8h, v5.8h, #\lshift
+        shl             v6.8h, v6.8h, #\lshift
+        shl             v7.8h, v7.8h, #\lshift
+        sub             w2, w2, #64
+        stnp            q0, q1, [x1]
+        stnp            q2, q3, [x1, #32]
+        stnp            q4, q5, [x1, #64]
+        stnp            q6, q7, [x1, #96]
+        add             x1, x1, #128
+        cmp             w2, #64
+        b.ge            100b
+10:
+        cmp             w2, #32
+        b.lt            15f
+1:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        add             x0, x0, #64
+        srshl           v0.8h, v0.8h, v16.8h
+        srshl           v1.8h, v1.8h, v16.8h
+        srshl           v2.8h, v2.8h, v16.8h
+        srshl           v3.8h, v3.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smax            v1.8h, v1.8h, v17.8h
+        smax            v2.8h, v2.8h, v17.8h
+        smax            v3.8h, v3.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        smin            v1.8h, v1.8h, v18.8h
+        smin            v2.8h, v2.8h, v18.8h
+        smin            v3.8h, v3.8h, v18.8h
+        shl             v0.8h, v0.8h, #\lshift
+        shl             v1.8h, v1.8h, #\lshift
+        shl             v2.8h, v2.8h, #\lshift
+        shl             v3.8h, v3.8h, #\lshift
+        sub             w2, w2, #32
+        stp             q0, q1, [x1]
+        stp             q2, q3, [x1, #32]
+        add             x1, x1, #64
+        cmp             w2, #32
+        b.ge            1b
+15:
+        cmp             w2, #16
+        b.lt            2f
+        ldp             q0, q1, [x0], #32
+        srshl           v0.8h, v0.8h, v16.8h
+        srshl           v1.8h, v1.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smax            v1.8h, v1.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        smin            v1.8h, v1.8h, v18.8h
+        shl             v0.8h, v0.8h, #\lshift
+        shl             v1.8h, v1.8h, #\lshift
+        stp             q0, q1, [x1], #32
+        sub             w2, w2, #16
+2:
+        cmp             w2, #8
+        b.lt            3f
+        ldr             q0, [x0], #16
+        srshl           v0.8h, v0.8h, v16.8h
+        smax            v0.8h, v0.8h, v17.8h
+        smin            v0.8h, v0.8h, v18.8h
+        shl             v0.8h, v0.8h, #\lshift
+        str             q0, [x1], #16
         sub             w2, w2, #8
 3:
         cmp             w2, #0
         b.le            4f
 30:
         ldrsh           w6, [x0], #2
-        add             w6, w6, #16
-        asr             w6, w6, #5
+        add             w6, w6, #\round1
+        asr             w6, w6, #\rshift
         cmp             w6, #0
         csel            w6, w6, wzr, ge
         cmp             w6, w5
         csel            w6, w5, w6, gt
-        lsl             w6, w6, #6
+        lsl             w6, w6, #\lshift
         strh            w6, [x1], #2
         subs            w2, w2, #1
         b.gt            30b
 4:
         ret
 endfunc
+.endm
 
-// void ff_yuv2p010lX_le_neon(const int16_t *filter, int filterSize,
-//                            const int16_t **src, uint8_t *dest, int dstW,
-//                            const uint8_t *dither, int offset)
-function ff_yuv2p010lX_le_neon, export=1
+.macro YUV2P01X_LX_LE_NEON fmt, rshift, roundX, maxval, lshift
+// void ff_yuv2\fmt\()lX_le_neon(const int16_t *filter, int filterSize,
+//                               const int16_t **src, uint8_t *dest, int dstW,
+//                               const uint8_t *dither, int offset)
+function ff_yuv2\fmt\()lX_le_neon, export=1
         cmp             w4, #0
         b.le            12f
 
-        mov             w9, #0
-        movk            w9, #1, lsl #16                 // 65536 = 1 << 16
-        dup             v20.4s, w9
-        mov             w10, #1023
-        dup             v21.8h, w10
+        mov             w9, #\roundX
+        dup             v28.4s, w9
+        mov             w10, #\maxval
+        dup             v29.8h, w10
         mov             x7, #0                          // i = 0
 
-1:
+        cmp             w4, #32
+        b.lt            15f
+100:
+        mov             v16.16b, v28.16b
+        mov             v17.16b, v28.16b
+        mov             v18.16b, v28.16b
+        mov             v19.16b, v28.16b
+        mov             v20.16b, v28.16b
+        mov             v21.16b, v28.16b
+        mov             v22.16b, v28.16b
+        mov             v23.16b, v28.16b
+        mov             w11, w1
+        mov             x12, x2
+        mov             x13, x0
+        cmp             w11, #2
+        b.lt            102f
+101:
+        ldp             x14, x15, [x12], #16
+        ldr             s7, [x13], #4
+        add             x14, x14, x7, lsl #1
+        add             x15, x15, x7, lsl #1
+        ldp             q0, q1, [x14]
+        ldp             q2, q3, [x14, #32]
+        smlal           v16.4s, v0.4h,  v7.h[0]
+        smlal2          v17.4s, v0.8h,  v7.h[0]
+        smlal           v18.4s, v1.4h,  v7.h[0]
+        smlal2          v19.4s, v1.8h,  v7.h[0]
+        ldp             q4, q5, [x15]
+        ldp             q6, q24, [x15, #32]
+        smlal           v20.4s, v2.4h,  v7.h[0]
+        smlal2          v21.4s, v2.8h,  v7.h[0]
+        smlal           v22.4s, v3.4h,  v7.h[0]
+        smlal2          v23.4s, v3.8h,  v7.h[0]
+        sub             w11, w11, #2
+        smlal           v16.4s, v4.4h,  v7.h[1]
+        smlal2          v17.4s, v4.8h,  v7.h[1]
+        smlal           v18.4s, v5.4h,  v7.h[1]
+        smlal2          v19.4s, v5.8h,  v7.h[1]
+        cmp             w11, #2
+        smlal           v20.4s, v6.4h,  v7.h[1]
+        smlal2          v21.4s, v6.8h,  v7.h[1]
+        smlal           v22.4s, v24.4h, v7.h[1]
+        smlal2          v23.4s, v24.8h, v7.h[1]
+        b.ge            101b
+102:
+        cbz             w11, 103f
+        ldr             x14, [x12]
+        ldr             h7, [x13]
+        add             x14, x14, x7, lsl #1
+        ldp             q0, q1, [x14]
+        ldp             q2, q3, [x14, #32]
+        smlal           v16.4s, v0.4h,  v7.h[0]
+        smlal2          v17.4s, v0.8h,  v7.h[0]
+        smlal           v18.4s, v1.4h,  v7.h[0]
+        smlal2          v19.4s, v1.8h,  v7.h[0]
+        smlal           v20.4s, v2.4h,  v7.h[0]
+        smlal2          v21.4s, v2.8h,  v7.h[0]
+        smlal           v22.4s, v3.4h,  v7.h[0]
+        smlal2          v23.4s, v3.8h,  v7.h[0]
+103:
+        sshr            v16.4s, v16.4s, #\rshift
+        sshr            v17.4s, v17.4s, #\rshift
+        sshr            v18.4s, v18.4s, #\rshift
+        sshr            v19.4s, v19.4s, #\rshift
+        sshr            v20.4s, v20.4s, #\rshift
+        sshr            v21.4s, v21.4s, #\rshift
+        sshr            v22.4s, v22.4s, #\rshift
+        sshr            v23.4s, v23.4s, #\rshift
+        sqxtun          v0.4h,  v16.4s
+        sqxtun2         v0.8h,  v17.4s
+        sqxtun          v1.4h,  v18.4s
+        sqxtun2         v1.8h,  v19.4s
+        sqxtun          v2.4h,  v20.4s
+        sqxtun2         v2.8h,  v21.4s
+        sqxtun          v3.4h,  v22.4s
+        sqxtun2         v3.8h,  v23.4s
+        umin            v0.8h,  v0.8h,  v29.8h
+        umin            v1.8h,  v1.8h,  v29.8h
+        umin            v2.8h,  v2.8h,  v29.8h
+        umin            v3.8h,  v3.8h,  v29.8h
+        shl             v0.8h,  v0.8h,  #\lshift
+        shl             v1.8h,  v1.8h,  #\lshift
+        shl             v2.8h,  v2.8h,  #\lshift
+        shl             v3.8h,  v3.8h,  #\lshift
+        stp             q0, q1, [x3], #32
+        stp             q2, q3, [x3], #32
+        sub             w4, w4, #32
+        add             x7, x7, #32
+        cmp             w4, #32
+        b.ge            100b
+
+15:
         cmp             w4, #16
         b.lt            4f
-
-        mov             v16.16b, v20.16b
-        mov             v17.16b, v20.16b
-        mov             v18.16b, v20.16b
-        mov             v19.16b, v20.16b
+        mov             v16.16b, v28.16b
+        mov             v17.16b, v28.16b
+        mov             v18.16b, v28.16b
+        mov             v19.16b, v28.16b
         mov             w11, w1
         mov             x12, x2
         mov             x13, x0
@@ -725,52 +1892,51 @@ function ff_yuv2p010lX_le_neon, export=1
         ldr             s0, [x13], #4
         add             x14, x14, x7, lsl #1
         add             x15, x15, x7, lsl #1
-        ld1             {v1.8h, v2.8h}, [x14]
-        ld1             {v3.8h, v4.8h}, [x15]
+        ldp             q1, q2, [x14]
+        ldp             q3, q4, [x15]
+        sub             w11, w11, #2
         smlal           v16.4s, v1.4h,  v0.h[0]
         smlal2          v17.4s, v1.8h,  v0.h[0]
         smlal           v18.4s, v2.4h,  v0.h[0]
         smlal2          v19.4s, v2.8h,  v0.h[0]
+        cmp             w11, #2
         smlal           v16.4s, v3.4h,  v0.h[1]
         smlal2          v17.4s, v3.8h,  v0.h[1]
         smlal           v18.4s, v4.4h,  v0.h[1]
         smlal2          v19.4s, v4.8h,  v0.h[1]
-        sub             w11, w11, #2
-        cmp             w11, #2
         b.ge            2b
 3:
         cbz             w11, 31f
         ldr             x14, [x12]
         ldr             h0, [x13]
         add             x14, x14, x7, lsl #1
-        ld1             {v1.8h, v2.8h}, [x14]
+        ldp             q1, q2, [x14]
         smlal           v16.4s, v1.4h,  v0.h[0]
         smlal2          v17.4s, v1.8h,  v0.h[0]
         smlal           v18.4s, v2.4h,  v0.h[0]
         smlal2          v19.4s, v2.8h,  v0.h[0]
 31:
-        sshr            v16.4s, v16.4s, #17
-        sshr            v17.4s, v17.4s, #17
-        sshr            v18.4s, v18.4s, #17
-        sshr            v19.4s, v19.4s, #17
+        sshr            v16.4s, v16.4s, #\rshift
+        sshr            v17.4s, v17.4s, #\rshift
+        sshr            v18.4s, v18.4s, #\rshift
+        sshr            v19.4s, v19.4s, #\rshift
         sqxtun          v22.4h, v16.4s
         sqxtun2         v22.8h, v17.4s
         sqxtun          v23.4h, v18.4s
         sqxtun2         v23.8h, v19.4s
-        umin            v22.8h, v22.8h, v21.8h
-        umin            v23.8h, v23.8h, v21.8h
-        shl             v22.8h, v22.8h, #6
-        shl             v23.8h, v23.8h, #6
-        st1             {v22.8h, v23.8h}, [x3], #32
+        umin            v22.8h, v22.8h, v29.8h
+        umin            v23.8h, v23.8h, v29.8h
+        shl             v22.8h, v22.8h, #\lshift
+        shl             v23.8h, v23.8h, #\lshift
+        stp             q22, q23, [x3], #32
         sub             w4, w4, #16
         add             x7, x7, #16
-        b               1b
 
 4:
         cmp             w4, #8
         b.lt            8f
-        mov             v16.16b, v20.16b
-        mov             v17.16b, v20.16b
+        mov             v16.16b, v28.16b
+        mov             v17.16b, v28.16b
         mov             w11, w1
         mov             x12, x2
         mov             x13, x0
@@ -781,31 +1947,31 @@ function ff_yuv2p010lX_le_neon, export=1
         ldr             s0, [x13], #4
         add             x14, x14, x7, lsl #1
         add             x15, x15, x7, lsl #1
-        ld1             {v1.8h}, [x14]
-        ld1             {v2.8h}, [x15]
+        ldr             q1, [x14]
+        ldr             q2, [x15]
+        sub             w11, w11, #2
         smlal           v16.4s, v1.4h,  v0.h[0]
         smlal2          v17.4s, v1.8h,  v0.h[0]
+        cmp             w11, #2
         smlal           v16.4s, v2.4h,  v0.h[1]
         smlal2          v17.4s, v2.8h,  v0.h[1]
-        sub             w11, w11, #2
-        cmp             w11, #2
         b.ge            5b
 6:
         cbz             w11, 7f
         ldr             x14, [x12]
         ldr             h0, [x13]
         add             x14, x14, x7, lsl #1
-        ld1             {v1.8h}, [x14]
+        ldr             q1, [x14]
         smlal           v16.4s, v1.4h,  v0.h[0]
         smlal2          v17.4s, v1.8h,  v0.h[0]
 7:
-        sshr            v16.4s, v16.4s, #17
-        sshr            v17.4s, v17.4s, #17
+        sshr            v16.4s, v16.4s, #\rshift
+        sshr            v17.4s, v17.4s, #\rshift
         sqxtun          v22.4h, v16.4s
         sqxtun2         v22.8h, v17.4s
-        umin            v22.8h, v22.8h, v21.8h
-        shl             v22.8h, v22.8h, #6
-        st1             {v22.8h}, [x3], #16
+        umin            v22.8h, v22.8h, v29.8h
+        shl             v22.8h, v22.8h, #\lshift
+        str             q22, [x3], #16
         sub             w4, w4, #8
         add             x7, x7, #8
 
@@ -825,12 +1991,12 @@ function ff_yuv2p010lX_le_neon, export=1
         madd            w17, w16, w15, w17
         subs            w11, w11, #1
         b.gt            10b
-        asr             w17, w17, #17
+        asr             w17, w17, #\rshift
         cmp             w17, #0
         csel            w17, w17, wzr, ge
         cmp             w17, w10
         csel            w17, w10, w17, gt
-        lsl             w17, w17, #6
+        lsl             w17, w17, #\lshift
         strh            w17, [x3], #2
         add             x7, x7, #1
         subs            w4, w4, #1
@@ -838,19 +2004,20 @@ function ff_yuv2p010lX_le_neon, export=1
 12:
         ret
 endfunc
+.endm
 
-// void ff_yuv2p010cX_le_neon(enum AVPixelFormat dstFormat, const uint8_t *chrDither,
-//                            const int16_t *chrFilter, int chrFilterSize,
-//                            const int16_t **chrUSrc, const int16_t **chrVSrc,
-//                            uint8_t *dest, int chrDstW)
-function ff_yuv2p010cX_le_neon, export=1
+.macro YUV2P01X_CX_LE_NEON fmt, rshift, roundX, maxval, lshift
+// void ff_yuv2\fmt\()cX_le_neon(enum AVPixelFormat dstFormat, const uint8_t *chrDither,
+//                               const int16_t *chrFilter, int chrFilterSize,
+//                               const int16_t **chrUSrc, const int16_t **chrVSrc,
+//                               uint8_t *dest, int chrDstW)
+function ff_yuv2\fmt\()cX_le_neon, export=1
         cmp             w7, #0
         b.le            12f
 
-        mov             w0, #0
-        movk            w0, #1, lsl #16                 // 65536 = 1 << 16
+        mov             w0, #\roundX
         dup             v28.4s, w0
-        mov             w1, #1023
+        mov             w1, #\maxval
         dup             v29.8h, w1
         mov             x8, #0                          // i = 0
 
@@ -877,33 +2044,31 @@ function ff_yuv2p010cX_le_neon, export=1
         ldp             x13, x14, [x11], #16            // chrUSrc[j], chrUSrc[j+1]
         add             x13, x13, x8, lsl #1
         add             x14, x14, x8, lsl #1
-        ld1             {v1.8h, v2.8h}, [x13]
-        ld1             {v3.8h, v4.8h}, [x14]
+        ldp             q1, q2, [x13]
+        ldp             q3, q4, [x14]
         smlal           v16.4s, v1.4h,  v0.h[0]
         smlal2          v17.4s, v1.8h,  v0.h[0]
         smlal           v18.4s, v2.4h,  v0.h[0]
         smlal2          v19.4s, v2.8h,  v0.h[0]
+        ldp             x15, x16, [x12], #16            // chrVSrc[j], chrVSrc[j+1]
+        add             x15, x15, x8, lsl #1
+        add             x16, x16, x8, lsl #1
         smlal           v16.4s, v3.4h,  v0.h[1]
         smlal2          v17.4s, v3.8h,  v0.h[1]
         smlal           v18.4s, v4.4h,  v0.h[1]
         smlal2          v19.4s, v4.8h,  v0.h[1]
-
-        ldp             x15, x16, [x12], #16            // chrVSrc[j], chrVSrc[j+1]
-        add             x15, x15, x8, lsl #1
-        add             x16, x16, x8, lsl #1
-        ld1             {v1.8h, v2.8h}, [x15]
-        ld1             {v3.8h, v4.8h}, [x16]
+        ldp             q1, q2, [x15]
+        ldp             q3, q4, [x16]
+        sub             w9, w9, #2
         smlal           v20.4s, v1.4h,  v0.h[0]
         smlal2          v21.4s, v1.8h,  v0.h[0]
         smlal           v22.4s, v2.4h,  v0.h[0]
         smlal2          v23.4s, v2.8h,  v0.h[0]
+        cmp             w9, #2
         smlal           v20.4s, v3.4h,  v0.h[1]
         smlal2          v21.4s, v3.8h,  v0.h[1]
         smlal           v22.4s, v4.4h,  v0.h[1]
         smlal2          v23.4s, v4.8h,  v0.h[1]
-
-        sub             w9, w9, #2
-        cmp             w9, #2
         b.ge            2b
 3:
         cbz             w9, 31f
@@ -912,8 +2077,8 @@ function ff_yuv2p010cX_le_neon, export=1
         ldr             x15, [x12]
         add             x13, x13, x8, lsl #1
         add             x15, x15, x8, lsl #1
-        ld1             {v1.8h, v2.8h}, [x13]
-        ld1             {v3.8h, v4.8h}, [x15]
+        ldp             q1, q2, [x13]
+        ldp             q3, q4, [x15]
         smlal           v16.4s, v1.4h,  v0.h[0]
         smlal2          v17.4s, v1.8h,  v0.h[0]
         smlal           v18.4s, v2.4h,  v0.h[0]
@@ -923,14 +2088,14 @@ function ff_yuv2p010cX_le_neon, export=1
         smlal           v22.4s, v4.4h,  v0.h[0]
         smlal2          v23.4s, v4.8h,  v0.h[0]
 31:
-        sshr            v16.4s, v16.4s, #17
-        sshr            v17.4s, v17.4s, #17
-        sshr            v18.4s, v18.4s, #17
-        sshr            v19.4s, v19.4s, #17
-        sshr            v20.4s, v20.4s, #17
-        sshr            v21.4s, v21.4s, #17
-        sshr            v22.4s, v22.4s, #17
-        sshr            v23.4s, v23.4s, #17
+        sshr            v16.4s, v16.4s, #\rshift
+        sshr            v17.4s, v17.4s, #\rshift
+        sshr            v18.4s, v18.4s, #\rshift
+        sshr            v19.4s, v19.4s, #\rshift
+        sshr            v20.4s, v20.4s, #\rshift
+        sshr            v21.4s, v21.4s, #\rshift
+        sshr            v22.4s, v22.4s, #\rshift
+        sshr            v23.4s, v23.4s, #\rshift
 
         sqxtun          v24.4h, v16.4s
         sqxtun2         v24.8h, v17.4s
@@ -945,10 +2110,12 @@ function ff_yuv2p010cX_le_neon, export=1
         umin            v25.8h, v25.8h, v29.8h
         umin            v26.8h, v26.8h, v29.8h
         umin            v27.8h, v27.8h, v29.8h
-        shl             v24.8h, v24.8h, #6
-        shl             v25.8h, v25.8h, #6
-        shl             v26.8h, v26.8h, #6
-        shl             v27.8h, v27.8h, #6
+.if \lshift > 0
+        shl             v24.8h, v24.8h, #\lshift
+        shl             v25.8h, v25.8h, #\lshift
+        shl             v26.8h, v26.8h, #\lshift
+        shl             v27.8h, v27.8h, #\lshift
+.endif
 
         st2             {v24.8h, v25.8h}, [x6], #32
         st2             {v26.8h, v27.8h}, [x6], #32
@@ -977,20 +2144,20 @@ function ff_yuv2p010cX_le_neon, export=1
         add             x14, x14, x8, lsl #1
         add             x15, x15, x8, lsl #1
         add             x16, x16, x8, lsl #1
-        ld1             {v1.8h}, [x13]
-        ld1             {v2.8h}, [x14]
-        ld1             {v3.8h}, [x15]
-        ld1             {v4.8h}, [x16]
+        ldr             q1, [x13]
+        ldr             q2, [x14]
+        ldr             q3, [x15]
+        ldr             q4, [x16]
+        sub             w9, w9, #2
         smlal           v16.4s, v1.4h,  v0.h[0]
         smlal2          v17.4s, v1.8h,  v0.h[0]
         smlal           v16.4s, v2.4h,  v0.h[1]
         smlal2          v17.4s, v2.8h,  v0.h[1]
+        cmp             w9, #2
         smlal           v20.4s, v3.4h,  v0.h[0]
         smlal2          v21.4s, v3.8h,  v0.h[0]
         smlal           v20.4s, v4.4h,  v0.h[1]
         smlal2          v21.4s, v4.8h,  v0.h[1]
-        sub             w9, w9, #2
-        cmp             w9, #2
         b.ge            5b
 6:
         cbz             w9, 7f
@@ -999,25 +2166,27 @@ function ff_yuv2p010cX_le_neon, export=1
         ldr             x15, [x12]
         add             x13, x13, x8, lsl #1
         add             x15, x15, x8, lsl #1
-        ld1             {v1.8h}, [x13]
-        ld1             {v3.8h}, [x15]
+        ldr             q1, [x13]
+        ldr             q3, [x15]
         smlal           v16.4s, v1.4h,  v0.h[0]
         smlal2          v17.4s, v1.8h,  v0.h[0]
         smlal           v20.4s, v3.4h,  v0.h[0]
         smlal2          v21.4s, v3.8h,  v0.h[0]
 7:
-        sshr            v16.4s, v16.4s, #17
-        sshr            v17.4s, v17.4s, #17
-        sshr            v20.4s, v20.4s, #17
-        sshr            v21.4s, v21.4s, #17
+        sshr            v16.4s, v16.4s, #\rshift
+        sshr            v17.4s, v17.4s, #\rshift
+        sshr            v20.4s, v20.4s, #\rshift
+        sshr            v21.4s, v21.4s, #\rshift
         sqxtun          v24.4h, v16.4s
         sqxtun2         v24.8h, v17.4s
         sqxtun          v25.4h, v20.4s
         sqxtun2         v25.8h, v21.4s
         umin            v24.8h, v24.8h, v29.8h
         umin            v25.8h, v25.8h, v29.8h
-        shl             v24.8h, v24.8h, #6
-        shl             v25.8h, v25.8h, #6
+.if \lshift > 0
+        shl             v24.8h, v24.8h, #\lshift
+        shl             v25.8h, v25.8h, #\lshift
+.endif
         st2             {v24.8h, v25.8h}, [x6], #32
         sub             w7, w7, #8
         add             x8, x8, #8
@@ -1030,8 +2199,8 @@ function ff_yuv2p010cX_le_neon, export=1
         mov             x10, x2
         mov             x11, x4
         mov             x12, x5
-        mov             w13, w0                         // u = 65536
-        mov             w14, w0                         // v = 65536
+        mov             w13, w0
+        mov             w14, w0
 10:
         ldrsh           w15, [x10], #2
         ldr             x16, [x11], #8
@@ -1045,8 +2214,8 @@ function ff_yuv2p010cX_le_neon, export=1
         subs            w9, w9, #1
         b.gt            10b
 
-        asr             w13, w13, #17
-        asr             w14, w14, #17
+        asr             w13, w13, #\rshift
+        asr             w14, w14, #\rshift
         cmp             w13, #0
         csel            w13, w13, wzr, ge
         cmp             w13, w1
@@ -1055,8 +2224,10 @@ function ff_yuv2p010cX_le_neon, export=1
         csel            w14, w14, wzr, ge
         cmp             w14, w1
         csel            w14, w1, w14, gt
-        lsl             w13, w13, #6
-        lsl             w14, w14, #6
+.if \lshift > 0
+        lsl             w13, w13, #\lshift
+        lsl             w14, w14, #\lshift
+.endif
         strh            w13, [x6], #2
         strh            w14, [x6], #2
         add             x8, x8, #1
@@ -1065,6 +2236,15 @@ function ff_yuv2p010cX_le_neon, export=1
 12:
         ret
 endfunc
+.endm
+
+YUV2P01X_L1_LE_NEON p010, 5, 16, 1023, 6
+YUV2P01X_L1_LE_NEON p012, 3,  4, 4095, 4
+YUV2P01X_LX_LE_NEON p010, 17, 65536, 1023, 6
+YUV2P01X_LX_LE_NEON p012, 15, 16384, 4095, 4
+YUV2P01X_CX_LE_NEON p010, 17, 65536, 1023, 6
+YUV2P01X_CX_LE_NEON p012, 15, 16384, 4095, 4
+YUV2P01X_CX_LE_NEON nv20, 17, 65536, 1023, 0
 
 //-----------------------------------------------------------------------------
 // Deckard AArch64 NEON Full-Chroma yuv2packedX (BGRA/RGBA/ABGR/ARGB)

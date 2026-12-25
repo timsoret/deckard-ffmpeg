@@ -73,10 +73,52 @@ void ff_hscale16to19_X4_neon_asm(int shift, int16_t *_dst, int dstW,
 
 void ff_hscale10to15_1_id_neon_asm(int shift_left, int16_t *dst, int dstW,
                                    const uint8_t *src);
+void ff_hscale10to15_4_half_neon_asm(int sh, int16_t *dst, int n8,
+                                     const uint16_t *src, const int16_t *filter);
 void ff_hscale10to15_8_half_neon_asm(int sh, int16_t *dst, int n8,
                                      const uint16_t *src, const int16_t *filter);
 void ff_hscale10to15_12_half_neon_asm(int sh, int16_t *dst, int n8,
                                       const uint16_t *src, const int16_t *filter);
+void ff_hscale10to15_3to2_e3_o3_d2_neon_asm(int sh, int16_t *dst, int n16,
+                                            const uint16_t *src,
+                                            const int16_t *fe, const int16_t *fo);
+void ff_hscale10to15_3to2_e6_o6_d1_neon_asm(int sh, int16_t *dst, int n16,
+                                            const uint16_t *src,
+                                            const int16_t *fe, const int16_t *fo);
+void ff_hscale10to15_3to2_e9_o9_d2_neon_asm(int sh, int16_t *dst, int n16,
+                                            const uint16_t *src,
+                                            const int16_t *fe, const int16_t *fo);
+void ff_hscale10to15_3to2_gen14_neon_asm(int sh, int16_t *dst, int n16,
+                                         const uint16_t *src,
+                                         const int16_t *fe_pad, const int16_t *fo_pad);
+
+void ff_hscale14to15_4_neon_asm(int shift, int16_t *_dst, int dstW,
+                                const uint8_t *_src, const int16_t *filter,
+                                const int32_t *filterPos, int filterSize);
+void ff_hscale14to15_X8_neon_asm(int shift, int16_t *_dst, int dstW,
+                                 const uint8_t *_src, const int16_t *filter,
+                                 const int32_t *filterPos, int filterSize);
+void ff_hscale14to15_X4_neon_asm(int shift, int16_t *_dst, int dstW,
+                                 const uint8_t *_src, const int16_t *filter,
+                                 const int32_t *filterPos, int filterSize);
+
+void ff_hscale16to19_1_id_neon_asm(int shift_left, int32_t *dst, int dstW,
+                                   const uint8_t *src);
+void ff_hscale16to19_4_half_neon_asm(int sh, int32_t *dst, int n8,
+                                     const uint16_t *src, const int16_t *filter);
+void ff_hscale16to19_8_half_neon_asm(int sh, int32_t *dst, int n8,
+                                     const uint16_t *src, const int16_t *filter);
+void ff_hscale16to19_12_half_neon_asm(int sh, int32_t *dst, int n8,
+                                      const uint16_t *src, const int16_t *filter);
+void ff_hscale16to19_3to2_e3_o3_d2_neon_asm(int sh, int32_t *dst, int n16,
+                                            const uint16_t *src,
+                                            const int16_t *fe, const int16_t *fo);
+void ff_hscale16to19_3to2_e6_o6_d1_neon_asm(int sh, int32_t *dst, int n16,
+                                            const uint16_t *src,
+                                            const int16_t *fe, const int16_t *fo);
+void ff_hscale16to19_3to2_e9_o9_d2_neon_asm(int sh, int32_t *dst, int n16,
+                                            const uint16_t *src,
+                                            const int16_t *fe, const int16_t *fo);
 
 static int is_hscale_identity_filter_aarch64(const int16_t *filter,
                                              const int32_t *filterPos,
@@ -120,6 +162,61 @@ static int is_hscale_half_const_filter_aarch64(const int16_t *filter,
     return 1;
 }
 
+static int hscale_eff_taps_aarch64(const int16_t *f, int filterSize)
+{
+    int n = filterSize;
+    while (n > 0 && f[n - 1] == 0)
+        n--;
+    return n;
+}
+
+static int is_hscale_3to2_const_filter_aarch64(const int16_t *filter,
+                                               const int32_t *filterPos,
+                                               int filterSize, int dstW, int srcW,
+                                               int require_fast_shape)
+{
+    int left, right, k0, off0, off1, d;
+    const int16_t *fe, *fo;
+    if (!filter || !filterPos ||
+        (filterSize != 4 && filterSize != 8 && filterSize != 12))
+        return 0;
+    left  = (filterSize + 1) & ~1;
+    right = (dstW - left) & ~1;
+    if (right - left < 32 || srcW < 24)
+        return 0;
+    k0   = left >> 1;
+    off0 = filterPos[left]     - 3 * k0;
+    off1 = filterPos[left + 1] - 3 * k0;
+    d    = off1 - off0;
+    if (d != 1 && d != 2)
+        return 0;
+    fe = filter + (size_t)left * filterSize;
+    fo = filter + (size_t)(left + 1) * filterSize;
+    if (require_fast_shape) {
+        int eff_e = hscale_eff_taps_aarch64(fe, filterSize);
+        int eff_o = hscale_eff_taps_aarch64(fo, filterSize);
+        int ok = (eff_e <= 3 && eff_o <= 3 && d == 2) ||
+                 (filterSize >= 8 && eff_e <= 6 && eff_o <= 6 && d == 1) ||
+                 (filterSize == 12 && eff_e <= 9 && eff_o <= 9 && d == 2);
+        if (!ok)
+            return 0;
+    }
+    for (int x = left; x < right; x += 2) {
+        int k = x >> 1;
+        if (filterPos[x] != 3 * k + off0 || filterPos[x + 1] != 3 * k + off1)
+            return 0;
+        if (filterPos[x] < 0 || filterPos[x] + filterSize > srcW ||
+            filterPos[x + 1] < 0 || filterPos[x + 1] + filterSize > srcW)
+            return 0;
+        if (memcmp(filter + (size_t)x * filterSize, fe,
+                   (size_t)filterSize * sizeof(int16_t)) != 0 ||
+            memcmp(filter + (size_t)(x + 1) * filterSize, fo,
+                   (size_t)filterSize * sizeof(int16_t)) != 0)
+            return 0;
+    }
+    return 1;
+}
+
 static void ff_hscale10to15_1_id_neon(SwsInternal *c, int16_t *dst, int dstW,
                                       const uint8_t *src, const int16_t *filter,
                                       const int32_t *filterPos, int filterSize)
@@ -155,7 +252,10 @@ static void hscale10to15_half_const_neon_common(SwsInternal *c, int16_t *dst, in
     }
 
     if (n8 > 0) {
-        if (filterSize == 8)
+        if (filterSize == 4)
+            ff_hscale10to15_4_half_neon_asm(sh, dst + left, n8,
+                                            src + start, filter + (size_t)left * 4);
+        else if (filterSize == 8)
             ff_hscale10to15_8_half_neon_asm(sh, dst + left, n8,
                                             src + start, filter + (size_t)left * 8);
         else
@@ -170,6 +270,198 @@ static void hscale10to15_half_const_neon_common(SwsInternal *c, int16_t *dst, in
         for (int j = 0; j < filterSize; j++)
             val += src[pos + j] * f[j];
         dst[x] = FFMIN(val >> sh, 32767);
+    }
+}
+
+static void hscale10to15_3to2_const_neon_common(SwsInternal *c, int16_t *dst, int dstW,
+                                                const uint8_t *_src, const int16_t *filter,
+                                                const int32_t *filterPos, int filterSize)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
+    const uint16_t *src = (const uint16_t *)_src;
+    const int sh    = desc->comp[0].depth - 1;
+    const int left  = (filterSize + 1) & ~1;
+    const int right = (dstW - left) & ~1;
+    const int start = filterPos[left];
+    const int d     = filterPos[left + 1] - start;
+    const int safe_end   = filterPos[right - 1] + filterSize;
+    const int max_n16_dst = (right - left) / 16;
+    const int max_n16_src = (safe_end - start) / 24 - 1;
+    const int n16 = FFMAX(0, FFMIN(max_n16_dst, max_n16_src));
+    const int vec_end = left + n16 * 16;
+
+    for (int x = 0; x < left; x++) {
+        int val = 0;
+        const int pos = filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        for (int j = 0; j < filterSize; j++)
+            val += src[pos + j] * f[j];
+        dst[x] = FFMIN(val >> sh, 32767);
+    }
+
+    if (n16 > 0) {
+        const int16_t *fe = filter + (size_t)left * filterSize;
+        const int16_t *fo = filter + (size_t)(left + 1) * filterSize;
+        int eff_e = hscale_eff_taps_aarch64(fe, filterSize);
+        int eff_o = hscale_eff_taps_aarch64(fo, filterSize);
+
+        if (eff_e <= 3 && eff_o <= 3 && d == 2) {
+            ff_hscale10to15_3to2_e3_o3_d2_neon_asm(sh, dst + left, n16, src + start, fe, fo);
+        } else if (filterSize >= 8 && eff_e <= 6 && eff_o <= 6 && d == 1) {
+            ff_hscale10to15_3to2_e6_o6_d1_neon_asm(sh, dst + left, n16, src + start, fe, fo);
+        } else if (filterSize == 12 && eff_e <= 9 && eff_o <= 9 && d == 2) {
+            ff_hscale10to15_3to2_e9_o9_d2_neon_asm(sh, dst + left, n16, src + start, fe, fo);
+        } else {
+            int16_t fe_pad[16] = { 0 };
+            int16_t fo_pad[16] = { 0 };
+            memcpy(fe_pad, fe, (size_t)filterSize * sizeof(int16_t));
+            memcpy(fo_pad + d, fo, (size_t)filterSize * sizeof(int16_t));
+            ff_hscale10to15_3to2_gen14_neon_asm(sh, dst + left, n16, src + start, fe_pad, fo_pad);
+        }
+    }
+
+    for (int x = vec_end; x < dstW; x++) {
+        int val = 0;
+        const int pos = filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        for (int j = 0; j < filterSize; j++)
+            val += src[pos + j] * f[j];
+        dst[x] = FFMIN(val >> sh, 32767);
+    }
+}
+
+static void ff_hscale14to15_4_neon(SwsInternal *c, int16_t *_dst, int dstW,
+                                   const uint8_t *_src, const int16_t *filter,
+                                   const int32_t *filterPos, int filterSize)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
+    int sh = desc->comp[0].depth - 1;
+    ff_hscale14to15_4_neon_asm(sh, _dst, dstW, _src, filter, filterPos, filterSize);
+}
+
+static void ff_hscale14to15_X8_neon(SwsInternal *c, int16_t *_dst, int dstW,
+                                    const uint8_t *_src, const int16_t *filter,
+                                    const int32_t *filterPos, int filterSize)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
+    int sh = desc->comp[0].depth - 1;
+    ff_hscale14to15_X8_neon_asm(sh, _dst, dstW, _src, filter, filterPos, filterSize);
+}
+
+static void ff_hscale14to15_X4_neon(SwsInternal *c, int16_t *_dst, int dstW,
+                                    const uint8_t *_src, const int16_t *filter,
+                                    const int32_t *filterPos, int filterSize)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
+    int sh = desc->comp[0].depth - 1;
+    ff_hscale14to15_X4_neon_asm(sh, _dst, dstW, _src, filter, filterPos, filterSize);
+}
+
+static void ff_hscale16to19_1_id_neon(SwsInternal *c, int16_t *_dst, int dstW,
+                                      const uint8_t *src, const int16_t *filter,
+                                      const int32_t *filterPos, int filterSize)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
+    int sh = desc->comp[0].depth - 5;
+    ff_hscale16to19_1_id_neon_asm(14 - sh, (int32_t *)_dst, dstW, src);
+}
+
+static void hscale16to19_half_const_neon_common(SwsInternal *c, int16_t *_dst, int dstW,
+                                                const uint8_t *_src, const int16_t *filter,
+                                                const int32_t *filterPos, int filterSize)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
+    int32_t *dst        = (int32_t *)_dst;
+    const uint16_t *src = (const uint16_t *)_src;
+    const int sh    = desc->comp[0].depth - 5;
+    const int left  = filterSize / 2;
+    const int right = dstW - left;
+    const int start = filterPos[left];
+    const int safe_end = filterPos[right - 1] + filterSize;
+    const int max_n8_dst = (right - left) / 8;
+    const int max_n8_src = (safe_end - start) / 16 - 1;
+    const int n8 = FFMAX(0, FFMIN(max_n8_dst, max_n8_src));
+    const int vec_end = left + n8 * 8;
+
+    for (int x = 0; x < left; x++) {
+        int val = 0;
+        const int pos = filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        for (int j = 0; j < filterSize; j++)
+            val += src[pos + j] * f[j];
+        dst[x] = FFMIN(val >> sh, (1 << 19) - 1);
+    }
+
+    if (n8 > 0) {
+        if (filterSize == 4)
+            ff_hscale16to19_4_half_neon_asm(sh, dst + left, n8,
+                                            src + start, filter + (size_t)left * 4);
+        else if (filterSize == 8)
+            ff_hscale16to19_8_half_neon_asm(sh, dst + left, n8,
+                                            src + start, filter + (size_t)left * 8);
+        else
+            ff_hscale16to19_12_half_neon_asm(sh, dst + left, n8,
+                                             src + start, filter + (size_t)left * 12);
+    }
+
+    for (int x = vec_end; x < dstW; x++) {
+        int val = 0;
+        const int pos = filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        for (int j = 0; j < filterSize; j++)
+            val += src[pos + j] * f[j];
+        dst[x] = FFMIN(val >> sh, (1 << 19) - 1);
+    }
+}
+
+static void hscale16to19_3to2_const_neon_common(SwsInternal *c, int16_t *_dst, int dstW,
+                                                const uint8_t *_src, const int16_t *filter,
+                                                const int32_t *filterPos, int filterSize)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
+    int32_t *dst        = (int32_t *)_dst;
+    const uint16_t *src = (const uint16_t *)_src;
+    const int sh    = desc->comp[0].depth - 5;
+    const int left  = (filterSize + 1) & ~1;
+    const int right = (dstW - left) & ~1;
+    const int start = filterPos[left];
+    const int d     = filterPos[left + 1] - start;
+    const int safe_end    = filterPos[right - 1] + filterSize;
+    const int max_n16_dst = (right - left) / 16;
+    const int max_n16_src = (safe_end - start) / 24 - 1;
+    const int n16 = FFMAX(0, FFMIN(max_n16_dst, max_n16_src));
+    const int vec_end = left + n16 * 16;
+
+    for (int x = 0; x < left; x++) {
+        int val = 0;
+        const int pos = filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        for (int j = 0; j < filterSize; j++)
+            val += src[pos + j] * f[j];
+        dst[x] = FFMIN(val >> sh, (1 << 19) - 1);
+    }
+
+    if (n16 > 0) {
+        const int16_t *fe = filter + (size_t)left * filterSize;
+        const int16_t *fo = filter + (size_t)(left + 1) * filterSize;
+        int eff_e = hscale_eff_taps_aarch64(fe, filterSize);
+        int eff_o = hscale_eff_taps_aarch64(fo, filterSize);
+
+        if (eff_e <= 3 && eff_o <= 3 && d == 2)
+            ff_hscale16to19_3to2_e3_o3_d2_neon_asm(sh, dst + left, n16, src + start, fe, fo);
+        else if (filterSize >= 8 && eff_e <= 6 && eff_o <= 6 && d == 1)
+            ff_hscale16to19_3to2_e6_o6_d1_neon_asm(sh, dst + left, n16, src + start, fe, fo);
+        else
+            ff_hscale16to19_3to2_e9_o9_d2_neon_asm(sh, dst + left, n16, src + start, fe, fo);
+    }
+
+    for (int x = vec_end; x < dstW; x++) {
+        int val = 0;
+        const int pos = filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        for (int j = 0; j < filterSize; j++)
+            val += src[pos + j] * f[j];
+        dst[x] = FFMIN(val >> sh, (1 << 19) - 1);
     }
 }
 
@@ -200,6 +492,19 @@ void ff_yuv2p010lX_le_neon(const int16_t *filter, int filterSize,
                            const int16_t **src, uint8_t *dest, int dstW,
                            const uint8_t *dither, int offset);
 void ff_yuv2p010cX_le_neon(enum AVPixelFormat dstFormat, const uint8_t *chrDither,
+                           const int16_t *chrFilter, int chrFilterSize,
+                           const int16_t **chrUSrc, const int16_t **chrVSrc,
+                           uint8_t *dest, int chrDstW);
+void ff_yuv2p012l1_le_neon(const int16_t *src, uint8_t *dest, int dstW,
+                           const uint8_t *dither, int offset);
+void ff_yuv2p012lX_le_neon(const int16_t *filter, int filterSize,
+                           const int16_t **src, uint8_t *dest, int dstW,
+                           const uint8_t *dither, int offset);
+void ff_yuv2p012cX_le_neon(enum AVPixelFormat dstFormat, const uint8_t *chrDither,
+                           const int16_t *chrFilter, int chrFilterSize,
+                           const int16_t **chrUSrc, const int16_t **chrVSrc,
+                           uint8_t *dest, int chrDstW);
+void ff_yuv2nv20cX_le_neon(enum AVPixelFormat dstFormat, const uint8_t *chrDither,
                            const int16_t *chrFilter, int chrFilterSize,
                            const int16_t **chrUSrc, const int16_t **chrVSrc,
                            uint8_t *dest, int chrDstW);
@@ -404,18 +709,37 @@ void ff_hscale ## from_bpc ## to ## to_bpc ## _ ## filter_n ## _ ## opt( \
 
 ALL_SCALE_FUNCS(neon);
 
+void ff_yuv2plane1_10_neon(const int16_t *src, uint16_t *dest, int dstW,
+                           int big_endian, int output_bits);
 void ff_yuv2planeX_10_neon(const int16_t *filter, int filterSize,
                            const int16_t **src, uint16_t *dest, int dstW,
                            int big_endian, int output_bits);
+void ff_yuv2plane1_16_neon(const int32_t *src, uint16_t *dest, int dstW,
+                           int big_endian);
+void ff_yuv2planeX_16_neon(const int16_t *filter, int filterSize,
+                           const int32_t **src, uint16_t *dest, int dstW,
+                           int big_endian);
+void ff_yuv2nv12cX_16_neon(int big_endian, const int16_t *chrFilter,
+                           int chrFilterSize, const int32_t **chrUSrc,
+                           const int32_t **chrVSrc, uint16_t *dest,
+                           int chrDstW);
 
 #define yuv2NBPS(bits, BE_LE, is_be, template_size, typeX_t)                                    \
+static void yuv2plane1_ ## bits ## BE_LE ## _neon(const int16_t *src, uint8_t *dest, int dstW,  \
+                                                  const uint8_t *dither, int offset)            \
+{                                                                                               \
+    ff_yuv2plane1_ ## template_size ## _neon((const typeX_t *) src,                             \
+                                             (uint16_t *) dest, dstW,                           \
+                                             is_be ^ HAVE_BIGENDIAN, bits);                     \
+}                                                                                               \
 static void yuv2planeX_ ## bits ## BE_LE ## _neon(const int16_t *filter, int filterSize,        \
                                                   const int16_t **src, uint8_t *dest, int dstW, \
                                                   const uint8_t *dither, int offset)            \
 {                                                                                               \
-    ff_yuv2planeX_## template_size ## _neon(filter,                                             \
-                                            filterSize, (const typeX_t **) src,                 \
-                                            (uint16_t *) dest, dstW, is_be, bits);              \
+    ff_yuv2planeX_ ## template_size ## _neon(filter,                                            \
+                                             filterSize, (const typeX_t **) src,                \
+                                             (uint16_t *) dest, dstW,                           \
+                                             is_be ^ HAVE_BIGENDIAN, bits);                     \
 }
 
 yuv2NBPS( 9, BE, 1, 10, int16_t)
@@ -426,6 +750,34 @@ yuv2NBPS(12, BE, 1, 10, int16_t)
 yuv2NBPS(12, LE, 0, 10, int16_t)
 yuv2NBPS(14, BE, 1, 10, int16_t)
 yuv2NBPS(14, LE, 0, 10, int16_t)
+
+#define yuv2_16BPS(BE_LE, is_be)                                                                \
+static void yuv2plane1_16 ## BE_LE ## _neon(const int16_t *src, uint8_t *dest, int dstW,        \
+                                            const uint8_t *dither, int offset)                  \
+{                                                                                               \
+    ff_yuv2plane1_16_neon((const int32_t *) src, (uint16_t *) dest, dstW,                       \
+                          is_be ^ HAVE_BIGENDIAN);                                              \
+}                                                                                               \
+static void yuv2planeX_16 ## BE_LE ## _neon(const int16_t *filter, int filterSize,              \
+                                            const int16_t **src, uint8_t *dest, int dstW,       \
+                                            const uint8_t *dither, int offset)                  \
+{                                                                                               \
+    ff_yuv2planeX_16_neon(filter, filterSize, (const int32_t **) src,                           \
+                          (uint16_t *) dest, dstW, is_be ^ HAVE_BIGENDIAN);                     \
+}                                                                                               \
+static void yuv2nv12cX_16 ## BE_LE ## _neon(enum AVPixelFormat dstFormat,                       \
+                                            const uint8_t *chrDither,                           \
+                                            const int16_t *chrFilter, int chrFilterSize,        \
+                                            const int16_t **chrUSrc, const int16_t **chrVSrc,   \
+                                            uint8_t *dest, int chrDstW)                         \
+{                                                                                               \
+    ff_yuv2nv12cX_16_neon(is_be ^ HAVE_BIGENDIAN, chrFilter, chrFilterSize,                     \
+                          (const int32_t **) chrUSrc, (const int32_t **) chrVSrc,               \
+                          (uint16_t *) dest, chrDstW);                                          \
+}
+
+yuv2_16BPS(BE, 1)
+yuv2_16BPS(LE, 0)
 
 void ff_yuv2planeX_8_neon(const int16_t *filter, int filterSize,
                           const int16_t **src, uint8_t *dest, int dstW,
@@ -587,23 +939,67 @@ av_cold void ff_sws_init_swscale_aarch64(SwsInternal *c)
     if (have_neon(cpu_flags)) {
         ASSIGN_SCALE_FUNC(c->hyScale, c->hLumFilterSize, neon);
         ASSIGN_SCALE_FUNC(c->hcScale, c->hChrFilterSize, neon);
-        if (!HAVE_BIGENDIAN && c->dstBpc <= 14 && (c->srcBpc == 10 || c->srcBpc == 12) &&
+        if (!HAVE_BIGENDIAN && c->dstBpc <= 14 && c->srcBpc >= 9 && c->srcBpc <= 14 &&
             !isAnyRGB(c->opts.src_format) && c->opts.src_format != AV_PIX_FMT_PAL8) {
+            if (c->hLumFilterSize == 4)
+                c->hyScale = ff_hscale14to15_4_neon;
+            else if (c->hLumFilterSize % 8 == 0)
+                c->hyScale = ff_hscale14to15_X8_neon;
+            else if (c->hLumFilterSize % 4 == 0)
+                c->hyScale = ff_hscale14to15_X4_neon;
+
+            if (c->hChrFilterSize == 4)
+                c->hcScale = ff_hscale14to15_4_neon;
+            else if (c->hChrFilterSize % 8 == 0)
+                c->hcScale = ff_hscale14to15_X8_neon;
+            else if (c->hChrFilterSize % 4 == 0)
+                c->hcScale = ff_hscale14to15_X4_neon;
+
             if (is_hscale_identity_filter_aarch64(c->hLumFilter, c->hLumFilterPos,
                                                   c->hLumFilterSize, c->opts.dst_w, c->opts.src_w))
                 c->hyScale = ff_hscale10to15_1_id_neon;
-            else if ((c->hLumFilterSize == 8 || c->hLumFilterSize == 12) &&
+            else if ((c->hLumFilterSize == 4 || c->hLumFilterSize == 8 || c->hLumFilterSize == 12) &&
                      is_hscale_half_const_filter_aarch64(c->hLumFilter, c->hLumFilterPos,
                                                          c->hLumFilterSize, c->opts.dst_w, c->opts.src_w))
                 c->hyScale = hscale10to15_half_const_neon_common;
+            else if (is_hscale_3to2_const_filter_aarch64(c->hLumFilter, c->hLumFilterPos,
+                                                         c->hLumFilterSize, c->opts.dst_w, c->opts.src_w, 0))
+                c->hyScale = hscale10to15_3to2_const_neon_common;
 
             if (is_hscale_identity_filter_aarch64(c->hChrFilter, c->hChrFilterPos,
                                                   c->hChrFilterSize, c->chrDstW, c->chrSrcW))
                 c->hcScale = ff_hscale10to15_1_id_neon;
-            else if ((c->hChrFilterSize == 8 || c->hChrFilterSize == 12) &&
+            else if ((c->hChrFilterSize == 4 || c->hChrFilterSize == 8 || c->hChrFilterSize == 12) &&
                      is_hscale_half_const_filter_aarch64(c->hChrFilter, c->hChrFilterPos,
                                                          c->hChrFilterSize, c->chrDstW, c->chrSrcW))
                 c->hcScale = hscale10to15_half_const_neon_common;
+            else if (is_hscale_3to2_const_filter_aarch64(c->hChrFilter, c->hChrFilterPos,
+                                                         c->hChrFilterSize, c->chrDstW, c->chrSrcW, 0))
+                c->hcScale = hscale10to15_3to2_const_neon_common;
+        } else if (!HAVE_BIGENDIAN && c->dstBpc > 14 && c->srcBpc >= 9 &&
+                   !isAnyRGB(c->opts.src_format) && c->opts.src_format != AV_PIX_FMT_PAL8 &&
+                   !(av_pix_fmt_desc_get(c->opts.src_format)->flags & AV_PIX_FMT_FLAG_FLOAT)) {
+            if (is_hscale_identity_filter_aarch64(c->hLumFilter, c->hLumFilterPos,
+                                                  c->hLumFilterSize, c->opts.dst_w, c->opts.src_w))
+                c->hyScale = ff_hscale16to19_1_id_neon;
+            else if ((c->hLumFilterSize == 4 || c->hLumFilterSize == 8 || c->hLumFilterSize == 12) &&
+                     is_hscale_half_const_filter_aarch64(c->hLumFilter, c->hLumFilterPos,
+                                                         c->hLumFilterSize, c->opts.dst_w, c->opts.src_w))
+                c->hyScale = hscale16to19_half_const_neon_common;
+            else if (is_hscale_3to2_const_filter_aarch64(c->hLumFilter, c->hLumFilterPos,
+                                                         c->hLumFilterSize, c->opts.dst_w, c->opts.src_w, 1))
+                c->hyScale = hscale16to19_3to2_const_neon_common;
+
+            if (is_hscale_identity_filter_aarch64(c->hChrFilter, c->hChrFilterPos,
+                                                  c->hChrFilterSize, c->chrDstW, c->chrSrcW))
+                c->hcScale = ff_hscale16to19_1_id_neon;
+            else if ((c->hChrFilterSize == 4 || c->hChrFilterSize == 8 || c->hChrFilterSize == 12) &&
+                     is_hscale_half_const_filter_aarch64(c->hChrFilter, c->hChrFilterPos,
+                                                         c->hChrFilterSize, c->chrDstW, c->chrSrcW))
+                c->hcScale = hscale16to19_half_const_neon_common;
+            else if (is_hscale_3to2_const_filter_aarch64(c->hChrFilter, c->hChrFilterPos,
+                                                         c->hChrFilterSize, c->chrDstW, c->chrSrcW, 1))
+                c->hcScale = hscale16to19_3to2_const_neon_common;
         }
         ASSIGN_VSCALE_FUNC(c->yuv2plane1, neon);
         if (c->dstBpc == 8) {
@@ -612,10 +1008,22 @@ av_cold void ff_sws_init_swscale_aarch64(SwsInternal *c)
                 c->yuv2nv12cX = ff_yuv2nv12cX_neon;
         }
 
-        if (!HAVE_BIGENDIAN && dstFormat == AV_PIX_FMT_P010LE) {
-            c->yuv2plane1 = ff_yuv2p010l1_le_neon;
-            c->yuv2planeX = ff_yuv2p010lX_le_neon;
-            c->yuv2nv12cX = ff_yuv2p010cX_le_neon;
+        if (!HAVE_BIGENDIAN && isSemiPlanarYUV(dstFormat) && isDataInHighBits(dstFormat) &&
+            !isBE(dstFormat)) {
+            if (desc->comp[0].depth == 10) {
+                c->yuv2plane1 = ff_yuv2p010l1_le_neon;
+                c->yuv2planeX = ff_yuv2p010lX_le_neon;
+                c->yuv2nv12cX = ff_yuv2p010cX_le_neon;
+            } else if (desc->comp[0].depth == 12) {
+                c->yuv2plane1 = ff_yuv2p012l1_le_neon;
+                c->yuv2planeX = ff_yuv2p012lX_le_neon;
+                c->yuv2nv12cX = ff_yuv2p012cX_le_neon;
+            }
+        } else if (!HAVE_BIGENDIAN && isSemiPlanarYUV(dstFormat) && isNBPS(dstFormat) &&
+                   !isDataInHighBits(dstFormat) && !isBE(dstFormat) && desc->comp[0].depth == 10) {
+            c->yuv2plane1 = yuv2plane1_10LE_neon;
+            c->yuv2planeX = yuv2planeX_10LE_neon;
+            c->yuv2nv12cX = ff_yuv2nv20cX_le_neon;
         }
 
         if (!HAVE_BIGENDIAN && !c->needAlpha) {
@@ -641,15 +1049,33 @@ av_cold void ff_sws_init_swscale_aarch64(SwsInternal *c)
             }
         }
 
-        if (isNBPS(dstFormat) && !isSemiPlanarYUV(dstFormat) && !isDataInHighBits(dstFormat)) {
+        if (is16BPS(dstFormat) && !isFloat(dstFormat)) {
+            c->yuv2plane1 = isBE(dstFormat) ? yuv2plane1_16BE_neon : yuv2plane1_16LE_neon;
+            c->yuv2planeX = isBE(dstFormat) ? yuv2planeX_16BE_neon : yuv2planeX_16LE_neon;
+            if (isSemiPlanarYUV(dstFormat))
+                c->yuv2nv12cX = isBE(dstFormat) ? yuv2nv12cX_16BE_neon : yuv2nv12cX_16LE_neon;
+        } else if (!HAVE_BIGENDIAN && isDataInHighBits(dstFormat) && isNBPS(dstFormat) &&
+                   !isSemiPlanarYUV(dstFormat) && !isBE(dstFormat)) {
+            if (desc->comp[0].depth == 10) {
+                c->yuv2plane1 = ff_yuv2p010l1_le_neon;
+                c->yuv2planeX = ff_yuv2p010lX_le_neon;
+            } else if (desc->comp[0].depth == 12) {
+                c->yuv2plane1 = ff_yuv2p012l1_le_neon;
+                c->yuv2planeX = ff_yuv2p012lX_le_neon;
+            }
+        } else if (isNBPS(dstFormat) && !isSemiPlanarYUV(dstFormat) && !isDataInHighBits(dstFormat)) {
             if (desc->comp[0].depth == 9) {
+                c->yuv2plane1 = isBE(dstFormat) ? yuv2plane1_9BE_neon  : yuv2plane1_9LE_neon;
                 c->yuv2planeX = isBE(dstFormat) ? yuv2planeX_9BE_neon  : yuv2planeX_9LE_neon;
             } else if (desc->comp[0].depth == 10) {
-                c->yuv2planeX = isBE(dstFormat) ? yuv2planeX_10BE_neon  : yuv2planeX_10LE_neon;
+                c->yuv2plane1 = isBE(dstFormat) ? yuv2plane1_10BE_neon : yuv2plane1_10LE_neon;
+                c->yuv2planeX = isBE(dstFormat) ? yuv2planeX_10BE_neon : yuv2planeX_10LE_neon;
             } else if (desc->comp[0].depth == 12) {
-                c->yuv2planeX = isBE(dstFormat) ? yuv2planeX_12BE_neon  : yuv2planeX_12LE_neon;
+                c->yuv2plane1 = isBE(dstFormat) ? yuv2plane1_12BE_neon : yuv2plane1_12LE_neon;
+                c->yuv2planeX = isBE(dstFormat) ? yuv2planeX_12BE_neon : yuv2planeX_12LE_neon;
             } else if (desc->comp[0].depth == 14) {
-                c->yuv2planeX = isBE(dstFormat) ? yuv2planeX_14BE_neon  : yuv2planeX_14LE_neon;
+                c->yuv2plane1 = isBE(dstFormat) ? yuv2plane1_14BE_neon : yuv2plane1_14LE_neon;
+                c->yuv2planeX = isBE(dstFormat) ? yuv2planeX_14BE_neon : yuv2planeX_14LE_neon;
             } else
                 av_assert0(0);
         }
