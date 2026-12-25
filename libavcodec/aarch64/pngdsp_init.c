@@ -28,6 +28,18 @@ void ff_png_add_bytes_l2_neon(uint8_t *dst, const uint8_t *src1,
                               const uint8_t *src2, int w);
 void ff_png_add_paeth_prediction_neon(uint8_t *dst, const uint8_t *src,
                                       const uint8_t *top, int w, int bpp);
+void ff_png_add_sub_prediction_neon(uint8_t *dst, const uint8_t *src,
+                                    int w, int bpp);
+void ff_png_add_avg_prediction_neon(uint8_t *dst, const uint8_t *src,
+                                    const uint8_t *top, int w, int bpp);
+void ff_png_sub_avg_prediction_neon(uint8_t *dst, const uint8_t *src,
+                                    const uint8_t *top, int w, int bpp);
+void ff_png_sub_paeth_prediction_neon(uint8_t *dst, const uint8_t *src,
+                                      const uint8_t *top, int w, int bpp);
+int  ff_png_filter_cost_neon(const uint8_t *buf, int len);
+#if HAVE_DOTPROD
+int  ff_png_filter_cost_dotprod(const uint8_t *buf, int len);
+#endif
 
 av_cold void ff_pngdsp_init_aarch64(PNGDSPContext *dsp)
 {
@@ -36,5 +48,15 @@ av_cold void ff_pngdsp_init_aarch64(PNGDSPContext *dsp)
     if (have_neon(cpu_flags)) {
         dsp->add_bytes_l2         = ff_png_add_bytes_l2_neon;
         dsp->add_paeth_prediction = ff_png_add_paeth_prediction_neon;
+        dsp->add_sub_prediction   = ff_png_add_sub_prediction_neon;
+        dsp->add_avg_prediction   = ff_png_add_avg_prediction_neon;
+        dsp->sub_avg_prediction   = ff_png_sub_avg_prediction_neon;
+        dsp->sub_paeth_prediction = ff_png_sub_paeth_prediction_neon;
+        dsp->filter_cost          = ff_png_filter_cost_neon;
     }
+#if HAVE_DOTPROD
+    if (have_dotprod(cpu_flags)) {
+        dsp->filter_cost          = ff_png_filter_cost_dotprod;
+    }
+#endif
 }

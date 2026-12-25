@@ -78,12 +78,26 @@ void ff_hevc_add_residual_32x32_12_neon(uint8_t *_dst, const int16_t *coeffs,
                                         ptrdiff_t stride);
 void ff_hevc_idct_4x4_8_neon(int16_t *coeffs, int col_limit);
 void ff_hevc_idct_4x4_10_neon(int16_t *coeffs, int col_limit);
+void ff_hevc_idct_4x4_12_neon(int16_t *coeffs, int col_limit);
 void ff_hevc_idct_8x8_8_neon(int16_t *coeffs, int col_limit);
 void ff_hevc_idct_8x8_10_neon(int16_t *coeffs, int col_limit);
+void ff_hevc_idct_8x8_12_neon(int16_t *coeffs, int col_limit);
 void ff_hevc_idct_16x16_8_neon(int16_t *coeffs, int col_limit);
 void ff_hevc_idct_16x16_10_neon(int16_t *coeffs, int col_limit);
+void ff_hevc_idct_16x16_12_neon(int16_t *coeffs, int col_limit);
 void ff_hevc_idct_32x32_8_neon(int16_t *coeffs, int col_limit);
 void ff_hevc_idct_32x32_10_neon(int16_t *coeffs, int col_limit);
+void ff_hevc_idct_32x32_12_neon(int16_t *coeffs, int col_limit);
+#if HAVE_DOTPROD && !HAVE_BIGENDIAN
+void ff_hevc_idct_32x32_8_dotprod(int16_t *coeffs, int col_limit);
+void ff_hevc_idct_32x32_10_dotprod(int16_t *coeffs, int col_limit);
+void ff_hevc_idct_32x32_12_dotprod(int16_t *coeffs, int col_limit);
+#if HAVE_I8MM
+void ff_hevc_idct_32x32_8_i8mm(int16_t *coeffs, int col_limit);
+void ff_hevc_idct_32x32_10_i8mm(int16_t *coeffs, int col_limit);
+void ff_hevc_idct_32x32_12_i8mm(int16_t *coeffs, int col_limit);
+#endif
+#endif
 void ff_hevc_idct_4x4_dc_8_neon(int16_t *coeffs);
 void ff_hevc_idct_8x8_dc_8_neon(int16_t *coeffs);
 void ff_hevc_idct_16x16_dc_8_neon(int16_t *coeffs);
@@ -97,6 +111,8 @@ void ff_hevc_idct_8x8_dc_12_neon(int16_t *coeffs);
 void ff_hevc_idct_16x16_dc_12_neon(int16_t *coeffs);
 void ff_hevc_idct_32x32_dc_12_neon(int16_t *coeffs);
 void ff_hevc_transform_luma_4x4_neon_8(int16_t *coeffs);
+void ff_hevc_transform_luma_4x4_neon_10(int16_t *coeffs);
+void ff_hevc_transform_luma_4x4_neon_12(int16_t *coeffs);
 
 void ff_hevc_dequant_4x4_8_neon(int16_t *coeffs);
 void ff_hevc_dequant_8x8_8_neon(int16_t *coeffs);
@@ -312,7 +328,16 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
         /* epel_bi_w: pixels only */
         NEON8_FNASSIGN_PARTIAL_6(c->put_hevc_epel_bi_w, 0, 0, pel_bi_w_pixels,);
 
+#if HAVE_DOTPROD && !HAVE_BIGENDIAN
+        if (have_dotprod(cpu_flags))
+            c->idct[3]                 = ff_hevc_idct_32x32_8_dotprod;
+#endif
+
         if (have_i8mm(cpu_flags)) {
+#if HAVE_DOTPROD && HAVE_I8MM && !HAVE_BIGENDIAN
+            if (have_dotprod(cpu_flags))
+                c->idct[3]             = ff_hevc_idct_32x32_8_i8mm;
+#endif
             /* i8mm overrides: qpel */
             NEON8_FNASSIGN(c->put_hevc_qpel, 0, 1, qpel_h, _i8mm);
             NEON8_FNASSIGN(c->put_hevc_qpel, 1, 1, qpel_hv, _i8mm);
@@ -348,6 +373,7 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
         c->idct_dc[1]                  = ff_hevc_idct_8x8_dc_10_neon;
         c->idct_dc[2]                  = ff_hevc_idct_16x16_dc_10_neon;
         c->idct_dc[3]                  = ff_hevc_idct_32x32_dc_10_neon;
+        c->transform_4x4_luma          = ff_hevc_transform_luma_4x4_neon_10;
         c->dequant                     = hevc_dequant_10_neon;
         c->sao_band_filter[0]          = ff_h26x_sao_band_filter_8x8_10_neon;
         c->sao_band_filter[1]          =
@@ -411,6 +437,16 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
         NEON10_FNASSIGN(c->put_hevc_epel_bi_w,  0, 1, epel_bi_w_h);
         NEON10_FNASSIGN(c->put_hevc_epel_bi_w,  1, 0, epel_bi_w_v);
         NEON10_FNASSIGN(c->put_hevc_epel_bi_w,  1, 1, epel_bi_w_hv);
+
+#if HAVE_DOTPROD && !HAVE_BIGENDIAN
+        if (have_dotprod(cpu_flags)) {
+            c->idct[3]                 = ff_hevc_idct_32x32_10_dotprod;
+#if HAVE_I8MM
+            if (have_i8mm(cpu_flags))
+                c->idct[3]             = ff_hevc_idct_32x32_10_i8mm;
+#endif
+        }
+#endif
     }
     if (bit_depth == 12) {
         c->hevc_h_loop_filter_luma     = ff_hevc_h_loop_filter_luma_12_neon;
@@ -421,10 +457,15 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
         c->add_residual[1]             = ff_hevc_add_residual_8x8_12_neon;
         c->add_residual[2]             = ff_hevc_add_residual_16x16_12_neon;
         c->add_residual[3]             = ff_hevc_add_residual_32x32_12_neon;
+        c->idct[0]                     = ff_hevc_idct_4x4_12_neon;
+        c->idct[1]                     = ff_hevc_idct_8x8_12_neon;
+        c->idct[2]                     = ff_hevc_idct_16x16_12_neon;
+        c->idct[3]                     = ff_hevc_idct_32x32_12_neon;
         c->idct_dc[0]                  = ff_hevc_idct_4x4_dc_12_neon;
         c->idct_dc[1]                  = ff_hevc_idct_8x8_dc_12_neon;
         c->idct_dc[2]                  = ff_hevc_idct_16x16_dc_12_neon;
         c->idct_dc[3]                  = ff_hevc_idct_32x32_dc_12_neon;
+        c->transform_4x4_luma          = ff_hevc_transform_luma_4x4_neon_12;
         c->dequant                     = hevc_dequant_12_neon;
         c->sao_band_filter[0]          = ff_h26x_sao_band_filter_8x8_12_neon;
         c->sao_band_filter[1]          =
@@ -436,5 +477,15 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
         c->sao_edge_filter[2]          =
         c->sao_edge_filter[3]          =
         c->sao_edge_filter[4]          = ff_hevc_sao_edge_filter_16x16_12_neon;
+
+#if HAVE_DOTPROD && !HAVE_BIGENDIAN
+        if (have_dotprod(cpu_flags)) {
+            c->idct[3]                 = ff_hevc_idct_32x32_12_dotprod;
+#if HAVE_I8MM
+            if (have_i8mm(cpu_flags))
+                c->idct[3]             = ff_hevc_idct_32x32_12_i8mm;
+#endif
+        }
+#endif
     }
 }

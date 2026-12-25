@@ -287,3 +287,886 @@ function ff_png_add_paeth_prediction_neon, export=1
 8:
         ret
 endfunc
+
+const png_sub_bcast_tbl, align=4
+        // bpp=3: replicate bytes [9, 10, 11] across 12 bytes
+        .byte           9, 10, 11,  9, 10, 11,  9, 10, 11,  9, 10, 11, 0x80, 0x80, 0x80, 0x80
+        // bpp=6: replicate bytes [6..11] across 12 bytes
+        .byte           6,  7,  8,  9, 10, 11,  6,  7,  8,  9, 10, 11, 0x80, 0x80, 0x80, 0x80
+endconst
+
+/* void ff_png_add_sub_prediction_neon(uint8_t *dst, const uint8_t *src,
+ *                                     int w, int bpp);
+ * x0: dst, x1: src, w2: w, w3: bpp
+ */
+function ff_png_add_sub_prediction_neon, export=1
+        mov             x4, x0                      // orig_dst
+        movi            v0.16b, #0                  // zero
+        movi            v2.16b, #0                  // carry = 0
+
+        cmp             w3, #4
+        b.eq            40f
+        cmp             w3, #8
+        b.eq            80f
+        cmp             w3, #3
+        b.eq            30f
+        cmp             w3, #6
+        b.eq            60f
+        cmp             w3, #1
+        b.eq            10f
+        cmp             w3, #2
+        b.eq            20f
+        b               90f
+
+10:     // bpp == 1: 32B/iter parallel Kogge-Stone
+        cmp             w2, #32
+        b.lt            90f
+11:
+        ldp             q3, q4, [x1], #32
+        ext             v5.16b, v0.16b, v3.16b, #15
+        ext             v6.16b, v0.16b, v4.16b, #15
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        ext             v5.16b, v0.16b, v3.16b, #14
+        ext             v6.16b, v0.16b, v4.16b, #14
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        ext             v5.16b, v0.16b, v3.16b, #12
+        ext             v6.16b, v0.16b, v4.16b, #12
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        ext             v5.16b, v0.16b, v3.16b, #8
+        ext             v6.16b, v0.16b, v4.16b, #8
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        dup             v5.16b, v3.b[15]
+        dup             v6.16b, v4.b[15]
+        add             v4.16b, v4.16b, v5.16b
+        add             v7.16b, v5.16b, v6.16b
+        add             v3.16b, v3.16b, v2.16b
+        add             v4.16b, v4.16b, v2.16b
+        add             v2.16b, v2.16b, v7.16b
+        stp             q3, q4, [x0], #32
+        sub             w2, w2, #32
+        cmp             w2, #32
+        b.ge            11b
+        b               90f
+
+20:     // bpp == 2: 32B/iter parallel Kogge-Stone
+        cmp             w2, #32
+        b.lt            90f
+21:
+        ldp             q3, q4, [x1], #32
+        ext             v5.16b, v0.16b, v3.16b, #14
+        ext             v6.16b, v0.16b, v4.16b, #14
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        ext             v5.16b, v0.16b, v3.16b, #12
+        ext             v6.16b, v0.16b, v4.16b, #12
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        ext             v5.16b, v0.16b, v3.16b, #8
+        ext             v6.16b, v0.16b, v4.16b, #8
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        dup             v5.8h,  v3.h[7]
+        dup             v6.8h,  v4.h[7]
+        add             v4.16b, v4.16b, v5.16b
+        add             v7.16b, v5.16b, v6.16b
+        add             v3.16b, v3.16b, v2.16b
+        add             v4.16b, v4.16b, v2.16b
+        add             v2.16b, v2.16b, v7.16b
+        stp             q3, q4, [x0], #32
+        sub             w2, w2, #32
+        cmp             w2, #32
+        b.ge            21b
+        b               90f
+
+30:     // bpp == 3: 24B/iter (w >= 28 for zero overread on 16B loads at [x1], [x1+12])
+        cmp             w2, #28
+        b.lt            90f
+        movrel          x5, png_sub_bcast_tbl
+        ldr             q1, [x5]
+31:
+        ldr             q3, [x1]
+        ldr             q4, [x1, #12]
+        add             x1, x1, #24
+        ext             v5.16b, v0.16b, v3.16b, #13
+        ext             v6.16b, v0.16b, v4.16b, #13
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        ext             v5.16b, v0.16b, v3.16b, #10
+        ext             v6.16b, v0.16b, v4.16b, #10
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        tbl             v5.16b, {v3.16b}, v1.16b
+        tbl             v6.16b, {v4.16b}, v1.16b
+        add             v4.16b, v4.16b, v5.16b
+        add             v7.16b, v5.16b, v6.16b
+        add             v3.16b, v3.16b, v2.16b
+        add             v4.16b, v4.16b, v2.16b
+        add             v2.16b, v2.16b, v7.16b
+        ins             v3.s[3], v4.s[0]            // bytes 0..15
+        ext             v16.16b, v4.16b, v4.16b, #4 // bytes 16..23
+        str             q3, [x0]
+        str             d16, [x0, #16]
+        add             x0, x0, #24
+        sub             w2, w2, #24
+        cmp             w2, #28
+        b.ge            31b
+        b               90f
+
+40:     // bpp == 4: 32B/iter parallel Kogge-Stone
+        cmp             w2, #32
+        b.lt            90f
+41:
+        ldp             q3, q4, [x1], #32
+        ext             v5.16b, v0.16b, v3.16b, #12
+        ext             v6.16b, v0.16b, v4.16b, #12
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        ext             v5.16b, v0.16b, v3.16b, #8
+        ext             v6.16b, v0.16b, v4.16b, #8
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        dup             v5.4s,  v3.s[3]
+        dup             v6.4s,  v4.s[3]
+        add             v4.16b, v4.16b, v5.16b
+        add             v7.16b, v5.16b, v6.16b
+        add             v3.16b, v3.16b, v2.16b
+        add             v4.16b, v4.16b, v2.16b
+        add             v2.16b, v2.16b, v7.16b
+        stp             q3, q4, [x0], #32
+        sub             w2, w2, #32
+        cmp             w2, #32
+        b.ge            41b
+        b               90f
+
+60:     // bpp == 6: 24B/iter (w >= 28 for zero overread)
+        cmp             w2, #28
+        b.lt            90f
+        movrel          x5, png_sub_bcast_tbl, 16
+        ldr             q1, [x5]
+61:
+        ldr             q3, [x1]
+        ldr             q4, [x1, #12]
+        add             x1, x1, #24
+        ext             v5.16b, v0.16b, v3.16b, #10
+        ext             v6.16b, v0.16b, v4.16b, #10
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        tbl             v5.16b, {v3.16b}, v1.16b
+        tbl             v6.16b, {v4.16b}, v1.16b
+        add             v4.16b, v4.16b, v5.16b
+        add             v7.16b, v5.16b, v6.16b
+        add             v3.16b, v3.16b, v2.16b
+        add             v4.16b, v4.16b, v2.16b
+        add             v2.16b, v2.16b, v7.16b
+        ins             v3.s[3], v4.s[0]
+        ext             v16.16b, v4.16b, v4.16b, #4
+        str             q3, [x0]
+        str             d16, [x0, #16]
+        add             x0, x0, #24
+        sub             w2, w2, #24
+        cmp             w2, #28
+        b.ge            61b
+        b               90f
+
+80:     // bpp == 8: 32B/iter parallel Kogge-Stone
+        cmp             w2, #32
+        b.lt            90f
+81:
+        ldp             q3, q4, [x1], #32
+        ext             v5.16b, v0.16b, v3.16b, #8
+        ext             v6.16b, v0.16b, v4.16b, #8
+        add             v3.16b, v3.16b, v5.16b
+        add             v4.16b, v4.16b, v6.16b
+        dup             v5.2d,  v3.d[1]
+        dup             v6.2d,  v4.d[1]
+        add             v4.16b, v4.16b, v5.16b
+        add             v7.16b, v5.16b, v6.16b
+        add             v3.16b, v3.16b, v2.16b
+        add             v4.16b, v4.16b, v2.16b
+        add             v2.16b, v2.16b, v7.16b
+        stp             q3, q4, [x0], #32
+        sub             w2, w2, #32
+        cmp             w2, #32
+        b.ge            81b
+
+90:     // Scalar tail (handles initial bytes if dst - orig_dst < bpp)
+        cmp             w2, #0
+        b.le            99f
+        sub             x5, x0, x4                  // bytes written so far
+        cmp             x5, w3, uxtw
+        b.ge            92f
+        sub             w5, w3, w5                  // remaining initial bytes
+        cmp             w5, w2
+        csel            w5, w2, w5, gt
+        sub             w2, w2, w5
+91:
+        ldrb            w6, [x1], #1
+        strb            w6, [x0], #1
+        subs            w5, w5, #1
+        b.ne            91b
+        cbz             w2, 99f
+92:
+        neg             w6, w3
+        sxtw            x6, w6                      // -bpp
+93:
+        ldrb            w7, [x0, x6]
+        ldrb            w8, [x1], #1
+        add             w7, w7, w8
+        strb            w7, [x0], #1
+        subs            w2, w2, #1
+        b.ne            93b
+99:
+        ret
+endfunc
+
+/* void ff_png_add_avg_prediction_neon(uint8_t *dst, const uint8_t *src,
+ *                                     const uint8_t *top, int w, int bpp);
+ * x0: dst, x1: src, x2: top, w3: w, w4: bpp
+ * 100% dst == top aliasing safe (all loads for a chunk complete before stores)!
+ */
+function ff_png_add_avg_prediction_neon, export=1
+        mov             x5, x0                      // orig_dst
+
+        cmp             w4, #4
+        b.eq            40f
+        cmp             w4, #8
+        b.eq            80f
+        cmp             w4, #3
+        b.eq            30f
+        cmp             w4, #6
+        b.eq            60f
+        cmp             w4, #1
+        b.eq            10f
+        cmp             w4, #2
+        b.eq            20f
+        b               90f
+
+10:     // bpp == 1: direct ldrb/strb, 2-cycle/byte ubfx(r + (t + 2*s), 1, 8), 4B/iter
+        cmp             w3, #4
+        b.lt            90f
+        mov             w9, #0
+11:
+        ldrb            w6,  [x2, #0]
+        ldrb            w7,  [x1, #0]
+        ldrb            w8,  [x2, #1]
+        ldrb            w12, [x1, #1]
+        ldrb            w13, [x2, #2]
+        ldrb            w14, [x1, #2]
+        ldrb            w15, [x2, #3]
+        ldrb            w16, [x1, #3]
+        add             x2,  x2,  #4
+        add             x1,  x1,  #4
+        add             w6,  w6,  w7,  lsl #1
+        add             w8,  w8,  w12, lsl #1
+        add             w13, w13, w14, lsl #1
+        add             w15, w15, w16, lsl #1
+        add             w9,  w9,  w6
+        ubfx            w9,  w9,  #1, #8
+        strb            w9,  [x0, #0]
+        add             w9,  w9,  w8
+        ubfx            w9,  w9,  #1, #8
+        strb            w9,  [x0, #1]
+        add             w9,  w9,  w13
+        ubfx            w9,  w9,  #1, #8
+        strb            w9,  [x0, #2]
+        add             w9,  w9,  w15
+        ubfx            w9,  w9,  #1, #8
+        strb            w9,  [x0, #3]
+        add             x0,  x0,  #4
+        sub             w3,  w3,  #4
+        cmp             w3,  #4
+        b.ge            11b
+        b               90f
+
+20:     // bpp == 2: direct ldrb/strb, 2 independent 2-cycle chains, 4B/iter
+        cmp             w3, #4
+        b.lt            90f
+        mov             w9,  #0
+        mov             w10, #0
+21:
+        ldrb            w6,  [x2, #0]
+        ldrb            w7,  [x1, #0]
+        ldrb            w8,  [x2, #1]
+        ldrb            w12, [x1, #1]
+        ldrb            w13, [x2, #2]
+        ldrb            w14, [x1, #2]
+        ldrb            w15, [x2, #3]
+        ldrb            w16, [x1, #3]
+        add             x2,  x2,  #4
+        add             x1,  x1,  #4
+        add             w6,  w6,  w7,  lsl #1
+        add             w8,  w8,  w12, lsl #1
+        add             w13, w13, w14, lsl #1
+        add             w15, w15, w16, lsl #1
+        add             w9,  w9,  w6
+        add             w10, w10, w8
+        ubfx            w9,  w9,  #1, #8
+        ubfx            w10, w10, #1, #8
+        strb            w9,  [x0, #0]
+        strb            w10, [x0, #1]
+        add             w9,  w9,  w13
+        add             w10, w10, w15
+        ubfx            w9,  w9,  #1, #8
+        ubfx            w10, w10, #1, #8
+        strb            w9,  [x0, #2]
+        strb            w10, [x0, #3]
+        add             x0,  x0,  #4
+        sub             w3,  w3,  #4
+        cmp             w3,  #4
+        b.ge            21b
+        b               90f
+
+30:     // bpp == 3: 3 independent 2-cycle chains, 6B (2 pixels)/iter
+        cmp             w3, #6
+        b.lt            90f
+        mov             w9,  #0
+        mov             w10, #0
+        mov             w11, #0
+31:
+        ldrb            w6,  [x2, #0]
+        ldrb            w7,  [x1, #0]
+        ldrb            w8,  [x2, #1]
+        ldrb            w12, [x1, #1]
+        ldrb            w13, [x2, #2]
+        ldrb            w14, [x1, #2]
+        add             w6,  w6,  w7,  lsl #1
+        add             w8,  w8,  w12, lsl #1
+        add             w13, w13, w14, lsl #1
+        add             w9,  w9,  w6
+        add             w10, w10, w8
+        add             w11, w11, w13
+        ubfx            w9,  w9,  #1, #8
+        ubfx            w10, w10, #1, #8
+        ubfx            w11, w11, #1, #8
+        ldrb            w6,  [x2, #3]
+        ldrb            w7,  [x1, #3]
+        ldrb            w8,  [x2, #4]
+        ldrb            w12, [x1, #4]
+        ldrb            w13, [x2, #5]
+        ldrb            w14, [x1, #5]
+        add             x2,  x2,  #6
+        add             x1,  x1,  #6
+        strb            w9,  [x0, #0]
+        strb            w10, [x0, #1]
+        strb            w11, [x0, #2]
+        add             w6,  w6,  w7,  lsl #1
+        add             w8,  w8,  w12, lsl #1
+        add             w13, w13, w14, lsl #1
+        add             w9,  w9,  w6
+        add             w10, w10, w8
+        add             w11, w11, w13
+        ubfx            w9,  w9,  #1, #8
+        ubfx            w10, w10, #1, #8
+        ubfx            w11, w11, #1, #8
+        strb            w9,  [x0, #3]
+        strb            w10, [x0, #4]
+        strb            w11, [x0, #5]
+        add             x0,  x0,  #6
+        sub             w3,  w3,  #6
+        cmp             w3,  #6
+        b.ge            31b
+        b               90f
+
+40:     // bpp == 4: direct ldrb/strb, 4 independent 2-cycle chains, 8B (2 pixels)/iter
+        cmp             w3, #8
+        b.lt            90f
+        mov             w9,  #0
+        mov             w10, #0
+        mov             w11, #0
+        mov             w12, #0
+41:
+        // Pixel 0: load all 4 top & src bytes BEFORE storing (dst == top safe!)
+        ldrb            w6,  [x2, #0]
+        ldrb            w7,  [x1, #0]
+        ldrb            w8,  [x2, #1]
+        ldrb            w13, [x1, #1]
+        ldrb            w14, [x2, #2]
+        ldrb            w15, [x1, #2]
+        ldrb            w16, [x2, #3]
+        ldrb            w17, [x1, #3]
+        add             w6,  w6,  w7,  lsl #1
+        add             w8,  w8,  w13, lsl #1
+        add             w14, w14, w15, lsl #1
+        add             w16, w16, w17, lsl #1
+        add             w9,  w9,  w6
+        add             w10, w10, w8
+        add             w11, w11, w14
+        add             w12, w12, w16
+        ubfx            w9,  w9,  #1, #8
+        ubfx            w10, w10, #1, #8
+        ubfx            w11, w11, #1, #8
+        ubfx            w12, w12, #1, #8
+        strb            w9,  [x0, #0]
+        strb            w10, [x0, #1]
+        strb            w11, [x0, #2]
+        strb            w12, [x0, #3]
+        // Pixel 1
+        ldrb            w6,  [x2, #4]
+        ldrb            w7,  [x1, #4]
+        ldrb            w8,  [x2, #5]
+        ldrb            w13, [x1, #5]
+        ldrb            w14, [x2, #6]
+        ldrb            w15, [x1, #6]
+        ldrb            w16, [x2, #7]
+        ldrb            w17, [x1, #7]
+        add             x2,  x2,  #8
+        add             x1,  x1,  #8
+        add             w6,  w6,  w7,  lsl #1
+        add             w8,  w8,  w13, lsl #1
+        add             w14, w14, w15, lsl #1
+        add             w16, w16, w17, lsl #1
+        add             w9,  w9,  w6
+        add             w10, w10, w8
+        add             w11, w11, w14
+        add             w12, w12, w16
+        ubfx            w9,  w9,  #1, #8
+        ubfx            w10, w10, #1, #8
+        ubfx            w11, w11, #1, #8
+        ubfx            w12, w12, #1, #8
+        strb            w9,  [x0, #4]
+        strb            w10, [x0, #5]
+        strb            w11, [x0, #6]
+        strb            w12, [x0, #7]
+        add             x0,  x0,  #8
+        sub             w3,  w3,  #8
+        cmp             w3,  #8
+        b.ge            41b
+        b               90f
+
+60:     // bpp == 6: native 8-bit NEON uhadd+add, 12B/iter (w >= 16 for zero overread)
+        cmp             w3, #16
+        b.lt            90f
+        movi            v0.8b, #0
+61:
+        ldr             q1, [x2]
+        ldr             q2, [x1]
+        add             x2, x2, #12
+        add             x1, x1, #12
+        ext             v3.16b, v1.16b, v1.16b, #6
+        ext             v4.16b, v2.16b, v2.16b, #6
+        uhadd           v5.8b, v0.8b, v1.8b
+        add             v5.8b, v5.8b, v2.8b
+        uhadd           v0.8b, v5.8b, v3.8b
+        add             v0.8b, v0.8b, v4.8b
+        add             x6, x0, #10
+        str             d5, [x0]
+        stur            s0, [x0, #6]
+        st1             {v0.h}[2], [x6]
+        add             x0, x0, #12
+        sub             w3, w3, #12
+        cmp             w3, #16
+        b.ge            61b
+        b               90f
+
+80:     // bpp == 8: native 8-bit NEON uhadd+add, 16B/iter
+        cmp             w3, #16
+        b.lt            90f
+        movi            v0.8b, #0
+81:
+        ldr             q1, [x2], #16
+        ldr             q2, [x1], #16
+        ext             v3.16b, v1.16b, v1.16b, #8
+        ext             v4.16b, v2.16b, v2.16b, #8
+        uhadd           v5.8b, v0.8b, v1.8b
+        add             v5.8b, v5.8b, v2.8b
+        uhadd           v0.8b, v5.8b, v3.8b
+        add             v0.8b, v0.8b, v4.8b
+        ins             v5.d[1], v0.d[0]
+        str             q5, [x0], #16
+        sub             w3, w3, #16
+        cmp             w3, #16
+        b.ge            81b
+
+90:     // Scalar tail (dst == top safe!)
+        cmp             w3, #0
+        b.le            99f
+        sub             x6, x0, x5
+        cmp             x6, w4, uxtw
+        b.ge            92f
+        sub             w6, w4, w6
+        cmp             w6, w3
+        csel            w6, w3, w6, gt
+        sub             w3, w3, w6
+91:
+        ldrb            w7, [x2], #1
+        ldrb            w8, [x1], #1
+        add             w8, w8, w7, lsr #1
+        strb            w8, [x0], #1
+        subs            w6, w6, #1
+        b.ne            91b
+        cbz             w3, 99f
+92:
+        neg             w6, w4
+        sxtw            x6, w6                      // -bpp
+93:
+        ldrb            w7, [x0, x6]
+        ldrb            w8, [x2], #1
+        ldrb            w9, [x1], #1
+        add             w7, w7, w8
+        add             w9, w9, w7, lsr #1
+        strb            w9, [x0], #1
+        subs            w3, w3, #1
+        b.ne            93b
+99:
+        ret
+endfunc
+
+/* Sliding-window 64B/iter sub_avg_prediction: loads src ONCE + ext (33% fewer loads!) */
+.macro sub_avg_loop64 bpp
+        ldr             q20, [x5]                   // src[-bpp .. 15-bpp] (in bounds since w>=64)
+        ext             v20.16b, v20.16b, v20.16b, #\bpp // move src[-bpp..-1] to bytes [16-bpp..15]
+100\bpp:
+        ldp             q16, q17, [x1]
+        ldp             q18, q19, [x1, #32]
+        ldp             q4,  q5,  [x2]
+        ldp             q6,  q7,  [x2, #32]
+        add             x1,  x1,  #64
+        add             x2,  x2,  #64
+        add             x5,  x5,  #64
+        ext             v0.16b, v20.16b, v16.16b, #(16 - \bpp)
+        ext             v1.16b, v16.16b, v17.16b, #(16 - \bpp)
+        ext             v2.16b, v17.16b, v18.16b, #(16 - \bpp)
+        ext             v3.16b, v18.16b, v19.16b, #(16 - \bpp)
+        mov             v20.16b, v19.16b
+        uhadd           v0.16b, v0.16b, v4.16b
+        uhadd           v1.16b, v1.16b, v5.16b
+        uhadd           v2.16b, v2.16b, v6.16b
+        uhadd           v3.16b, v3.16b, v7.16b
+        sub             v0.16b, v16.16b, v0.16b
+        sub             v1.16b, v17.16b, v1.16b
+        sub             v2.16b, v18.16b, v2.16b
+        sub             v3.16b, v19.16b, v3.16b
+        stp             q0,  q1,  [x0]
+        stp             q2,  q3,  [x0, #32]
+        add             x0,  x0,  #64
+        sub             w3,  w3,  #64
+        cmp             w3,  #64
+        b.ge            100\bpp\()b
+        b               2f
+.endm
+
+/* void ff_png_sub_avg_prediction_neon(uint8_t *dst, const uint8_t *src,
+ *                                     const uint8_t *top, int w, int bpp);
+ * x0: dst, x1: src, x2: top, w3: w, w4: bpp
+ */
+function ff_png_sub_avg_prediction_neon, export=1
+        sub             x5, x1, w4, uxtw            // src - bpp
+        cmp             w3, #64
+        b.lt            2f
+        cmp             w4, #4
+        b.eq            14f
+        cmp             w4, #3
+        b.eq            13f
+        cmp             w4, #8
+        b.eq            18f
+        cmp             w4, #6
+        b.eq            16f
+        cmp             w4, #1
+        b.eq            11f
+        cmp             w4, #2
+        b.eq            12f
+1:      // Generic fallback 64B/iter
+        ldp             q0,  q1,  [x5]
+        ldp             q2,  q3,  [x5, #32]
+        ldp             q4,  q5,  [x2]
+        ldp             q6,  q7,  [x2, #32]
+        ldp             q16, q17, [x1]
+        ldp             q18, q19, [x1, #32]
+        add             x5,  x5,  #64
+        add             x2,  x2,  #64
+        add             x1,  x1,  #64
+        uhadd           v0.16b, v0.16b, v4.16b
+        uhadd           v1.16b, v1.16b, v5.16b
+        uhadd           v2.16b, v2.16b, v6.16b
+        uhadd           v3.16b, v3.16b, v7.16b
+        sub             v0.16b, v16.16b, v0.16b
+        sub             v1.16b, v17.16b, v1.16b
+        sub             v2.16b, v18.16b, v2.16b
+        sub             v3.16b, v19.16b, v3.16b
+        stp             q0,  q1,  [x0]
+        stp             q2,  q3,  [x0, #32]
+        add             x0,  x0,  #64
+        sub             w3,  w3,  #64
+        cmp             w3,  #64
+        b.ge            1b
+        b               2f
+11:     sub_avg_loop64  1
+12:     sub_avg_loop64  2
+13:     sub_avg_loop64  3
+14:     sub_avg_loop64  4
+16:     sub_avg_loop64  6
+18:     sub_avg_loop64  8
+2:
+        cmp             w3, #16
+        b.lt            4f
+3:
+        ldr             q0, [x5], #16
+        ldr             q4, [x2], #16
+        ldr             q16, [x1], #16
+        uhadd           v0.16b, v0.16b, v4.16b
+        sub             v0.16b, v16.16b, v0.16b
+        str             q0, [x0], #16
+        sub             w3, w3, #16
+        cmp             w3, #16
+        b.ge            3b
+4:
+        cmp             w3, #0
+        b.le            6f
+5:
+        ldrb            w6, [x5], #1
+        ldrb            w7, [x2], #1
+        ldrb            w8, [x1], #1
+        add             w6, w6, w7
+        sub             w8, w8, w6, lsr #1
+        strb            w8, [x0], #1
+        subs            w3, w3, #1
+        b.ne            5b
+6:
+        ret
+endfunc
+
+/* Helper macro: 16-byte Paeth predictor (dst = src - Paeth(a, b, c)) */
+.macro sub_paeth_16 a, b, c, src, pa, pb, pcl, pch, t0, t1
+        uabd            \pa\().16b, \b\().16b, \c\().16b    // pa = |b - c|
+        uabd            \pb\().16b, \a\().16b, \c\().16b    // pb = |a - c|
+        uaddl           \pcl\().8h, \a\().8b,  \b\().8b     // a + b (lo)
+        uaddl2          \pch\().8h, \a\().16b, \b\().16b    // a + b (hi)
+        uaddl           \t0\().8h,  \c\().8b,  \c\().8b     // 2c (lo)
+        uaddl2          \t1\().8h,  \c\().16b, \c\().16b    // 2c (hi)
+        uabd            \pcl\().8h, \pcl\().8h, \t0\().8h   // pc (lo)
+        uabd            \pch\().8h, \pch\().8h, \t1\().8h   // pc (hi)
+        cmhs            \t0\().16b, \pb\().16b, \pa\().16b  // pa <= pb
+        umin            \t1\().16b, \pa\().16b, \pb\().16b  // min(pa, pb)
+        uqxtn           \pcl\().8b, \pcl\().8h
+        uqxtn2          \pcl\().16b, \pch\().8h             // sat8(pc)
+        bsl             \t0\().16b, \a\().16b,  \b\().16b   // (pa <= pb) ? a : b
+        cmhs            \t1\().16b, \pcl\().16b, \t1\().16b // min(pa, pb) <= pc
+        bsl             \t1\().16b, \t0\().16b, \c\().16b   // p
+        sub             \src\().16b, \src\().16b, \t1\().16b
+.endm
+
+/* void ff_png_sub_paeth_prediction_neon(uint8_t *dst, const uint8_t *src,
+ *                                       const uint8_t *top, int w, int bpp);
+ * x0: dst, x1: src, x2: top, w3: w, w4: bpp
+ */
+function ff_png_sub_paeth_prediction_neon, export=1
+        sub             x5, x1, w4, uxtw            // src - bpp
+        sub             x6, x2, w4, uxtw            // top - bpp
+        cmp             w3, #32
+        b.lt            2f
+1:
+        ldp             q0,  q16, [x5], #32         // a0, a1
+        ldp             q1,  q17, [x2], #32         // b0, b1
+        ldp             q2,  q18, [x6], #32         // c0, c1
+        ldp             q3,  q19, [x1], #32         // s0, s1
+        sub_paeth_16    v0,  v1,  v2,  v3,  v4,  v5,  v6,  v7,  v20, v21
+        sub_paeth_16    v16, v17, v18, v19, v22, v23, v24, v25, v26, v27
+        stp             q3,  q19, [x0], #32
+        sub             w3,  w3,  #32
+        cmp             w3,  #32
+        b.ge            1b
+2:
+        cmp             w3, #16
+        b.lt            4f
+        ldr             q0, [x5], #16
+        ldr             q1, [x2], #16
+        ldr             q2, [x6], #16
+        ldr             q3, [x1], #16
+        sub_paeth_16    v0, v1, v2, v3, v4, v5, v6, v7, v20, v21
+        str             q3, [x0], #16
+        sub             w3, w3, #16
+4:
+        cmp             w3, #0
+        b.le            6f
+5:
+        ldrb            w7,  [x5], #1               // a
+        ldrb            w8,  [x2], #1               // b
+        ldrb            w9,  [x6], #1               // c
+        sub             w10, w8,  w9                // b - c
+        sub             w11, w7,  w9                // a - c
+        add             w14, w10, w11               // a + b - 2c
+        cmp             w10, #0
+        cneg            w12, w10, lt                // pa
+        cmp             w11, #0
+        cneg            w13, w11, lt                // pb
+        cmp             w14, #0
+        cneg            w14, w14, lt                // pc
+        ldrb            w16, [x1], #1
+        cmp             w13, w14
+        csel            w15, w8,  w9,  le
+        cmp             w12, w13
+        ccmp            w12, w14, #2, le
+        csel            w15, w7,  w15, le
+        sub             w16, w16, w15
+        strb            w16, [x0], #1
+        subs            w3,  w3,  #1
+        b.ne            5b
+6:
+        ret
+endfunc
+
+/* int ff_png_filter_cost_neon(const uint8_t *buf, int len);
+ * Exact sum of abs((int8_t)buf[i]) including abs(-128) == 128!
+ * 128B/iter with 8 independent 16-bit accumulators (zero RMW stall!).
+ * x0: buf, w1: len
+ */
+function ff_png_filter_cost_neon, export=1
+        movi            v24.4s, #0                  // 32-bit total accumulator
+        cmp             w1, #128
+        b.lt            3f
+1:      // Outer chunk: up to 255 * 128 = 32640B (255 uadalp per 16-bit acc <= 65280 < 65535!)
+        mov             w2, #255
+        lsr             w3, w1, #7                  // total 128B blocks left
+        cmp             w3, w2
+        csel            w2, w3, w2, lt
+        sub             w1, w1, w2, lsl #7
+        movi            v16.8h, #0
+        movi            v17.8h, #0
+        movi            v18.8h, #0
+        movi            v19.8h, #0
+        movi            v20.8h, #0
+        movi            v21.8h, #0
+        movi            v22.8h, #0
+        movi            v23.8h, #0
+2:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        ldp             q4, q5, [x0, #64]
+        ldp             q6, q7, [x0, #96]
+        add             x0, x0, #128
+        abs             v0.16b, v0.16b              // uint8 in [0..128], abs(-128)=128u!
+        abs             v1.16b, v1.16b
+        abs             v2.16b, v2.16b
+        abs             v3.16b, v3.16b
+        abs             v4.16b, v4.16b
+        abs             v5.16b, v5.16b
+        abs             v6.16b, v6.16b
+        abs             v7.16b, v7.16b
+        uadalp          v16.8h, v0.16b
+        uadalp          v17.8h, v1.16b
+        uadalp          v18.8h, v2.16b
+        uadalp          v19.8h, v3.16b
+        uadalp          v20.8h, v4.16b
+        uadalp          v21.8h, v5.16b
+        uadalp          v22.8h, v6.16b
+        uadalp          v23.8h, v7.16b
+        subs            w2, w2, #1
+        b.ne            2b
+        uadalp          v24.4s, v16.8h
+        uadalp          v24.4s, v17.8h
+        uadalp          v24.4s, v18.8h
+        uadalp          v24.4s, v19.8h
+        uadalp          v24.4s, v20.8h
+        uadalp          v24.4s, v21.8h
+        uadalp          v24.4s, v22.8h
+        uadalp          v24.4s, v23.8h
+        cmp             w1, #128
+        b.ge            1b
+3:
+        cmp             w1, #16
+        b.lt            5f
+4:
+        ldr             q0, [x0], #16
+        abs             v0.16b, v0.16b
+        uaddlp          v1.8h,  v0.16b
+        uadalp          v24.4s, v1.8h
+        sub             w1, w1, #16
+        cmp             w1, #16
+        b.ge            4b
+5:
+        addv            s24, v24.4s
+        fmov            w3, s24
+        cmp             w1, #0
+        b.le            7f
+6:
+        ldrsb           w2, [x0], #1
+        cmp             w2, #0
+        cneg            w2, w2, lt
+        add             w3, w3, w2
+        subs            w1, w1, #1
+        b.ne            6b
+7:
+        mov             w0, w3
+        ret
+endfunc
+
+#if HAVE_DOTPROD
+/* int ff_png_filter_cost_dotprod(const uint8_t *buf, int len);
+ * 128B/iter abs.16b + udot.4s into 8 independent 32-bit accumulators.
+ */
+function ff_png_filter_cost_dotprod, export=1
+        .arch           armv8.2-a+dotprod
+        movi            v16.4s, #0
+        movi            v17.4s, #0
+        movi            v18.4s, #0
+        movi            v19.4s, #0
+        movi            v20.4s, #0
+        movi            v21.4s, #0
+        movi            v22.4s, #0
+        movi            v23.4s, #0
+        movi            v24.16b, #1
+        cmp             w1, #128
+        b.lt            2f
+1:
+        ldp             q0, q1, [x0]
+        ldp             q2, q3, [x0, #32]
+        ldp             q4, q5, [x0, #64]
+        ldp             q6, q7, [x0, #96]
+        add             x0, x0, #128
+        abs             v0.16b, v0.16b
+        abs             v1.16b, v1.16b
+        abs             v2.16b, v2.16b
+        abs             v3.16b, v3.16b
+        abs             v4.16b, v4.16b
+        abs             v5.16b, v5.16b
+        abs             v6.16b, v6.16b
+        abs             v7.16b, v7.16b
+        udot            v16.4s, v0.16b, v24.16b
+        udot            v17.4s, v1.16b, v24.16b
+        udot            v18.4s, v2.16b, v24.16b
+        udot            v19.4s, v3.16b, v24.16b
+        udot            v20.4s, v4.16b, v24.16b
+        udot            v21.4s, v5.16b, v24.16b
+        udot            v22.4s, v6.16b, v24.16b
+        udot            v23.4s, v7.16b, v24.16b
+        sub             w1, w1, #128
+        cmp             w1, #128
+        b.ge            1b
+2:
+        add             v16.4s, v16.4s, v17.4s
+        add             v18.4s, v18.4s, v19.4s
+        add             v20.4s, v20.4s, v21.4s
+        add             v22.4s, v22.4s, v23.4s
+        add             v16.4s, v16.4s, v18.4s
+        add             v20.4s, v20.4s, v22.4s
+        add             v16.4s, v16.4s, v20.4s
+        cmp             w1, #16
+        b.lt            4f
+3:
+        ldr             q0, [x0], #16
+        abs             v0.16b, v0.16b
+        udot            v16.4s, v0.16b, v24.16b
+        sub             w1, w1, #16
+        cmp             w1, #16
+        b.ge            3b
+4:
+        addv            s16, v16.4s
+        fmov            w3, s16
+        cmp             w1, #0
+        b.le            6f
+5:
+        ldrsb           w2, [x0], #1
+        cmp             w2, #0
+        cneg            w2, w2, lt
+        add             w3, w3, w2
+        subs            w1, w1, #1
+        b.ne            5b
+6:
+        mov             w0, w3
+        ret
+endfunc
+#endif

@@ -31,6 +31,7 @@ OBJS-$(CONFIG_BITPACKED_DECODER)        += aarch64/bitpacked_init_aarch64.o
 OBJS-$(CONFIG_GIF_DECODER)              += aarch64/gifdsp_init_aarch64.o
 OBJS-$(CONFIG_DCA_DECODER)              += aarch64/dcadsp_init_aarch64.o \
                                            aarch64/synth_filter_init.o
+OBJS-$(CONFIG_EXR_DECODER)              += aarch64/exrdsp_init_aarch64.o
 OBJS-$(CONFIG_FLAC_DECODER)             += aarch64/flacdsp_init_aarch64.o
 OBJS-$(CONFIG_OPUS_DECODER)             += aarch64/opusdsp_init.o
 OBJS-$(CONFIG_PRORES_DECODER)           += aarch64/proresdsp_init_aarch64.o
@@ -86,6 +87,7 @@ NEON-OBJS-$(CONFIG_BITPACKED_DECODER)   += aarch64/bitpacked_neon.o
 NEON-OBJS-$(CONFIG_GIF_DECODER)         += aarch64/gifdsp_neon.o
 NEON-OBJS-$(CONFIG_DCA_DECODER)         += aarch64/dcadsp_neon.o             \
                                            aarch64/synth_filter_neon.o
+NEON-OBJS-$(CONFIG_EXR_DECODER)         += aarch64/exrdsp_neon.o
 NEON-OBJS-$(CONFIG_FLAC_DECODER)        += aarch64/flacdsp_neon.o
 NEON-OBJS-$(CONFIG_OPUS_DECODER)        += aarch64/opusdsp_neon.o
 NEON-OBJS-$(CONFIG_PRORES_DECODER)      += aarch64/proresdsp_neon.o

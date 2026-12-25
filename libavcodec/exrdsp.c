@@ -172,6 +172,9 @@ static void pxr24_half_c(uint8_t *dst, const uint8_t *hi, const uint8_t *lo,
 
 static void dwa_idct_1d_c(float *blk, int step, const float coef[7])
 {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     const float a = coef[0];
     const float b = coef[1];
     const float c = coef[2];
@@ -242,7 +245,9 @@ av_cold void ff_exrdsp_init(ExrDSPContext *c)
     c->dwa_idct_coefs[5] = .5f * cosf(3.f*M_PI / 8.f);
     c->dwa_idct_coefs[6] = .5f * cosf(7.f*M_PI / 16.f);
 
-#if ARCH_RISCV
+#if ARCH_AARCH64
+    ff_exrdsp_init_aarch64(c);
+#elif ARCH_RISCV
     ff_exrdsp_init_riscv(c);
 #elif ARCH_X86 && HAVE_X86ASM
     ff_exrdsp_init_x86(c);
