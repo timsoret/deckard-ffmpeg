@@ -324,64 +324,84 @@ function ff_vvc_dmvr_8_neon, export=1
         my              .req x5
         width           .req w6
 
-        sxtw            x6, w6
-        mov             x7, #(VVC_MAX_PB_SIZE * 2 + 8)
-        cmp             width, #16
-        sub             src_stride, src_stride, x6
-        cset            w15, gt                     // width > 16
-        movi            v16.8h, #2                  // DMVR_SHIFT
-        sub             x7, x7, x6, lsl #1
-1:
-        cbz             w15, 2f
-        ldr             q0, [src], #16
-        ushll           v1.8h, v0.8b, #2
-        ushll2          v2.8h, v0.16b, #2
-        stp             q1, q2, [dst], #32
-        b               3f
-2:
-        ldr             d0, [src], #8
-        ushll           v1.8h, v0.8b, #2
-        str             q1, [dst], #16
-3:
-        subs            height, height, #1
-        ldr             s3, [src], #4
-        ushll           v4.8h, v3.8b, #2
-        st1             {v4.4h}, [dst], x7
+        tbz             w6, #4, 12f
+20:
+        ldr             q0, [x1]
+        ldr             s1, [x1, #16]
+        add             x1, x1, x2
+        ushll           v2.8h, v0.8b, #2
+        ushll2          v3.8h, v0.16b, #2
+        ushll           v4.8h, v1.8b, #2
+        subs            w3, w3, #1
+        stp             q2, q3, [x0]
+        str             d4, [x0, #32]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        b.ne            20b
+        ret
+12:
+        ldr             d0, [x1]
+        ldr             s1, [x1, #8]
+        add             x1, x1, x2
+        ushll           v2.8h, v0.8b, #2
+        ushll           v3.8h, v1.8b, #2
+        subs            w3, w3, #1
+        str             q2, [x0]
+        str             d3, [x0, #16]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        b.ne            12b
+        ret
+endfunc
 
-        add             src, src, src_stride
-        b.ne            1b
-
+function ff_vvc_dmvr_10_neon, export=1
+        tbz             w6, #4, 12f
+20:
+        ldp             q0, q1, [x1]
+        ldr             d2, [x1, #32]
+        add             x1, x1, x2
+        subs            w3, w3, #1
+        stp             q0, q1, [x0]
+        str             d2, [x0, #32]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        b.ne            20b
+        ret
+12:
+        ldr             q0, [x1]
+        ldr             d1, [x1, #16]
+        add             x1, x1, x2
+        subs            w3, w3, #1
+        str             q0, [x0]
+        str             d1, [x0, #16]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        b.ne            12b
         ret
 endfunc
 
 function ff_vvc_dmvr_12_neon, export=1
-        sxtw            x6, w6
-        mov             x7, #(VVC_MAX_PB_SIZE * 2 + 8)
-        cmp             width, #16
-        sub             src_stride, src_stride, x6, lsl #1
-        cset            w15, gt                     // width > 16
-        sub             x7, x7, x6, lsl #1
-1:
-        cbz             w15, 2f
-        ldp             q0, q1, [src], #32
+        tbz             w6, #4, 12f
+20:
+        ldp             q0, q1, [x1]
+        ldr             d2, [x1, #32]
+        add             x1, x1, x2
         urshr           v0.8h, v0.8h, #2
         urshr           v1.8h, v1.8h, #2
-
-        stp             q0, q1, [dst], #32
-        b               3f
-2:
-        ldr             q0, [src], #16
+        urshr           v2.4h, v2.4h, #2
+        subs            w3, w3, #1
+        stp             q0, q1, [x0]
+        str             d2, [x0, #32]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        b.ne            20b
+        ret
+12:
+        ldr             q0, [x1]
+        ldr             d1, [x1, #16]
+        add             x1, x1, x2
         urshr           v0.8h, v0.8h, #2
-        str             q0, [dst], #16
-3:
-        subs            height, height, #1
-        ldr             d0, [src], #8
-        urshr           v0.4h, v0.4h, #2
-        st1             {v0.4h}, [dst], x7
-
-        add             src, src, src_stride
-        b.ne            1b
-
+        urshr           v1.4h, v1.4h, #2
+        subs            w3, w3, #1
+        str             q0, [x0]
+        str             d1, [x0, #16]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        b.ne            12b
         ret
 endfunc
 
@@ -553,6 +573,109 @@ endfunc
 
 vvc_dmvr_h_10 10
 vvc_dmvr_h_10 12
+
+.macro vvc_dmvr_v_10 bit_depth
+function ff_vvc_dmvr_v_\bit_depth\()_neon, export=1
+        movrel          x7, X(ff_vvc_inter_luma_dmvr_filters)
+        add             x7, x7, x5, lsl #1
+        ld2r            {v0.16b, v1.16b}, [x7]
+        uxtl            v0.8h, v0.8b
+        uxtl            v1.8h, v1.8b
+        tbz             w6, #4, 12f
+
+        ldp             q2, q22, [x1]
+        ldr             d16, [x1, #32]
+        add             x1, x1, x2
+20:
+        ldp             q3, q23, [x1]
+        ldr             d17, [x1, #32]
+        add             x1, x1, x2
+        mul             v4.8h, v0.8h, v2.8h
+        mul             v6.8h, v1.8h, v3.8h
+        mul             v5.8h, v0.8h, v22.8h
+        mul             v7.8h, v1.8h, v23.8h
+        mul             v18.4h, v0.4h, v16.4h
+        mul             v19.4h, v1.4h, v17.4h
+        uhadd           v4.8h, v4.8h, v6.8h
+        uhadd           v5.8h, v5.8h, v7.8h
+        uhadd           v18.4h, v18.4h, v19.4h
+        urshr           v4.8h, v4.8h, #(\bit_depth - 6 - 1)
+        urshr           v5.8h, v5.8h, #(\bit_depth - 6 - 1)
+        urshr           v18.4h, v18.4h, #(\bit_depth - 6 - 1)
+        stp             q4, q5, [x0]
+        str             d18, [x0, #32]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        subs            w3, w3, #1
+        b.eq            29f
+
+        ldp             q2, q22, [x1]
+        ldr             d16, [x1, #32]
+        add             x1, x1, x2
+        mul             v4.8h, v0.8h, v3.8h
+        mul             v6.8h, v1.8h, v2.8h
+        mul             v5.8h, v0.8h, v23.8h
+        mul             v7.8h, v1.8h, v22.8h
+        mul             v18.4h, v0.4h, v17.4h
+        mul             v19.4h, v1.4h, v16.4h
+        uhadd           v4.8h, v4.8h, v6.8h
+        uhadd           v5.8h, v5.8h, v7.8h
+        uhadd           v18.4h, v18.4h, v19.4h
+        urshr           v4.8h, v4.8h, #(\bit_depth - 6 - 1)
+        urshr           v5.8h, v5.8h, #(\bit_depth - 6 - 1)
+        urshr           v18.4h, v18.4h, #(\bit_depth - 6 - 1)
+        stp             q4, q5, [x0]
+        str             d18, [x0, #32]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        subs            w3, w3, #1
+        b.ne            20b
+29:
+        ret
+
+12:
+        ldr             q2, [x1]
+        ldr             d16, [x1, #16]
+        add             x1, x1, x2
+13:
+        ldr             q3, [x1]
+        ldr             d17, [x1, #16]
+        add             x1, x1, x2
+        mul             v4.8h, v0.8h, v2.8h
+        mul             v6.8h, v1.8h, v3.8h
+        mul             v18.4h, v0.4h, v16.4h
+        mul             v19.4h, v1.4h, v17.4h
+        uhadd           v4.8h, v4.8h, v6.8h
+        uhadd           v18.4h, v18.4h, v19.4h
+        urshr           v4.8h, v4.8h, #(\bit_depth - 6 - 1)
+        urshr           v18.4h, v18.4h, #(\bit_depth - 6 - 1)
+        str             q4, [x0]
+        str             d18, [x0, #16]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        subs            w3, w3, #1
+        b.eq            19f
+
+        ldr             q2, [x1]
+        ldr             d16, [x1, #16]
+        add             x1, x1, x2
+        mul             v4.8h, v0.8h, v3.8h
+        mul             v6.8h, v1.8h, v2.8h
+        mul             v18.4h, v0.4h, v17.4h
+        mul             v19.4h, v1.4h, v16.4h
+        uhadd           v4.8h, v4.8h, v6.8h
+        uhadd           v18.4h, v18.4h, v19.4h
+        urshr           v4.8h, v4.8h, #(\bit_depth - 6 - 1)
+        urshr           v18.4h, v18.4h, #(\bit_depth - 6 - 1)
+        str             q4, [x0]
+        str             d18, [x0, #16]
+        add             x0, x0, #(VVC_MAX_PB_SIZE * 2)
+        subs            w3, w3, #1
+        b.ne            13b
+19:
+        ret
+endfunc
+.endm
+
+vvc_dmvr_v_10 10
+vvc_dmvr_v_10 12
 
 function ff_vvc_dmvr_hv_8_neon, export=1
         tmp0            .req x7
