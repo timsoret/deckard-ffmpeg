@@ -69,17 +69,6 @@ SECTION .text align=64
     vinserti128          m%1, m%1, %2, 1
 %endmacro
 
-; Pack 4 rows x 4 bytes (16 bytes total) into 1 XMM: [row0 | row1 | row2 | row3] (8-bit, zero serial pinsrd)
-%macro LOAD_4xW4_8 7 ; dst_xmm, t1_xmm, t2_xmm, t3_xmm, base, s, s3
-    movd                  %1, [%5]
-    movd                  %2, [%5 + %6]
-    movd                  %3, [%5 + 2 * %6]
-    movd                  %4, [%5 + %7]
-    punpckldq             %1, %2
-    punpckldq             %3, %4
-    punpcklqdq            %1, %3
-%endmacro
-
 ; Store 4 rows x 4 pixels (int16) from 1 YMM ([row0 | row1 || row2 | row3])
 %macro SAVE_4xW4 5 ; dst, ds, ds3, src_num, tmp_xmm
     vextracti128         %5, m%4, 1
@@ -223,19 +212,13 @@ ALIGN 32
 %endmacro
 
 ; Load bilinear weight coefficients:
-;   - bd == 8:  m<r1> = packed int8 pairs [16 - w, w] for pmaddubsw, m<r2> = 8192 for pmulhrsw
-;   - bd == 10: m<r1> = w << 11 for algebraic single-mul: a + pmulhrsw(b - a, w << 11)
+;   - bd == 8 or 10: m<r1> = w << 11 for exact algebraic single-mul:
+;       bd==10: a + pmulhrsw(b - a, w << 11)
+;       bd==8:  (a << 2) + pmulhrsw((b - a) << 2, w << 11) == ((16 - w)*a + w*b + 2) >> 2
 ;   - bd == 12: m<r1> = w, m<r2> = 16 - w, m<r3> = 1024 for 5-op parallel pmullw + pmulhrsw
 %macro LOAD_W_COEFF 5 ; r1, r2, r3, src_mem, bit_depth
     movd                xm%1, %4
-%if %5 == 8
-    vpbroadcastw         m%1, xm%1
-    vpbroadcastd         m%2, [pw_16]
-    psubw                m%2, m%1                ; 16 - w (low byte)
-    psllw                m%1, 8                  ; w << 8 (high byte)
-    por                  m%1, m%2                ; bytes [16 - w, w]
-    vpbroadcastd         m%2, [shift3_8]         ; 8192
-%elif %5 == 10
+%if %5 <= 10
     psllw               xm%1, 11
     vpbroadcastw         m%1, xm%1
 %else ; bd == 12
@@ -268,21 +251,37 @@ ALIGN 32
     paddw                  %1, %4
 %endmacro
 
-; 8-bit 2-row pmaddubsw + pmulhrsw horizontal bilinear with independent reg triples (0.5 punpck/row!)
-%macro DMVR_H8_2xW16 12 ; dst, doff0, doff1, src0, src1, soff0, soff1, w_reg, shift_reg, r0, r1, r2
+; 8-bit 1-row single-load 32B pmaddubsw+pmulhrsw for w>16 (loads all 20+ padded px in 2 YMM loads, ZERO vinserti128!)
+; Lane 0: px 0..7 (mA) & px 8..15 (mB); Lane 1: px 16..23 (mA) -> covers 16..19 with zero .w4 pass!
+%macro DMVR_H8_1xW20 9 ; dst, doff, src0, src1, soff, w_reg, shift_reg, r0, r1
+    movu                 m%8, [%3 + %5]
+    movu                 m%9, [%4 + %5]
+    punpcklbw            m2,  m%8, m%9
+    punpckhbw            m%8, m%8, m%9
+    pmaddubsw            m2,  %6
+    pmaddubsw            m%8, %6
+    pmulhrsw             m2,  %7
+    pmulhrsw             m%8, %7
+    movu       [%1 + %2],      xm2
+    movu       [%1 + %2 + 16], xm%8
+    vextracti128 [%1 + %2 + 32], m2, 1
+%endmacro
+
+; 8-bit 2-row pmaddubsw+pmulhrsw for w<=16
+%macro DMVR_H8_2xW16 11 ; dst, doff0, doff1, src0, src1, soff0, soff1, w_reg, shift_reg, r0, r1
     movu                xm%10, [%4 + %6]
-    vinserti128          m%10, [%4 + %7], 1      ; [row0_a | row1_a]
+    vinserti128          m%10, [%4 + %7], 1
     movu                xm%11, [%5 + %6]
-    vinserti128          m%11, [%5 + %7], 1      ; [row0_b | row1_b]
-    punpcklbw            m%12, m%10, m%11        ; [r0[0..7] pairs | r1[0..7] pairs]
-    punpckhbw            m%10, m%10, m%11        ; [r0[8..15] pairs | r1[8..15] pairs]
-    pmaddubsw            m%12, %8
+    vinserti128          m%11, [%5 + %7], 1
+    punpcklbw            m2,   m%10, m%11
+    punpckhbw            m%10, m%10, m%11
+    pmaddubsw            m2,   %8
     pmaddubsw            m%10, %8
-    pmulhrsw             m%12, %9
+    pmulhrsw             m2,   %9
     pmulhrsw             m%10, %9
-    movu       [%1 + %2],      xm%12
+    movu       [%1 + %2],      xm2
     movu       [%1 + %2 + 16], xm%10
-    vextracti128 [%1 + %3],      m%12, 1
+    vextracti128 [%1 + %3],      m2, 1
     vextracti128 [%1 + %3 + 16], m%10, 1
 %endmacro
 
@@ -293,12 +292,8 @@ ALIGN 32
     BILINEAR_16            %1, %5, m8, m9, m10, %5
 %endmacro
 
-; DMVR_H_4xW16(dst, dst_stride, dst_stride3, src, src_stride, src_stride3, src1)
+; DMVR_H_4xW16(dst, dst_stride, dst_stride3, src, src_stride, src_stride3, src1) (10/12-bit)
 %macro DMVR_H_4xW16 7
-%if bd == 8
-    DMVR_H8_2xW16         %1, 0, %2, %4, %7, 0, %5, m8, m9, 0, 1, 2
-    DMVR_H8_2xW16         %1, 2 * %2, %3, %4, %7, 2 * %5, %6, m8, m9, 3, 4, 5
-%else
     DMVR_H_1xW16           m0, %4, %7,      0, m4
     DMVR_H_1xW16           m1, %4, %7,     %5, m5
     DMVR_H_1xW16           m2, %4, %7, 2 * %5, m6
@@ -308,13 +303,52 @@ ALIGN 32
     SAVE_W16    [%1 + %2]    , m1
     SAVE_W16    [%1 + 2 * %2], m2
     SAVE_W16    [%1 + %3]    , m3
-%endif
 %endmacro
 
 ; void ff_vvc_dmvr_h_%1_avx2(int16_t *dst, const uint8_t *src, ptrdiff_t src_stride,
 ;     int height, intptr_t mx, intptr_t my, int width);
 %macro DMVR_H_AVX2 1
-cglobal vvc_dmvr_h_%1, 4, 10, 9 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds, ds3, w, ss3, src1, i
+%if %1 == 8
+cglobal vvc_dmvr_h_%1, 4, 9, 10, dst, src, ss, h, ds, ds3, w, ss3, src1
+%define bd %1
+
+    movd                 xm8, dsm
+    vpbroadcastw          m8, xm8
+    vpbroadcastd          m9, [pw_16]
+    psubw                 m9, m8
+    psllw                 m8, 8
+    por                   m8, m9                 ; bytes [16 - w, w]
+    vpbroadcastd          m9, [shift3_8]         ; 8192
+
+    LOAD_STRIDES
+    lea                src1q, [srcq + pstride]
+
+    mov                   wd, wm
+    cmp                   wd, 16
+    jg                  .w20
+ALIGN 32
+.w16:
+    sub                   hd, 4
+    jl                  .end
+    DMVR_H8_2xW16       dstq, 0, dsq, srcq, src1q, 0, ssq, m8, m9, 0, 1
+    DMVR_H8_2xW16       dstq, 2 * dsq, ds3q, srcq, src1q, 2 * ssq, ss3q, m8, m9, 3, 4
+    NEXT_4_LINES           1
+    jmp                 .w16
+
+ALIGN 32
+.w20:
+    sub                   hd, 4
+    jl                  .end
+    DMVR_H8_1xW20       dstq, 0,        srcq, src1q, 0,       m8, m9, 0, 1
+    DMVR_H8_1xW20       dstq, dsq,      srcq, src1q, ssq,     m8, m9, 3, 4
+    DMVR_H8_1xW20       dstq, 2 * dsq,  srcq, src1q, 2 * ssq, m8, m9, 5, 6
+    DMVR_H8_1xW20       dstq, ds3q,     srcq, src1q, ss3q,    m8, m9, 0, 1
+    NEXT_4_LINES           1
+    jmp                 .w20
+.end:
+    RET
+%else
+cglobal vvc_dmvr_h_%1, 4, 10, 9 + 2*(%1 == 12), dst, src, ss, h, ds, ds3, w, ss3, src1, i
 %define bd %1
 
     LOAD_W_COEFF           8, 9, 10, dsm, %1
@@ -342,16 +376,7 @@ ALIGN 32
 .w4:
     sub                   hd, 4
     jl               .w4_end
-%if bd == 8
-    LOAD_4xW4_8          xm0, xm3, xm4, xm5, srcq,  ssq, ss3q
-    LOAD_4xW4_8          xm1, xm3, xm4, xm5, src1q, ssq, ss3q
-    punpcklbw            xm2, xm0, xm1
-    punpckhbw            xm0, xm0, xm1
-    vinserti128           m2, m2, xm0, 1
-    pmaddubsw             m2, m8
-    pmulhrsw              m2, m9
-    SAVE_4xW4           dstq, dsq, ds3q, 2, xm0
-%elif bd == 10
+%if bd == 10
     LOAD_4xW4_16           0, xm1, srcq,  ssq, ss3q
     LOAD_4xW4_16           2, xm3, src1q, ssq, ss3q
     BILINEAR_16           m0, m2, m8, m9, m10, m2
@@ -364,33 +389,35 @@ ALIGN 32
 .w4_end:
 
     RET
+%endif
 %endmacro
 
-; 8-bit 1-row V bilinear into 1 YMM + single 32-byte store (2 muls, 1 store, zero pmovzxbw!)
-%macro DMVR_V8_1xW16 4 ; dst_mem, r_top_xmm, r_bot_xmm, tmp_num
-    punpcklbw            xm5, %2, %3
-    punpckhbw           xm%4, %2, %3
-    vinserti128           m5, m5, xm%4, 1
-    pmaddubsw             m5, m9
-    pmulhrsw              m5, m10
-    movu                  %1, m5
+; 8-bit zero-shuffle 1-mul algebraic vertical bilinear (4 muls total for 64px vs upstream's 12 muls!)
+%macro DMVR_V8_4xW16_OFF 9 ; dst, ds, ds3, src, ss, ss3, carry_m, doff, soff
+    pmovzxbw              m1, [%4 + %5 + %9]
+    pmovzxbw              m2, [%4 + 2 * %5 + %9]
+    pmovzxbw              m3, [%4 + %6 + %9]
+    pmovzxbw              m4, [%4 + 4 * %5 + %9]
+    psllw                 m1, 2
+    psllw                 m2, 2
+    psllw                 m3, 2
+    psllw                 m4, 2
+
+    BILINEAR_10           %7, m1, m9, m5
+    BILINEAR_10           m1, m2, m9, m6
+    BILINEAR_10           m2, m3, m9, m7
+    BILINEAR_10           m3, m4, m9, m8
+
+    SAVE_W16    [%1 + %8]         , %7
+    SAVE_W16    [%1 + %2 + %8]    , m1
+    SAVE_W16    [%1 + 2 * %2 + %8], m2
+    SAVE_W16    [%1 + %3 + %8]    , m3
+
+    movaps                %7, m4
 %endmacro
 
-; DMVR_V_4xW16(dst, dst_stride, dst_stride3, src, src_stride, src_stride3)
+; DMVR_V_4xW16(dst, dst_stride, dst_stride3, src, src_stride, src_stride3) (10/12-bit)
 %macro DMVR_V_4xW16 6
-%if bd == 8
-    movu                 xm1, [%4 + %5]
-    movu                 xm2, [%4 + 2 * %5]
-    movu                 xm3, [%4 + %6]
-    movu                 xm4, [%4 + 4 * %5]
-
-    DMVR_V8_1xW16 [%1],           xm0, xm1, 6
-    DMVR_V8_1xW16 [%1 + %2],      xm1, xm2, 7
-    DMVR_V8_1xW16 [%1 + 2 * %2],  xm2, xm3, 6
-    DMVR_V8_1xW16 [%1 + %3],      xm3, xm4, 7
-
-    movaps               xm0, xm4
-%else
     movu                  m1, [%4 + %5]
     movu                  m2, [%4 + 2 * %5]
     movu                  m3, [%4 + %6]
@@ -407,13 +434,47 @@ ALIGN 32
     SAVE_W16    [%1 + %3]    , m3
 
     movaps                 m0, m4
-%endif
 %endmacro
 
 ; void ff_vvc_dmvr_v_%1_avx2(int16_t *dst, const uint8_t *src, ptrdiff_t src_stride,
 ;     int height, intptr_t mx, intptr_t my, int width);
 %macro DMVR_V_AVX2 1
-cglobal vvc_dmvr_v_%1, 4, 9, 10 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds, ds3, w, ss3, i
+%if %1 == 8
+cglobal vvc_dmvr_v_%1, 4, 8, 11, dst, src, ss, h, ds, ds3, w, ss3
+%define bd %1
+
+    LOAD_W_COEFF           9, 9, 9, ds3m, %1
+
+    LOAD_STRIDES
+
+    mov                   wd, wm
+    pmovzxbw              m0, [srcq]
+    psllw                 m0, 2
+    cmp                   wd, 16
+    jg                  .w20_init
+ALIGN 32
+.w16:
+    sub                   hd, 4
+    jl                  .end
+    DMVR_V8_4xW16_OFF   dstq, dsq, ds3q, srcq, ssq, ss3q, m0, 0, 0
+    NEXT_4_LINES           0
+    jmp                 .w16
+
+.w20_init:
+    pmovzxbw             m10, [srcq + 16]
+    psllw                m10, 2
+ALIGN 32
+.w20:
+    sub                   hd, 4
+    jl                  .end
+    DMVR_V8_4xW16_OFF   dstq, dsq, ds3q, srcq, ssq, ss3q, m0,   0,  0
+    DMVR_V8_4xW16_OFF   dstq, dsq, ds3q, srcq, ssq, ss3q, m10, 32, 16
+    NEXT_4_LINES           0
+    jmp                 .w20
+.end:
+    RET
+%else
+cglobal vvc_dmvr_v_%1, 4, 9, 10 + 2*(%1 == 12), dst, src, ss, h, ds, ds3, w, ss3, i
 %define bd %1
 
     LOAD_W_COEFF           9, 10, 11, ds3m, %1
@@ -422,11 +483,7 @@ cglobal vvc_dmvr_v_%1, 4, 9, 10 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds,
 
     mov                   wd, wm
     mov                   id, hd
-%if bd == 8
-    movu                 xm0, [srcq]
-%else
     movu                  m0, [srcq]
-%endif
 ALIGN 32
 .w16:
     sub                   id, 4
@@ -440,31 +497,8 @@ ALIGN 32
     jl               .w4_end
 
     OFFSET_TO_W4
-%if bd == 8
-    pinsrd               xm0, [srcq], 3          ; xm0[12..15] = r0
-ALIGN 32
-.w4:
-    sub                   hd, 4
-    jl               .w4_end
-    movd                 xm1, [srcq + ssq]
-    movd                 xm5, [srcq + 2*ssq]
-    movd                 xm6, [srcq + ss3q]
-    movd                 xm7, [srcq + 4*ssq]     ; parallel loads (zero serial pinsrd)
-    punpckldq            xm1, xm5
-    punpckldq            xm6, xm7
-    punpcklqdq           xm1, xm6                ; xm1 = [r1, r2, r3, r4]
-    vpalignr             xm2, xm1, xm0, 12       ; xm2 = [r0, r1, r2, r3]
-    punpcklbw            xm3, xm2, xm1
-    punpckhbw            xm4, xm2, xm1
-    vinserti128           m3, m3, xm4, 1
-    pmaddubsw             m3, m9
-    pmulhrsw              m3, m10
-    SAVE_4xW4           dstq, dsq, ds3q, 3, xm4
-    movaps               xm0, xm1                ; xm0[12..15] = r4 for next iter
-    NEXT_4_LINES           0
-    jmp                 .w4
-%else
     movq                 xm0, [srcq]
+ALIGN 32
 .w4:
     sub                   hd, 4
     jl               .w4_end
@@ -481,22 +515,22 @@ ALIGN 32
     psrldq               xm0, xm2, 8             ; next xm0 = [r4, 0]
     NEXT_4_LINES           0
     jmp                 .w4
-%endif
 .w4_end:
 
     RET
+%endif
 %endmacro
 
-; 1-row H bilinear into m<dst_num> (16 pixels): uses m10 (wx), m11 (8192 or c0), m12 (1024 if 12b)
+; 1-row H bilinear into m<dst_num> (16 pixels): uses m10 (wx), m11 (c0 if 12b), m12 (1024 if 12b)
 %macro DMVR_HV_H_1xW16 6 ; dst_num, src0, src1, offset, tmp1, tmp2
 %if bd == 8
-    movu                xm%1, [%2 + %4]
-    movu                xm%5, [%3 + %4]
-    punpcklbw           xm%6, xm%1, xm%5         ; pixels 0..7 pairs
-    punpckhbw           xm%1, xm%1, xm%5         ; pixels 8..15 pairs
-    vinserti128          m%1, m%6, xm%1, 1
-    pmaddubsw            m%1, m10
-    pmulhrsw             m%1, m11
+    pmovzxbw             m%1, [%2 + %4]
+    pmovzxbw             m%5, [%3 + %4]
+    psubw                m%5, m%1
+    psllw                m%5, 2
+    pmulhrsw             m%5, m10
+    psllw                m%1, 2
+    paddw                m%1, m%5
 %else
     movu                 m%1, [%2 + %4]
     movu                 m%5, [%3 + %4]
@@ -527,7 +561,7 @@ ALIGN 32
 ; void ff_vvc_dmvr_hv_%1_avx2(int16_t *dst, const uint8_t *src, ptrdiff_t src_stride,
 ;     int height, intptr_t mx, intptr_t my, int width);
 %macro DMVR_HV_AVX2 1
-cglobal vvc_dmvr_hv_%1, 7, 10, 11 + (%1 == 8) + 2*(%1 == 12), dst, src, ss, h, ds, ds3, w, ss3, src1, i
+cglobal vvc_dmvr_hv_%1, 7, 10, 11 + 2*(%1 == 12), dst, src, ss, h, ds, ds3, w, ss3, src1, i
 %define bd %1
 
     LOAD_W_COEFF          10, 11, 12, dsm, %1
@@ -554,31 +588,12 @@ ALIGN 32
     lea                src1q, [srcq + pstride]
 
 %if bd == 8
-    movd                 xm0, [srcq]
-    movd                 xm5, [src1q]
-    punpcklbw            xm0, xm5
-    pmaddubsw            xm0, xm10
-    pmulhrsw             xm0, xm11
-    add                 srcq, ssq
-    lea                src1q, [srcq + pstride]
+    DMVR_HV_H_1xW16        0, srcq, src1q, 0, 5, 6
 ALIGN 32
 .w4:
     sub                   hd, 4
     jl               .w4_end
-    LOAD_4xW4_8          xm1, xm5, xm6, xm7, srcq,  ssq, ss3q
-    LOAD_4xW4_8          xm3, xm5, xm6, xm7, src1q, ssq, ss3q
-    punpcklbw            xm2, xm1, xm3
-    punpckhbw            xm1, xm1, xm3
-    vinserti128           m1, m2, xm1, 1
-    pmaddubsw             m1, m10
-    pmulhrsw              m1, m11                ; m1 = [h1, h2 | h3, h4]
-    vextracti128         xm4, m1, 1              ; [h3, h4]
-    punpcklqdq           xm2, xm0, xm1           ; [h0, h1]
-    vpalignr             xm3, xm4, xm1, 8        ; [h2, h3]
-    vinserti128           m2, m2, xm3, 1         ; [h0, h1 | h2, h3]
-    BILINEAR_10           m2, m1, m9, m5
-    SAVE_4xW4           dstq, dsq, ds3q, 2, xm5
-    psrldq               xm0, xm4, 8             ; next xm0 = [h4, 0]
+    DMVR_HV_4xW16       dstq, dsq, ds3q, srcq, ssq, ss3q, src1q
     NEXT_4_LINES           1
     jmp                 .w4
 %else
