@@ -47,6 +47,42 @@
 #include "decode.h"
 #include "kbdwin.h"
 
+#if ARCH_AARCH64 && !CACHED_BITSTREAM_READER
+typedef struct AC3ExpGrp {
+    int8_t c0, c1, c2, lo;
+    uint8_t lim;
+    uint8_t pad[3];
+} AC3ExpGrp;
+
+static AC3ExpGrp ac3_exp_grp_tab[125];
+
+static av_cold void ac3_exp_grp_tab_init(void)
+{
+    for (int i = 0; i < 125; i++) {
+        int c0 = ff_ac3_ungroup_3_in_7_bits_tab[i][0] - 2;
+        int c1 = c0 + ff_ac3_ungroup_3_in_7_bits_tab[i][1] - 2;
+        int c2 = c1 + ff_ac3_ungroup_3_in_7_bits_tab[i][2] - 2;
+        int lo = FFMIN3(c0, c1, c2);
+        int hi = FFMAX3(c0, c1, c2);
+        ac3_exp_grp_tab[i].c0  = (int8_t)c0;
+        ac3_exp_grp_tab[i].c1  = (int8_t)c1;
+        ac3_exp_grp_tab[i].c2  = (int8_t)c2;
+        ac3_exp_grp_tab[i].lo  = (int8_t)lo;
+        ac3_exp_grp_tab[i].lim = (uint8_t)(24 - (hi - lo));
+    }
+}
+#endif
+
+#if USE_FIXED
+static av_cold void ac3_fixed_tables_init(void)
+{
+    ff_ac3_init_static();
+#if ARCH_AARCH64 && !CACHED_BITSTREAM_READER
+    ac3_exp_grp_tab_init();
+#endif
+}
+#endif
+
 #if (!USE_FIXED)
 /** dynamic range table. converts codes to scale factors. */
 static float dynamic_range_tab[256];
@@ -86,6 +122,9 @@ static av_cold void ac3_float_tables_init(void)
         ff_ac3_heavy_dynamic_range_tab[i] = powf(2.0f, v) * ((i & 0xF) | 0x10);
     }
     ff_ac3_init_static();
+#if ARCH_AARCH64 && !CACHED_BITSTREAM_READER
+    ac3_exp_grp_tab_init();
+#endif
 
     for (int i = 0; i < 25; i++)
         ac3_mant_float_tabs.scale_factors[i] = scale_factors[i];
@@ -189,7 +228,8 @@ static av_cold int ac3_decode_init(AVCodecContext *avctx)
     }
 
 #if USE_FIXED
-    ff_ac3_init_static();
+    static AVOnce init_static_once = AV_ONCE_INIT;
+    ff_thread_once(&init_static_once, ac3_fixed_tables_init);
 #else
     static AVOnce init_static_once = AV_ONCE_INIT;
     ff_thread_once(&init_static_once, ac3_float_tables_init);
@@ -369,7 +409,96 @@ static int decode_exponents(AC3DecodeContext *s,
     /* unpack groups */
     group_size = exp_strategy + (exp_strategy == EXP_D45);
 
-#if !CACHED_BITSTREAM_READER
+#if ARCH_AARCH64 && !CACHED_BITSTREAM_READER
+    if (ngrps > 0 && group_size > 0 && gbc->index + ngrps * 7 <= gbc->size_in_bits - 64) {
+        const uint8_t *buf = gbc->buffer;
+        unsigned int bitpos = gbc->index;
+        const AC3ExpGrp *tab = ac3_exp_grp_tab;
+        prevexp = absexp;
+
+        if (group_size == 1) {
+            for (grp = 0; grp < ngrps; grp++) {
+                const AC3ExpGrp *g;
+                int e0, e1, e2;
+                expacc = (int)((AV_RB32(buf + (bitpos >> 3)) << (bitpos & 7)) >> 25);
+                bitpos += 7;
+                if (expacc >= 125) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "expacc %d is out-of-range\n", expacc);
+                    return AVERROR_INVALIDDATA;
+                }
+                g = &tab[expacc];
+                if ((unsigned)(prevexp + g->lo) > g->lim) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "exponent is out-of-range\n");
+                    return AVERROR_INVALIDDATA;
+                }
+                e0 = prevexp + g->c0;
+                e1 = prevexp + g->c1;
+                e2 = prevexp + g->c2;
+                prevexp  = e2;
+                dexps[0] = e0;
+                dexps[1] = e1;
+                dexps[2] = e2;
+                dexps   += 3;
+            }
+        } else if (group_size == 2) {
+            for (grp = 0; grp < ngrps; grp++) {
+                const AC3ExpGrp *g;
+                int e0, e1, e2;
+                expacc = (int)((AV_RB32(buf + (bitpos >> 3)) << (bitpos & 7)) >> 25);
+                bitpos += 7;
+                if (expacc >= 125) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "expacc %d is out-of-range\n", expacc);
+                    return AVERROR_INVALIDDATA;
+                }
+                g = &tab[expacc];
+                if ((unsigned)(prevexp + g->lo) > g->lim) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "exponent is out-of-range\n");
+                    return AVERROR_INVALIDDATA;
+                }
+                e0 = prevexp + g->c0;
+                e1 = prevexp + g->c1;
+                e2 = prevexp + g->c2;
+                prevexp  = e2;
+                dexps[0] = dexps[1] = e0;
+                dexps[2] = dexps[3] = e1;
+                dexps[4] = dexps[5] = e2;
+                dexps   += 6;
+            }
+        } else {
+            for (grp = 0; grp < ngrps; grp++) {
+                const AC3ExpGrp *g;
+                int e0, e1, e2;
+                expacc = (int)((AV_RB32(buf + (bitpos >> 3)) << (bitpos & 7)) >> 25);
+                bitpos += 7;
+                if (expacc >= 125) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "expacc %d is out-of-range\n", expacc);
+                    return AVERROR_INVALIDDATA;
+                }
+                g = &tab[expacc];
+                if ((unsigned)(prevexp + g->lo) > g->lim) {
+                    gbc->index = bitpos;
+                    av_log(s->avctx, AV_LOG_ERROR, "exponent is out-of-range\n");
+                    return AVERROR_INVALIDDATA;
+                }
+                e0 = prevexp + g->c0;
+                e1 = prevexp + g->c1;
+                e2 = prevexp + g->c2;
+                prevexp = e2;
+                AV_WN32(dexps + 0, (uint8_t)e0 * 0x01010101U);
+                AV_WN32(dexps + 4, (uint8_t)e1 * 0x01010101U);
+                AV_WN32(dexps + 8, (uint8_t)e2 * 0x01010101U);
+                dexps += 12;
+            }
+        }
+        gbc->index = bitpos;
+        return 0;
+    }
+#elif !CACHED_BITSTREAM_READER
     if (ngrps > 0 && group_size > 0 && gbc->index + ngrps * 7 <= gbc->size_in_bits - 64) {
         const uint8_t *buf = gbc->buffer;
         unsigned int bitpos = gbc->index;
@@ -908,22 +1037,27 @@ static void remove_dithering(AC3DecodeContext *s) {
     }
 }
 
+static av_noinline void decode_transform_coeffs_aht_ch(AC3DecodeContext *s,
+                                                       int blk, int ch)
+{
+    /* if AHT is used, mantissas for all blocks are encoded in the first
+       block of the frame. */
+    int bin;
+    if (CONFIG_EAC3_DECODER && !blk)
+        ff_eac3_decode_transform_coeffs_aht_ch(s, ch);
+    for (bin = s->start_freq[ch]; bin < s->end_freq[ch]; bin++) {
+        s->coeffs[ch][bin] = dequantize_coeff(
+            s->pre_mantissa[ch][bin][blk], s->dexps[ch][bin], 0);
+    }
+}
+
 static inline void decode_transform_coeffs_ch(AC3DecodeContext *s, int blk,
                                               int ch, mant_groups *m)
 {
-    if (!s->channel_uses_aht[ch]) {
+    if (!s->channel_uses_aht[ch])
         ac3_decode_transform_coeffs_ch(s, ch, m);
-    } else {
-        /* if AHT is used, mantissas for all blocks are encoded in the first
-           block of the frame. */
-        int bin;
-        if (CONFIG_EAC3_DECODER && !blk)
-            ff_eac3_decode_transform_coeffs_aht_ch(s, ch);
-        for (bin = s->start_freq[ch]; bin < s->end_freq[ch]; bin++) {
-            s->coeffs[ch][bin] = dequantize_coeff(
-                s->pre_mantissa[ch][bin][blk], s->dexps[ch][bin], 0);
-        }
-    }
+    else
+        decode_transform_coeffs_aht_ch(s, blk, ch);
 }
 
 /**
