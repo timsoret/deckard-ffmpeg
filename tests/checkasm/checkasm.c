@@ -184,7 +184,7 @@ static const CheckasmTest tests[] = {
     #if CONFIG_PIXBLOCKDSP
         { "pixblockdsp", checkasm_check_pixblockdsp },
     #endif
-    #if CONFIG_PNG_DECODER
+    #if CONFIG_PNG_DECODER || CONFIG_PNG_ENCODER
         { "png", checkasm_check_png },
     #endif
     #if CONFIG_PRORES_DECODER

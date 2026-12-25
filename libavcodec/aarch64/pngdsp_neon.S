@@ -1094,6 +1094,177 @@ function ff_png_filter_cost_neon, export=1
         ret
 endfunc
 
+/* Scalar prologue + scalar tail helpers for eval_mixed_costs */
+.macro eval_mixed_prologue
+        mov             w5, #0                      // c0 (NONE)
+        mov             w6, #1                      // c1 (SUB)
+        mov             w7, #2                      // c2 (UP)
+        mov             w8, #3                      // c3 (AVG)
+        mov             w9, #4                      // c4 (PAETH)
+        cmp             w2, #0
+        b.le            99f
+        cmp             w2, w3
+        csel            w10, w2, w3, lt             // first = min(w, bpp)
+        sub             w2, w2, w10
+        cbz             w10, 10f
+1:
+        ldrb            w11, [x0], #1               // s
+        ldrb            w12, [x1], #1               // t
+        sxtb            w13, w11
+        cmp             w13, #0
+        cneg            w13, w13, lt
+        add             w5, w5, w13
+        add             w6, w6, w13
+        sub             w14, w11, w12
+        sxtb            w14, w14
+        cmp             w14, #0
+        cneg            w14, w14, lt
+        add             w7, w7, w14
+        add             w9, w9, w14
+        sub             w15, w11, w12, lsr #1
+        sxtb            w15, w15
+        cmp             w15, #0
+        cneg            w15, w15, lt
+        add             w8, w8, w15
+        subs            w10, w10, #1
+        b.ne            1b
+10:
+        sub             x10, x0, w3, uxtw           // src - bpp
+        sub             x11, x1, w3, uxtw           // top - bpp
+.endm
+
+.macro eval_mixed_scalar_tail
+        cbz             w2, 99f
+90:
+        ldrb            w3,  [x0],  #1              // s
+        ldrb            w12, [x10], #1              // a
+        ldrb            w13, [x1],  #1              // b
+        ldrb            w14, [x11], #1              // c
+        // NONE
+        sxtb            w15, w3
+        cmp             w15, #0
+        cneg            w15, w15, lt
+        add             w5, w5, w15
+        // SUB
+        sub             w15, w3, w12
+        sxtb            w15, w15
+        cmp             w15, #0
+        cneg            w15, w15, lt
+        add             w6, w6, w15
+        // UP
+        sub             w15, w3, w13
+        sxtb            w15, w15
+        cmp             w15, #0
+        cneg            w15, w15, lt
+        add             w7, w7, w15
+        // AVG
+        add             w15, w12, w13
+        sub             w15, w3, w15, lsr #1
+        sxtb            w15, w15
+        cmp             w15, #0
+        cneg            w15, w15, lt
+        add             w8, w8, w15
+        // PAETH
+        sub             w15, w13, w14               // p = b - c
+        sub             w16, w12, w14               // pc = a - c
+        add             w17, w15, w16               // a + b - 2c
+        cmp             w15, #0
+        cneg            w15, w15, lt                // pa
+        cmp             w16, #0
+        cneg            w16, w16, lt                // pb
+        cmp             w17, #0
+        cneg            w17, w17, lt                // pc
+        cmp             w16, w17
+        csel            w13, w13, w14, le           // (pb <= pc) ? b : c
+        cmp             w15, w16
+        ccmp            w15, w17, #2, le
+        csel            w13, w12, w13, le           // p
+        sub             w15, w3, w13
+        sxtb            w15, w15
+        cmp             w15, #0
+        cneg            w15, w15, lt
+        add             w9, w9, w15
+        subs            w2, w2, #1
+        b.ne            90b
+99:
+        stp             w5, w6, [x4]
+        stp             w7, w8, [x4, #8]
+        str             w9, [x4, #16]
+        ret
+.endm
+
+/* void ff_png_eval_mixed_costs_neon(const uint8_t *src, const uint8_t *top,
+ *                                   int w, int bpp, int costs[5]);
+ * x0: src, x1: top, w2: w, w3: bpp, x4: costs
+ */
+function ff_png_eval_mixed_costs_neon, export=1
+        eval_mixed_prologue
+        movi            v27.4s, #0                  // total0..4
+        movi            v28.4s, #0
+        movi            v29.4s, #0
+        movi            v30.4s, #0
+        movi            v31.4s, #0
+        cmp             w2, #16
+        b.lt            25f
+15:
+        mov             w12, #255
+        lsr             w13, w2, #4                 // 16B chunks remaining
+        cmp             w13, w12
+        csel            w12, w13, w12, lt
+        sub             w2, w2, w12, lsl #4
+        movi            v22.8h, #0
+        movi            v23.8h, #0
+        movi            v24.8h, #0
+        movi            v25.8h, #0
+        movi            v26.8h, #0
+16:
+        ldr             q0, [x0],  #16              // s
+        ldr             q1, [x10], #16              // a
+        ldr             q2, [x1],  #16              // b
+        ldr             q3, [x11], #16              // c
+        abs             v4.16b, v0.16b
+        sub             v5.16b, v0.16b, v1.16b
+        sub             v6.16b, v0.16b, v2.16b
+        uhadd           v7.16b, v1.16b, v2.16b
+        uadalp          v22.8h, v4.16b              // NONE
+        abs             v5.16b, v5.16b
+        abs             v6.16b, v6.16b
+        sub             v7.16b, v0.16b, v7.16b
+        uadalp          v23.8h, v5.16b              // SUB
+        uadalp          v24.8h, v6.16b              // UP
+        abs             v7.16b, v7.16b
+        uadalp          v25.8h, v7.16b              // AVG
+        sub_paeth_16    v1, v2, v3, v0, v4, v5, v6, v7, v20, v21
+        abs             v0.16b, v0.16b
+        uadalp          v26.8h, v0.16b              // PAETH
+        subs            w12, w12, #1
+        b.ne            16b
+        uadalp          v27.4s, v22.8h
+        uadalp          v28.4s, v23.8h
+        uadalp          v29.4s, v24.8h
+        uadalp          v30.4s, v25.8h
+        uadalp          v31.4s, v26.8h
+        cmp             w2, #16
+        b.ge            15b
+25:
+        addv            s27, v27.4s
+        addv            s28, v28.4s
+        addv            s29, v29.4s
+        addv            s30, v30.4s
+        addv            s31, v31.4s
+        fmov            w12, s27
+        fmov            w13, s28
+        fmov            w14, s29
+        fmov            w15, s30
+        fmov            w16, s31
+        add             w5, w5, w12
+        add             w6, w6, w13
+        add             w7, w7, w14
+        add             w8, w8, w15
+        add             w9, w9, w16
+        eval_mixed_scalar_tail
+endfunc
+
 #if HAVE_DOTPROD
 /* int ff_png_filter_cost_dotprod(const uint8_t *buf, int len);
  * 128B/iter abs.16b + udot.4s into 8 independent 32-bit accumulators.
@@ -1168,5 +1339,119 @@ function ff_png_filter_cost_dotprod, export=1
 6:
         mov             w0, w3
         ret
+endfunc
+
+/* void ff_png_eval_mixed_costs_dotprod(const uint8_t *src, const uint8_t *top,
+ *                                      int w, int bpp, int costs[5]);
+ * 32B/iter single-pass with dual independent streams (disjoint scratch + accs)
+ * for full 4-wide NEON ILP on Apple Silicon / Neoverse.
+ */
+function ff_png_eval_mixed_costs_dotprod, export=1
+        .arch           armv8.2-a+dotprod
+        eval_mixed_prologue
+        movi            v24.16b, #1
+        movi            v25.4s, #0
+        movi            v26.4s, #0
+        movi            v27.4s, #0
+        movi            v28.4s, #0
+        movi            v29.4s, #0
+        cmp             w2, #32
+        b.lt            20f
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+        movi            v14.4s, #0
+        movi            v15.4s, #0
+        movi            v22.4s, #0
+        movi            v23.4s, #0
+        movi            v30.4s, #0
+15:
+        ldp             q0, q16, [x0],  #32         // s0, s1
+        ldp             q1, q17, [x10], #32         // a0, a1
+        ldp             q2, q18, [x1],  #32         // b0, b1
+        ldp             q3, q19, [x11], #32         // c0, c1
+        abs             v4.16b,  v0.16b
+        abs             v8.16b,  v16.16b
+        sub             v5.16b,  v0.16b,  v1.16b
+        sub             v9.16b,  v16.16b, v17.16b
+        sub             v6.16b,  v0.16b,  v2.16b
+        sub             v10.16b, v16.16b, v18.16b
+        uhadd           v7.16b,  v1.16b,  v2.16b
+        uhadd           v11.16b, v17.16b, v18.16b
+        udot            v25.4s,  v4.16b,  v24.16b   // NONE 0
+        udot            v14.4s,  v8.16b,  v24.16b   // NONE 1
+        abs             v5.16b,  v5.16b
+        abs             v9.16b,  v9.16b
+        abs             v6.16b,  v6.16b
+        abs             v10.16b, v10.16b
+        sub             v7.16b,  v0.16b,  v7.16b
+        sub             v11.16b, v16.16b, v11.16b
+        udot            v26.4s,  v5.16b,  v24.16b   // SUB 0
+        udot            v15.4s,  v9.16b,  v24.16b   // SUB 1
+        udot            v27.4s,  v6.16b,  v24.16b   // UP 0
+        udot            v22.4s,  v10.16b, v24.16b   // UP 1
+        abs             v7.16b,  v7.16b
+        abs             v11.16b, v11.16b
+        udot            v28.4s,  v7.16b,  v24.16b   // AVG 0
+        udot            v23.4s,  v11.16b, v24.16b   // AVG 1
+        sub_paeth_16    v1,  v2,  v3,  v0,  v4, v5, v6,  v7,  v20, v21
+        sub_paeth_16    v17, v18, v19, v16, v8, v9, v10, v11, v12, v13
+        abs             v0.16b,  v0.16b
+        abs             v16.16b, v16.16b
+        udot            v29.4s,  v0.16b,  v24.16b   // PAETH 0
+        udot            v30.4s,  v16.16b, v24.16b   // PAETH 1
+        sub             w2, w2, #32
+        cmp             w2, #32
+        b.ge            15b
+        add             v25.4s, v25.4s, v14.4s
+        add             v26.4s, v26.4s, v15.4s
+        add             v27.4s, v27.4s, v22.4s
+        add             v28.4s, v28.4s, v23.4s
+        add             v29.4s, v29.4s, v30.4s
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp], #64
+20:
+        cmp             w2, #16
+        b.lt            25f
+        ldr             q0, [x0],  #16
+        ldr             q1, [x10], #16
+        ldr             q2, [x1],  #16
+        ldr             q3, [x11], #16
+        abs             v4.16b, v0.16b
+        sub             v5.16b, v0.16b, v1.16b
+        sub             v6.16b, v0.16b, v2.16b
+        uhadd           v7.16b, v1.16b, v2.16b
+        udot            v25.4s, v4.16b, v24.16b
+        abs             v5.16b, v5.16b
+        abs             v6.16b, v6.16b
+        sub             v7.16b, v0.16b, v7.16b
+        udot            v26.4s, v5.16b, v24.16b
+        udot            v27.4s, v6.16b, v24.16b
+        abs             v7.16b, v7.16b
+        udot            v28.4s, v7.16b, v24.16b
+        sub_paeth_16    v1, v2, v3, v0, v4, v5, v6, v7, v20, v21
+        abs             v0.16b, v0.16b
+        udot            v29.4s, v0.16b, v24.16b
+        sub             w2, w2, #16
+25:
+        addv            s25, v25.4s
+        addv            s26, v26.4s
+        addv            s27, v27.4s
+        addv            s28, v28.4s
+        addv            s29, v29.4s
+        fmov            w12, s25
+        fmov            w13, s26
+        fmov            w14, s27
+        fmov            w15, s28
+        fmov            w16, s29
+        add             w5, w5, w12
+        add             w6, w6, w13
+        add             w7, w7, w14
+        add             w8, w8, w15
+        add             w9, w9, w16
+        eval_mixed_scalar_tail
 endfunc
 #endif

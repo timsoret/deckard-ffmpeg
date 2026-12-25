@@ -261,6 +261,41 @@ static void check_filter_cost(const PNGDSPContext *c)
     }
 }
 
+static void check_eval_mixed_costs(const PNGDSPContext *c)
+{
+    LOCAL_ALIGNED_16(uint8_t, src, [BUF_SIZE]);
+    LOCAL_ALIGNED_16(uint8_t, top, [BUF_SIZE]);
+
+    declare_func(void, const uint8_t *src, const uint8_t *top,
+                       int w, int bpp, int costs[5]);
+
+    randomize_buf(src, BUF_SIZE);
+    randomize_buf(top, BUF_SIZE);
+    src[0] = 0x80; top[0] = 0x00;
+    src[17] = 0x00; top[17] = 0x80;
+    src[63] = 0x80; top[63] = 0x80;
+    src[BUF_SIZE - 1] = 0x80; top[BUF_SIZE - 1] = 0x00;
+
+    const int bpps[] = {1, 2, 3, 4, 6, 8};
+    const int widths[] = {1, 2, 3, 4, 6, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 2043, BUF_SIZE};
+    for (int i = 0; i < FF_ARRAY_ELEMS(bpps); i++) {
+        int bpp = bpps[i];
+        if (check_func(c->eval_mixed_costs, "eval_mixed_costs_%d", bpp)) {
+            for (int k = 0; k < FF_ARRAY_ELEMS(widths); k++) {
+                int w = widths[k];
+                int c0[5] = { -1, -1, -1, -1, -1 };
+                int c1[5] = { -2, -2, -2, -2, -2 };
+                call_ref(src, top, w, bpp, c0);
+                call_new(src, top, w, bpp, c1);
+                if (memcmp(c0, c1, sizeof(c0)))
+                    fail();
+            }
+            int cb[5];
+            bench_new(src, top, BUF_SIZE, bpp, cb);
+        }
+    }
+}
+
 void checkasm_check_png(void)
 {
     PNGDSPContext c;
@@ -281,4 +316,6 @@ void checkasm_check_png(void)
     report("sub_paeth_prediction");
     check_filter_cost(&c);
     report("filter_cost");
+    check_eval_mixed_costs(&c);
+    report("eval_mixed_costs");
 }

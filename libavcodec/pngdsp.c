@@ -210,6 +210,54 @@ int ff_png_filter_cost(const uint8_t *buf, int len)
     return cost;
 }
 
+void ff_png_eval_mixed_costs(const uint8_t *src, const uint8_t *top,
+                             int w, int bpp, int costs[5])
+{
+    int c0 = 0, c1 = 1, c2 = 2, c3 = 3, c4 = 4;
+    int first = FFMIN(w, bpp);
+
+    for (int i = 0; i < first; i++) {
+        int s = src[i];
+        int t = top[i];
+        int as  = abs((int8_t)s);
+        int ast = abs((int8_t)(s - t));
+        c0 += as;
+        c1 += as;
+        c2 += ast;
+        c3 += abs((int8_t)(s - (t >> 1)));
+        c4 += ast;
+    }
+
+    for (int i = first; i < w; i++) {
+        int s = src[i];
+        int a = src[i - bpp];
+        int b = top[i];
+        int c = top[i - bpp];
+        int p  = b - c;
+        int pc = a - c;
+        int pa = abs(p);
+        int pb = abs(pc);
+        pc = abs(p + pc);
+        if (pa <= pb && pa <= pc)
+            p = a;
+        else if (pb <= pc)
+            p = b;
+        else
+            p = c;
+        c0 += abs((int8_t)s);
+        c1 += abs((int8_t)(s - a));
+        c2 += abs((int8_t)(s - b));
+        c3 += abs((int8_t)(s - ((a + b) >> 1)));
+        c4 += abs((int8_t)(s - p));
+    }
+
+    costs[0] = c0;
+    costs[1] = c1;
+    costs[2] = c2;
+    costs[3] = c3;
+    costs[4] = c4;
+}
+
 av_cold void ff_pngdsp_init(PNGDSPContext *dsp)
 {
     dsp->add_bytes_l2         = add_bytes_l2_c;
@@ -219,6 +267,7 @@ av_cold void ff_pngdsp_init(PNGDSPContext *dsp)
     dsp->sub_avg_prediction   = ff_png_sub_avg_prediction;
     dsp->sub_paeth_prediction = ff_png_sub_paeth_prediction;
     dsp->filter_cost          = ff_png_filter_cost;
+    dsp->eval_mixed_costs     = ff_png_eval_mixed_costs;
 
 #if ARCH_AARCH64
     ff_pngdsp_init_aarch64(dsp);

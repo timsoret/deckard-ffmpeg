@@ -48,6 +48,9 @@ typedef struct PNGDSPContext {
     void (*sub_paeth_prediction)(uint8_t *dst, const uint8_t *src,
                                  const uint8_t *top, int w, int bpp);
     int  (*filter_cost)(const uint8_t *buf, int len);
+    /* Single-pass adaptive filter cost evaluator (costs[0..4] incl. control byte) */
+    void (*eval_mixed_costs)(const uint8_t *src, const uint8_t *top,
+                             int w, int bpp, int costs[5]);
 } PNGDSPContext;
 
 FF_VISIBILITY_PUSH_HIDDEN
@@ -62,6 +65,8 @@ void ff_png_sub_avg_prediction(uint8_t *dst, const uint8_t *src,
 void ff_png_sub_paeth_prediction(uint8_t *dst, const uint8_t *src,
                                  const uint8_t *top, int w, int bpp);
 int  ff_png_filter_cost(const uint8_t *buf, int len);
+void ff_png_eval_mixed_costs(const uint8_t *src, const uint8_t *top,
+                             int w, int bpp, int costs[5]);
 
 void ff_pngdsp_init(PNGDSPContext *dsp);
 void ff_pngdsp_init_aarch64(PNGDSPContext *dsp);

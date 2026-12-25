@@ -45,6 +45,20 @@
 #include <zlib.h>
 
 #define IOBUF_SIZE 4096
+#define IDAT_CHUNK_SIZE (256 * 1024)
+#define PNG_ROW_BATCH_BYTES (256 * 1024)
+
+typedef struct PNGSliceCtx {
+    FFZStream zstream;
+    uint8_t *crow_buf;
+    unsigned int crow_buf_size;
+    uint8_t *out_buf;
+    unsigned int out_buf_size;
+    int out_len;
+    uLong adler;
+    uLong uncomp_len;
+    uint32_t crc;
+} PNGSliceCtx;
 
 typedef struct APNGFctlChunk {
     uint32_t sequence_number;
@@ -67,6 +81,13 @@ typedef struct PNGEncContext {
 
     FFZStream zstream;
     uint8_t buf[IOBUF_SIZE];
+    int compression_level;
+    uint8_t *crow_buf;
+    unsigned int crow_buf_size;
+    PNGSliceCtx *slices;
+    int nb_slices_alloc;
+    int zout_cap;
+    int zout_direct;
     int dpi;                     ///< Physical pixel density, in dots per inch, if set
     int dpm;                     ///< Physical pixel density, in dots per meter, if set
 
@@ -134,16 +155,20 @@ static void sub_left_prediction(PNGEncContext *c, uint8_t *dst, const uint8_t *s
 {
     const uint8_t *src1 = src + bpp;
     const uint8_t *src2 = src;
-    int x, unaligned_w;
 
     memcpy(dst, src, bpp);
     dst += bpp;
     size -= bpp;
-    unaligned_w = FFMIN(32 - bpp, size);
-    for (x = 0; x < unaligned_w; x++)
-        *dst++ = *src1++ - *src2++;
-    size -= unaligned_w;
-    c->llvidencdsp.diff_bytes(dst, src1, src2, size);
+#if !HAVE_FAST_UNALIGNED
+    {
+        int x, unaligned_w = FFMIN(32 - bpp, size);
+        for (x = 0; x < unaligned_w; x++)
+            *dst++ = *src1++ - *src2++;
+        size -= unaligned_w;
+    }
+#endif
+    if (size > 0)
+        c->llvidencdsp.diff_bytes(dst, src1, src2, size);
 }
 
 static void png_filter_row(PNGEncContext *c, uint8_t *dst, int filter_type,
@@ -184,23 +209,17 @@ static uint8_t *png_choose_filter(PNGEncContext *s, uint8_t *dst,
     if (!top && pred)
         pred = PNG_FILTER_VALUE_SUB;
     if (pred == PNG_FILTER_VALUE_MIXED) {
-        int cost, bcost = INT_MAX;
-        uint8_t *buf1 = dst, *buf2 = dst + size + 16;
-        for (pred = 0; pred < 5; pred++) {
-            png_filter_row(s, buf1 + 1, pred, src, top, size, bpp);
-            buf1[0] = pred;
-            cost = s->pngdsp.filter_cost(buf1, size + 1);
-            if (cost < bcost) {
-                bcost = cost;
-                FFSWAP(uint8_t *, buf1, buf2);
-            }
+        int costs[5], best_pred = 0;
+        s->pngdsp.eval_mixed_costs(src, top, size, bpp, costs);
+        for (pred = 1; pred < 5; pred++) {
+            if (costs[pred] < costs[best_pred])
+                best_pred = pred;
         }
-        return buf2;
-    } else {
-        png_filter_row(s, dst + 1, pred, src, top, size, bpp);
-        dst[0] = pred;
-        return dst;
+        pred = best_pred;
     }
+    png_filter_row(s, dst + 1, pred, src, top, size, bpp);
+    dst[0] = pred;
+    return dst;
 }
 
 static void png_write_chunk(uint8_t **f, uint32_t tag,
@@ -250,26 +269,92 @@ static void png_write_image_data(AVCodecContext *avctx,
     ++s->sequence_number;
 }
 
+static void png_setup_zout(AVCodecContext *avctx, int use_large_idat)
+{
+    PNGEncContext *s = avctx->priv_data;
+    z_stream *const zstream = &s->zstream.zstream;
+
+    if (use_large_idat) {
+        ptrdiff_t avail = s->bytestream_end - s->bytestream;
+        if (avail > IOBUF_SIZE + 100) {
+            int cap = (int)FFMIN((ptrdiff_t)IDAT_CHUNK_SIZE, avail - 100);
+            zstream->next_out  = s->bytestream + 8;
+            zstream->avail_out = cap;
+            s->zout_cap        = cap;
+            s->zout_direct     = 1;
+            return;
+        }
+    }
+    zstream->next_out  = s->buf;
+    zstream->avail_out = IOBUF_SIZE;
+    s->zout_cap        = IOBUF_SIZE;
+    s->zout_direct     = 0;
+}
+
+static void png_flush_zout(AVCodecContext *avctx, int use_large_idat)
+{
+    PNGEncContext *s = avctx->priv_data;
+    z_stream *const zstream = &s->zstream.zstream;
+    int len = s->zout_cap - zstream->avail_out;
+
+    if (len > 0) {
+        if (s->zout_direct) {
+            png_write_chunk(&s->bytestream, MKTAG('I', 'D', 'A', 'T'),
+                            s->bytestream + 8, len);
+        } else if (s->bytestream_end - s->bytestream > len + 100) {
+            png_write_image_data(avctx, s->buf, len);
+        }
+    }
+    png_setup_zout(avctx, use_large_idat);
+}
+
 /* XXX: do filtering */
-static int png_write_row(AVCodecContext *avctx, const uint8_t *data, int size)
+static int png_write_row(AVCodecContext *avctx, const uint8_t *data, int size,
+                         int use_large_idat)
 {
     PNGEncContext *s = avctx->priv_data;
     z_stream *const zstream = &s->zstream.zstream;
     int ret;
 
     zstream->avail_in = size;
-    zstream->next_in  = data;
+    zstream->next_in  = (Bytef *)data;
     while (zstream->avail_in > 0) {
         ret = deflate(zstream, Z_NO_FLUSH);
         if (ret != Z_OK)
             return -1;
-        if (zstream->avail_out == 0) {
-            if (s->bytestream_end - s->bytestream > IOBUF_SIZE + 100)
-                png_write_image_data(avctx, s->buf, IOBUF_SIZE);
-            zstream->avail_out = IOBUF_SIZE;
-            zstream->next_out  = s->buf;
-        }
+        if (zstream->avail_out == 0)
+            png_flush_zout(avctx, use_large_idat);
     }
+    return 0;
+}
+
+static void *png_zalloc(void *opaque, uInt items, uInt size)
+{
+    return av_malloc_array(items, size);
+}
+
+static void png_zfree(void *opaque, void *ptr)
+{
+    av_free(ptr);
+}
+
+static int png_raw_deflate_init(FFZStream *z, int level, void *logctx)
+{
+    z_stream *const zstream = &z->zstream;
+    int zret;
+
+    z->inited = 0;
+    zstream->zalloc = png_zalloc;
+    zstream->zfree  = png_zfree;
+    zstream->opaque = Z_NULL;
+
+    zret = deflateInit2(zstream, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+    if (zret != Z_OK) {
+        av_log(logctx, AV_LOG_ERROR, "deflateInit2 error %d, message: %s\n",
+               zret, zstream->msg ? zstream->msg : "");
+        return AVERROR_EXTERNAL;
+    }
+    z->inited = 1;
     return 0;
 }
 
@@ -489,27 +574,208 @@ static int encode_headers(AVCodecContext *avctx, const AVFrame *pict)
     return 0;
 }
 
+typedef struct PNGSliceJob {
+    const AVFrame *pict;
+    int row_size;
+    int bpp;
+    int nb_slices;
+    uint32_t idat_tag_crc;
+} PNGSliceJob;
+
+static int png_encode_slice_worker(AVCodecContext *avctx, void *arg,
+                                   int jobnr, int threadnr)
+{
+    PNGEncContext *s = avctx->priv_data;
+    const PNGSliceJob *job = arg;
+    const AVFrame *p = job->pict;
+    PNGSliceCtx *sl = &s->slices[jobnr];
+    z_stream *const zs = &sl->zstream.zstream;
+    const int row_size = job->row_size;
+    const int stride = row_size + 1;
+    const int bpp = job->bpp;
+    const int y_start = (int)((int64_t)jobnr * p->height / job->nb_slices);
+    const int y_end   = (int)((int64_t)(jobnr + 1) * p->height / job->nb_slices);
+    const int strip_rows = y_end - y_start;
+    const int is_first = (jobnr == 0);
+    const int is_last  = (jobnr == job->nb_slices - 1);
+    const int batch_rows = FFMAX(1, FFMIN(strip_rows, PNG_ROW_BATCH_BYTES / stride));
+    const uLong uncomp_len = (uLong)strip_rows * stride;
+    uLong bound, adler;
+    const uint8_t *top;
+    uint8_t *crow_buf;
+    int y, ret;
+
+    deflateReset(zs);
+    bound = deflateBound(zs, uncomp_len) + 64;
+    av_fast_malloc(&sl->out_buf, &sl->out_buf_size, bound);
+    av_fast_malloc(&sl->crow_buf, &sl->crow_buf_size, (size_t)batch_rows * stride + 32);
+    if (!sl->out_buf || !sl->crow_buf)
+        return AVERROR(ENOMEM);
+
+    crow_buf = sl->crow_buf + 15;
+    if (is_first) {
+        static const uint8_t zlib_hdr[4][2] = {
+            { 0x78, 0x01 },
+            { 0x78, 0x5E },
+            { 0x78, 0x9C },
+            { 0x78, 0xDA },
+        };
+        int lvl = s->compression_level;
+        int idx = (lvl == Z_DEFAULT_COMPRESSION || lvl == 6) ? 2 :
+                  (lvl <= 1 ? 0 : (lvl <= 5 ? 1 : 3));
+        sl->out_buf[0] = zlib_hdr[idx][0];
+        sl->out_buf[1] = zlib_hdr[idx][1];
+        zs->next_out   = sl->out_buf + 2;
+        zs->avail_out  = (uInt)(bound - 2);
+    } else {
+        zs->next_out   = sl->out_buf;
+        zs->avail_out  = (uInt)bound;
+    }
+
+    adler = adler32(0L, Z_NULL, 0);
+    top = y_start > 0 ? p->data[0] + (ptrdiff_t)(y_start - 1) * p->linesize[0] : NULL;
+
+    for (y = y_start; y < y_end; ) {
+        int n = FFMIN(batch_rows, y_end - y);
+        uint8_t *dst_ptr = crow_buf;
+        int bbytes, flush;
+
+        for (int k = 0; k < n; k++, y++) {
+            const uint8_t *ptr = p->data[0] + (ptrdiff_t)y * p->linesize[0];
+            png_choose_filter(s, dst_ptr, ptr, top, row_size, bpp);
+            dst_ptr += stride;
+            top = ptr;
+        }
+        bbytes = n * stride;
+        adler = adler32(adler, crow_buf, bbytes);
+        zs->next_in  = crow_buf;
+        zs->avail_in = bbytes;
+        flush = (y == y_end) ? (is_last ? Z_FINISH : Z_SYNC_FLUSH) : Z_NO_FLUSH;
+        ret = deflate(zs, flush);
+        if (flush == Z_FINISH) {
+            if (ret != Z_STREAM_END)
+                return AVERROR_EXTERNAL;
+        } else {
+            if (ret != Z_OK || zs->avail_in != 0)
+                return AVERROR_EXTERNAL;
+        }
+    }
+
+    sl->out_len    = (int)(zs->next_out - sl->out_buf);
+    sl->adler      = adler;
+    sl->uncomp_len = uncomp_len;
+    sl->crc        = av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE),
+                            job->idat_tag_crc, sl->out_buf, sl->out_len);
+    return 0;
+}
+
+static int encode_frame_slice_mt(AVCodecContext *avctx, const AVFrame *pict,
+                                 int row_size)
+{
+    PNGEncContext *s = avctx->priv_data;
+    const AVCRC *crc_table = av_crc_get_table(AV_CRC_32_IEEE_LE);
+    const int nb_slices = FFMIN(FFMIN(avctx->thread_count, 32), pict->height / 16);
+    uint8_t tagbuf[4];
+    int slice_rets[32];
+    PNGSliceJob job;
+    uLong combined_adler;
+    int64_t needed = 0;
+
+    if (nb_slices > s->nb_slices_alloc) {
+        PNGSliceCtx *ns = av_realloc_array(s->slices, nb_slices, sizeof(*ns));
+        if (!ns)
+            return AVERROR(ENOMEM);
+        memset(ns + s->nb_slices_alloc, 0,
+               (nb_slices - s->nb_slices_alloc) * sizeof(*ns));
+        s->slices = ns;
+        for (int i = s->nb_slices_alloc; i < nb_slices; i++) {
+            int ret = png_raw_deflate_init(&s->slices[i].zstream,
+                                           s->compression_level, avctx);
+            if (ret < 0)
+                return ret;
+        }
+        s->nb_slices_alloc = nb_slices;
+    }
+
+    AV_WL32(tagbuf, MKTAG('I', 'D', 'A', 'T'));
+    job.pict         = pict;
+    job.row_size     = row_size;
+    job.bpp          = s->bits_per_pixel >> 3;
+    job.nb_slices    = nb_slices;
+    job.idat_tag_crc = av_crc(crc_table, ~0U, tagbuf, 4);
+
+    avctx->execute2(avctx, png_encode_slice_worker, &job, slice_rets, nb_slices);
+
+    for (int i = 0; i < nb_slices; i++) {
+        if (slice_rets[i] < 0)
+            return slice_rets[i];
+        needed += s->slices[i].out_len + 12;
+    }
+    needed += 4 + 32;
+    if (s->bytestream_end - s->bytestream < needed)
+        return AVERROR_BUFFER_TOO_SMALL;
+
+    combined_adler = s->slices[0].adler;
+    for (int i = 1; i < nb_slices; i++)
+        combined_adler = adler32_combine(combined_adler, s->slices[i].adler,
+                                         s->slices[i].uncomp_len);
+
+    for (int i = 0; i < nb_slices; i++) {
+        const PNGSliceCtx *sl = &s->slices[i];
+        if (i < nb_slices - 1) {
+            bytestream_put_be32(&s->bytestream, sl->out_len);
+            bytestream_put_be32(&s->bytestream, MKBETAG('I', 'D', 'A', 'T'));
+            memcpy(s->bytestream, sl->out_buf, sl->out_len);
+            s->bytestream += sl->out_len;
+            bytestream_put_be32(&s->bytestream, ~sl->crc);
+        } else {
+            uint8_t adler_buf[4];
+            uint32_t crc;
+            AV_WB32(adler_buf, combined_adler);
+            crc = av_crc(crc_table, sl->crc, adler_buf, 4);
+            bytestream_put_be32(&s->bytestream, sl->out_len + 4);
+            bytestream_put_be32(&s->bytestream, MKBETAG('I', 'D', 'A', 'T'));
+            memcpy(s->bytestream, sl->out_buf, sl->out_len);
+            s->bytestream += sl->out_len;
+            memcpy(s->bytestream, adler_buf, 4);
+            s->bytestream += 4;
+            bytestream_put_be32(&s->bytestream, ~crc);
+        }
+    }
+    return 0;
+}
+
 static int encode_frame(AVCodecContext *avctx, const AVFrame *pict)
 {
     PNGEncContext *s       = avctx->priv_data;
     z_stream *const zstream = &s->zstream.zstream;
     const AVFrame *const p = pict;
-    int y, len, ret;
-    int row_size, pass_row_size;
+    int y, ret;
+    int row_size, pass_row_size, stride, batch_rows;
+    const int use_large_idat = (avctx->codec_id == AV_CODEC_ID_PNG) &&
+                               !(avctx->flags & AV_CODEC_FLAG_BITEXACT);
     uint8_t *crow_buf, *crow;
-    uint8_t *crow_base       = NULL;
     uint8_t *progressive_buf = NULL;
     uint8_t *top_buf         = NULL;
 
     row_size = (pict->width * s->bits_per_pixel + 7) >> 3;
 
-    crow_base = av_malloc((row_size + 32) << (s->filter_type == PNG_FILTER_VALUE_MIXED));
-    if (!crow_base) {
+    if (use_large_idat && !s->is_progressive &&
+        (avctx->active_thread_type & FF_THREAD_SLICE) &&
+        avctx->thread_count > 1 && pict->height >= avctx->thread_count * 16)
+        return encode_frame_slice_mt(avctx, pict, row_size);
+
+    stride = row_size + 1;
+    batch_rows = (s->is_progressive || (avctx->flags & AV_CODEC_FLAG_BITEXACT))
+               ? 1
+               : FFMAX(1, FFMIN(pict->height, PNG_ROW_BATCH_BYTES / stride));
+    av_fast_malloc(&s->crow_buf, &s->crow_buf_size, (size_t)batch_rows * stride + 32);
+    if (!s->crow_buf) {
         ret = AVERROR(ENOMEM);
         goto the_end;
     }
     // pixel data should be aligned, but there's a control byte before it
-    crow_buf = crow_base + 15;
+    crow_buf = s->crow_buf + 15;
     if (s->is_progressive) {
         progressive_buf = av_malloc(row_size + 1);
         top_buf = av_malloc(row_size + 1);
@@ -520,8 +786,7 @@ static int encode_frame(AVCodecContext *avctx, const AVFrame *pict)
     }
 
     /* put each row */
-    zstream->avail_out = IOBUF_SIZE;
-    zstream->next_out  = s->buf;
+    png_setup_zout(avctx, use_large_idat);
     if (s->is_progressive) {
         int pass;
 
@@ -540,31 +805,34 @@ static int encode_frame(AVCodecContext *avctx, const AVFrame *pict)
                                                ptr, pict->width);
                         crow = png_choose_filter(s, crow_buf, progressive_buf,
                                                  top, pass_row_size, s->bits_per_pixel >> 3);
-                        png_write_row(avctx, crow, pass_row_size + 1);
+                        png_write_row(avctx, crow, pass_row_size + 1, use_large_idat);
                         top = progressive_buf;
                     }
             }
         }
     } else {
         const uint8_t *top = NULL;
-        for (y = 0; y < pict->height; y++) {
-            const uint8_t *ptr = p->data[0] + y * p->linesize[0];
-            crow = png_choose_filter(s, crow_buf, ptr, top,
-                                     row_size, s->bits_per_pixel >> 3);
-            png_write_row(avctx, crow, row_size + 1);
-            top = ptr;
+        const int bpp = s->bits_per_pixel >> 3;
+        for (y = 0; y < pict->height; ) {
+            int n = FFMIN(batch_rows, pict->height - y);
+            uint8_t *dst_ptr = crow_buf;
+            for (int k = 0; k < n; k++, y++) {
+                const uint8_t *ptr = p->data[0] + (ptrdiff_t)y * p->linesize[0];
+                png_choose_filter(s, dst_ptr, ptr, top, row_size, bpp);
+                dst_ptr += stride;
+                top = ptr;
+            }
+            if (png_write_row(avctx, crow_buf, n * stride, use_large_idat) < 0) {
+                ret = -1;
+                goto the_end;
+            }
         }
     }
     /* compress last bytes */
     for (;;) {
         ret = deflate(zstream, Z_FINISH);
         if (ret == Z_OK || ret == Z_STREAM_END) {
-            len = IOBUF_SIZE - zstream->avail_out;
-            if (len > 0 && s->bytestream_end - s->bytestream > len + 100) {
-                png_write_image_data(avctx, s->buf, len);
-            }
-            zstream->avail_out = IOBUF_SIZE;
-            zstream->next_out  = s->buf;
+            png_flush_zout(avctx, use_large_idat);
             if (ret == Z_STREAM_END)
                 break;
         } else {
@@ -576,7 +844,6 @@ static int encode_frame(AVCodecContext *avctx, const AVFrame *pict)
     ret = 0;
 
 the_end:
-    av_freep(&crow_base);
     av_freep(&progressive_buf);
     av_freep(&top_buf);
     deflateReset(zstream);
@@ -653,13 +920,13 @@ static int encode_png(AVCodecContext *avctx, AVPacket *pkt,
     uint64_t max_packet_size;
 
     enc_row_size    = deflateBound(&s->zstream.zstream,
-                                   (avctx->width * s->bits_per_pixel + 7) >> 3);
+                                   ((avctx->width * s->bits_per_pixel + 7) >> 3) + 1);
     max_packet_size =
         FF_INPUT_BUFFER_MIN_SIZE + // headers
-        avctx->height * (
+        (uint64_t)avctx->height * (
             enc_row_size +
             12 * (((int64_t)enc_row_size + IOBUF_SIZE - 1) / IOBUF_SIZE) // IDAT * ceil(enc_row_size / IOBUF_SIZE)
-        );
+        ) + (avctx->thread_count > 1 ? (uint64_t)avctx->thread_count * 64 : 0);
     if ((ret = add_icc_profile_size(avctx, pict, &max_packet_size)))
         return ret;
     ret = add_exif_profile_size(avctx, pict, &max_packet_size);
@@ -1219,6 +1486,7 @@ static av_cold int png_enc_init(AVCodecContext *avctx)
     compression_level = avctx->compression_level == FF_COMPRESSION_DEFAULT
                       ? Z_DEFAULT_COMPRESSION
                       : av_clip(avctx->compression_level, 0, 9);
+    s->compression_level = compression_level;
     return ff_deflate_init(&s->zstream, compression_level, avctx);
 }
 
@@ -1227,6 +1495,15 @@ static av_cold int png_enc_close(AVCodecContext *avctx)
     PNGEncContext *s = avctx->priv_data;
 
     ff_deflate_end(&s->zstream);
+    av_freep(&s->crow_buf);
+    s->crow_buf_size = 0;
+    for (int i = 0; i < s->nb_slices_alloc; i++) {
+        ff_deflate_end(&s->slices[i].zstream);
+        av_freep(&s->slices[i].crow_buf);
+        av_freep(&s->slices[i].out_buf);
+    }
+    av_freep(&s->slices);
+    s->nb_slices_alloc = 0;
     av_frame_free(&s->last_frame);
     av_frame_free(&s->prev_frame);
     av_buffer_unref(&s->exif_data);
@@ -1264,6 +1541,7 @@ const FFCodec ff_png_encoder = {
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_PNG,
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS |
+                      AV_CODEC_CAP_SLICE_THREADS |
                       AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE,
     .priv_data_size = sizeof(PNGEncContext),
     .init           = png_enc_init,

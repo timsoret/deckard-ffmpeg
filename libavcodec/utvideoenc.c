@@ -187,8 +187,9 @@ static av_cold int utvideo_encode_init(AVCodecContext *avctx)
     }
 
     for (i = 0; i < c->planes; i++) {
-        c->slice_buffer[i] = av_malloc(c->slice_stride * (avctx->height + 2) +
-                                       AV_INPUT_BUFFER_PADDING_SIZE);
+        size_t extra = (i == 0) ? 256 * 64 : 0;
+        c->slice_buffer[i] = av_malloc((size_t)c->slice_stride * (avctx->height + 2) +
+                                       extra + AV_INPUT_BUFFER_PADDING_SIZE);
         if (!c->slice_buffer[i]) {
             av_log(avctx, AV_LOG_ERROR, "Cannot allocate temporary buffer 1.\n");
             return AVERROR(ENOMEM);
@@ -251,37 +252,25 @@ static void mangle_rgb_planes(uint8_t *dst[4], ptrdiff_t dst_stride,
                               uint8_t *const src[4], int planes, const int stride[4],
                               int width, int height)
 {
-    int i, j;
-    int k = 2 * dst_stride;
+    ptrdiff_t off = 0;
     const uint8_t *sg = src[0];
     const uint8_t *sb = src[1];
     const uint8_t *sr = src[2];
-    const uint8_t *sa = src[3];
-    unsigned int g;
 
-    for (j = 0; j < height; j++) {
-        if (planes == 3) {
-            for (i = 0; i < width; i++) {
-                g         = sg[i];
-                dst[0][k] = g;
-                g        += 0x80;
-                dst[1][k] = sb[i] - g;
-                dst[2][k] = sr[i] - g;
-                k++;
-            }
-        } else {
-            for (i = 0; i < width; i++) {
-                g         = sg[i];
-                dst[0][k] = g;
-                g        += 0x80;
-                dst[1][k] = sb[i] - g;
-                dst[2][k] = sr[i] - g;
-                dst[3][k] = sa[i];
-                k++;
-            }
-            sa += stride[3];
+    (void)planes;
+    for (int j = 0; j < height; j++) {
+        uint8_t *restrict d1 = dst[1] + off;
+        uint8_t *restrict d2 = dst[2] + off;
+        const uint8_t *restrict g_row = sg;
+        const uint8_t *restrict b_row = sb;
+        const uint8_t *restrict r_row = sr;
+
+        for (int i = 0; i < width; i++) {
+            uint8_t g80 = g_row[i] ^ 0x80;
+            d1[i] = b_row[i] - g80;
+            d2[i] = r_row[i] - g80;
         }
-        k += dst_stride - width;
+        off += dst_stride;
         sg += stride[0];
         sb += stride[1];
         sr += stride[2];
@@ -325,18 +314,46 @@ static void median_predict(UtvideoContext *c, const uint8_t *src, uint8_t *dst,
     }
 }
 
-/* Count the usage of values in a plane */
-static void count_usage(uint8_t *src, int width,
-                        int height, uint64_t *counts)
-{
-    int i, j;
+typedef struct UtHuffLut {
+    uint32_t code;
+    uint32_t len;
+} UtHuffLut;
 
-    for (j = 0; j < height; j++) {
-        for (i = 0; i < width; i++) {
-            counts[src[i]]++;
-        }
-        src += width;
+typedef struct UtSliceJob {
+    const uint8_t *src;
+    uint8_t *dst;
+    ptrdiff_t stride;
+    int width;
+    int sstart[256];
+    int send[256];
+    size_t dst_offset[256];
+    uint32_t (*slice_counts)[256];
+    uint8_t *plane_out;
+    uint32_t slice_offset[256];
+    uint32_t slice_bytes[256];
+    UtHuffLut lut[256];
+    int max_len;
+} UtSliceJob;
+
+/* 4-way split histogram to eliminate store-to-load forwarding stalls */
+static void count_usage_slice(const uint8_t *src, size_t n, uint32_t counts[256])
+{
+    uint32_t c0[256] = { 0 }, c1[256] = { 0 };
+    uint32_t c2[256] = { 0 }, c3[256] = { 0 };
+    size_t i = 0;
+
+    for (; i + 4 <= n; i += 4) {
+        uint32_t v = AV_RN32(src + i);
+        c0[v & 0xFF]++;
+        c1[(v >> 8) & 0xFF]++;
+        c2[(v >> 16) & 0xFF]++;
+        c3[v >> 24]++;
     }
+    for (; i < n; i++)
+        c0[src[i]]++;
+
+    for (int s = 0; s < 256; s++)
+        counts[s] = c0[s] + c1[s] + c2[s] + c3[s];
 }
 
 /* Calculate the actual huffman codes from the code lengths */
@@ -360,35 +377,112 @@ static void calculate_codes(HuffEntry *he)
     qsort(he, 256, sizeof(*he), huff_cmp_sym);
 }
 
-/* Write huffman bit codes to a memory block */
-static int write_huff_codes(uint8_t *src, uint8_t *dst, int dst_size,
-                            int width, int height, HuffEntry *he)
+/* Write huffman bit codes directly as little-endian 32-bit words (64-bit flush, zero bswap!) */
+static size_t write_huff_codes_le32(const uint8_t *src, uint8_t *dst,
+                                    size_t n, const UtHuffLut lut[256],
+                                    int max_len)
 {
-    PutBitContext pb;
-    int i, j;
-    int count;
+    uint8_t *out = dst;
+    uint64_t bit_buf = 0;
+    int bit_left = 64;
+    size_t i = 0;
 
-    init_put_bits(&pb, dst, dst_size);
+    if (max_len <= 16) {
+        /* Pair two symbols in parallel off the bit_buf critical path (l0 + l1 <= 32) */
+        for (; i + 1 < n; i += 2) {
+            uint32_t c0  = lut[src[i]].code;
+            int      l0  = (int)lut[src[i]].len;
+            uint32_t c1  = lut[src[i + 1]].code;
+            int      l1  = (int)lut[src[i + 1]].len;
+            uint32_t c01 = (c0 << l1) | c1;
+            int      l01 = l0 + l1;
+            if (l01 < bit_left) {
+                bit_buf   = (bit_buf << l01) | c01;
+                bit_left -= l01;
+            } else {
+                uint64_t full = (bit_buf << bit_left) | (c01 >> (l01 - bit_left));
+                AV_WL32(out,     (uint32_t)(full >> 32));
+                AV_WL32(out + 4, (uint32_t)full);
+                out      += 8;
+                bit_left += 64 - l01;
+                bit_buf   = c01;
+            }
+        }
+    }
+    for (; i < n; i++) {
+        uint32_t code = lut[src[i]].code;
+        int len       = (int)lut[src[i]].len;
+        if (len < bit_left) {
+            bit_buf   = (bit_buf << len) | code;
+            bit_left -= len;
+        } else {
+            uint64_t full = (bit_buf << bit_left) | (code >> (len - bit_left));
+            AV_WL32(out,     (uint32_t)(full >> 32));
+            AV_WL32(out + 4, (uint32_t)full);
+            out      += 8;
+            bit_left += 64 - len;
+            bit_buf   = code;
+        }
+    }
+    if (bit_left < 64) {
+        int valid = 64 - bit_left;
+        if (valid > 32) {
+            AV_WL32(out,     (uint32_t)(bit_buf >> (valid - 32)));
+            AV_WL32(out + 4, (uint32_t)(bit_buf << bit_left));
+            out += 8;
+        } else {
+            AV_WL32(out, (uint32_t)(bit_buf << (32 - valid)));
+            out += 4;
+        }
+    }
+    return (size_t)(out - dst);
+}
 
-    /* Write the codes */
-    for (j = 0; j < height; j++) {
-        for (i = 0; i < width; i++)
-            put_bits(&pb, he[src[i]].len, he[src[i]].code);
+static int utvideo_pred_count_slice(AVCodecContext *avctx, void *arg,
+                                    int jobnr, int threadnr)
+{
+    UtvideoContext *c = avctx->priv_data;
+    UtSliceJob *job = arg;
+    const int sstart = job->sstart[jobnr];
+    const int send   = job->send[jobnr];
+    const int sh     = send - sstart;
+    const int width  = job->width;
+    const uint8_t *src = job->src + (ptrdiff_t)sstart * job->stride;
+    uint8_t *dst       = job->dst + job->dst_offset[jobnr];
 
-        src += width;
+    switch (c->frame_pred) {
+    case PRED_NONE:
+        av_image_copy_plane(dst, width, src, job->stride, width, sh);
+        break;
+    case PRED_LEFT:
+        c->llvidencdsp.sub_left_predict(dst, src, job->stride, width, sh);
+        break;
+    case PRED_MEDIAN:
+        median_predict(c, src, dst, job->stride, width, sh);
+        break;
+    default:
+        return AVERROR_OPTION_NOT_FOUND;
     }
 
-    /* Pad output to a 32-bit boundary */
-    count = put_bits_count(&pb) & 0x1F;
+    count_usage_slice(dst, (size_t)width * sh, job->slice_counts[jobnr]);
+    return 0;
+}
 
-    if (count)
-        put_bits(&pb, 32 - count, 0);
+static int utvideo_huff_slice(AVCodecContext *avctx, void *arg,
+                              int jobnr, int threadnr)
+{
+    const UtSliceJob *job = arg;
+    const int sstart = job->sstart[jobnr];
+    const int send   = job->send[jobnr];
+    const size_t n   = (size_t)job->width * (send - sstart);
+    size_t written;
 
-    /* Flush the rest with zeroes */
-    flush_put_bits(&pb);
-
-    /* Return the amount of bytes written */
-    return put_bytes_output(&pb);
+    written = write_huff_codes_le32(job->dst + job->dst_offset[jobnr],
+                                    job->plane_out + job->slice_offset[jobnr],
+                                    n, job->lut, job->max_len);
+    av_assert2(written == job->slice_bytes[jobnr]);
+    (void)written;
+    return 0;
 }
 
 static int encode_plane(AVCodecContext *avctx, const uint8_t *src,
@@ -398,72 +492,65 @@ static int encode_plane(AVCodecContext *avctx, const uint8_t *src,
     UtvideoContext *c        = avctx->priv_data;
     uint8_t  lengths[256];
     uint64_t counts[256]     = { 0 };
-
+    uint32_t (*slice_counts)[256] = NULL;
     HuffEntry he[256];
+    UtSliceJob job;
 
-    uint32_t offset = 0, slice_len = 0;
+    uint32_t offset = 0;
     const int cmask = ~(!plane_no && avctx->pix_fmt == AV_PIX_FMT_YUV420P);
-    int      i, sstart, send = 0;
+    const int use_mt = (avctx->active_thread_type & FF_THREAD_SLICE) &&
+                       avctx->thread_count > 1 && c->slices > 1;
+    int      i, send = 0;
     int      symbol;
     int      ret;
 
-    /* Do prediction / make planes */
-    switch (c->frame_pred) {
-    case PRED_NONE:
-        for (i = 0; i < c->slices; i++) {
-            sstart = send;
-            send   = height * (i + 1) / c->slices & cmask;
-            av_image_copy_plane(dst + sstart * width, width,
-                                src + sstart * stride, stride,
-                                width, send - sstart);
-        }
-        break;
-    case PRED_LEFT:
-        for (i = 0; i < c->slices; i++) {
-            sstart = send;
-            send   = height * (i + 1) / c->slices & cmask;
-            c->llvidencdsp.sub_left_predict(dst + sstart * width, src + sstart * stride, stride, width, send - sstart);
-        }
-        break;
-    case PRED_MEDIAN:
-        for (i = 0; i < c->slices; i++) {
-            sstart = send;
-            send   = height * (i + 1) / c->slices & cmask;
-            median_predict(c, src + sstart * stride, dst + sstart * width,
-                           stride, width, send - sstart);
-        }
-        break;
-    default:
+    if (c->frame_pred != PRED_NONE && c->frame_pred != PRED_LEFT &&
+        c->frame_pred != PRED_MEDIAN) {
         av_log(avctx, AV_LOG_ERROR, "Unknown prediction mode: %d\n",
                c->frame_pred);
         return AVERROR_OPTION_NOT_FOUND;
     }
 
-    /* Count the usage of values */
-    count_usage(dst, width, height, counts);
+    slice_counts = av_malloc_array(c->slices, sizeof(*slice_counts));
+    if (!slice_counts)
+        return AVERROR(ENOMEM);
+
+    job.src          = src;
+    job.dst          = dst;
+    job.stride       = stride;
+    job.width        = width;
+    job.slice_counts = slice_counts;
+    size_t dst_off = 0;
+    for (i = 0; i < c->slices; i++) {
+        job.sstart[i]     = send;
+        send              = height * (i + 1) / c->slices & cmask;
+        job.send[i]       = send;
+        job.dst_offset[i] = dst_off;
+        dst_off          += FFALIGN((size_t)(send - job.sstart[i]) * width + 32, 32);
+    }
+
+    /* Stage 1: Prediction + L2-hot per-slice histogram (parallel when slice-MT) */
+    if (use_mt) {
+        avctx->execute2(avctx, utvideo_pred_count_slice, &job, NULL, c->slices);
+    } else {
+        for (i = 0; i < c->slices; i++)
+            utvideo_pred_count_slice(avctx, &job, i, 0);
+    }
+
+    for (i = 0; i < c->slices; i++) {
+        for (int s = 0; s < 256; s++)
+            counts[s] += slice_counts[i][s];
+    }
 
     /* Check for a special case where only one symbol was used */
     for (symbol = 0; symbol < 256; symbol++) {
-        /* If non-zero count is found, see if it matches width * height */
         if (counts[symbol]) {
-            /* Special case if only one symbol was used */
             if (counts[symbol] == width * (int64_t)height) {
-                /*
-                 * Write a zero for the single symbol
-                 * used in the plane, else 0xFF.
-                 */
-                for (i = 0; i < 256; i++) {
-                    if (i == symbol)
-                        bytestream2_put_byte(pb, 0);
-                    else
-                        bytestream2_put_byte(pb, 0xFF);
-                }
-
-                /* Write zeroes for lengths */
+                for (i = 0; i < 256; i++)
+                    bytestream2_put_byte(pb, i == symbol ? 0 : 0xFF);
                 for (i = 0; i < c->slices; i++)
                     bytestream2_put_le32(pb, 0);
-
-                /* And that's all for that plane folks */
+                av_free(slice_counts);
                 return 0;
             }
             break;
@@ -471,63 +558,54 @@ static int encode_plane(AVCodecContext *avctx, const uint8_t *src,
     }
 
     /* Calculate huffman lengths */
-    if ((ret = ff_huff_gen_len_table(lengths, counts, 256, 1)) < 0)
+    if ((ret = ff_huff_gen_len_table(lengths, counts, 256, 1)) < 0) {
+        av_free(slice_counts);
         return ret;
+    }
 
-    /*
-     * Write the plane's header into the output packet:
-     * - huffman code lengths (256 bytes)
-     * - slice end offsets (gotten from the slice lengths)
-     */
+    /* Write huffman code lengths (256 bytes) */
     for (i = 0; i < 256; i++) {
         bytestream2_put_byte(pb, lengths[i]);
-
         he[i].len = lengths[i];
         he[i].sym = i;
     }
 
-    /* Calculate the huffman codes themselves */
+    /* Calculate the huffman codes themselves + compact LUT */
     calculate_codes(he);
-
-    send = 0;
-    for (i = 0; i < c->slices; i++) {
-        sstart  = send;
-        send    = height * (i + 1) / c->slices & cmask;
-
-        /*
-         * Write the huffman codes to a buffer,
-         * get the offset in bytes.
-         */
-        offset += write_huff_codes(dst + sstart * width, c->slice_bits,
-                                   width * height + 4, width,
-                                   send - sstart, he);
-
-        slice_len = offset - slice_len;
-
-        /* Byteswap the written huffman codes */
-        c->bdsp.bswap_buf((uint32_t *) c->slice_bits,
-                          (uint32_t *) c->slice_bits,
-                          slice_len >> 2);
-
-        /* Write the offset to the stream */
-        bytestream2_put_le32(pb, offset);
-
-        /* Seek to the data part of the packet */
-        bytestream2_seek_p(pb, 4 * (c->slices - i - 1) +
-                           offset - slice_len, SEEK_CUR);
-
-        /* Write the slices' data into the output packet */
-        bytestream2_put_buffer(pb, c->slice_bits, slice_len);
-
-        /* Seek back to the slice offsets */
-        bytestream2_seek_p(pb, -4 * (c->slices - i - 1) - offset,
-                           SEEK_CUR);
-
-        slice_len = offset;
+    job.max_len = 0;
+    for (i = 0; i < 256; i++) {
+        job.lut[i].code = he[i].code;
+        job.lut[i].len  = he[i].len;
+        if (he[i].len != 255 && he[i].len > job.max_len)
+            job.max_len = he[i].len;
     }
 
-    /* And at the end seek to the end of written slice(s) */
-    bytestream2_seek_p(pb, offset, SEEK_CUR);
+    /* Precompute exact per-slice byte offsets from slice histograms & code lengths */
+    for (i = 0; i < c->slices; i++) {
+        uint64_t sbits = 0;
+        for (int s = 0; s < 256; s++) {
+            if (slice_counts[i][s])
+                sbits += (uint64_t)slice_counts[i][s] * lengths[s];
+        }
+        job.slice_offset[i] = offset;
+        job.slice_bytes[i]  = (uint32_t)(((sbits + 31) >> 5) * 4);
+        offset             += job.slice_bytes[i];
+        bytestream2_put_le32(pb, offset);
+    }
+    av_free(slice_counts);
+
+    if (bytestream2_get_bytes_left_p(pb) < offset)
+        return AVERROR_BUFFER_TOO_SMALL;
+
+    /* Stage 2: Write LE32 Huffman codes directly into packet buffer (zero bswap/copy!) */
+    job.plane_out = pb->buffer;
+    if (use_mt) {
+        avctx->execute2(avctx, utvideo_huff_slice, &job, NULL, c->slices);
+    } else {
+        for (i = 0; i < c->slices; i++)
+            utvideo_huff_slice(avctx, &job, i, 0);
+    }
+    bytestream2_skip_p(pb, offset);
 
     return 0;
 }
@@ -546,7 +624,7 @@ static int utvideo_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     int i, ret = 0;
 
     /* Allocate a new packet if needed, and set it to the pointer dst */
-    ret = ff_alloc_packet(avctx, pkt, (256 + 4 * c->slices + width * height)
+    ret = ff_alloc_packet(avctx, pkt, (256 + 8 * c->slices + (int64_t)width * height)
                                       * c->planes + 4);
 
     if (ret < 0)
@@ -555,13 +633,6 @@ static int utvideo_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     dst = pkt->data;
 
     bytestream2_init_writer(&pb, dst, pkt->size);
-
-    av_fast_padded_malloc(&c->slice_bits, &c->slice_bits_size, width * height + 4);
-
-    if (!c->slice_bits) {
-        av_log(avctx, AV_LOG_ERROR, "Cannot allocate temporary buffer 2.\n");
-        return AVERROR(ENOMEM);
-    }
 
     /* In case of RGB, mangle the planes to Ut Video's format */
     if (avctx->pix_fmt == AV_PIX_FMT_GBRAP || avctx->pix_fmt == AV_PIX_FMT_GBRP)
@@ -573,8 +644,9 @@ static int utvideo_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     case AV_PIX_FMT_GBRP:
     case AV_PIX_FMT_GBRAP:
         for (i = 0; i < c->planes; i++) {
-            ret = encode_plane(avctx, c->slice_buffer[i] + 2 * c->slice_stride,
-                               c->slice_buffer[i], c->slice_stride, i,
+            const uint8_t *psrc = (i == 1 || i == 2) ? c->slice_buffer[i] : pic->data[i];
+            ptrdiff_t pstride   = (i == 1 || i == 2) ? c->slice_stride    : pic->linesize[i];
+            ret = encode_plane(avctx, psrc, c->slice_buffer[0], pstride, i,
                                width, height, &pb);
 
             if (ret) {
@@ -663,6 +735,7 @@ const FFCodec ff_utvideo_encoder = {
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_UTVIDEO,
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS |
+                      AV_CODEC_CAP_SLICE_THREADS |
                       AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE,
     .priv_data_size = sizeof(UtvideoContext),
     .p.priv_class   = &utvideo_class,

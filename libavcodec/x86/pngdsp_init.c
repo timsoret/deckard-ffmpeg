@@ -43,6 +43,17 @@ void ff_png_sub_avg_prediction_avx2(uint8_t *dst, const uint8_t *src,
 void ff_png_sub_paeth_prediction_avx2(uint8_t *dst, const uint8_t *src,
                                       const uint8_t *top, int w, int bpp);
 int  ff_png_filter_cost_avx2(const uint8_t *buf, int len);
+void ff_png_eval_mixed_costs_avx2(const uint8_t *src, const uint8_t *top,
+                                  int w, int bpp, int costs[5]);
+#endif
+#if ARCH_X86_64 && HAVE_AVX512_EXTERNAL
+void ff_png_sub_avg_prediction_avx512(uint8_t *dst, const uint8_t *src,
+                                      const uint8_t *top, int w, int bpp);
+void ff_png_sub_paeth_prediction_avx512(uint8_t *dst, const uint8_t *src,
+                                        const uint8_t *top, int w, int bpp);
+int  ff_png_filter_cost_avx512(const uint8_t *buf, int len);
+void ff_png_eval_mixed_costs_avx512(const uint8_t *src, const uint8_t *top,
+                                    int w, int bpp, int costs[5]);
 #endif
 
 av_cold void ff_pngdsp_init_x86(PNGDSPContext *dsp)
@@ -62,6 +73,15 @@ av_cold void ff_pngdsp_init_x86(PNGDSPContext *dsp)
         dsp->sub_avg_prediction   = ff_png_sub_avg_prediction_avx2;
         dsp->sub_paeth_prediction = ff_png_sub_paeth_prediction_avx2;
         dsp->filter_cost          = ff_png_filter_cost_avx2;
+        dsp->eval_mixed_costs     = ff_png_eval_mixed_costs_avx2;
+    }
+#endif
+#if ARCH_X86_64 && HAVE_AVX512_EXTERNAL
+    if (EXTERNAL_AVX512(cpu_flags)) {
+        dsp->sub_avg_prediction   = ff_png_sub_avg_prediction_avx512;
+        dsp->sub_paeth_prediction = ff_png_sub_paeth_prediction_avx512;
+        dsp->filter_cost          = ff_png_filter_cost_avx512;
+        dsp->eval_mixed_costs     = ff_png_eval_mixed_costs_avx512;
     }
 #endif
 }

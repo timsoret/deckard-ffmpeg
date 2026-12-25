@@ -31,13 +31,20 @@ void ff_diff_bytes_sse2(uint8_t *dst, const uint8_t *src1, const uint8_t *src2,
                         intptr_t w);
 void ff_diff_bytes_avx2(uint8_t *dst, const uint8_t *src1, const uint8_t *src2,
                         intptr_t w);
+void ff_diff_bytes_avx512(uint8_t *dst, const uint8_t *src1, const uint8_t *src2,
+                          intptr_t w);
 
 void ff_sub_median_pred_sse2(uint8_t *dst, const uint8_t *src1,
                              const uint8_t *src2, intptr_t w,
                              int *left, int *left_top);
+void ff_sub_median_pred_avx2(uint8_t *dst, const uint8_t *src1,
+                             const uint8_t *src2, intptr_t w,
+                             int *left, int *left_top);
 
 void ff_sub_left_predict_avx(uint8_t *dst, const uint8_t *src,
-                            ptrdiff_t stride, ptrdiff_t width, int height);
+                             ptrdiff_t stride, ptrdiff_t width, int height);
+void ff_sub_left_predict_avx2(uint8_t *dst, const uint8_t *src,
+                              ptrdiff_t stride, ptrdiff_t width, int height);
 
 av_cold void ff_llvidencdsp_init_x86(LLVidEncDSPContext *c)
 {
@@ -54,5 +61,15 @@ av_cold void ff_llvidencdsp_init_x86(LLVidEncDSPContext *c)
 
     if (EXTERNAL_AVX2_FAST(cpu_flags)) {
         c->diff_bytes = ff_diff_bytes_avx2;
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+        c->sub_median_pred  = ff_sub_median_pred_avx2;
+        c->sub_left_predict = ff_sub_left_predict_avx2;
+#endif
     }
+
+#if ARCH_X86_64 && HAVE_AVX512_EXTERNAL
+    if (EXTERNAL_AVX512(cpu_flags)) {
+        c->diff_bytes = ff_diff_bytes_avx512;
+    }
+#endif
 }

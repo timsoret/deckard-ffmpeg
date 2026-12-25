@@ -23,7 +23,16 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA 32
+SECTION_RODATA 64
+
+%if ARCH_X86_64 && HAVE_AVX512_EXTERNAL
+pq_png_tail_mask:
+%assign _pmi 0
+%rep 64
+    dq (1 << _pmi) - 1
+%assign _pmi _pmi+1
+%endrep
+%endif
 
 pb_q0_to_q1:   db -1,-1,-1,-1,-1,-1,-1,-1, 7,7,7,7,7,7,7,7
                db -1,-1,-1,-1,-1,-1,-1,-1, 7,7,7,7,7,7,7,7
@@ -1085,32 +1094,74 @@ cglobal png_add_paeth_prediction, 5, 6, 16, dst, src, top, w, bpp, end
 ;------------------------------------------------------------------------------
 ; void ff_png_sub_avg_prediction_avx2(uint8_t *dst, const uint8_t *src,
 ;                                     const uint8_t *top, int w, int bpp);
+; 64B/iter 2x unrolled + 32B + 16B XMM + scalar tail.
 ;------------------------------------------------------------------------------
 
 INIT_YMM avx2
-cglobal png_sub_avg_prediction, 5, 7, 6, dst, src, top, w, bpp, t0, t1
+cglobal png_sub_avg_prediction, 5, 7, 10, dst, src, top, w, bpp, t0, t1
     movsxd              wq, wd
     movsxd            bppq, bppd
     neg               bppq
+    vmovdqa             m9, [pb_1]
+    cmp                 wq, 64
+    jl .check32
+.loop64:
+    vmovdqu             m0, [srcq + bppq     ]
+    vmovdqu             m4, [srcq + bppq + 32]
+    vmovdqu             m1, [topq            ]
+    vmovdqu             m5, [topq + 32       ]
+    vpxor               m2, m0, m1
+    vpxor               m6, m4, m5
+    vpavgb              m3, m0, m1
+    vpavgb              m7, m4, m5
+    vpand               m2, m2, m9
+    vpand               m6, m6, m9
+    vpsubb              m3, m3, m2
+    vpsubb              m7, m7, m6
+    vmovdqu             m0, [srcq            ]
+    vmovdqu             m4, [srcq + 32       ]
+    vpsubb              m0, m0, m3
+    vpsubb              m4, m4, m7
+    vmovdqu     [dstq     ], m0
+    vmovdqu     [dstq + 32], m4
+    add               srcq, 64
+    add               topq, 64
+    add               dstq, 64
+    sub                 wq, 64
+    cmp                 wq, 64
+    jge .loop64
+.check32:
     cmp                 wq, 32
-    jl .scalar
-    vmovdqa             m5, [pb_1]
-.loop32:
+    jl .check16
     vmovdqu             m0, [srcq + bppq]
     vmovdqu             m1, [topq]
     vpxor               m2, m0, m1
     vpavgb              m3, m0, m1
-    vpand               m2, m2, m5
+    vpand               m2, m2, m9
     vpsubb              m3, m3, m2
-    vmovdqu             m4, [srcq]
-    vpsubb              m4, m4, m3
-    vmovdqu         [dstq], m4
+    vmovdqu             m0, [srcq]
+    vpsubb              m0, m0, m3
+    vmovdqu         [dstq], m0
     add               srcq, 32
     add               topq, 32
     add               dstq, 32
     sub                 wq, 32
-    cmp                 wq, 32
-    jge .loop32
+.check16:
+    cmp                 wq, 16
+    jl .scalar
+    vmovdqu            xm0, [srcq + bppq]
+    vmovdqu            xm1, [topq]
+    vpxor              xm2, xm0, xm1
+    vpavgb             xm3, xm0, xm1
+    vpand              xm2, xm2, xm9
+    vpsubb             xm3, xm3, xm2
+    vmovdqu            xm0, [srcq]
+    vpsubb             xm0, xm0, xm3
+    vmovdqu         [dstq], xm0
+    add               srcq, 16
+    add               topq, 16
+    add               dstq, 16
+    sub                 wq, 16
 .scalar:
     test                wq, wq
     jle .done
@@ -1133,66 +1184,106 @@ cglobal png_sub_avg_prediction, 5, 7, 6, dst, src, top, w, bpp, t0, t1
 ;------------------------------------------------------------------------------
 ; void ff_png_sub_paeth_prediction_avx2(uint8_t *dst, const uint8_t *src,
 ;                                       const uint8_t *top, int w, int bpp);
+; 32B/iter 8-bit pa/pb + saturated-uint8 pc + 16B XMM + branchless GPR tail.
 ;------------------------------------------------------------------------------
 
+%macro SUB_PAETH_8BIT_AVX2 1 ; prefix (m or xm)
+    vpmaxub            %1 %+ 3, %1 %+ 1, %1 %+ 2      ; max(b, c)
+    vpminub            %1 %+ 4, %1 %+ 1, %1 %+ 2      ; min(b, c)
+    vpsubb             %1 %+ 3, %1 %+ 3, %1 %+ 4      ; pa = |b - c|
+    vpmaxub            %1 %+ 4, %1 %+ 0, %1 %+ 2      ; max(a, c)
+    vpminub            %1 %+ 5, %1 %+ 0, %1 %+ 2      ; min(a, c)
+    vpsubb             %1 %+ 4, %1 %+ 4, %1 %+ 5      ; pb = |a - c|
+    vpunpcklbw         %1 %+ 5, %1 %+ 0, %1 %+ 8      ; a_lo
+    vpunpcklbw         %1 %+ 6, %1 %+ 1, %1 %+ 8      ; b_lo
+    vpaddw             %1 %+ 5, %1 %+ 5, %1 %+ 6      ; a_lo + b_lo
+    vpunpcklbw         %1 %+ 6, %1 %+ 2, %1 %+ 8      ; c_lo
+    vpaddw             %1 %+ 6, %1 %+ 6, %1 %+ 6      ; 2*c_lo
+    vpsubw             %1 %+ 5, %1 %+ 5, %1 %+ 6
+    vpabsw             %1 %+ 5, %1 %+ 5             ; pc_lo
+    vpunpckhbw         %1 %+ 6, %1 %+ 0, %1 %+ 8      ; a_hi
+    vpunpckhbw         %1 %+ 7, %1 %+ 1, %1 %+ 8      ; b_hi
+    vpaddw             %1 %+ 6, %1 %+ 6, %1 %+ 7      ; a_hi + b_hi
+    vpunpckhbw         %1 %+ 7, %1 %+ 2, %1 %+ 8      ; c_hi
+    vpaddw             %1 %+ 7, %1 %+ 7, %1 %+ 7      ; 2*c_hi
+    vpsubw             %1 %+ 6, %1 %+ 6, %1 %+ 7
+    vpabsw             %1 %+ 6, %1 %+ 6             ; pc_hi
+    vpackuswb          %1 %+ 5, %1 %+ 5, %1 %+ 6      ; sat8(pc) in exact byte order!
+    vpminub            %1 %+ 6, %1 %+ 3, %1 %+ 4      ; min(pa, pb)
+    vpcmpeqb           %1 %+ 3, %1 %+ 3, %1 %+ 6      ; pa <= pb
+    vpblendvb          %1 %+ 0, %1 %+ 1, %1 %+ 0, %1 %+ 3 ; ab = (pa <= pb) ? a : b
+    vpminub            %1 %+ 7, %1 %+ 6, %1 %+ 5      ; min(pa, pb, pc)
+    vpcmpeqb           %1 %+ 6, %1 %+ 6, %1 %+ 7      ; min(pa, pb) <= pc
+    vpblendvb          %1 %+ 0, %1 %+ 2, %1 %+ 0, %1 %+ 6 ; p = (min <= pc) ? ab : c
+%endmacro
+
 INIT_YMM avx2
-cglobal png_sub_paeth_prediction, 5, 7, 7, dst, src, top, w, bpp, t0, t1
+cglobal png_sub_paeth_prediction, 5, 12, 9, dst, src, top, w, bpp, t0, t1, t2, t3, t4, t5, t6
     movsxd              wq, wd
     movsxd            bppq, bppd
     neg               bppq
+    vpxor               m8, m8, m8
+    cmp                 wq, 32
+    jl .check16
+.loop32:
+    vmovdqu             m0, [srcq + bppq]       ; a
+    vmovdqu             m1, [topq]              ; b
+    vmovdqu             m2, [topq + bppq]       ; c
+    SUB_PAETH_8BIT_AVX2 m
+    vmovdqu             m1, [srcq]
+    vpsubb              m1, m1, m0
+    vmovdqu         [dstq], m1
+    add               srcq, 32
+    add               topq, 32
+    add               dstq, 32
+    sub                 wq, 32
+    cmp                 wq, 32
+    jge .loop32
+.check16:
     cmp                 wq, 16
     jl .tail
-.loop16:
-    vpmovzxbw           m0, [srcq + bppq]   ; a
-    vpmovzxbw           m1, [topq]          ; b
-    vpmovzxbw           m2, [topq + bppq]   ; c
-    vpsubw              m3, m1, m2          ; b - c
-    vpsubw              m4, m0, m2          ; a - c
-    vpaddw              m5, m3, m4          ; a + b - 2c
-    vpabsw              m3, m3              ; pa
-    vpabsw              m4, m4              ; pb
-    vpabsw              m5, m5              ; pc
-    vpminsw             m6, m4, m5          ; min(pb, pc)
-    vpcmpgtw            m3, m3, m6          ; pa > min(pb, pc)
-    vpcmpgtw            m4, m4, m5          ; pb > pc
-    vpblendvb           m1, m1, m2, m4      ; (pb > pc) ? c : b
-    vpblendvb           m0, m0, m1, m3      ; (pa > min) ? bc : a
-    vextracti128       xm1, m0, 1
-    vpackuswb          xm0, xm0, xm1
-    vmovdqu            xm2, [srcq]
-    vpsubb             xm2, xm2, xm0
-    vmovdqu         [dstq], xm2
+    vmovdqu            xm0, [srcq + bppq]
+    vmovdqu            xm1, [topq]
+    vmovdqu            xm2, [topq + bppq]
+    SUB_PAETH_8BIT_AVX2 xm
+    vmovdqu            xm1, [srcq]
+    vpsubb             xm1, xm1, xm0
+    vmovdqu         [dstq], xm1
     add               srcq, 16
     add               topq, 16
     add               dstq, 16
     sub                 wq, 16
-    cmp                 wq, 16
-    jge .loop16
 .tail:
     test                wq, wq
     jle .done
 .loop_s:
-    movzx              t0d, byte [srcq + bppq]
-    vmovd              xm0, t0d
-    movzx              t0d, byte [topq]
-    vmovd              xm1, t0d
-    movzx              t0d, byte [topq + bppq]
-    vmovd              xm2, t0d
-    vpsubw             xm3, xm1, xm2
-    vpsubw             xm4, xm0, xm2
-    vpaddw             xm5, xm3, xm4
-    vpabsw             xm3, xm3
-    vpabsw             xm4, xm4
-    vpabsw             xm5, xm5
-    vpminsw            xm6, xm4, xm5
-    vpcmpgtw           xm3, xm3, xm6
-    vpcmpgtw           xm4, xm4, xm5
-    vpblendvb          xm1, xm1, xm2, xm4
-    vpblendvb          xm0, xm0, xm1, xm3
-    vmovd              t0d, xm0
-    mov                t1b, [srcq]
-    sub                t1b, t0b
-    mov             [dstq], t1b
+    movzx              t0d, byte [srcq + bppq]  ; a
+    movzx              t1d, byte [topq]         ; b
+    movzx              t2d, byte [topq + bppq]  ; c
+    mov                t3d, t1d
+    sub                t3d, t2d                 ; b - c
+    mov                t4d, t0d
+    sub                t4d, t2d                 ; a - c
+    lea                t5d, [t3d + t4d]         ; a + b - 2c
+    mov                t6d, t3d
+    neg                t3d
+    cmovl              t3d, t6d                 ; pa
+    mov                t6d, t4d
+    neg                t4d
+    cmovl              t4d, t6d                 ; pb
+    mov                t6d, t5d
+    neg                t5d
+    cmovl              t5d, t6d                 ; pc
+    mov                t6d, t2d                 ; c
+    cmp                t4d, t5d
+    cmovle             t6d, t1d                 ; (pb <= pc) ? b : c
+    cmp                t5d, t4d
+    cmovl              t4d, t5d                 ; min(pb, pc)
+    cmp                t3d, t4d
+    cmovle             t6d, t0d                 ; (pa <= min) ? a : bc
+    mov                t0b, [srcq]
+    sub                t0b, t6b
+    mov             [dstq], t0b
     inc               srcq
     inc               topq
     inc               dstq
@@ -1203,40 +1294,57 @@ cglobal png_sub_paeth_prediction, 5, 7, 7, dst, src, top, w, bpp, t0, t1
 
 ;------------------------------------------------------------------------------
 ; int ff_png_filter_cost_avx2(const uint8_t *buf, int len);
-; Exact sum of abs((int8_t)buf[i]) for i = 0 .. len-1
+; 128B/iter 4x unrolled + 32B + 16B XMM + scalar tail (zero Win64 XMM spills).
 ;------------------------------------------------------------------------------
 
 INIT_YMM avx2
-cglobal png_filter_cost, 2, 4, 5, buf, len, t0, t1
+cglobal png_filter_cost, 2, 4, 6, buf, len, t0, t1
     movsxd            lenq, lend
     vpxor               m0, m0, m0
     vpxor               m1, m1, m1
     vpxor               m2, m2, m2
-    cmp               lenq, 64
+    cmp               lenq, 128
     jl .check32
-.loop64:
+.loop128:
     vpabsb              m3, [bufq     ]
     vpabsb              m4, [bufq + 32]
+    vpabsb              m5, [bufq + 64]
     vpsadbw             m3, m3, m0
     vpsadbw             m4, m4, m0
+    vpsadbw             m5, m5, m0
     vpaddq              m1, m1, m3
     vpaddq              m2, m2, m4
-    add               bufq, 64
-    sub               lenq, 64
-    cmp               lenq, 64
-    jge .loop64
+    vpaddq              m1, m1, m5
+    vpabsb              m3, [bufq + 96]
+    vpsadbw             m3, m3, m0
+    vpaddq              m2, m2, m3
+    add               bufq, 128
+    sub               lenq, 128
+    cmp               lenq, 128
+    jge .loop128
 .check32:
     cmp               lenq, 32
-    jl .reduce
+    jl .fold_ymm
+.loop32:
     vpabsb              m3, [bufq]
     vpsadbw             m3, m3, m0
     vpaddq              m1, m1, m3
     add               bufq, 32
     sub               lenq, 32
-.reduce:
+    cmp               lenq, 32
+    jge .loop32
+.fold_ymm:
     vpaddq              m1, m1, m2
     vextracti128       xm2, m1, 1
     vpaddq             xm1, xm1, xm2
+    cmp               lenq, 16
+    jl .reduce
+    vpabsb             xm3, [bufq]
+    vpsadbw            xm3, xm3, xm0
+    vpaddq             xm1, xm1, xm3
+    add               bufq, 16
+    sub               lenq, 16
+.reduce:
     vpsrldq            xm2, xm1, 8
     vpaddq             xm1, xm1, xm2
     vmovd              eax, xm1
@@ -1245,14 +1353,612 @@ cglobal png_filter_cost, 2, 4, 5, buf, len, t0, t1
 .scalar:
     movsx              t0d, byte [bufq]
     mov                t1d, t0d
-    sar                t1d, 31
-    xor                t0d, t1d
-    sub                t0d, t1d
+    neg                t0d
+    cmovl              t0d, t1d
     add                eax, t0d
     inc               bufq
     dec               lenq
     jnz .scalar
 .done:
     RET
+
+;------------------------------------------------------------------------------
+; void ff_png_eval_mixed_costs_avx2(const uint8_t *src, const uint8_t *top,
+;                                   int w, int bpp, int costs[5]);
+; Single-pass 32B/iter fused evaluator for all 5 PNG filters (zero temp stores).
+;------------------------------------------------------------------------------
+
+%macro EVAL_MIXED_PROLOGUE_X86 0
+    mov     dword [costsq +  0], 0
+    mov     dword [costsq +  4], 1
+    mov     dword [costsq +  8], 2
+    mov     dword [costsq + 12], 3
+    mov     dword [costsq + 16], 4
+    movsxd              wq, wd
+    movsxd            bppq, bppd
+    test                wq, wq
+    jle .done
+    mov                t0q, bppq
+    cmp                 wq, bppq
+    cmovl              t0q, wq                  ; first = min(w, bpp)
+    sub                 wq, t0q
+    mov              nbppq, bppq
+    neg              nbppq
+    test               t0q, t0q
+    jle .simd_start
+.first_loop:
+    movsx              t1d, byte [srcq]
+    mov                t2d, t1d
+    neg                t1d
+    cmovl              t1d, t2d                 ; abs((int8_t)s)
+    add     [costsq +  0], t1d
+    add     [costsq +  4], t1d
+    movzx              t1d, byte [srcq]
+    movzx              t2d, byte [topq]
+    mov                t3d, t1d
+    sub                t3d, t2d
+    movsx              t3d, t3b
+    mov                t4d, t3d
+    neg                t3d
+    cmovl              t3d, t4d                 ; abs((int8_t)(s - t))
+    add     [costsq +  8], t3d
+    add     [costsq + 16], t3d
+    shr                t2d, 1
+    sub                t1d, t2d
+    movsx              t1d, t1b
+    mov                t4d, t1d
+    neg                t1d
+    cmovl              t1d, t4d                 ; abs((int8_t)(s - (t>>1)))
+    add     [costsq + 12], t1d
+    inc               srcq
+    inc               topq
+    dec                t0q
+    jnz .first_loop
+.simd_start:
+%endmacro
+
+%macro EVAL_MIXED_CORE_AVX2 1 ; prefix (m or xm)
+    ; Inputs: %1+0=s, %1+1=a, %1+2=b, %1+3=c, %1+14=pb_1, %1+15=zero
+    ; Accs:   %1+9..%1+13 (NONE, SUB, UP, AVG, PAETH)
+    ; NONE
+    vpabsb             %1 %+ 4, %1 %+ 0
+    vpsadbw            %1 %+ 4, %1 %+ 4, %1 %+ 15
+    vpaddq             %1 %+ 9, %1 %+ 9, %1 %+ 4
+    ; SUB
+    vpsubb             %1 %+ 4, %1 %+ 0, %1 %+ 1
+    vpabsb             %1 %+ 4, %1 %+ 4
+    vpsadbw            %1 %+ 4, %1 %+ 4, %1 %+ 15
+    vpaddq            %1 %+ 10, %1 %+ 10, %1 %+ 4
+    ; UP
+    vpsubb             %1 %+ 4, %1 %+ 0, %1 %+ 2
+    vpabsb             %1 %+ 4, %1 %+ 4
+    vpsadbw            %1 %+ 4, %1 %+ 4, %1 %+ 15
+    vpaddq            %1 %+ 11, %1 %+ 11, %1 %+ 4
+    ; AVG
+    vpxor              %1 %+ 4, %1 %+ 1, %1 %+ 2
+    vpavgb             %1 %+ 5, %1 %+ 1, %1 %+ 2
+    vpand              %1 %+ 4, %1 %+ 4, %1 %+ 14
+    vpsubb             %1 %+ 5, %1 %+ 5, %1 %+ 4
+    vpsubb             %1 %+ 4, %1 %+ 0, %1 %+ 5
+    vpabsb             %1 %+ 4, %1 %+ 4
+    vpsadbw            %1 %+ 4, %1 %+ 4, %1 %+ 15
+    vpaddq            %1 %+ 12, %1 %+ 12, %1 %+ 4
+    ; PAETH (8-bit pa/pb + sat8 pc)
+    vpmaxub            %1 %+ 4, %1 %+ 2, %1 %+ 3
+    vpminub            %1 %+ 6, %1 %+ 2, %1 %+ 3
+    vpsubb             %1 %+ 4, %1 %+ 4, %1 %+ 6      ; pa
+    vpmaxub            %1 %+ 5, %1 %+ 1, %1 %+ 3
+    vpminub            %1 %+ 6, %1 %+ 1, %1 %+ 3
+    vpsubb             %1 %+ 5, %1 %+ 5, %1 %+ 6      ; pb
+    vpunpcklbw         %1 %+ 6, %1 %+ 1, %1 %+ 15
+    vpunpcklbw         %1 %+ 7, %1 %+ 2, %1 %+ 15
+    vpaddw             %1 %+ 6, %1 %+ 6, %1 %+ 7
+    vpunpcklbw         %1 %+ 7, %1 %+ 3, %1 %+ 15
+    vpaddw             %1 %+ 7, %1 %+ 7, %1 %+ 7
+    vpsubw             %1 %+ 6, %1 %+ 6, %1 %+ 7
+    vpabsw             %1 %+ 6, %1 %+ 6             ; pc_lo
+    vpunpckhbw         %1 %+ 7, %1 %+ 1, %1 %+ 15
+    vpunpckhbw         %1 %+ 8, %1 %+ 2, %1 %+ 15
+    vpaddw             %1 %+ 7, %1 %+ 7, %1 %+ 8
+    vpunpckhbw         %1 %+ 8, %1 %+ 3, %1 %+ 15
+    vpaddw             %1 %+ 8, %1 %+ 8, %1 %+ 8
+    vpsubw             %1 %+ 7, %1 %+ 7, %1 %+ 8
+    vpabsw             %1 %+ 7, %1 %+ 7             ; pc_hi
+    vpackuswb          %1 %+ 6, %1 %+ 6, %1 %+ 7      ; sat8(pc)
+    vpminub            %1 %+ 7, %1 %+ 4, %1 %+ 5      ; min(pa, pb)
+    vpcmpeqb           %1 %+ 4, %1 %+ 4, %1 %+ 7      ; pa <= pb
+    vpblendvb          %1 %+ 1, %1 %+ 2, %1 %+ 1, %1 %+ 4 ; ab
+    vpminub            %1 %+ 8, %1 %+ 7, %1 %+ 6      ; min(pa, pb, pc)
+    vpcmpeqb           %1 %+ 7, %1 %+ 7, %1 %+ 8      ; min <= pc
+    vpblendvb          %1 %+ 3, %1 %+ 3, %1 %+ 1, %1 %+ 7 ; p
+    vpsubb             %1 %+ 0, %1 %+ 0, %1 %+ 3
+    vpabsb             %1 %+ 0, %1 %+ 0
+    vpsadbw            %1 %+ 0, %1 %+ 0, %1 %+ 15
+    vpaddq            %1 %+ 13, %1 %+ 13, %1 %+ 0
+%endmacro
+
+INIT_YMM avx2
+cglobal png_eval_mixed_costs, 5, 13, 16, src, top, w, bpp, costs, nbpp, t0, t1, t2, t3, t4, t5, t6
+    EVAL_MIXED_PROLOGUE_X86
+    vpxor              m15, m15, m15
+    vmovdqa            m14, [pb_1]
+    vpxor               m9,  m9,  m9
+    vpxor              m10, m10, m10
+    vpxor              m11, m11, m11
+    vpxor              m12, m12, m12
+    vpxor              m13, m13, m13
+    cmp                 wq, 32
+    jl .fold_ymm
+.loop32:
+    vmovdqu             m0, [srcq        ]      ; s
+    vmovdqu             m1, [srcq + nbppq]      ; a
+    vmovdqu             m2, [topq        ]      ; b
+    vmovdqu             m3, [topq + nbppq]      ; c
+    EVAL_MIXED_CORE_AVX2 m
+    add               srcq, 32
+    add               topq, 32
+    sub                 wq, 32
+    cmp                 wq, 32
+    jge .loop32
+.fold_ymm:
+    vextracti128       xm0,  m9, 1
+    vextracti128       xm1, m10, 1
+    vextracti128       xm2, m11, 1
+    vextracti128       xm3, m12, 1
+    vextracti128       xm4, m13, 1
+    vpaddq             xm9, xm9, xm0
+    vpaddq            xm10, xm10, xm1
+    vpaddq            xm11, xm11, xm2
+    vpaddq            xm12, xm12, xm3
+    vpaddq            xm13, xm13, xm4
+    cmp                 wq, 16
+    jl .reduce
+    vmovdqu            xm0, [srcq        ]
+    vmovdqu            xm1, [srcq + nbppq]
+    vmovdqu            xm2, [topq        ]
+    vmovdqu            xm3, [topq + nbppq]
+    EVAL_MIXED_CORE_AVX2 xm
+    add               srcq, 16
+    add               topq, 16
+    sub                 wq, 16
+.reduce:
+    vpsrldq            xm0,  xm9, 8
+    vpsrldq            xm1, xm10, 8
+    vpsrldq            xm2, xm11, 8
+    vpsrldq            xm3, xm12, 8
+    vpsrldq            xm4, xm13, 8
+    vpaddq             xm9,  xm9, xm0
+    vpaddq            xm10, xm10, xm1
+    vpaddq            xm11, xm11, xm2
+    vpaddq            xm12, xm12, xm3
+    vpaddq            xm13, xm13, xm4
+    vmovd              t0d,  xm9
+    vmovd              t1d, xm10
+    vmovd              t2d, xm11
+    vmovd              t3d, xm12
+    vmovd              t4d, xm13
+    add     [costsq +  0], t0d
+    add     [costsq +  4], t1d
+    add     [costsq +  8], t2d
+    add     [costsq + 12], t3d
+    add     [costsq + 16], t4d
+    test                wq, wq
+    jle .done
+.scalar_loop:
+    movzx              t0d, byte [srcq        ] ; s
+    movzx              t1d, byte [srcq + nbppq] ; a
+    movzx              t2d, byte [topq        ] ; b
+    movzx              t3d, byte [topq + nbppq] ; c
+    ; NONE
+    movsx              t4d, t0b
+    mov                t5d, t4d
+    neg                t4d
+    cmovl              t4d, t5d
+    add     [costsq +  0], t4d
+    ; SUB
+    mov                t4d, t0d
+    sub                t4d, t1d
+    movsx              t4d, t4b
+    mov                t5d, t4d
+    neg                t4d
+    cmovl              t4d, t5d
+    add     [costsq +  4], t4d
+    ; UP
+    mov                t4d, t0d
+    sub                t4d, t2d
+    movsx              t4d, t4b
+    mov                t5d, t4d
+    neg                t4d
+    cmovl              t4d, t5d
+    add     [costsq +  8], t4d
+    ; AVG
+    lea                t4d, [t1d + t2d]
+    shr                t4d, 1
+    mov                t5d, t0d
+    sub                t5d, t4d
+    movsx              t5d, t5b
+    mov                t4d, t5d
+    neg                t5d
+    cmovl              t5d, t4d
+    add     [costsq + 12], t5d
+    ; PAETH
+    mov                t4d, t2d
+    sub                t4d, t3d                 ; b - c
+    mov                t5d, t1d
+    sub                t5d, t3d                 ; a - c
+    lea                t6d, [t4d + t5d]         ; a + b - 2c
+    mov               bppd, t4d
+    neg                t4d
+    cmovl              t4d, bppd                ; pa
+    mov               bppd, t5d
+    neg                t5d
+    cmovl              t5d, bppd                ; pb
+    mov               bppd, t6d
+    neg                t6d
+    cmovl              t6d, bppd                ; pc
+    mov               bppd, t3d
+    cmp                t5d, t6d
+    cmovle            bppd, t2d                 ; (pb <= pc) ? b : c
+    cmp                t6d, t5d
+    cmovl              t5d, t6d                 ; min(pb, pc)
+    cmp                t4d, t5d
+    cmovle            bppd, t1d                 ; p
+    sub                t0d, bppd
+    movsx              t0d, t0b
+    mov                t4d, t0d
+    neg                t0d
+    cmovl              t0d, t4d
+    add     [costsq + 16], t0d
+    inc               srcq
+    inc               topq
+    dec                 wq
+    jnz .scalar_loop
+.done:
+    RET
+
+%if HAVE_AVX512_EXTERNAL
+;------------------------------------------------------------------------------
+; void ff_png_sub_avg_prediction_avx512(uint8_t *dst, const uint8_t *src,
+;                                       const uint8_t *top, int w, int bpp);
+; 128B/iter 2x ZMM + 64B ZMM + masked 1..63B tail.
+;------------------------------------------------------------------------------
+
+INIT_ZMM avx512
+cglobal png_sub_avg_prediction, 5, 6, 10, dst, src, top, w, bpp, t0
+    movsxd              wq, wd
+    movsxd            bppq, bppd
+    neg               bppq
+    vpbroadcastb        m9, [pb_1]
+    cmp                 wq, 128
+    jl .check64
+.loop128:
+    vmovdqu8            m0, [srcq + bppq     ]
+    vmovdqu8            m4, [srcq + bppq + 64]
+    vmovdqu8            m1, [topq            ]
+    vmovdqu8            m5, [topq + 64       ]
+    vpxord              m2, m0, m1
+    vpxord              m6, m4, m5
+    vpavgb              m3, m0, m1
+    vpavgb              m7, m4, m5
+    vpandd              m2, m2, m9
+    vpandd              m6, m6, m9
+    vpsubb              m3, m3, m2
+    vpsubb              m7, m7, m6
+    vmovdqu8            m0, [srcq            ]
+    vmovdqu8            m4, [srcq + 64       ]
+    vpsubb              m0, m0, m3
+    vpsubb              m4, m4, m7
+    vmovdqu8    [dstq     ], m0
+    vmovdqu8    [dstq + 64], m4
+    add               srcq, 128
+    add               topq, 128
+    add               dstq, 128
+    sub                 wq, 128
+    cmp                 wq, 128
+    jge .loop128
+.check64:
+    cmp                 wq, 64
+    jl .tail
+    vmovdqu8            m0, [srcq + bppq]
+    vmovdqu8            m1, [topq]
+    vpxord              m2, m0, m1
+    vpavgb              m3, m0, m1
+    vpandd              m2, m2, m9
+    vpsubb              m3, m3, m2
+    vmovdqu8            m0, [srcq]
+    vpsubb              m0, m0, m3
+    vmovdqu8        [dstq], m0
+    add               srcq, 64
+    add               topq, 64
+    add               dstq, 64
+    sub                 wq, 64
+.tail:
+    test                wq, wq
+    jle .done
+    lea                t0q, [pq_png_tail_mask]
+    kmovq               k1, [t0q + wq*8]
+    vmovdqu8      m0{k1}{z}, [srcq + bppq]
+    vmovdqu8      m1{k1}{z}, [topq]
+    vpxord              m2, m0, m1
+    vpavgb              m3, m0, m1
+    vpandd              m2, m2, m9
+    vpsubb              m3, m3, m2
+    vmovdqu8      m0{k1}{z}, [srcq]
+    vpsubb              m0, m0, m3
+    vmovdqu8    [dstq]{k1}, m0
+.done:
+    RET
+
+;------------------------------------------------------------------------------
+; void ff_png_sub_paeth_prediction_avx512(uint8_t *dst, const uint8_t *src,
+;                                         const uint8_t *top, int w, int bpp);
+; 64B/iter ZMM with vpcmpub/vpblendmb + masked 1..63B tail.
+;------------------------------------------------------------------------------
+
+%macro SUB_PAETH_8BIT_AVX512 0
+    ; m0=a, m1=b, m2=c, m8=zero -> result predictor in m0
+    vpmaxub             m3, m1, m2              ; max(b, c)
+    vpminub             m4, m1, m2              ; min(b, c)
+    vpsubb              m3, m3, m4              ; pa = |b - c|
+    vpmaxub             m4, m0, m2              ; max(a, c)
+    vpminub             m5, m0, m2              ; min(a, c)
+    vpsubb              m4, m4, m5              ; pb = |a - c|
+    vpunpcklbw          m5, m0, m8
+    vpunpcklbw          m6, m1, m8
+    vpaddw              m5, m5, m6
+    vpunpcklbw          m6, m2, m8
+    vpaddw              m6, m6, m6
+    vpsubw              m5, m5, m6
+    vpabsw              m5, m5                  ; pc_lo
+    vpunpckhbw          m6, m0, m8
+    vpunpckhbw          m7, m1, m8
+    vpaddw              m6, m6, m7
+    vpunpckhbw          m7, m2, m8
+    vpaddw              m7, m7, m7
+    vpsubw              m6, m6, m7
+    vpabsw              m6, m6                  ; pc_hi
+    vpackuswb           m5, m5, m6              ; sat8(pc)
+    vpcmpub             k1, m3, m4, 2           ; pa <= pb
+    vpminub             m6, m3, m4              ; min(pa, pb)
+    vpblendmb       m0{k1}, m1, m0              ; ab = (pa <= pb) ? a : b
+    vpcmpub             k2, m6, m5, 2           ; min(pa, pb) <= pc
+    vpblendmb       m0{k2}, m2, m0              ; p = (min <= pc) ? ab : c
+%endmacro
+
+INIT_ZMM avx512
+cglobal png_sub_paeth_prediction, 5, 6, 9, dst, src, top, w, bpp, t0
+    movsxd              wq, wd
+    movsxd            bppq, bppd
+    neg               bppq
+    vpxord              m8, m8, m8
+    cmp                 wq, 64
+    jl .tail
+.loop64:
+    vmovdqu8            m0, [srcq + bppq]       ; a
+    vmovdqu8            m1, [topq]              ; b
+    vmovdqu8            m2, [topq + bppq]       ; c
+    SUB_PAETH_8BIT_AVX512
+    vmovdqu8            m1, [srcq]
+    vpsubb              m1, m1, m0
+    vmovdqu8        [dstq], m1
+    add               srcq, 64
+    add               topq, 64
+    add               dstq, 64
+    sub                 wq, 64
+    cmp                 wq, 64
+    jge .loop64
+.tail:
+    test                wq, wq
+    jle .done
+    lea                t0q, [pq_png_tail_mask]
+    kmovq               k3, [t0q + wq*8]
+    vmovdqu8      m0{k3}{z}, [srcq + bppq]
+    vmovdqu8      m1{k3}{z}, [topq]
+    vmovdqu8      m2{k3}{z}, [topq + bppq]
+    SUB_PAETH_8BIT_AVX512
+    vmovdqu8      m1{k3}{z}, [srcq]
+    vpsubb              m1, m1, m0
+    vmovdqu8    [dstq]{k3}, m1
+.done:
+    RET
+
+;------------------------------------------------------------------------------
+; int ff_png_filter_cost_avx512(const uint8_t *buf, int len);
+; 256B/iter 4x ZMM + 64B ZMM + masked 1..63B tail.
+;------------------------------------------------------------------------------
+
+INIT_ZMM avx512
+cglobal png_filter_cost, 2, 3, 6, buf, len, t0
+    movsxd            lenq, lend
+    vpxord              m0, m0, m0
+    vpxord              m1, m1, m1
+    vpxord              m2, m2, m2
+    cmp               lenq, 256
+    jl .check64
+.loop256:
+    vpabsb              m3, [bufq      ]
+    vpabsb              m4, [bufq +  64]
+    vpabsb              m5, [bufq + 128]
+    vpsadbw             m3, m3, m0
+    vpsadbw             m4, m4, m0
+    vpsadbw             m5, m5, m0
+    vpaddq              m1, m1, m3
+    vpaddq              m2, m2, m4
+    vpaddq              m1, m1, m5
+    vpabsb              m3, [bufq + 192]
+    vpsadbw             m3, m3, m0
+    vpaddq              m2, m2, m3
+    add               bufq, 256
+    sub               lenq, 256
+    cmp               lenq, 256
+    jge .loop256
+.check64:
+    cmp               lenq, 64
+    jl .tail
+.loop64:
+    vpabsb              m3, [bufq]
+    vpsadbw             m3, m3, m0
+    vpaddq              m1, m1, m3
+    add               bufq, 64
+    sub               lenq, 64
+    cmp               lenq, 64
+    jge .loop64
+.tail:
+    test              lenq, lenq
+    jle .reduce
+    lea                t0q, [pq_png_tail_mask]
+    kmovq               k1, [t0q + lenq*8]
+    vmovdqu8      m3{k1}{z}, [bufq]
+    vpabsb              m3, m3
+    vpsadbw             m3, m3, m0
+    vpaddq              m1, m1, m3
+.reduce:
+    vpaddq              m1, m1, m2
+    vextracti64x4      ym2, m1, 1
+    vpaddq             ym1, ym1, ym2
+    vextracti128       xm2, ym1, 1
+    vpaddq             xm1, xm1, xm2
+    vpsrldq            xm2, xm1, 8
+    vpaddq             xm1, xm1, xm2
+    vmovd              eax, xm1
+    RET
+
+;------------------------------------------------------------------------------
+; void ff_png_eval_mixed_costs_avx512(const uint8_t *src, const uint8_t *top,
+;                                     int w, int bpp, int costs[5]);
+; Single-pass 64B/iter ZMM fused evaluator + zero-scalar masked tail!
+;------------------------------------------------------------------------------
+
+%macro EVAL_MIXED_CORE_AVX512 0
+    ; m0=s, m1=a, m2=b, m3=c, m14=pb_1, m15=zero, m9..m13=acc0..acc4
+    vpabsb              m4, m0
+    vpsadbw             m4, m4, m15
+    vpaddq              m9, m9, m4              ; NONE
+    vpsubb              m4, m0, m1
+    vpabsb              m4, m4
+    vpsadbw             m4, m4, m15
+    vpaddq             m10, m10, m4             ; SUB
+    vpsubb              m4, m0, m2
+    vpabsb              m4, m4
+    vpsadbw             m4, m4, m15
+    vpaddq             m11, m11, m4             ; UP
+    vpxord              m4, m1, m2
+    vpavgb              m5, m1, m2
+    vpandd              m4, m4, m14
+    vpsubb              m5, m5, m4
+    vpsubb              m4, m0, m5
+    vpabsb              m4, m4
+    vpsadbw             m4, m4, m15
+    vpaddq             m12, m12, m4             ; AVG
+    ; PAETH
+    vpmaxub             m4, m2, m3
+    vpminub             m6, m2, m3
+    vpsubb              m4, m4, m6              ; pa
+    vpmaxub             m5, m1, m3
+    vpminub             m6, m1, m3
+    vpsubb              m5, m5, m6              ; pb
+    vpunpcklbw          m6, m1, m15
+    vpunpcklbw          m7, m2, m15
+    vpaddw              m6, m6, m7
+    vpunpcklbw          m7, m3, m15
+    vpaddw              m7, m7, m7
+    vpsubw              m6, m6, m7
+    vpabsw              m6, m6                  ; pc_lo
+    vpunpckhbw          m7, m1, m15
+    vpunpckhbw          m8, m2, m15
+    vpaddw              m7, m7, m8
+    vpunpckhbw          m8, m3, m15
+    vpaddw              m8, m8, m8
+    vpsubw              m7, m7, m8
+    vpabsw              m7, m7                  ; pc_hi
+    vpackuswb           m6, m6, m7              ; sat8(pc)
+    vpcmpub             k1, m4, m5, 2           ; pa <= pb
+    vpminub             m7, m4, m5              ; min(pa, pb)
+    vpblendmb       m1{k1}, m2, m1              ; ab
+    vpcmpub             k2, m7, m6, 2           ; min <= pc
+    vpblendmb       m3{k2}, m3, m1              ; p
+    vpsubb              m0, m0, m3
+    vpabsb              m0, m0
+    vpsadbw             m0, m0, m15
+    vpaddq             m13, m13, m0             ; PAETH
+%endmacro
+
+INIT_ZMM avx512
+cglobal png_eval_mixed_costs, 5, 11, 16, src, top, w, bpp, costs, nbpp, t0, t1, t2, t3, t4
+    EVAL_MIXED_PROLOGUE_X86
+    vpxord             m15, m15, m15
+    vpbroadcastb       m14, [pb_1]
+    vpxord              m9,  m9,  m9
+    vpxord             m10, m10, m10
+    vpxord             m11, m11, m11
+    vpxord             m12, m12, m12
+    vpxord             m13, m13, m13
+    cmp                 wq, 64
+    jl .tail
+.loop64:
+    vmovdqu8            m0, [srcq        ]
+    vmovdqu8            m1, [srcq + nbppq]
+    vmovdqu8            m2, [topq        ]
+    vmovdqu8            m3, [topq + nbppq]
+    EVAL_MIXED_CORE_AVX512
+    add               srcq, 64
+    add               topq, 64
+    sub                 wq, 64
+    cmp                 wq, 64
+    jge .loop64
+.tail:
+    test                wq, wq
+    jle .reduce
+    lea                t0q, [pq_png_tail_mask]
+    kmovq               k3, [t0q + wq*8]
+    vmovdqu8      m0{k3}{z}, [srcq        ]
+    vmovdqu8      m1{k3}{z}, [srcq + nbppq]
+    vmovdqu8      m2{k3}{z}, [topq        ]
+    vmovdqu8      m3{k3}{z}, [topq + nbppq]
+    EVAL_MIXED_CORE_AVX512
+.reduce:
+    vextracti64x4      ym0,  m9, 1
+    vextracti64x4      ym1, m10, 1
+    vextracti64x4      ym2, m11, 1
+    vextracti64x4      ym3, m12, 1
+    vextracti64x4      ym4, m13, 1
+    vpaddq             ym9,  ym9, ym0
+    vpaddq            ym10, ym10, ym1
+    vpaddq            ym11, ym11, ym2
+    vpaddq            ym12, ym12, ym3
+    vpaddq            ym13, ym13, ym4
+    vextracti128       xm0,  ym9, 1
+    vextracti128       xm1, ym10, 1
+    vextracti128       xm2, ym11, 1
+    vextracti128       xm3, ym12, 1
+    vextracti128       xm4, ym13, 1
+    vpaddq             xm9,  xm9, xm0
+    vpaddq            xm10, xm10, xm1
+    vpaddq            xm11, xm11, xm2
+    vpaddq            xm12, xm12, xm3
+    vpaddq            xm13, xm13, xm4
+    vpsrldq            xm0,  xm9, 8
+    vpsrldq            xm1, xm10, 8
+    vpsrldq            xm2, xm11, 8
+    vpsrldq            xm3, xm12, 8
+    vpsrldq            xm4, xm13, 8
+    vpaddq             xm9,  xm9, xm0
+    vpaddq            xm10, xm10, xm1
+    vpaddq            xm11, xm11, xm2
+    vpaddq            xm12, xm12, xm3
+    vpaddq            xm13, xm13, xm4
+    vmovd              t0d,  xm9
+    vmovd              t1d, xm10
+    vmovd              t2d, xm11
+    vmovd              t3d, xm12
+    vmovd              t4d, xm13
+    add     [costsq +  0], t0d
+    add     [costsq +  4], t1d
+    add     [costsq +  8], t2d
+    add     [costsq + 12], t3d
+    add     [costsq + 16], t4d
+.done:
+    RET
+%endif
 
 %endif

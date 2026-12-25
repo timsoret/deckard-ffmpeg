@@ -37,8 +37,12 @@ void ff_png_sub_avg_prediction_neon(uint8_t *dst, const uint8_t *src,
 void ff_png_sub_paeth_prediction_neon(uint8_t *dst, const uint8_t *src,
                                       const uint8_t *top, int w, int bpp);
 int  ff_png_filter_cost_neon(const uint8_t *buf, int len);
+void ff_png_eval_mixed_costs_neon(const uint8_t *src, const uint8_t *top,
+                                  int w, int bpp, int costs[5]);
 #if HAVE_DOTPROD
 int  ff_png_filter_cost_dotprod(const uint8_t *buf, int len);
+void ff_png_eval_mixed_costs_dotprod(const uint8_t *src, const uint8_t *top,
+                                     int w, int bpp, int costs[5]);
 #endif
 
 av_cold void ff_pngdsp_init_aarch64(PNGDSPContext *dsp)
@@ -53,10 +57,12 @@ av_cold void ff_pngdsp_init_aarch64(PNGDSPContext *dsp)
         dsp->sub_avg_prediction   = ff_png_sub_avg_prediction_neon;
         dsp->sub_paeth_prediction = ff_png_sub_paeth_prediction_neon;
         dsp->filter_cost          = ff_png_filter_cost_neon;
+        dsp->eval_mixed_costs     = ff_png_eval_mixed_costs_neon;
     }
 #if HAVE_DOTPROD
     if (have_dotprod(cpu_flags)) {
         dsp->filter_cost          = ff_png_filter_cost_dotprod;
+        dsp->eval_mixed_costs     = ff_png_eval_mixed_costs_dotprod;
     }
 #endif
 }
