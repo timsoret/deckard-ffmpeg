@@ -710,792 +710,1084 @@ function ff_put_vp8_pixels8_neon, export=1
         ret
 endfunc
 
-/* 4/6-tap 8th-pel MC */
+/* 4/6-tap 8th-pel MC (byte-domain umull/umlal/umlsl, sliding window, fused 1-pass HV) */
 
-.macro  vp8_epel8_h6    d,   s0,   s1
-        ext             v22.8b, \s0\().8b,  \s1\().8b,  #1
-        uxtl            v18.8h, \s0\().8b
-        ext             v23.8b, \s0\().8b,  \s1\().8b,  #2
-        uxtl            v19.8h, v22.8b
-        ext             v24.8b, \s0\().8b,  \s1\().8b,  #3
-        uxtl            v21.8h, v23.8b
-        ext             v25.8b, \s0\().8b,  \s1\().8b,  #4
-        uxtl            v22.8h, v24.8b
-        ext             v26.8b, \s0\().8b,  \s1\().8b,  #5
-        uxtl            v25.8h, v25.8b
-        mul             v21.8h, v21.8h, v0.h[2]
-        uxtl            v26.8h, v26.8b
-        mul             v22.8h, v22.8h, v0.h[3]
-        mls             v21.8h, v19.8h, v0.h[1]
-        mls             v22.8h, v25.8h, v0.h[4]
-        mla             v21.8h, v18.8h, v0.h[0]
-        mla             v22.8h, v26.8h, v0.h[5]
-        sqadd           v22.8h, v21.8h, v22.8h
-        sqrshrun        \d\().8b, v22.8h, #7
-.endm
-
-.macro  vp8_epel16_h6   d0,  v0,  v1
-        ext             v22.16b, \v0\().16b, \v1\().16b, #3
-        ext             v23.16b, \v0\().16b, \v1\().16b, #4
-        uxtl            v19.8h,  v22.8b
-        uxtl2           v22.8h,  v22.16b
-        ext             v3.16b,  \v0\().16b, \v1\().16b, #2
-        uxtl            v20.8h,  v23.8b
-        uxtl2           v23.8h,  v23.16b
-        ext             v16.16b, \v0\().16b, \v1\().16b, #1
-        uxtl            v18.8h,  v3.8b
-        uxtl2           v3.8h,   v3.16b
-        ext             v2.16b,  \v0\().16b, \v1\().16b, #5
-        uxtl            v21.8h,  v2.8b
-        uxtl2           v2.8h,   v2.16b
-        uxtl            v17.8h,  v16.8b
-        uxtl2           v16.8h,  v16.16b
-        mul             v19.8h,  v19.8h, v0.h[3]
-        mul             v18.8h,  v18.8h, v0.h[2]
-        mul             v3.8h,   v3.8h,  v0.h[2]
-        mul             v22.8h,  v22.8h, v0.h[3]
-        mls             v19.8h,  v20.8h, v0.h[4]
-        uxtl            v20.8h,  \v0\().8b
-        uxtl2           v1.8h,   \v0\().16b
-        mls             v18.8h,  v17.8h, v0.h[1]
-        mls             v3.8h,   v16.8h, v0.h[1]
-        mls             v22.8h,  v23.8h, v0.h[4]
-        mla             v18.8h,  v20.8h, v0.h[0]
-        mla             v19.8h,  v21.8h, v0.h[5]
-        mla             v3.8h,   v1.8h,  v0.h[0]
-        mla             v22.8h,  v2.8h,  v0.h[5]
-        sqadd           v19.8h,  v18.8h, v19.8h
-        sqadd           v22.8h,  v3.8h,  v22.8h
-        sqrshrun        \d0\().8b,  v19.8h, #7
-        sqrshrun2       \d0\().16b, v22.8h, #7
-.endm
-
-.macro  vp8_epel8_v6_y2 d0, d1, s0, s1, s2, s3, s4, s5, s6
-        uxtl            \s0\().8h, \s0\().8b
-        uxtl            \s3\().8h, \s3\().8b
-        uxtl            \s6\().8h, \s6\().8b
-        uxtl            \s1\().8h, \s1\().8b
-        uxtl            \s4\().8h, \s4\().8b
-        uxtl            \s2\().8h, \s2\().8b
-        uxtl            \s5\().8h, \s5\().8b
-        mul             \s0\().8h, \s0\().8h, v0.h[0]
-        mul             v31.8h   , \s3\().8h, v0.h[3]
-        mul             \s3\().8h, \s3\().8h, v0.h[2]
-        mul             \s6\().8h, \s6\().8h, v0.h[5]
-
-        mls             \s0\().8h, \s1\().8h, v0.h[1]
-        mls             v31.8h   , \s4\().8h, v0.h[4]
-        mls             \s3\().8h, \s2\().8h, v0.h[1]
-        mls             \s6\().8h, \s5\().8h, v0.h[4]
-
-        mla             \s0\().8h, \s2\().8h, v0.h[2]
-        mla             v31.8h   , \s5\().8h, v0.h[5]
-        mla             \s3\().8h, \s1\().8h, v0.h[0]
-        mla             \s6\().8h, \s4\().8h, v0.h[3]
-        sqadd           v31.8h   , \s0\().8h, v31.8h
-        sqadd           \s6\().8h, \s3\().8h, \s6\().8h
-        sqrshrun        \d0\().8b, v31.8h,    #7
-        sqrshrun        \d1\().8b, \s6\().8h, #7
-.endm
-
-.macro  vp8_epel8_h4    d,   v0,   v1
-        ext             v22.8b, \v0\().8b,  \v1\().8b,  #1
-        uxtl            v19.8h, \v0\().8b
-        ext             v23.8b, \v0\().8b,  \v1\().8b,  #2
-        uxtl            v20.8h, v22.8b
-        ext             v25.8b, \v0\().8b,  \v1\().8b,  #3
-        uxtl            v22.8h, v23.8b
-        uxtl            v25.8h, v25.8b
-        mul             v20.8h, v20.8h, v0.h[2]
-        mul             v22.8h, v22.8h, v0.h[3]
-        mls             v20.8h, v19.8h, v0.h[1]
-        mls             v22.8h, v25.8h, v0.h[4]
-        sqadd           v22.8h, v20.8h, v22.8h
-        sqrshrun        \d\().8b, v22.8h, #7
-.endm
-
-.macro  vp8_epel8_v4_y2 d0, s0, s1, s2, s3, s4
-        uxtl            \s0\().8h,  \s0\().8b
-        uxtl            \s1\().8h,  \s1\().8b
-        uxtl            \s2\().8h,  \s2\().8b
-        uxtl            \s3\().8h,  \s3\().8b
-        uxtl            \s4\().8h,  \s4\().8b
-        mul             v21.8h,     \s1\().8h, v0.h[2]
-        mul             v23.8h,     \s2\().8h, v0.h[3]
-        mul             \s2\().8h,  \s2\().8h, v0.h[2]
-        mul             v22.8h,     \s3\().8h, v0.h[3]
-        mls             v21.8h,     \s0\().8h, v0.h[1]
-        mls             v23.8h,     \s3\().8h, v0.h[4]
-        mls             \s2\().8h,  \s1\().8h, v0.h[1]
-        mls             v22.8h,     \s4\().8h, v0.h[4]
-        sqadd           v21.8h,     v21.8h,    v23.8h
-        sqadd           \s2\().8h,  \s2\().8h, v22.8h
-        sqrshrun        \d0\().8b,  v21.8h,    #7
-        sqrshrun2       \d0\().16b, \s2\().8h, #7
-.endm
-
-
-// note: worst case sum of all 6-tap filter values * 255 is 0x7f80 so 16 bit
-// arithmetic can be used to apply filters
-const   subpel_filters, align=4
-        .short     0,   6, 123,  12,   1,   0,   0,   0
-        .short     2,  11, 108,  36,   8,   1,   0,   0
-        .short     0,   9,  93,  50,   6,   0,   0,   0
-        .short     3,  16,  77,  77,  16,   3,   0,   0
-        .short     0,   6,  50,  93,   9,   0,   0,   0
-        .short     1,   8,  36, 108,  11,   2,   0,   0
-        .short     0,   1,  12, 123,   6,   0,   0,   0
+// Unsigned filter magnitudes (index 0..7, 8 bytes/entry):
+//   6-tap signs: [+, -, +, +, -, +]   (f0, -f1, f2, f3, -f4, f5)
+//   4-tap signs:    [-, +, +, -]      (-f1, f2, f3, -f4)
+// Overflow proof (all phases 1..7, all uint8_t inputs 0..255):
+//   6-tap: A = f2*s2 + f0*s0 - f1*s1 in [-4080, +31365] c int16_t
+//          B = f3*s3 + f5*s5 - f4*s4 in [-4080, +31365] c int16_t
+//          A + B >= -8160 > -32768; positive saturation in sqadd(A, B) at +32767
+//          yields sqrshrun(+32767, #7) = 255 == av_clip_uint8((sum + 64) >> 7).
+//   4-tap: A = f2*s1 - f1*s0, B = f3*s2 - f4*s3 in [-4080, +31365] c int16_t.
+const   subpel_filters_u8, align=4
+        .byte     0,   0, 128,   0,   0,   0,   0,   0
+        .byte     0,   6, 123,  12,   1,   0,   0,   0
+        .byte     2,  11, 108,  36,   8,   1,   0,   0
+        .byte     0,   9,  93,  50,   6,   0,   0,   0
+        .byte     3,  16,  77,  77,  16,   3,   0,   0
+        .byte     0,   6,  50,  93,   9,   0,   0,   0
+        .byte     1,   8,  36, 108,  11,   2,   0,   0
+        .byte     0,   1,  12, 123,   6,   0,   0,   0
 endconst
+
+.macro  vp8_load_f6 ptr, f0, f1, f2, f3, f4, f5
+        ld1             {\f0\().8b}, [\ptr]
+        dup             \f1\().16b, \f0\().b[1]
+        dup             \f2\().16b, \f0\().b[2]
+        dup             \f3\().16b, \f0\().b[3]
+        dup             \f4\().16b, \f0\().b[4]
+        dup             \f5\().16b, \f0\().b[5]
+        dup             \f0\().16b, \f0\().b[0]
+.endm
+
+.macro  vp8_load_f4 ptr, f1, f2, f3, f4
+        ld1             {\f1\().8b}, [\ptr]
+        dup             \f2\().16b, \f1\().b[2]
+        dup             \f3\().16b, \f1\().b[3]
+        dup             \f4\().16b, \f1\().b[4]
+        dup             \f1\().16b, \f1\().b[1]
+.endm
+
+// 16-pixel horizontal 6-tap filter via 6 unaligned 16B loads [ptr+0..5] (21B total, 0 OOB)
+// Uses v0..v5 (fh[0..5]), scratch v26..v31. Zero ext ops -> shifts addressing to load pipes.
+.macro  vp8_epel16_h6_load dst, ptr
+        ldur            q30, [\ptr, #2]
+        ldur            q31, [\ptr, #3]
+        umull           v26.8h, v30.8b,  v2.8b
+        umull2          v27.8h, v30.16b, v2.16b
+        umull           v28.8h, v31.8b,  v3.8b
+        umull2          v29.8h, v31.16b, v3.16b
+        ldr             q30, [\ptr]
+        ldur            q31, [\ptr, #5]
+        umlal           v26.8h, v30.8b,  v0.8b
+        umlal2          v27.8h, v30.16b, v0.16b
+        umlal           v28.8h, v31.8b,  v5.8b
+        umlal2          v29.8h, v31.16b, v5.16b
+        ldur            q30, [\ptr, #1]
+        ldur            q31, [\ptr, #4]
+        umlsl           v26.8h, v30.8b,  v1.8b
+        umlsl2          v27.8h, v30.16b, v1.16b
+        umlsl           v28.8h, v31.8b,  v4.8b
+        umlsl2          v29.8h, v31.16b, v4.16b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqadd           v27.8h, v27.8h, v29.8h
+        sqrshrun        \dst\().8b,  v26.8h, #7
+        sqrshrun2       \dst\().16b, v27.8h, #7
+.endm
+
+// 8-pixel horizontal 6-tap filter via 6 unaligned 8B loads [ptr+0..5] (13B total, 0 OOB)
+// Uses v0..v5, scratch v26, v28, v30, v31. Output in dst.8b.
+.macro  vp8_epel8_h6_load dst, ptr
+        ldur            d30, [\ptr, #2]
+        ldur            d31, [\ptr, #3]
+        umull           v26.8h, v30.8b, v2.8b
+        umull           v28.8h, v31.8b, v3.8b
+        ldr             d30, [\ptr]
+        ldur            d31, [\ptr, #5]
+        umlal           v26.8h, v30.8b, v0.8b
+        umlal           v28.8h, v31.8b, v5.8b
+        ldur            d30, [\ptr, #1]
+        ldur            d31, [\ptr, #4]
+        umlsl           v26.8h, v30.8b, v1.8b
+        umlsl           v28.8h, v31.8b, v4.8b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqrshrun        \dst\().8b, v26.8h, #7
+.endm
+
+// 8-pixel horizontal 4-tap filter via 4 unaligned 8B loads [ptr+0..3] (11B total, 0 OOB)
+// Uses v1..v4, scratch v26, v28, v30, v31. Output in dst.8b.
+.macro  vp8_epel8_h4_load dst, ptr
+        ldur            d30, [\ptr, #1]
+        ldur            d31, [\ptr, #2]
+        umull           v26.8h, v30.8b, v2.8b
+        umull           v28.8h, v31.8b, v3.8b
+        ldr             d30, [\ptr]
+        ldur            d31, [\ptr, #3]
+        umlsl           v26.8h, v30.8b, v1.8b
+        umlsl           v28.8h, v31.8b, v4.8b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqrshrun        \dst\().8b, v26.8h, #7
+.endm
+
+// Packed 2-rows-at-once 4-pixel horizontal 6-tap filter via unaligned 4B loads (9B/row, 0 OOB)
+// Uses v0..v5, scratch v26, v28, v30, v31. Output: dst.8b = [row0 (4B) | row1 (4B)].
+.macro  vp8_epel4x2_h6_load dst, p0, p1
+        ldur            s30, [\p0, #2]
+        ldur            s31, [\p1, #2]
+        ins             v30.s[1], v31.s[0]
+        umull           v26.8h, v30.8b, v2.8b
+        ldur            s30, [\p0, #3]
+        ldur            s31, [\p1, #3]
+        ins             v30.s[1], v31.s[0]
+        umull           v28.8h, v30.8b, v3.8b
+        ldr             s30, [\p0]
+        ldr             s31, [\p1]
+        ins             v30.s[1], v31.s[0]
+        umlal           v26.8h, v30.8b, v0.8b
+        ldur            s30, [\p0, #5]
+        ldur            s31, [\p1, #5]
+        ins             v30.s[1], v31.s[0]
+        umlal           v28.8h, v30.8b, v5.8b
+        ldur            s30, [\p0, #1]
+        ldur            s31, [\p1, #1]
+        ins             v30.s[1], v31.s[0]
+        umlsl           v26.8h, v30.8b, v1.8b
+        ldur            s30, [\p0, #4]
+        ldur            s31, [\p1, #4]
+        ins             v30.s[1], v31.s[0]
+        umlsl           v28.8h, v30.8b, v4.8b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqrshrun        \dst\().8b, v26.8h, #7
+.endm
+
+// Single-row 4-pixel horizontal 6-tap filter via unaligned 4B loads (9B total, 0 OOB)
+.macro  vp8_epel4x1_h6_load dst, ptr
+        ldur            s30, [\ptr, #2]
+        ldur            s31, [\ptr, #3]
+        umull           v26.8h, v30.8b, v2.8b
+        umull           v28.8h, v31.8b, v3.8b
+        ldr             s30, [\ptr]
+        ldur            s31, [\ptr, #5]
+        umlal           v26.8h, v30.8b, v0.8b
+        umlal           v28.8h, v31.8b, v5.8b
+        ldur            s30, [\ptr, #1]
+        ldur            s31, [\ptr, #4]
+        umlsl           v26.8h, v30.8b, v1.8b
+        umlsl           v28.8h, v31.8b, v4.8b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqrshrun        \dst\().8b, v26.8h, #7
+.endm
+
+// Packed 2-rows-at-once 4-pixel horizontal 4-tap filter via unaligned 4B loads (7B/row, 0 OOB)
+.macro  vp8_epel4x2_h4_load dst, p0, p1
+        ldur            s30, [\p0, #1]
+        ldur            s31, [\p1, #1]
+        ins             v30.s[1], v31.s[0]
+        umull           v26.8h, v30.8b, v2.8b
+        ldur            s30, [\p0, #2]
+        ldur            s31, [\p1, #2]
+        ins             v30.s[1], v31.s[0]
+        umull           v28.8h, v30.8b, v3.8b
+        ldr             s30, [\p0]
+        ldr             s31, [\p1]
+        ins             v30.s[1], v31.s[0]
+        umlsl           v26.8h, v30.8b, v1.8b
+        ldur            s30, [\p0, #3]
+        ldur            s31, [\p1, #3]
+        ins             v30.s[1], v31.s[0]
+        umlsl           v28.8h, v30.8b, v4.8b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqrshrun        \dst\().8b, v26.8h, #7
+.endm
+
+// Single-row 4-pixel horizontal 4-tap filter via unaligned 4B loads (7B total, 0 OOB)
+.macro  vp8_epel4x1_h4_load dst, ptr
+        ldur            s30, [\ptr, #1]
+        ldur            s31, [\ptr, #2]
+        umull           v26.8h, v30.8b, v2.8b
+        umull           v28.8h, v31.8b, v3.8b
+        ldr             s30, [\ptr]
+        ldur            s31, [\ptr, #3]
+        umlsl           v26.8h, v30.8b, v1.8b
+        umlsl           v28.8h, v31.8b, v4.8b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqrshrun        \dst\().8b, v26.8h, #7
+.endm
+
+// 16-pixel vertical 6-tap filter: scratch v26..v29, output in dst.16b
+.macro  vp8_epel16_v6_u8 dst, r0, r1, r2, r3, r4, r5, f0, f1, f2, f3, f4, f5
+        umull           v26.8h, \r2\().8b,  \f2\().8b
+        umull2          v27.8h, \r2\().16b, \f2\().16b
+        umull           v28.8h, \r3\().8b,  \f3\().8b
+        umull2          v29.8h, \r3\().16b, \f3\().16b
+        umlal           v26.8h, \r0\().8b,  \f0\().8b
+        umlal2          v27.8h, \r0\().16b, \f0\().16b
+        umlal           v28.8h, \r5\().8b,  \f5\().8b
+        umlal2          v29.8h, \r5\().16b, \f5\().16b
+        umlsl           v26.8h, \r1\().8b,  \f1\().8b
+        umlsl2          v27.8h, \r1\().16b, \f1\().16b
+        umlsl           v28.8h, \r4\().8b,  \f4\().8b
+        umlsl2          v29.8h, \r4\().16b, \f4\().16b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqadd           v27.8h, v27.8h, v29.8h
+        sqrshrun        \dst\().8b,  v26.8h, #7
+        sqrshrun2       \dst\().16b, v27.8h, #7
+.endm
+
+// 8-pixel vertical 6-tap filter: scratch v26, v28, output in dst.8b
+.macro  vp8_epel8_v6_u8 dst, r0, r1, r2, r3, r4, r5, f0, f1, f2, f3, f4, f5
+        umull           v26.8h, \r2\().8b, \f2\().8b
+        umull           v28.8h, \r3\().8b, \f3\().8b
+        umlal           v26.8h, \r0\().8b, \f0\().8b
+        umlal           v28.8h, \r5\().8b, \f5\().8b
+        umlsl           v26.8h, \r1\().8b, \f1\().8b
+        umlsl           v28.8h, \r4\().8b, \f4\().8b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqrshrun        \dst\().8b, v26.8h, #7
+.endm
+
+// 8-pixel vertical 4-tap filter: scratch v26, v28, output in dst.8b
+.macro  vp8_epel8_v4_u8 dst, r0, r1, r2, r3, f1, f2, f3, f4
+        umull           v26.8h, \r1\().8b, \f2\().8b
+        umull           v28.8h, \r2\().8b, \f3\().8b
+        umlsl           v26.8h, \r0\().8b, \f1\().8b
+        umlsl           v28.8h, \r3\().8b, \f4\().8b
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqrshrun        \dst\().8b, v26.8h, #7
+.endm
+
+// ---------- Width 16 EPEL (NEON) ----------
+
+.macro  vp8_v16_step newreg, r0, r1, r2, r3, r4, r5
+        ldr             q\newreg, [x2]
+        add             x2,  x2,  x3
+        vp8_epel16_v6_u8 v30, v\r0, v\r1, v\r2, v\r3, v\r4, v\r5, v0, v1, v2, v3, v4, v5
+        str             q30, [x0]
+        add             x0,  x0,  x1
+.endm
 
 function ff_put_vp8_epel16_v6_neon, export=1
         sub             x2,  x2,  x3,  lsl #1
-
-        sxtw            x4,  w4
-        sxtw            x6,  w6
-        movrel          x17,  subpel_filters, -16
-        add             x6,  x17,  x6, lsl #4  // y
-        ld1             {v0.8h},     [x6]
+        movrel          x17, subpel_filters_u8
+        add             x6,  x17, w6,  uxtw #3
+        vp8_load_f6     x6,  v0, v1, v2, v3, v4, v5
+        ldr             q20, [x2]
+        add             x2,  x2,  x3
+        ldr             q21, [x2]
+        add             x2,  x2,  x3
+        ldr             q22, [x2]
+        add             x2,  x2,  x3
+        ldr             q23, [x2]
+        add             x2,  x2,  x3
+        ldr             q24, [x2]
+        add             x2,  x2,  x3
 1:
-        ld1             {v1.1d - v2.1d},    [x2], x3
-        ld1             {v3.1d - v4.1d},    [x2], x3
-        ld1             {v16.1d - v17.1d},  [x2], x3
-        ld1             {v18.1d - v19.1d},  [x2], x3
-        ld1             {v20.1d - v21.1d},  [x2], x3
-        ld1             {v22.1d - v23.1d},  [x2], x3
-        ld1             {v24.1d - v25.1d},  [x2]
-        sub             x2,  x2,  x3, lsl #2
-
-        vp8_epel8_v6_y2 v1, v3, v1, v3, v16, v18, v20, v22, v24
-        vp8_epel8_v6_y2 v2, v4, v2, v4, v17, v19, v21, v23, v25
-
-        st1             {v1.1d - v2.1d}, [x0], x1
-        st1             {v3.1d - v4.1d}, [x0], x1
-        subs            x4, x4, #2
+        vp8_v16_step    25, 20, 21, 22, 23, 24, 25
+        vp8_v16_step    20, 21, 22, 23, 24, 25, 20
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_v16_step    21, 22, 23, 24, 25, 20, 21
+        vp8_v16_step    22, 23, 24, 25, 20, 21, 22
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_v16_step    23, 24, 25, 20, 21, 22, 23
+        vp8_v16_step    24, 25, 20, 21, 22, 23, 24
+        subs            w4,  w4,  #2
         b.ne            1b
-
+9:
         ret
 endfunc
 
 function ff_put_vp8_epel16_h6_neon, export=1
         sub             x2,  x2,  #2
-        sxtw            x5,  w5 // x
-
-        // first pass (horizontal):
-        movrel          x17,  subpel_filters, -16
-        add             x5,  x17,  x5, lsl #4 // x
-        ld1             {v0.8h},  [x5]
+        movrel          x17, subpel_filters_u8
+        add             x5,  x17, w5,  uxtw #3
+        vp8_load_f6     x5,  v0, v1, v2, v3, v4, v5
+        subs            w4,  w4,  #2
+        b.lt            2f
 1:
-        ld1             {v1.16b, v2.16b}, [x2], x3
-        vp8_epel16_h6   v1, v1, v2
-        st1             {v1.16b}, [x0], x1
-
-        subs            w4, w4, #1
-        b.ne            1b
+        add             x8,  x2,  x3
+        vp8_epel16_h6_load v20, x2
+        add             x2,  x8,  x3
+        vp8_epel16_h6_load v21, x8
+        str             q20, [x0]
+        add             x0,  x0,  x1
+        str             q21, [x0]
+        add             x0,  x0,  x1
+        subs            w4,  w4,  #2
+        b.ge            1b
+2:
+        adds            w4,  w4,  #1
+        b.ne            9f
+        vp8_epel16_h6_load v20, x2
+        str             q20, [x0]
+9:
         ret
 endfunc
 
+.macro  vp8_hv16_preload dst
+        vp8_epel16_h6_load \dst, x2
+        add             x2,  x2,  x3
+.endm
 
+.macro  vp8_hv16_step newreg, r0, r1, r2, r3, r4, r5
+        vp8_epel16_h6_load v\newreg, x2
+        add             x2,  x2,  x3
+        vp8_epel16_v6_u8 v30, v\r0, v\r1, v\r2, v\r3, v\r4, v\r5, v6, v7, v16, v17, v18, v19
+        str             q30, [x0]
+        add             x0,  x0,  x1
+.endm
+
+// Fused 1-pass 16-wide h6v6: ZERO stack, ZERO callee-saved regs!
+// v0..v5 = fh[0..5], v6,v7,v16..v19 = fv[0..5], v20..v25 = 6-row H ring, v26..v31 = scratch
 function ff_put_vp8_epel16_h6v6_neon, export=1
         sub             x2,  x2,  x3,  lsl #1
         sub             x2,  x2,  #2
-
-        // first pass (horizontal):
-        movrel          x17,  subpel_filters, -16
-        sxtw            x5,  w5 // x
-        add             x16,  x17,  x5, lsl #4 // x
-        sub             sp,  sp,  #336+16
-        ld1             {v0.8h},  [x16]
-        add             x7,  sp,  #15
-        sxtw            x4,  w4
-        add             x16, x4, #5   // h
-        bic             x7,  x7,  #15
+        movrel          x17, subpel_filters_u8
+        add             x5,  x17, w5,  uxtw #3
+        add             x6,  x17, w6,  uxtw #3
+        vp8_load_f6     x5,  v0, v1, v2, v3, v4, v5
+        vp8_load_f6     x6,  v6, v7, v16, v17, v18, v19
+        vp8_hv16_preload v20
+        vp8_hv16_preload v21
+        vp8_hv16_preload v22
+        vp8_hv16_preload v23
+        vp8_hv16_preload v24
 1:
-        ld1             {v1.16b, v2.16b}, [x2], x3
-        vp8_epel16_h6   v1, v1, v2
-        st1             {v1.16b}, [x7], #16
-        subs            x16, x16, #1
+        vp8_hv16_step   25, 20, 21, 22, 23, 24, 25
+        vp8_hv16_step   20, 21, 22, 23, 24, 25, 20
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_hv16_step   21, 22, 23, 24, 25, 20, 21
+        vp8_hv16_step   22, 23, 24, 25, 20, 21, 22
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_hv16_step   23, 24, 25, 20, 21, 22, 23
+        vp8_hv16_step   24, 25, 20, 21, 22, 23, 24
+        subs            w4,  w4,  #2
         b.ne            1b
-
-
-        // second pass (vertical):
-        sxtw            x6,  w6
-        add             x6,  x17,  x6, lsl #4  // y
-        add             x7,  sp,  #15
-        ld1             {v0.8h},     [x6]
-        bic             x7,  x7,  #15
-2:
-        ld1             {v1.8b - v4.8b},    [x7], #32
-        ld1             {v16.8b - v19.8b},  [x7], #32
-        ld1             {v20.8b - v23.8b},  [x7], #32
-        ld1             {v24.8b - v25.8b},  [x7]
-        sub             x7,  x7,  #64
-
-        vp8_epel8_v6_y2 v1, v3, v1, v3, v16, v18, v20, v22, v24
-        vp8_epel8_v6_y2 v2, v4, v2, v4, v17, v19, v21, v23, v25
-        trn1            v1.2d, v1.2d, v2.2d
-        trn1            v3.2d, v3.2d, v4.2d
-
-        st1             {v1.16b}, [x0], x1
-        st1             {v3.16b}, [x0], x1
-        subs            x4, x4, #2
-        b.ne            2b
-
-        add             sp,  sp,  #336+16
+9:
         ret
 endfunc
 
+// ---------- Width 8 EPEL (NEON) ----------
+
+.macro  vp8_v8_6_step newreg, r0, r1, r2, r3, r4, r5
+        ldr             d\newreg, [x2]
+        add             x2,  x2,  x3
+        vp8_epel8_v6_u8 v30, v\r0, v\r1, v\r2, v\r3, v\r4, v\r5, v0, v1, v2, v3, v4, v5
+        str             d30, [x0]
+        add             x0,  x0,  x1
+.endm
+
 function ff_put_vp8_epel8_v6_neon, export=1
         sub             x2,  x2,  x3,  lsl #1
-
-        movrel          x7,  subpel_filters, -16
-        add             x6,  x7,  w6, uxtw #4
-        ld1             {v0.8h},  [x6]
+        movrel          x7,  subpel_filters_u8
+        add             x6,  x7,  w6,  uxtw #3
+        vp8_load_f6     x6,  v0, v1, v2, v3, v4, v5
+        ldr             d20, [x2]
+        add             x2,  x2,  x3
+        ldr             d21, [x2]
+        add             x2,  x2,  x3
+        ldr             d22, [x2]
+        add             x2,  x2,  x3
+        ldr             d23, [x2]
+        add             x2,  x2,  x3
+        ldr             d24, [x2]
+        add             x2,  x2,  x3
 1:
-        ld1             {v2.8b},  [x2], x3
-        ld1             {v3.8b},  [x2], x3
-        ld1             {v4.8b},  [x2], x3
-        ld1             {v5.8b},  [x2], x3
-        ld1             {v6.8b},  [x2], x3
-        ld1             {v7.8b},  [x2], x3
-        ld1             {v28.8b}, [x2]
-
-        sub             x2,  x2,  x3,  lsl #2
-
-        vp8_epel8_v6_y2 v2, v3, v2, v3, v4, v5, v6, v7, v28
-
-        st1             {v2.8b}, [x0], x1
-        st1             {v3.8b}, [x0], x1
+        vp8_v8_6_step   25, 20, 21, 22, 23, 24, 25
+        vp8_v8_6_step   20, 21, 22, 23, 24, 25, 20
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_v8_6_step   21, 22, 23, 24, 25, 20, 21
+        vp8_v8_6_step   22, 23, 24, 25, 20, 21, 22
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_v8_6_step   23, 24, 25, 20, 21, 22, 23
+        vp8_v8_6_step   24, 25, 20, 21, 22, 23, 24
         subs            w4,  w4,  #2
         b.ne            1b
-
+9:
         ret
 endfunc
 
 function ff_put_vp8_epel8_h6_neon, export=1
         sub             x2,  x2,  #2
-
-        movrel          x7,  subpel_filters, -16
-        add             x5,  x7,  w5, uxtw #4
-        ld1             {v0.8h},        [x5]
+        movrel          x7,  subpel_filters_u8
+        add             x5,  x7,  w5,  uxtw #3
+        vp8_load_f6     x5,  v0, v1, v2, v3, v4, v5
+        subs            w4,  w4,  #2
+        b.lt            2f
 1:
-        ld1             {v2.8b, v3.8b}, [x2], x3
-
-        vp8_epel8_h6    v2,  v2,  v3
-
-        st1             {v2.8b}, [x0], x1
-        subs            w4,  w4,  #1
-        b.ne            1b
-
+        add             x8,  x2,  x3
+        vp8_epel8_h6_load v20, x2
+        add             x2,  x8,  x3
+        vp8_epel8_h6_load v21, x8
+        str             d20, [x0]
+        add             x0,  x0,  x1
+        str             d21, [x0]
+        add             x0,  x0,  x1
+        subs            w4,  w4,  #2
+        b.ge            1b
+2:
+        adds            w4,  w4,  #1
+        b.ne            9f
+        vp8_epel8_h6_load v20, x2
+        str             d20, [x0]
+9:
         ret
 endfunc
+
+.macro  vp8_hv8_h6_preload dst
+        vp8_epel8_h6_load \dst, x2
+        add             x2,  x2,  x3
+.endm
+
+.macro  vp8_hv8_h4_preload dst
+        vp8_epel8_h4_load \dst, x2
+        add             x2,  x2,  x3
+.endm
+
+.macro  vp8_hv8_h6v6_step newreg, r0, r1, r2, r3, r4, r5
+        vp8_epel8_h6_load v\newreg, x2
+        add             x2,  x2,  x3
+        vp8_epel8_v6_u8 v30, v\r0, v\r1, v\r2, v\r3, v\r4, v\r5, v6, v7, v16, v17, v18, v19
+        str             d30, [x0]
+        add             x0,  x0,  x1
+.endm
 
 function ff_put_vp8_epel8_h6v6_neon, export=1
         sub             x2,  x2,  x3,  lsl #1
         sub             x2,  x2,  #2
-        sxtw            x4,  w4
-
-        // first pass (horizontal):
-        movrel          x17,  subpel_filters, -16
-        sxtw            x5,  w5
-        add             x5,  x17,  x5, lsl #4 // x
-        sub             sp,  sp,  #168+16
-        ld1             {v0.8h},  [x5]
-        add             x7,  sp,  #15
-        add             x16, x4,  #5   // h
-        bic             x7,  x7,  #15
+        movrel          x17, subpel_filters_u8
+        add             x5,  x17, w5,  uxtw #3
+        add             x6,  x17, w6,  uxtw #3
+        vp8_load_f6     x5,  v0, v1, v2, v3, v4, v5
+        vp8_load_f6     x6,  v6, v7, v16, v17, v18, v19
+        vp8_hv8_h6_preload v20
+        vp8_hv8_h6_preload v21
+        vp8_hv8_h6_preload v22
+        vp8_hv8_h6_preload v23
+        vp8_hv8_h6_preload v24
 1:
-        ld1             {v1.8b, v2.8b}, [x2], x3
-
-        vp8_epel8_h6    v1, v1, v2
-
-        st1             {v1.8b}, [x7], #8
-        subs            x16, x16, #1
+        vp8_hv8_h6v6_step 25, 20, 21, 22, 23, 24, 25
+        vp8_hv8_h6v6_step 20, 21, 22, 23, 24, 25, 20
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_hv8_h6v6_step 21, 22, 23, 24, 25, 20, 21
+        vp8_hv8_h6v6_step 22, 23, 24, 25, 20, 21, 22
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_hv8_h6v6_step 23, 24, 25, 20, 21, 22, 23
+        vp8_hv8_h6v6_step 24, 25, 20, 21, 22, 23, 24
+        subs            w4,  w4,  #2
         b.ne            1b
-
-        // second pass (vertical):
-        sxtw            x6,  w6
-        add             x6,  x17,  x6, lsl #4  // y
-        add             x7,  sp,   #15
-        ld1             {v0.8h},   [x6]
-        bic             x7,  x7,   #15
-2:
-        ld1             {v1.8b - v4.8b}, [x7], #32
-        ld1             {v5.8b - v7.8b}, [x7]
-
-        sub             x7,  x7,  #16
-
-        vp8_epel8_v6_y2 v1, v2, v1, v2, v3, v4, v5, v6, v7
-
-        st1             {v1.8b}, [x0], x1
-        st1             {v2.8b}, [x0], x1
-        subs            x4, x4, #2
-        b.ne            2b
-
-        add             sp,  sp,  #168+16
+9:
         ret
 endfunc
 
+.macro  vp8_v8_4_step newreg, r0, r1, r2, r3
+        ldr             d\newreg, [x2]
+        add             x2,  x2,  x3
+        vp8_epel8_v4_u8 v30, v\r0, v\r1, v\r2, v\r3, v1, v2, v3, v4
+        str             d30, [x0]
+        add             x0,  x0,  x1
+.endm
+
 function ff_put_vp8_epel8_v4_neon, export=1
         sub             x2,  x2,  x3
-
-        movrel          x7,  subpel_filters, -16
-        add             x6,  x7,  w6, uxtw #4
-        ld1             {v0.8h},     [x6]
+        movrel          x7,  subpel_filters_u8
+        add             x6,  x7,  w6,  uxtw #3
+        vp8_load_f4     x6,  v1, v2, v3, v4
+        ldr             d20, [x2]
+        add             x2,  x2,  x3
+        ldr             d21, [x2]
+        add             x2,  x2,  x3
+        ldr             d22, [x2]
+        add             x2,  x2,  x3
 1:
-        ld1             {v2.8b},     [x2], x3
-        ld1             {v3.8b},     [x2], x3
-        ld1             {v4.8b},     [x2], x3
-        ld1             {v5.8b},     [x2], x3
-        ld1             {v6.8b},     [x2]
-        sub             x2,  x2,  x3,  lsl #1
-
-        vp8_epel8_v4_y2 v2, v2, v3, v4, v5, v6
-
-        st1             {v2.d}[0], [x0], x1
-        st1             {v2.d}[1], [x0], x1
+        vp8_v8_4_step   23, 20, 21, 22, 23
+        vp8_v8_4_step   20, 21, 22, 23, 20
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_v8_4_step   21, 22, 23, 20, 21
+        vp8_v8_4_step   22, 23, 20, 21, 22
         subs            w4,  w4,  #2
         b.ne            1b
-
+9:
         ret
 endfunc
 
 function ff_put_vp8_epel8_h4_neon, export=1
         sub             x2,  x2,  #1
-
-        movrel          x7,  subpel_filters, -16
-        add             x5,  x7,  w5, uxtw #4
-        ld1             {v0.8h},       [x5]
+        movrel          x7,  subpel_filters_u8
+        add             x5,  x7,  w5,  uxtw #3
+        vp8_load_f4     x5,  v1, v2, v3, v4
+        subs            w4,  w4,  #2
+        b.lt            2f
 1:
-        ld1             {v2.8b,v3.8b}, [x2], x3
-
-        vp8_epel8_h4    v2,  v2,  v3
-
-        st1             {v2.8b}, [x0], x1
-        subs            w4,  w4,  #1
-        b.ne            1b
-
+        add             x8,  x2,  x3
+        vp8_epel8_h4_load v20, x2
+        add             x2,  x8,  x3
+        vp8_epel8_h4_load v21, x8
+        str             d20, [x0]
+        add             x0,  x0,  x1
+        str             d21, [x0]
+        add             x0,  x0,  x1
+        subs            w4,  w4,  #2
+        b.ge            1b
+2:
+        adds            w4,  w4,  #1
+        b.ne            9f
+        vp8_epel8_h4_load v20, x2
+        str             d20, [x0]
+9:
         ret
 endfunc
+
+.macro  vp8_hv8_h4v6_step newreg, r0, r1, r2, r3, r4, r5
+        vp8_epel8_h4_load v\newreg, x2
+        add             x2,  x2,  x3
+        vp8_epel8_v6_u8 v30, v\r0, v\r1, v\r2, v\r3, v\r4, v\r5, v6, v7, v16, v17, v18, v19
+        str             d30, [x0]
+        add             x0,  x0,  x1
+.endm
 
 function ff_put_vp8_epel8_h4v6_neon, export=1
         sub             x2,  x2,  x3,  lsl #1
         sub             x2,  x2,  #1
-        sxtw            x4,  w4
-
-        // first pass (horizontal):
-        movrel          x17,  subpel_filters, -16
-        sxtw            x5,  w5
-        add             x5,  x17,  x5, lsl #4 // x
-        sub             sp,  sp,  #168+16
-        ld1             {v0.8h},  [x5]
-        add             x7,  sp,  #15
-        add             x16, x4, #5   // h
-        bic             x7,  x7,  #15
+        movrel          x17, subpel_filters_u8
+        add             x5,  x17, w5,  uxtw #3
+        add             x6,  x17, w6,  uxtw #3
+        vp8_load_f4     x5,  v1, v2, v3, v4
+        vp8_load_f6     x6,  v6, v7, v16, v17, v18, v19
+        vp8_hv8_h4_preload v20
+        vp8_hv8_h4_preload v21
+        vp8_hv8_h4_preload v22
+        vp8_hv8_h4_preload v23
+        vp8_hv8_h4_preload v24
 1:
-        ld1             {v1.8b, v2.8b}, [x2], x3
-
-        vp8_epel8_h4    v1, v1, v2
-
-        st1             {v1.8b}, [x7], #8
-        subs            x16, x16, #1
+        vp8_hv8_h4v6_step 25, 20, 21, 22, 23, 24, 25
+        vp8_hv8_h4v6_step 20, 21, 22, 23, 24, 25, 20
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_hv8_h4v6_step 21, 22, 23, 24, 25, 20, 21
+        vp8_hv8_h4v6_step 22, 23, 24, 25, 20, 21, 22
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_hv8_h4v6_step 23, 24, 25, 20, 21, 22, 23
+        vp8_hv8_h4v6_step 24, 25, 20, 21, 22, 23, 24
+        subs            w4,  w4,  #2
         b.ne            1b
-
-        // second pass (vertical):
-        sxtw            x6,  w6
-        add             x6,  x17,  x6, lsl #4  // y
-        add             x7,  sp,   #15
-        ld1             {v0.8h},   [x6]
-        bic             x7,  x7,   #15
-2:
-        ld1             {v1.8b - v4.8b}, [x7], #32
-        ld1             {v5.8b - v7.8b}, [x7]
-
-        sub             x7,  x7,  #16
-
-        vp8_epel8_v6_y2 v1, v2, v1, v2, v3, v4, v5, v6, v7
-
-        st1             {v1.8b}, [x0], x1
-        st1             {v2.8b}, [x0], x1
-        subs            x4, x4, #2
-        b.ne            2b
-
-        add             sp,  sp,  #168+16
+9:
         ret
 endfunc
+
+.macro  vp8_hv8_h4v4_step newreg, r0, r1, r2, r3
+        vp8_epel8_h4_load v\newreg, x2
+        add             x2,  x2,  x3
+        vp8_epel8_v4_u8 v30, v\r0, v\r1, v\r2, v\r3, v7, v16, v17, v18
+        str             d30, [x0]
+        add             x0,  x0,  x1
+.endm
 
 function ff_put_vp8_epel8_h4v4_neon, export=1
         sub             x2,  x2,  x3
         sub             x2,  x2,  #1
-        sxtw            x4,  w4
-
-
-        // first pass (horizontal):
-        movrel          x17,  subpel_filters, -16
-        sxtw            x5,  w5
-        add             x5,  x17,  x5, lsl #4 // x
-        sub             sp,  sp,  #168+16
-        ld1             {v0.8h},  [x5]
-        add             x7,  sp,  #15
-        add             x16, x4, #3   // h
-        bic             x7,  x7,  #15
+        movrel          x17, subpel_filters_u8
+        add             x5,  x17, w5,  uxtw #3
+        add             x6,  x17, w6,  uxtw #3
+        vp8_load_f4     x5,  v1, v2, v3, v4
+        vp8_load_f4     x6,  v7, v16, v17, v18
+        vp8_hv8_h4_preload v20
+        vp8_hv8_h4_preload v21
+        vp8_hv8_h4_preload v22
 1:
-        ld1             {v1.8b, v2.8b}, [x2], x3
-
-        vp8_epel8_h4    v1, v1, v2
-
-        st1             {v1.8b}, [x7], #8
-        subs            x16, x16, #1
+        vp8_hv8_h4v4_step 23, 20, 21, 22, 23
+        vp8_hv8_h4v4_step 20, 21, 22, 23, 20
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_hv8_h4v4_step 21, 22, 23, 20, 21
+        vp8_hv8_h4v4_step 22, 23, 20, 21, 22
+        subs            w4,  w4,  #2
         b.ne            1b
-
-        // second pass (vertical):
-        sxtw            x6,  w6
-        add             x6,  x17,  x6, lsl #4  // y
-        add             x7,  sp,   #15
-        ld1             {v0.8h},   [x6]
-        bic             x7,  x7,   #15
-2:
-        ld1             {v1.8b - v2.8b}, [x7], #16
-        ld1             {v3.8b - v5.8b}, [x7]
-
-        vp8_epel8_v4_y2 v1, v1, v2, v3, v4, v5
-
-        st1             {v1.d}[0], [x0], x1
-        st1             {v1.d}[1], [x0], x1
-        subs            x4, x4, #2
-        b.ne            2b
-
-        add             sp,  sp,  #168+16
+9:
         ret
 endfunc
+
+.macro  vp8_hv8_h6v4_step newreg, r0, r1, r2, r3
+        vp8_epel8_h6_load v\newreg, x2
+        add             x2,  x2,  x3
+        vp8_epel8_v4_u8 v30, v\r0, v\r1, v\r2, v\r3, v7, v16, v17, v18
+        str             d30, [x0]
+        add             x0,  x0,  x1
+.endm
 
 function ff_put_vp8_epel8_h6v4_neon, export=1
         sub             x2,  x2,  x3
         sub             x2,  x2,  #2
-        sxtw            x4,  w4
-
-
-        // first pass (horizontal):
-        movrel          x17,  subpel_filters, -16
-        sxtw            x5,  w5
-        add             x5,  x17,  x5, lsl #4 // x
-        sub             sp,  sp,  #168+16
-        ld1             {v0.8h},  [x5]
-        add             x7,  sp,  #15
-        add             x16, x4, #3   // h
-        bic             x7,  x7,  #15
+        movrel          x17, subpel_filters_u8
+        add             x5,  x17, w5,  uxtw #3
+        add             x6,  x17, w6,  uxtw #3
+        vp8_load_f6     x5,  v0, v1, v2, v3, v4, v5
+        vp8_load_f4     x6,  v7, v16, v17, v18
+        vp8_hv8_h6_preload v20
+        vp8_hv8_h6_preload v21
+        vp8_hv8_h6_preload v22
 1:
-        ld1             {v1.8b, v2.8b}, [x2], x3
-
-        vp8_epel8_h6    v1, v1, v2
-
-        st1             {v1.8b}, [x7], #8
-        subs            x16, x16, #1
+        vp8_hv8_h6v4_step 23, 20, 21, 22, 23
+        vp8_hv8_h6v4_step 20, 21, 22, 23, 20
+        subs            w4,  w4,  #2
+        b.eq            9f
+        vp8_hv8_h6v4_step 21, 22, 23, 20, 21
+        vp8_hv8_h6v4_step 22, 23, 20, 21, 22
+        subs            w4,  w4,  #2
         b.ne            1b
-
-        // second pass (vertical):
-        sxtw            x6,  w6
-        add             x6,  x17,  x6, lsl #4  // y
-        add             x7,  sp,   #15
-        ld1             {v0.8h},   [x6]
-        bic             x7,  x7,   #15
-2:
-        ld1             {v1.8b - v2.8b}, [x7], #16
-        ld1             {v3.8b - v5.8b}, [x7]
-
-        vp8_epel8_v4_y2 v1, v1, v2, v3, v4, v5
-
-        st1             {v1.d}[0], [x0], x1
-        st1             {v1.d}[1], [x0], x1
-        subs            x4, x4, #2
-        b.ne            2b
-
-        add             sp,  sp,  #168+16
+9:
         ret
 endfunc
 
+// ---------- Width 4 EPEL (NEON) ----------
+
+// Packed 2-rows-at-once 4-wide v6: loads h+5 rows total (zero rewinds, zero uxtl!)
 function ff_put_vp8_epel4_v6_neon, export=1
         sub             x2,  x2,  x3,  lsl #1
-
-        movrel          x7,  subpel_filters, -16
-        add             x6,  x7,  w6, uxtw #4
-        ld1             {v0.8h},    [x6]
+        movrel          x7,  subpel_filters_u8
+        add             x6,  x7,  w6,  uxtw #3
+        vp8_load_f6     x6,  v0, v1, v2, v3, v4, v5
+        ldr             s16, [x2]
+        add             x2,  x2,  x3
+        ldr             s17, [x2]
+        add             x2,  x2,  x3
+        ldr             s18, [x2]
+        add             x2,  x2,  x3
+        ldr             s19, [x2]
+        add             x2,  x2,  x3
+        ldr             s20, [x2]
+        add             x2,  x2,  x3
+        ins             v16.s[1], v18.s[0]
+        ins             v17.s[1], v19.s[0]
+        ins             v18.s[1], v20.s[0]
 1:
-        ld1r            {v2.2s},    [x2], x3
-        ld1r            {v3.2s},    [x2], x3
-        ld1r            {v4.2s},    [x2], x3
-        ld1r            {v5.2s},    [x2], x3
-        ld1r            {v6.2s},    [x2], x3
-        ld1r            {v7.2s},    [x2], x3
-        ld1r            {v28.2s},   [x2]
-        sub             x2,  x2,  x3,  lsl #2
-        ld1             {v2.s}[1],  [x2], x3
-        ld1             {v3.s}[1],  [x2], x3
-        ld1             {v4.s}[1],  [x2], x3
-        ld1             {v5.s}[1],  [x2], x3
-        ld1             {v6.s}[1],  [x2], x3
-        ld1             {v7.s}[1],  [x2], x3
-        ld1             {v28.s}[1], [x2]
-        sub             x2,  x2,  x3,  lsl #2
-
-        vp8_epel8_v6_y2 v2, v3, v2, v3, v4, v5, v6, v7, v28
-
-        st1             {v2.s}[0],  [x0], x1
-        st1             {v3.s}[0],  [x0], x1
-        st1             {v2.s}[1],  [x0], x1
-        st1             {v3.s}[1],  [x0], x1
+        ldr             s21, [x2]
+        add             x2,  x2,  x3
+        ldr             s22, [x2]
+        add             x2,  x2,  x3
+        ldr             s23, [x2]
+        add             x2,  x2,  x3
+        ldr             s24, [x2]
+        add             x2,  x2,  x3
+        ins             v19.s[1], v21.s[0]
+        ins             v20.s[1], v22.s[0]
+        ins             v21.s[1], v23.s[0]
+        ins             v22.s[1], v24.s[0]
+        vp8_epel8_v6_u8 v30, v16, v17, v18, v19, v20, v21, v0, v1, v2, v3, v4, v5
+        vp8_epel8_v6_u8 v31, v17, v18, v19, v20, v21, v22, v0, v1, v2, v3, v4, v5
+        st1             {v30.s}[0], [x0], x1
+        st1             {v31.s}[0], [x0], x1
+        st1             {v30.s}[1], [x0], x1
+        st1             {v31.s}[1], [x0], x1
         subs            w4,  w4,  #4
-        b.ne            1b
-
+        b.eq            9f
+        mov             v16.16b, v20.16b
+        mov             v17.16b, v21.16b
+        mov             v18.16b, v22.16b
+        mov             v19.16b, v23.16b
+        mov             v20.16b, v24.16b
+        b               1b
+9:
         ret
 endfunc
 
 function ff_put_vp8_epel4_h6_neon, export=1
         sub             x2,  x2,  #2
-
-        movrel          x7,  subpel_filters, -16
-        add             x5,  x7,  w5, uxtw #4
-        ld1             {v0.8h},       [x5]
+        movrel          x7,  subpel_filters_u8
+        add             x5,  x7,  w5,  uxtw #3
+        vp8_load_f6     x5,  v0, v1, v2, v3, v4, v5
+        subs            w4,  w4,  #2
+        b.lt            2f
 1:
-        ld1             {v2.8b,v3.8b}, [x2], x3
-        vp8_epel8_h6    v2,  v2,  v3
-        st1             {v2.s}[0], [x0], x1
-        subs            w4,  w4,  #1
-        b.ne            1b
-
-        ret
-endfunc
-
-function ff_put_vp8_epel4_h6v6_neon, export=1
-        sub             x2,  x2,  x3,  lsl #1
-        sub             x2,  x2,  #2
-
-        movrel          x7,  subpel_filters, -16
-        add             x5,  x7,  w5, uxtw #4
-        ld1             {v0.8h},       [x5]
-
-        sub             sp,  sp,  #52
-        add             w8,  w4,  #5
-        mov             x9,  sp
-1:
-        ld1             {v2.8b,v3.8b}, [x2], x3
-        vp8_epel8_h6    v2,  v2,  v3
-        st1             {v2.s}[0],     [x9], #4
-        subs            w8,  w8,  #1
-        b.ne            1b
-
-        add             x6,  x7,  w6, uxtw #4
-        ld1             {v0.8h},       [x6]
-        mov             x9,  sp
+        add             x8,  x2,  x3
+        vp8_epel4x2_h6_load v20, x2, x8
+        add             x2,  x8,  x3
+        st1             {v20.s}[0], [x0], x1
+        st1             {v20.s}[1], [x0], x1
+        subs            w4,  w4,  #2
+        b.ge            1b
 2:
-        ld1             {v2.8b,v3.8b}, [x9], #16
-        ld1             {v6.8b},       [x9], #8
-        ld1r            {v28.2s},      [x9]
-        sub             x9,  x9,  #16
-        ld1             {v4.8b,v5.8b}, [x9], #16
-        ld1             {v7.8b},       [x9], #8
-        ld1             {v28.s}[1],    [x9]
-        sub             x9,  x9,  #16
-        trn1            v1.2s, v2.2s, v4.2s
-        trn2            v4.2s, v2.2s, v4.2s
-        trn1            v2.2s, v3.2s, v5.2s
-        trn2            v5.2s, v3.2s, v5.2s
-        trn1            v3.2s, v6.2s, v7.2s
-        trn2            v7.2s, v6.2s, v7.2s
-        vp8_epel8_v6_y2 v2, v3, v1, v4, v2, v5, v3, v7, v28
-        st1             {v2.s}[0],  [x0], x1
-        st1             {v3.s}[0],  [x0], x1
-        st1             {v2.s}[1],  [x0], x1
-        st1             {v3.s}[1],  [x0], x1
-        subs            w4,  w4,  #4
-        b.ne            2b
-
-        add             sp,  sp,  #52
+        adds            w4,  w4,  #1
+        b.ne            9f
+        vp8_epel4x1_h6_load v20, x2
+        str             s20, [x0]
+9:
         ret
 endfunc
 
-function ff_put_vp8_epel4_h4v6_neon, export=1
+// Packed 2-rows-at-once fused 4-wide h*v6 (w4 multiple of 4, zero stack, zero callee-saved)
+.macro  def_vp8_epel4_hv6_neon hname, hsub, hload2, hload1, loadf
+function ff_put_vp8_epel4_\hname\()v6_neon, export=1
         sub             x2,  x2,  x3,  lsl #1
-        sub             x2,  x2,  #1
-
-        movrel          x7,  subpel_filters, -16
-        add             x5,  x7,  w5, uxtw #4
-        ld1             {v0.8h},       [x5]
-
-        sub             sp,  sp,  #52
-        add             w8,  w4,  #5
-        mov             x9,  sp
+        sub             x2,  x2,  #\hsub
+        movrel          x17, subpel_filters_u8
+        add             x5,  x17, w5,  uxtw #3
+        add             x6,  x17, w6,  uxtw #3
+        \loadf
+        vp8_load_f6     x6,  v6, v7, v16, v17, v18, v19
+        add             x8,  x2,  x3
+        \hload2         v20, x2,  x8
+        add             x2,  x8,  x3
+        add             x8,  x2,  x3
+        \hload2         v21, x2,  x8
+        add             x2,  x8,  x3
+        \hload1         v22, x2
+        add             x2,  x2,  x3
+        trn1            v23.2s, v20.2s, v21.2s
+        trn2            v24.2s, v20.2s, v21.2s
+        trn1            v25.2s, v21.2s, v22.2s
+        ext             v20.8b, v21.8b, v21.8b, #4
+        mov             v21.8b, v22.8b
 1:
-        ld1             {v2.8b},       [x2], x3
-        vp8_epel8_h4    v2,  v2,  v2
-        st1             {v2.s}[0],     [x9], #4
-        subs            w8,  w8,  #1
-        b.ne            1b
-
-        add             x6,  x7,  w6, uxtw #4
-        ld1             {v0.8h},       [x6]
-        mov             x9,  sp
-2:
-        ld1             {v2.8b,v3.8b}, [x9], #16
-        ld1             {v6.8b},       [x9], #8
-        ld1r            {v28.2s},      [x9]
-        sub             x9,  x9,  #16
-        ld1             {v4.8b,v5.8b}, [x9], #16
-        ld1             {v7.8b},       [x9], #8
-        ld1             {v28.s}[1],    [x9]
-        sub             x9,  x9,  #16
-        trn1            v1.2s, v2.2s, v4.2s
-        trn2            v4.2s, v2.2s, v4.2s
-        trn1            v2.2s, v3.2s, v5.2s
-        trn2            v5.2s, v3.2s, v5.2s
-        trn1            v3.2s, v6.2s, v7.2s
-        trn2            v7.2s, v6.2s, v7.2s
-        vp8_epel8_v6_y2 v2, v3, v1, v4, v2, v5, v3, v7, v28
-        st1             {v2.s}[0],  [x0], x1
-        st1             {v3.s}[0],  [x0], x1
-        st1             {v2.s}[1],  [x0], x1
-        st1             {v3.s}[1],  [x0], x1
+        add             x8,  x2,  x3
+        \hload2         v22, x2,  x8
+        add             x2,  x8,  x3
+        add             x8,  x2,  x3
+        \hload2         v27, x2,  x8
+        add             x2,  x8,  x3
+        ins             v20.s[1], v22.s[0]
+        ins             v21.s[1], v22.s[1]
+        trn1            v29.2s, v22.2s, v27.2s
+        trn2            v22.2s, v22.2s, v27.2s
+        vp8_epel8_v6_u8 v30, v23, v24, v25, v20, v21, v29, v6, v7, v16, v17, v18, v19
+        vp8_epel8_v6_u8 v31, v24, v25, v20, v21, v29, v22, v6, v7, v16, v17, v18, v19
+        st1             {v30.s}[0], [x0], x1
+        st1             {v31.s}[0], [x0], x1
+        st1             {v30.s}[1], [x0], x1
+        st1             {v31.s}[1], [x0], x1
         subs            w4,  w4,  #4
-        b.ne            2b
-
-        add             sp,  sp,  #52
+        b.eq            9f
+        mov             v23.8b, v21.8b
+        mov             v24.8b, v29.8b
+        mov             v25.8b, v22.8b
+        mov             v20.8b, v27.8b
+        ext             v21.8b, v27.8b, v27.8b, #4
+        b               1b
+9:
         ret
 endfunc
+.endm
 
-function ff_put_vp8_epel4_h6v4_neon, export=1
+// Packed 2-rows-at-once fused 4-wide h*v4 (w4 multiple of 4, zero stack, zero callee-saved)
+.macro  def_vp8_epel4_hv4_neon hname, hsub, hload2, hload1, loadf
+function ff_put_vp8_epel4_\hname\()v4_neon, export=1
         sub             x2,  x2,  x3
-        sub             x2,  x2,  #2
-
-        movrel          x7,  subpel_filters, -16
-        add             x5,  x7,  w5, uxtw #4
-        ld1             {v0.8h},       [x5]
-
-        sub             sp,  sp,  #44
-        add             w8,  w4,  #3
-        mov             x9,  sp
+        sub             x2,  x2,  #\hsub
+        movrel          x17, subpel_filters_u8
+        add             x5,  x17, w5,  uxtw #3
+        add             x6,  x17, w6,  uxtw #3
+        \loadf
+        vp8_load_f4     x6,  v7, v16, v17, v18
+        add             x8,  x2,  x3
+        \hload2         v20, x2,  x8
+        add             x2,  x8,  x3
+        \hload1         v21, x2
+        add             x2,  x2,  x3
+        trn1            v23.2s, v20.2s, v21.2s
+        ext             v24.8b, v20.8b, v20.8b, #4
+        mov             v25.8b, v21.8b
 1:
-        ld1             {v2.8b,v3.8b}, [x2], x3
-        vp8_epel8_h6    v2, v2, v3
-        st1             {v2.s}[0],     [x9], #4
-        subs            w8,  w8,  #1
-        b.ne            1b
-
-        add             x6,  x7,  w6, uxtw #4
-        ld1             {v0.8h},       [x6]
-        mov             x9,  sp
-2:
-        ld1             {v2.8b,v3.8b}, [x9], #16
-        ld1r            {v6.2s},       [x9]
-        sub             x9,  x9,  #8
-        ld1             {v4.8b,v5.8b}, [x9], #16
-        ld1             {v6.s}[1],     [x9]
-        sub             x9,  x9,  #8
-        trn1            v1.2s, v2.2s, v4.2s
-        trn2            v4.2s, v2.2s, v4.2s
-        trn1            v2.2s, v3.2s, v5.2s
-        trn2            v5.2s, v3.2s, v5.2s
-        vp8_epel8_v4_y2 v1, v1, v4, v2, v5, v6
-        st1             {v1.s}[0],  [x0], x1
-        st1             {v1.s}[2],  [x0], x1
-        st1             {v1.s}[1],  [x0], x1
-        st1             {v1.s}[3],  [x0], x1
+        add             x8,  x2,  x3
+        \hload2         v22, x2,  x8
+        add             x2,  x8,  x3
+        add             x8,  x2,  x3
+        \hload2         v27, x2,  x8
+        add             x2,  x8,  x3
+        ins             v24.s[1], v22.s[0]
+        ins             v25.s[1], v22.s[1]
+        trn1            v29.2s, v22.2s, v27.2s
+        trn2            v22.2s, v22.2s, v27.2s
+        vp8_epel8_v4_u8 v30, v23, v24, v25, v29, v7, v16, v17, v18
+        vp8_epel8_v4_u8 v31, v24, v25, v29, v22, v7, v16, v17, v18
+        st1             {v30.s}[0], [x0], x1
+        st1             {v31.s}[0], [x0], x1
+        st1             {v30.s}[1], [x0], x1
+        st1             {v31.s}[1], [x0], x1
         subs            w4,  w4,  #4
-        b.ne            2b
-
-        add             sp,  sp,  #44
+        b.eq            9f
+        mov             v23.8b, v22.8b
+        mov             v24.8b, v27.8b
+        ext             v25.8b, v27.8b, v27.8b, #4
+        b               1b
+9:
         ret
 endfunc
+.endm
+
+def_vp8_epel4_hv6_neon h6, 2, vp8_epel4x2_h6_load, vp8_epel4x1_h6_load, "vp8_load_f6 x5, v0, v1, v2, v3, v4, v5"
+def_vp8_epel4_hv6_neon h4, 1, vp8_epel4x2_h4_load, vp8_epel4x1_h4_load, "vp8_load_f4 x5, v1, v2, v3, v4"
+def_vp8_epel4_hv4_neon h6, 2, vp8_epel4x2_h6_load, vp8_epel4x1_h6_load, "vp8_load_f6 x5, v0, v1, v2, v3, v4, v5"
 
 function ff_put_vp8_epel4_h4_neon, export=1
         sub             x2,  x2,  #1
-
-        movrel          x7,  subpel_filters, -16
-        add             x5,  x7,  w5, uxtw #4
-        ld1             {v0.8h},    [x5]
+        movrel          x7,  subpel_filters_u8
+        add             x5,  x7,  w5,  uxtw #3
+        vp8_load_f4     x5,  v1, v2, v3, v4
+        subs            w4,  w4,  #2
+        b.lt            2f
 1:
-        ld1             {v2.8b},    [x2], x3
-        vp8_epel8_h4    v2,  v2,  v2
-        st1             {v2.s}[0],  [x0], x1
-        subs            w4,  w4,  #1
-        b.ne            1b
-
+        add             x8,  x2,  x3
+        vp8_epel4x2_h4_load v20, x2, x8
+        add             x2,  x8,  x3
+        st1             {v20.s}[0], [x0], x1
+        st1             {v20.s}[1], [x0], x1
+        subs            w4,  w4,  #2
+        b.ge            1b
+2:
+        adds            w4,  w4,  #1
+        b.ne            9f
+        vp8_epel4x1_h4_load v20, x2
+        str             s20, [x0]
+9:
         ret
 endfunc
 
+// Packed 2-rows-at-once 4-wide v4: loads h+3 rows total (zero rewinds, zero uxtl!)
 function ff_put_vp8_epel4_v4_neon, export=1
         sub             x2,  x2,  x3
-
-        movrel          x7,  subpel_filters, -16
-        add             x6,  x7,  w6, uxtw #4
-        ld1             {v0.8h},   [x6]
+        movrel          x7,  subpel_filters_u8
+        add             x6,  x7,  w6,  uxtw #3
+        vp8_load_f4     x6,  v1, v2, v3, v4
+        ldr             s16, [x2]
+        add             x2,  x2,  x3
+        ldr             s17, [x2]
+        add             x2,  x2,  x3
+        ldr             s18, [x2]
+        add             x2,  x2,  x3
+        ins             v16.s[1], v18.s[0]
 1:
-        ld1r            {v2.2s},   [x2], x3
-        ld1r            {v3.2s},   [x2], x3
-        ld1r            {v4.2s},   [x2], x3
-        ld1r            {v5.2s},   [x2], x3
-        ld1r            {v6.2s},   [x2]
-        sub             x2,  x2,  x3,  lsl #1
-        ld1             {v2.s}[1], [x2], x3
-        ld1             {v3.s}[1], [x2], x3
-        ld1             {v4.s}[1], [x2], x3
-        ld1             {v5.s}[1], [x2], x3
-        ld1             {v6.s}[1], [x2]
-        sub             x2,  x2,  x3,  lsl #1
-
-        vp8_epel8_v4_y2 v2, v2, v3, v4, v5, v6
-
-        st1             {v2.s}[0], [x0], x1
-        st1             {v2.s}[2], [x0], x1
-        st1             {v2.s}[1], [x0], x1
-        st1             {v2.s}[3], [x0], x1
+        ldr             s19, [x2]
+        add             x2,  x2,  x3
+        ldr             s20, [x2]
+        add             x2,  x2,  x3
+        ldr             s21, [x2]
+        add             x2,  x2,  x3
+        ldr             s22, [x2]
+        add             x2,  x2,  x3
+        ins             v17.s[1], v19.s[0]
+        ins             v18.s[1], v20.s[0]
+        ins             v19.s[1], v21.s[0]
+        ins             v20.s[1], v22.s[0]
+        vp8_epel8_v4_u8 v30, v16, v17, v18, v19, v1, v2, v3, v4
+        vp8_epel8_v4_u8 v31, v17, v18, v19, v20, v1, v2, v3, v4
+        st1             {v30.s}[0], [x0], x1
+        st1             {v31.s}[0], [x0], x1
+        st1             {v30.s}[1], [x0], x1
+        st1             {v31.s}[1], [x0], x1
         subs            w4,  w4,  #4
-        b.ne            1b
-
+        b.eq            9f
+        mov             v16.16b, v20.16b
+        mov             v17.16b, v21.16b
+        mov             v18.16b, v22.16b
+        b               1b
+9:
         ret
 endfunc
 
-function ff_put_vp8_epel4_h4v4_neon, export=1
-        sub             x2,  x2,  x3
-        sub             x2,  x2,  #1
+def_vp8_epel4_hv4_neon h4, 1, vp8_epel4x2_h4_load, vp8_epel4x1_h4_load, "vp8_load_f4 x5, v1, v2, v3, v4"
 
-        movrel          x7,  subpel_filters, -16
-        add             x5,  x7,  w5, uxtw #4
-        ld1             {v0.8h},       [x5]
+// ============================================================================
+// I8MM (usmmla) 4/6-tap Horizontal & Fused 2D HV EPEL (Apple M2-M4 / ARMv8.6)
+// Computes 4 complete consecutive 6-tap (or 4-tap) outputs per SINGLE usmmla!
+// ============================================================================
 
-        sub             sp,  sp,  #44
-        add             w8,  w4,  #3
-        mov             x9,  sp
+#if HAVE_I8MM
+
+// 2x8 signed int8_t matrices for 6-tap usmmla:
+//   col 0: [f0, -f1, f2, f3, -f4, f5, 0, 0]
+//   col 1: [ 0,  f0,-f1, f2,  f3,-f4,f5, 0]
+const   vp8_h6_filters_mat, align=4
+        .byte    0,   0, 127,   0,   0,   0,   0,   0,    0,   0,   0, 127,   0,   0,   0,   0
+        .byte    0,  -6, 123,  12,  -1,   0,   0,   0,    0,   0,  -6, 123,  12,  -1,   0,   0
+        .byte    2, -11, 108,  36,  -8,   1,   0,   0,    0,   2, -11, 108,  36,  -8,   1,   0
+        .byte    0,  -9,  93,  50,  -6,   0,   0,   0,    0,   0,  -9,  93,  50,  -6,   0,   0
+        .byte    3, -16,  77,  77, -16,   3,   0,   0,    0,   3, -16,  77,  77, -16,   3,   0
+        .byte    0,  -6,  50,  93,  -9,   0,   0,   0,    0,   0,  -6,  50,  93,  -9,   0,   0
+        .byte    1,  -8,  36, 108, -11,   2,   0,   0,    0,   1,  -8,  36, 108, -11,   2,   0
+        .byte    0,  -1,  12, 123,  -6,   0,   0,   0,    0,   0,  -1,  12, 123,  -6,   0,   0
+endconst
+
+// 2x8 signed int8_t matrices for 4-tap usmmla (src-1):
+//   col 0: [-f1, f2, f3, -f4, 0, 0, 0, 0]
+//   col 1: [  0,-f1, f2,  f3,-f4, 0, 0, 0]
+const   vp8_h4_filters_mat, align=4
+        .byte    0, 127,   0,   0,   0,   0,   0,   0,    0,   0, 127,   0,   0,   0,   0,   0
+        .byte   -6, 123,  12,  -1,   0,   0,   0,   0,    0,  -6, 123,  12,  -1,   0,   0,   0
+        .byte  -11, 108,  36,  -8,   0,   0,   0,   0,    0, -11, 108,  36,  -8,   0,   0,   0
+        .byte   -9,  93,  50,  -6,   0,   0,   0,   0,    0,  -9,  93,  50,  -6,   0,   0,   0
+        .byte  -16,  77,  77, -16,   0,   0,   0,   0,    0, -16,  77,  77, -16,   0,   0,   0
+        .byte   -6,  50,  93,  -9,   0,   0,   0,   0,    0,  -6,  50,  93,  -9,   0,   0,   0
+        .byte   -8,  36, 108, -11,   0,   0,   0,   0,    0,  -8,  36, 108, -11,   0,   0,   0
+        .byte   -1,  12, 123,  -6,   0,   0,   0,   0,    0,  -1,  12, 123,  -6,   0,   0,   0
+endconst
+
+const   vp8_usmmla_tbl_idx, align=4
+        .byte    0,  1,  2,  3,  4,  5,  6,  7,    2,  3,  4,  5,  6,  7,  8,  9
+endconst
+
+ENABLE_I8MM
+
+// Packed 2-rows-at-once 4-wide usmmla H-filter -> dst.8b = [row0 (4B) | row1 (4B)]
+// Uses v0 (F_h), v1 (idx0), scratch v4, v5, v26, v28, v30, v31. Preserves v27!
+.macro  vp8_epel4x2_h_i8mm dst, ldop
+        ldr             \ldop\()4, [x2]
+        add             x2,  x2,  x3
+        ldr             \ldop\()5, [x2]
+        add             x2,  x2,  x3
+        tbl             v30.16b, {v4.16b}, v1.16b
+        tbl             v31.16b, {v5.16b}, v1.16b
+        movi            v26.4s, #0
+        movi            v28.4s, #0
+        usmmla          v26.4s, v30.16b, v0.16b
+        usmmla          v28.4s, v31.16b, v0.16b
+        rshrn           v26.4h, v26.4s, #7
+        rshrn2          v26.8h, v28.4s, #7
+        sqxtun          \dst\().8b, v26.8h
+.endm
+
+.macro  vp8_epel4x1_h_i8mm dst, ldop
+        ldr             \ldop\()4, [x2]
+        add             x2,  x2,  x3
+        tbl             v30.16b, {v4.16b}, v1.16b
+        movi            v26.4s, #0
+        usmmla          v26.4s, v30.16b, v0.16b
+        rshrn           v26.4h, v26.4s, #7
+        sqxtun          \dst\().8b, v26.8h
+.endm
+
+function ff_put_vp8_epel4_h6_i8mm, export=1
+        sub             x2,  x2,  #2
+        movrel          x17, vp8_h6_filters_mat
+        add             x5,  x17, w5,  uxtw #4
+        ldr             q0,  [x5]
+        movrel          x17, vp8_usmmla_tbl_idx
+        ldr             q1,  [x17]
+        subs            w4,  w4,  #2
+        b.lt            2f
 1:
-        ld1             {v2.8b},       [x2], x3
-        vp8_epel8_h4    v2,  v2,  v3
-        st1             {v2.s}[0],     [x9], #4
-        subs            w8,  w8,  #1
-        b.ne            1b
-
-        add             x6,  x7,  w6, uxtw #4
-        ld1             {v0.8h},       [x6]
-        mov             x9,  sp
+        vp8_epel4x2_h_i8mm v20, q
+        st1             {v20.s}[0], [x0], x1
+        st1             {v20.s}[1], [x0], x1
+        subs            w4,  w4,  #2
+        b.ge            1b
 2:
-        ld1             {v2.8b,v3.8b}, [x9], #16
-        ld1r            {v6.2s},       [x9]
-        sub             x9,  x9,  #8
-        ld1             {v4.8b,v5.8b}, [x9], #16
-        ld1             {v6.s}[1],     [x9]
-        sub             x9,  x9,  #8
-        trn1            v1.2s, v2.2s, v4.2s
-        trn2            v4.2s, v2.2s, v4.2s
-        trn1            v2.2s, v3.2s, v5.2s
-        trn2            v5.2s, v3.2s, v5.2s
-        vp8_epel8_v4_y2 v1, v1, v4, v2, v5, v6
-        st1             {v1.s}[0], [x0], x1
-        st1             {v1.s}[2], [x0], x1
-        st1             {v1.s}[1], [x0], x1
-        st1             {v1.s}[3], [x0], x1
-        subs            w4,  w4,  #4
-        b.ne            2b
-
-        add             sp,  sp,  #44
+        adds            w4,  w4,  #1
+        b.ne            9f
+        vp8_epel4x1_h_i8mm v20, q
+        str             s20, [x0]
+9:
         ret
 endfunc
+
+function ff_put_vp8_epel4_h4_i8mm, export=1
+        sub             x2,  x2,  #1
+        movrel          x17, vp8_h4_filters_mat
+        add             x5,  x17, w5,  uxtw #4
+        ldr             q0,  [x5]
+        movrel          x17, vp8_usmmla_tbl_idx
+        ldr             q1,  [x17]
+        subs            w4,  w4,  #2
+        b.lt            2f
+1:
+        vp8_epel4x2_h_i8mm v20, d
+        st1             {v20.s}[0], [x0], x1
+        st1             {v20.s}[1], [x0], x1
+        subs            w4,  w4,  #2
+        b.ge            1b
+2:
+        adds            w4,  w4,  #1
+        b.ne            9f
+        vp8_epel4x1_h_i8mm v20, d
+        str             s20, [x0]
+9:
+        ret
+endfunc
+
+.macro  def_vp8_epel4_hv6_i8mm hname, hsub, fmat, ldop
+function ff_put_vp8_epel4_\hname\()v6_i8mm, export=1
+        sub             x2,  x2,  x3,  lsl #1
+        sub             x2,  x2,  #\hsub
+        movrel          x17, \fmat
+        add             x5,  x17, w5,  uxtw #4
+        ldr             q0,  [x5]
+        movrel          x17, vp8_usmmla_tbl_idx
+        ldr             q1,  [x17]
+        movrel          x17, subpel_filters_u8
+        add             x6,  x17, w6,  uxtw #3
+        vp8_load_f6     x6,  v6, v7, v16, v17, v18, v19
+        vp8_epel4x2_h_i8mm v20, \ldop
+        vp8_epel4x2_h_i8mm v21, \ldop
+        vp8_epel4x1_h_i8mm v22, \ldop
+        trn1            v23.2s, v20.2s, v21.2s
+        trn2            v24.2s, v20.2s, v21.2s
+        trn1            v25.2s, v21.2s, v22.2s
+        ext             v20.8b, v21.8b, v21.8b, #4
+        mov             v21.8b, v22.8b
+1:
+        vp8_epel4x2_h_i8mm v22, \ldop
+        vp8_epel4x2_h_i8mm v27, \ldop
+        ins             v20.s[1], v22.s[0]
+        ins             v21.s[1], v22.s[1]
+        trn1            v29.2s, v22.2s, v27.2s
+        trn2            v22.2s, v22.2s, v27.2s
+        vp8_epel8_v6_u8 v30, v23, v24, v25, v20, v21, v29, v6, v7, v16, v17, v18, v19
+        vp8_epel8_v6_u8 v31, v24, v25, v20, v21, v29, v22, v6, v7, v16, v17, v18, v19
+        st1             {v30.s}[0], [x0], x1
+        st1             {v31.s}[0], [x0], x1
+        st1             {v30.s}[1], [x0], x1
+        st1             {v31.s}[1], [x0], x1
+        subs            w4,  w4,  #4
+        b.eq            9f
+        mov             v23.8b, v21.8b
+        mov             v24.8b, v29.8b
+        mov             v25.8b, v22.8b
+        mov             v20.8b, v27.8b
+        ext             v21.8b, v27.8b, v27.8b, #4
+        b               1b
+9:
+        ret
+endfunc
+.endm
+
+.macro  def_vp8_epel4_hv4_i8mm hname, hsub, fmat, ldop
+function ff_put_vp8_epel4_\hname\()v4_i8mm, export=1
+        sub             x2,  x2,  x3
+        sub             x2,  x2,  #\hsub
+        movrel          x17, \fmat
+        add             x5,  x17, w5,  uxtw #4
+        ldr             q0,  [x5]
+        movrel          x17, vp8_usmmla_tbl_idx
+        ldr             q1,  [x17]
+        movrel          x17, subpel_filters_u8
+        add             x6,  x17, w6,  uxtw #3
+        vp8_load_f4     x6,  v7, v16, v17, v18
+        vp8_epel4x2_h_i8mm v20, \ldop
+        vp8_epel4x1_h_i8mm v21, \ldop
+        trn1            v23.2s, v20.2s, v21.2s
+        ext             v24.8b, v20.8b, v20.8b, #4
+        mov             v25.8b, v21.8b
+1:
+        vp8_epel4x2_h_i8mm v22, \ldop
+        vp8_epel4x2_h_i8mm v27, \ldop
+        ins             v24.s[1], v22.s[0]
+        ins             v25.s[1], v22.s[1]
+        trn1            v29.2s, v22.2s, v27.2s
+        trn2            v22.2s, v22.2s, v27.2s
+        vp8_epel8_v4_u8 v30, v23, v24, v25, v29, v7, v16, v17, v18
+        vp8_epel8_v4_u8 v31, v24, v25, v29, v22, v7, v16, v17, v18
+        st1             {v30.s}[0], [x0], x1
+        st1             {v31.s}[0], [x0], x1
+        st1             {v30.s}[1], [x0], x1
+        st1             {v31.s}[1], [x0], x1
+        subs            w4,  w4,  #4
+        b.eq            9f
+        mov             v23.8b, v22.8b
+        mov             v24.8b, v27.8b
+        ext             v25.8b, v27.8b, v27.8b, #4
+        b               1b
+9:
+        ret
+endfunc
+.endm
+
+def_vp8_epel4_hv6_i8mm h6, 2, vp8_h6_filters_mat, q
+def_vp8_epel4_hv6_i8mm h4, 1, vp8_h4_filters_mat, d
+def_vp8_epel4_hv4_i8mm h6, 2, vp8_h6_filters_mat, q
+def_vp8_epel4_hv4_i8mm h4, 1, vp8_h4_filters_mat, d
+
+DISABLE_I8MM
+#endif /* HAVE_I8MM */
 
 /* Bilinear MC */
 

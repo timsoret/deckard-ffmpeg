@@ -36,39 +36,31 @@ void ff_vp9_##type##sz##_neon(uint8_t *dst, ptrdiff_t dst_stride,       \
     declare_fpel(copy, sz);  \
     declare_fpel(avg , sz)
 
-#define decl_mc_func(op, filter, dir, sz)                                                \
-void ff_vp9_##op##_##filter##sz##_##dir##_neon(uint8_t *dst, ptrdiff_t dst_stride,       \
-                                               const uint8_t *src, ptrdiff_t src_stride, \
-                                               int h, int mx, int my)
+#define decl_mc_func(op, filter, dir, sz, ext)                                                 \
+void ff_vp9_##op##_##filter##sz##_##dir##_##ext(uint8_t *dst, ptrdiff_t dst_stride,            \
+                                                const uint8_t *src, ptrdiff_t src_stride,      \
+                                                int h, int mx, int my)
 
-#define define_8tap_2d_fn(op, filter, sz)                                         \
-static void op##_##filter##sz##_hv_neon(uint8_t *dst, ptrdiff_t dst_stride,       \
-                                        const uint8_t *src, ptrdiff_t src_stride, \
-                                        int h, int mx, int my)                    \
-{                                                                                 \
-    LOCAL_ALIGNED_16(uint8_t, temp, [((1 + (sz < 64)) * sz + 8) * sz]);           \
-    /* We only need h + 7 lines, but the horizontal filter assumes an             \
-     * even number of rows, so filter h + 8 lines here. */                        \
-    ff_vp9_put_##filter##sz##_h_neon(temp, sz,                                    \
-                                     src - 3 * src_stride, src_stride,            \
-                                     h + 8, mx, 0);                               \
-    ff_vp9_##op##_##filter##sz##_v_neon(dst, dst_stride,                          \
-                                        temp + 3 * sz, sz,                        \
-                                        h, 0, my);                                \
-}
+#define decl_filter_funcs(op, dir, sz, ext)  \
+    decl_mc_func(op, regular, dir, sz, ext); \
+    decl_mc_func(op, sharp,   dir, sz, ext); \
+    decl_mc_func(op, smooth,  dir, sz, ext)
 
-#define decl_filter_funcs(op, dir, sz)  \
-    decl_mc_func(op, regular, dir, sz); \
-    decl_mc_func(op, sharp,   dir, sz); \
-    decl_mc_func(op, smooth,  dir, sz)
+#define decl_mc_funcs(sz)                 \
+    decl_filter_funcs(put, h,  sz, neon); \
+    decl_filter_funcs(avg, h,  sz, neon); \
+    decl_filter_funcs(put, v,  sz, neon); \
+    decl_filter_funcs(avg, v,  sz, neon); \
+    decl_filter_funcs(put, hv, sz, neon); \
+    decl_filter_funcs(avg, hv, sz, neon)
 
-#define decl_mc_funcs(sz)           \
-    decl_filter_funcs(put, h,  sz); \
-    decl_filter_funcs(avg, h,  sz); \
-    decl_filter_funcs(put, v,  sz); \
-    decl_filter_funcs(avg, v,  sz); \
-    decl_filter_funcs(put, hv, sz); \
-    decl_filter_funcs(avg, hv, sz)
+#if HAVE_I8MM
+#define decl_mc_i8mm_funcs(sz)            \
+    decl_filter_funcs(put, h,  sz, i8mm); \
+    decl_filter_funcs(avg, h,  sz, i8mm); \
+    decl_filter_funcs(put, hv, sz, i8mm); \
+    decl_filter_funcs(avg, hv, sz, i8mm)
+#endif
 
 #define ff_vp9_copy32_neon ff_vp9_copy32_aarch64
 #define ff_vp9_copy64_neon ff_vp9_copy64_aarch64
@@ -85,19 +77,13 @@ decl_mc_funcs(16);
 decl_mc_funcs(8);
 decl_mc_funcs(4);
 
-#define define_8tap_2d_funcs(sz)        \
-    define_8tap_2d_fn(put, regular, sz) \
-    define_8tap_2d_fn(put, sharp,   sz) \
-    define_8tap_2d_fn(put, smooth,  sz) \
-    define_8tap_2d_fn(avg, regular, sz) \
-    define_8tap_2d_fn(avg, sharp,   sz) \
-    define_8tap_2d_fn(avg, smooth,  sz)
-
-define_8tap_2d_funcs(64)
-define_8tap_2d_funcs(32)
-define_8tap_2d_funcs(16)
-define_8tap_2d_funcs(8)
-define_8tap_2d_funcs(4)
+#if HAVE_I8MM
+decl_mc_i8mm_funcs(64);
+decl_mc_i8mm_funcs(32);
+decl_mc_i8mm_funcs(16);
+decl_mc_i8mm_funcs(8);
+decl_mc_i8mm_funcs(4);
+#endif
 
 static av_cold void vp9dsp_mc_init_aarch64(VP9DSPContext *dsp)
 {
@@ -139,7 +125,7 @@ static av_cold void vp9dsp_mc_init_aarch64(VP9DSPContext *dsp)
 #define init_mc_funcs_dirs(idx, sz)            \
     init_mc_funcs(idx, h,  1, 0, sz, ff_vp9_); \
     init_mc_funcs(idx, v,  0, 1, sz, ff_vp9_); \
-    init_mc_funcs(idx, hv, 1, 1, sz,)
+    init_mc_funcs(idx, hv, 1, 1, sz, ff_vp9_)
 
         init_avg(0, 64, _neon);
         init_avg(1, 32, _neon);
@@ -152,6 +138,31 @@ static av_cold void vp9dsp_mc_init_aarch64(VP9DSPContext *dsp)
         init_mc_funcs_dirs(2, 16);
         init_mc_funcs_dirs(3, 8);
         init_mc_funcs_dirs(4, 4);
+
+#if HAVE_I8MM
+        if (have_i8mm(cpu_flags)) {
+#define init_mc_i8mm_func(idx1, idx2, op, filter, fname, dir, mx, my, sz) \
+    dsp->mc[idx1][filter][idx2][mx][my] = ff_vp9_##op##_##fname##sz##_##dir##_i8mm
+
+#define init_mc_i8mm_funcs(idx, dir, mx, my, sz)                                   \
+    init_mc_i8mm_func(idx, 0, put, FILTER_8TAP_REGULAR, regular, dir, mx, my, sz); \
+    init_mc_i8mm_func(idx, 0, put, FILTER_8TAP_SHARP,   sharp,   dir, mx, my, sz); \
+    init_mc_i8mm_func(idx, 0, put, FILTER_8TAP_SMOOTH,  smooth,  dir, mx, my, sz); \
+    init_mc_i8mm_func(idx, 1, avg, FILTER_8TAP_REGULAR, regular, dir, mx, my, sz); \
+    init_mc_i8mm_func(idx, 1, avg, FILTER_8TAP_SHARP,   sharp,   dir, mx, my, sz); \
+    init_mc_i8mm_func(idx, 1, avg, FILTER_8TAP_SMOOTH,  smooth,  dir, mx, my, sz)
+
+#define init_mc_i8mm_dirs(idx, sz)       \
+    init_mc_i8mm_funcs(idx, h,  1, 0, sz); \
+    init_mc_i8mm_funcs(idx, hv, 1, 1, sz)
+
+            init_mc_i8mm_dirs(0, 64);
+            init_mc_i8mm_dirs(1, 32);
+            init_mc_i8mm_dirs(2, 16);
+            init_mc_i8mm_dirs(3, 8);
+            init_mc_i8mm_dirs(4, 4);
+        }
+#endif
     }
 }
 
@@ -242,6 +253,62 @@ static av_cold void vp9dsp_loopfilter_init_aarch64(VP9DSPContext *dsp)
     }
 }
 
+#define decl_ipred_fn(type, sz) \
+void ff_vp9_ipred_##type##_##sz##_neon(uint8_t *dst, ptrdiff_t stride, \
+                                       const uint8_t *left, const uint8_t *top)
+
+#define decl_ipred_fns(sz) \
+    decl_ipred_fn(vert,           sz); \
+    decl_ipred_fn(hor,            sz); \
+    decl_ipred_fn(dc,             sz); \
+    decl_ipred_fn(dc_left,        sz); \
+    decl_ipred_fn(dc_top,         sz); \
+    decl_ipred_fn(dc_128,         sz); \
+    decl_ipred_fn(dc_127,         sz); \
+    decl_ipred_fn(dc_129,         sz); \
+    decl_ipred_fn(tm,             sz); \
+    decl_ipred_fn(diag_downleft,  sz); \
+    decl_ipred_fn(diag_downright, sz); \
+    decl_ipred_fn(vert_right,     sz); \
+    decl_ipred_fn(hor_down,       sz); \
+    decl_ipred_fn(vert_left,      sz); \
+    decl_ipred_fn(hor_up,         sz)
+
+decl_ipred_fns(4x4);
+decl_ipred_fns(8x8);
+decl_ipred_fns(16x16);
+decl_ipred_fns(32x32);
+
+static av_cold void vp9dsp_intrapred_init_aarch64(VP9DSPContext *dsp)
+{
+    int cpu_flags = av_get_cpu_flags();
+
+    if (have_neon(cpu_flags)) {
+#define init_ipred(tx, sz)                                                       \
+    dsp->intra_pred[tx][VERT_PRED]            = ff_vp9_ipred_vert_##sz##_neon;           \
+    dsp->intra_pred[tx][HOR_PRED]             = ff_vp9_ipred_hor_##sz##_neon;            \
+    dsp->intra_pred[tx][DC_PRED]              = ff_vp9_ipred_dc_##sz##_neon;             \
+    dsp->intra_pred[tx][DIAG_DOWN_LEFT_PRED]  = ff_vp9_ipred_diag_downleft_##sz##_neon;  \
+    dsp->intra_pred[tx][DIAG_DOWN_RIGHT_PRED] = ff_vp9_ipred_diag_downright_##sz##_neon; \
+    dsp->intra_pred[tx][VERT_RIGHT_PRED]      = ff_vp9_ipred_vert_right_##sz##_neon;     \
+    dsp->intra_pred[tx][HOR_DOWN_PRED]        = ff_vp9_ipred_hor_down_##sz##_neon;       \
+    dsp->intra_pred[tx][VERT_LEFT_PRED]       = ff_vp9_ipred_vert_left_##sz##_neon;      \
+    dsp->intra_pred[tx][HOR_UP_PRED]          = ff_vp9_ipred_hor_up_##sz##_neon;         \
+    dsp->intra_pred[tx][TM_VP8_PRED]          = ff_vp9_ipred_tm_##sz##_neon;             \
+    dsp->intra_pred[tx][LEFT_DC_PRED]         = ff_vp9_ipred_dc_left_##sz##_neon;        \
+    dsp->intra_pred[tx][TOP_DC_PRED]          = ff_vp9_ipred_dc_top_##sz##_neon;         \
+    dsp->intra_pred[tx][DC_128_PRED]          = ff_vp9_ipred_dc_128_##sz##_neon;         \
+    dsp->intra_pred[tx][DC_127_PRED]          = ff_vp9_ipred_dc_127_##sz##_neon;         \
+    dsp->intra_pred[tx][DC_129_PRED]          = ff_vp9_ipred_dc_129_##sz##_neon
+
+        init_ipred(TX_4X4,   4x4);
+        init_ipred(TX_8X8,   8x8);
+        init_ipred(TX_16X16, 16x16);
+        init_ipred(TX_32X32, 32x32);
+#undef init_ipred
+    }
+}
+
 av_cold void ff_vp9dsp_init_aarch64(VP9DSPContext *dsp, int bpp)
 {
     if (bpp == 10) {
@@ -253,6 +320,7 @@ av_cold void ff_vp9dsp_init_aarch64(VP9DSPContext *dsp, int bpp)
     } else if (bpp != 8)
         return;
 
+    vp9dsp_intrapred_init_aarch64(dsp);
     vp9dsp_mc_init_aarch64(dsp);
     vp9dsp_loopfilter_init_aarch64(dsp);
     vp9dsp_itxfm_init_aarch64(dsp);

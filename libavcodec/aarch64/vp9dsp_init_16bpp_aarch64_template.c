@@ -266,8 +266,68 @@ static av_cold void vp9dsp_loopfilter_init_aarch64(VP9DSPContext *dsp)
     }
 }
 
+#define decl_ipred_fn2(type, sz, bpp) \
+void ff_vp9_ipred_##type##_##sz##_##bpp##_neon(uint8_t *dst, ptrdiff_t stride, \
+                                               const uint8_t *left, const uint8_t *top)
+#define decl_ipred_fn(type, sz, bpp) decl_ipred_fn2(type, sz, bpp)
+
+#define decl_ipred_fns(sz, bpp) \
+    decl_ipred_fn(vert,           sz, 16);  \
+    decl_ipred_fn(hor,            sz, 16);  \
+    decl_ipred_fn(dc,             sz, 16);  \
+    decl_ipred_fn(dc_left,        sz, 16);  \
+    decl_ipred_fn(dc_top,         sz, 16);  \
+    decl_ipred_fn(diag_downleft,  sz, 16);  \
+    decl_ipred_fn(diag_downright, sz, 16);  \
+    decl_ipred_fn(vert_right,     sz, 16);  \
+    decl_ipred_fn(hor_down,       sz, 16);  \
+    decl_ipred_fn(vert_left,      sz, 16);  \
+    decl_ipred_fn(hor_up,         sz, 16);  \
+    decl_ipred_fn(tm,             sz, bpp); \
+    decl_ipred_fn(dc_128,         sz, bpp); \
+    decl_ipred_fn(dc_127,         sz, bpp); \
+    decl_ipred_fn(dc_129,         sz, bpp)
+
+decl_ipred_fns(4x4,   BPP);
+decl_ipred_fns(8x8,   BPP);
+decl_ipred_fns(16x16, BPP);
+decl_ipred_fns(32x32, BPP);
+
+static av_cold void vp9dsp_intrapred_init_aarch64(VP9DSPContext *dsp)
+{
+    int cpu_flags = av_get_cpu_flags();
+
+    if (have_neon(cpu_flags)) {
+#define init_ipred2(tx, sz, bpp)                                                             \
+    dsp->intra_pred[tx][VERT_PRED]            = ff_vp9_ipred_vert_##sz##_16_neon;            \
+    dsp->intra_pred[tx][HOR_PRED]             = ff_vp9_ipred_hor_##sz##_16_neon;             \
+    dsp->intra_pred[tx][DC_PRED]              = ff_vp9_ipred_dc_##sz##_16_neon;              \
+    dsp->intra_pred[tx][DIAG_DOWN_LEFT_PRED]  = ff_vp9_ipred_diag_downleft_##sz##_16_neon;   \
+    dsp->intra_pred[tx][DIAG_DOWN_RIGHT_PRED] = ff_vp9_ipred_diag_downright_##sz##_16_neon;  \
+    dsp->intra_pred[tx][VERT_RIGHT_PRED]      = ff_vp9_ipred_vert_right_##sz##_16_neon;      \
+    dsp->intra_pred[tx][HOR_DOWN_PRED]        = ff_vp9_ipred_hor_down_##sz##_16_neon;        \
+    dsp->intra_pred[tx][VERT_LEFT_PRED]       = ff_vp9_ipred_vert_left_##sz##_16_neon;       \
+    dsp->intra_pred[tx][HOR_UP_PRED]          = ff_vp9_ipred_hor_up_##sz##_16_neon;          \
+    dsp->intra_pred[tx][LEFT_DC_PRED]         = ff_vp9_ipred_dc_left_##sz##_16_neon;         \
+    dsp->intra_pred[tx][TOP_DC_PRED]          = ff_vp9_ipred_dc_top_##sz##_16_neon;          \
+    dsp->intra_pred[tx][TM_VP8_PRED]          = ff_vp9_ipred_tm_##sz##_##bpp##_neon;         \
+    dsp->intra_pred[tx][DC_128_PRED]          = ff_vp9_ipred_dc_128_##sz##_##bpp##_neon;     \
+    dsp->intra_pred[tx][DC_127_PRED]          = ff_vp9_ipred_dc_127_##sz##_##bpp##_neon;     \
+    dsp->intra_pred[tx][DC_129_PRED]          = ff_vp9_ipred_dc_129_##sz##_##bpp##_neon
+#define init_ipred(tx, sz, bpp) init_ipred2(tx, sz, bpp)
+
+        init_ipred(TX_4X4,   4x4,   BPP);
+        init_ipred(TX_8X8,   8x8,   BPP);
+        init_ipred(TX_16X16, 16x16, BPP);
+        init_ipred(TX_32X32, 32x32, BPP);
+#undef init_ipred
+#undef init_ipred2
+    }
+}
+
 av_cold void INIT_FUNC(VP9DSPContext *dsp)
 {
+    vp9dsp_intrapred_init_aarch64(dsp);
     vp9dsp_mc_init_aarch64(dsp);
     vp9dsp_loopfilter_init_aarch64(dsp);
     vp9dsp_itxfm_init_aarch64(dsp);
