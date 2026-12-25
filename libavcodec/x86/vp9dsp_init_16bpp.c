@@ -48,12 +48,33 @@ decl_ipred_fns(h,       16, mmxext, sse2);
 decl_ipred_fns(dc,      16, mmxext, sse2);
 decl_ipred_fns(dc_top,  16, mmxext, sse2);
 decl_ipred_fns(dc_left, 16, mmxext, sse2);
+decl_ipred_fn(v,         4,     16, sse2);
+decl_ipred_fn(h,         4,     16, sse2);
+decl_ipred_fn(dc,        4,     16, sse2);
+decl_ipred_fn(dc_top,    4,     16, sse2);
+decl_ipred_fn(dc_left,   4,     16, sse2);
+decl_ipred_fn(v,        16,     16, avx2);
+decl_ipred_fn(v,        32,     16, avx2);
+decl_ipred_fn(h,        16,     16, avx2);
+decl_ipred_fn(h,        32,     16, avx2);
+decl_ipred_fn(dc,       16,     16, avx2);
+decl_ipred_fn(dc,       32,     16, avx2);
+decl_ipred_fn(dc_top,   16,     16, avx2);
+decl_ipred_fn(dc_top,   32,     16, avx2);
+decl_ipred_fn(dc_left,  16,     16, avx2);
+decl_ipred_fn(dc_left,  32,     16, avx2);
 decl_ipred_fn(dl,       16,     16, avx2);
 decl_ipred_fn(dl,       32,     16, avx2);
 decl_ipred_fn(dr,       16,     16, avx2);
 decl_ipred_fn(dr,       32,     16, avx2);
 decl_ipred_fn(vl,       16,     16, avx2);
+decl_ipred_fn(vl,       32,     16, avx2);
+decl_ipred_fn(vr,       16,     16, avx2);
+decl_ipred_fn(vr,       32,     16, avx2);
+decl_ipred_fn(hu,       16,     16, avx2);
+decl_ipred_fn(hu,       32,     16, avx2);
 decl_ipred_fn(hd,       16,     16, avx2);
+decl_ipred_fn(hd,       32,     16, avx2);
 
 #define decl_ipred_dir_funcs(type) \
 decl_ipred_fns(type, 16, sse2,  sse2); \
@@ -97,10 +118,11 @@ av_cold void ff_vp9dsp_init_16bpp_x86(VP9DSPContext *dsp)
         init_fpel_func(2, 1,  32, avg, _16, sse2);
         init_fpel_func(1, 1,  64, avg, _16, sse2);
         init_fpel_func(0, 1, 128, avg, _16, sse2);
-        init_8_16_32_ipred_funcs(h, HOR, 16, sse2);
-        init_8_16_32_ipred_funcs(dc, DC, 16, sse2);
-        init_8_16_32_ipred_funcs(dc_top,  TOP_DC,  16, sse2);
-        init_8_16_32_ipred_funcs(dc_left, LEFT_DC, 16, sse2);
+        init_ipred_func(v, VERT, 4, 16, sse2);
+        init_ipred_funcs(h, HOR, 16, sse2);
+        init_ipred_funcs(dc, DC, 16, sse2);
+        init_ipred_funcs(dc_top,  TOP_DC,  16, sse2);
+        init_ipred_funcs(dc_left, LEFT_DC, 16, sse2);
         init_ipred_funcs(dl, DIAG_DOWN_LEFT, 16, sse2);
         init_ipred_funcs(dr, DIAG_DOWN_RIGHT, 16, sse2);
         init_ipred_funcs(vl, VERT_LEFT, 16, sse2);
@@ -134,13 +156,29 @@ av_cold void ff_vp9dsp_init_16bpp_x86(VP9DSPContext *dsp)
         init_fpel_func(2, 1,  32, avg, _16, avx2);
         init_fpel_func(1, 1,  64, avg, _16, avx2);
         init_fpel_func(0, 1, 128, avg, _16, avx2);
-        init_ipred_func(dl, DIAG_DOWN_LEFT, 16, 16, avx2);
-        init_ipred_func(dl, DIAG_DOWN_LEFT, 32, 16, avx2);
-        init_ipred_func(dr, DIAG_DOWN_RIGHT, 16, 16, avx2);
-        init_ipred_func(vl, VERT_LEFT, 16, 16, avx2);
-        init_ipred_func(hd, HOR_DOWN, 16, 16, avx2);
+        init_ipred_func(v,       VERT,            16, 16, avx2);
+        init_ipred_func(v,       VERT,            32, 16, avx2);
+        init_ipred_func(h,       HOR,             16, 16, avx2);
+        init_ipred_func(h,       HOR,             32, 16, avx2);
+        init_ipred_func(dc,      DC,              16, 16, avx2);
+        init_ipred_func(dc,      DC,              32, 16, avx2);
+        init_ipred_func(dc_top,  TOP_DC,          16, 16, avx2);
+        init_ipred_func(dc_top,  TOP_DC,          32, 16, avx2);
+        init_ipred_func(dc_left, LEFT_DC,         16, 16, avx2);
+        init_ipred_func(dc_left, LEFT_DC,         32, 16, avx2);
+        init_ipred_func(dl,      DIAG_DOWN_LEFT,  16, 16, avx2);
+        init_ipred_func(dl,      DIAG_DOWN_LEFT,  32, 16, avx2);
+        init_ipred_func(dr,      DIAG_DOWN_RIGHT, 16, 16, avx2);
+        init_ipred_func(vl,      VERT_LEFT,       16, 16, avx2);
+        init_ipred_func(vr,      VERT_RIGHT,      16, 16, avx2);
+        init_ipred_func(hu,      HOR_UP,          16, 16, avx2);
+        init_ipred_func(hd,      HOR_DOWN,        16, 16, avx2);
 #if ARCH_X86_64
-        init_ipred_func(dr, DIAG_DOWN_RIGHT, 32, 16, avx2);
+        init_ipred_func(dr,      DIAG_DOWN_RIGHT, 32, 16, avx2);
+        init_ipred_func(vl,      VERT_LEFT,       32, 16, avx2);
+        init_ipred_func(vr,      VERT_RIGHT,      32, 16, avx2);
+        init_ipred_func(hu,      HOR_UP,          32, 16, avx2);
+        init_ipred_func(hd,      HOR_DOWN,        32, 16, avx2);
 #endif
     }
 }

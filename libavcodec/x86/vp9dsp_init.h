@@ -47,6 +47,16 @@ decl_mc_func(avg, sz, h, opt, type, fsz, bpp); \
 decl_mc_func(put, sz, v, opt, type, fsz, bpp); \
 decl_mc_func(avg, sz, v, opt, type, fsz, bpp)
 
+#define decl_mc_hv_func(avg, sz, opt, type, f_sz, bpp) \
+void ff_vp9_##avg##_8tap_2d_hv_##sz##_##bpp##_##opt(uint8_t *dst, ptrdiff_t dst_stride, \
+                                                    const uint8_t *src, ptrdiff_t src_stride, \
+                                                    int h, const type (*filterx)[f_sz], \
+                                                    const type (*filtery)[f_sz])
+
+#define decl_mc_hv_funcs(sz, opt, type, fsz, bpp) \
+decl_mc_hv_func(put, sz, opt, type, fsz, bpp); \
+decl_mc_hv_func(avg, sz, opt, type, fsz, bpp)
+
 #define decl_ipred_fn(type, sz, bpp, opt) \
 void ff_vp9_ipred_##type##_##sz##x##sz##_##bpp##_##opt(uint8_t *dst, \
                                                        ptrdiff_t stride, \
@@ -145,6 +155,21 @@ filters_8tap_2d_fn(op, 8, align, bpp, bytes, opt8, f_opt) \
 #define filters_8tap_2d_fn3(op, align, bpp, bytes, opt, f_opt) \
 filters_8tap_2d_fn2(op, align, bpp, bytes, opt, f_opt) \
 filters_8tap_2d_fn(op, 4, align, bpp, bytes, opt, f_opt)
+
+#define filter_8tap_2d_fused_fn(op, sz, f, f_opt, fname, bpp, opt) \
+static void op##_8tap_##fname##_##sz##hv_##bpp##_##opt(uint8_t *dst, ptrdiff_t dst_stride, \
+                                                       const uint8_t *src, ptrdiff_t src_stride, \
+                                                       int h, int mx, int my) \
+{ \
+    ff_vp9_##op##_8tap_2d_hv_##sz##_##bpp##_##opt(dst, dst_stride, src, src_stride, h, \
+                                                  ff_filters_##f_opt[f][mx - 1], \
+                                                  ff_filters_##f_opt[f][my - 1]); \
+}
+
+#define filters_8tap_2d_fused_fn(op, sz, bpp, opt, f_opt) \
+filter_8tap_2d_fused_fn(op, sz, FILTER_8TAP_REGULAR, f_opt, regular, bpp, opt) \
+filter_8tap_2d_fused_fn(op, sz, FILTER_8TAP_SHARP,   f_opt, sharp,   bpp, opt) \
+filter_8tap_2d_fused_fn(op, sz, FILTER_8TAP_SMOOTH,  f_opt, smooth,  bpp, opt)
 
 #define init_fpel_func(idx1, idx2, sz, type, bpp, opt) \
     dsp->mc[idx1][FILTER_8TAP_SMOOTH ][idx2][0][0] = \

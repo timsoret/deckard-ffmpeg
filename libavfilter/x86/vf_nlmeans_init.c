@@ -20,6 +20,15 @@
 #include "libavutil/x86/cpu.h"
 #include "libavfilter/vf_nlmeans.h"
 
+void ff_compute_safe_ssd_integral_image_avx2(uint32_t *dst, ptrdiff_t dst_linesize_32,
+                                             const uint8_t *s1, ptrdiff_t linesize1,
+                                             const uint8_t *s2, ptrdiff_t linesize2,
+                                             int w, int h);
+void ff_compute_safe_ssd_integral_image_avx512(uint32_t *dst, ptrdiff_t dst_linesize_32,
+                                               const uint8_t *s1, ptrdiff_t linesize1,
+                                               const uint8_t *s2, ptrdiff_t linesize2,
+                                               int w, int h);
+
 void ff_compute_weights_line_avx2(const uint32_t *const iia,
                                   const uint32_t *const iib,
                                   const uint32_t *const iid,
@@ -30,13 +39,41 @@ void ff_compute_weights_line_avx2(const uint32_t *const iia,
                                   const float *const weight_lut,
                                   ptrdiff_t max_meaningful_diff,
                                   ptrdiff_t startx, ptrdiff_t endx);
+void ff_compute_weights_line_avx2_fma3(const uint32_t *const iia,
+                                       const uint32_t *const iib,
+                                       const uint32_t *const iid,
+                                       const uint32_t *const iie,
+                                       const uint8_t *const src,
+                                       float *total_weight,
+                                       float *sum,
+                                       const float *const weight_lut,
+                                       ptrdiff_t max_meaningful_diff,
+                                       ptrdiff_t startx, ptrdiff_t endx);
+void ff_compute_weights_line_avx512(const uint32_t *const iia,
+                                    const uint32_t *const iib,
+                                    const uint32_t *const iid,
+                                    const uint32_t *const iie,
+                                    const uint8_t *const src,
+                                    float *total_weight,
+                                    float *sum,
+                                    const float *const weight_lut,
+                                    ptrdiff_t max_meaningful_diff,
+                                    ptrdiff_t startx, ptrdiff_t endx);
 
 av_cold void ff_nlmeans_init_x86(NLMeansDSPContext *dsp)
 {
 #if ARCH_X86_64
     int cpu_flags = av_get_cpu_flags();
 
-    if (EXTERNAL_AVX2_FAST(cpu_flags))
+    if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+        dsp->compute_safe_ssd_integral_image = ff_compute_safe_ssd_integral_image_avx2;
         dsp->compute_weights_line = ff_compute_weights_line_avx2;
+    }
+    if (EXTERNAL_AVX2_FAST(cpu_flags) && EXTERNAL_FMA3_FAST(cpu_flags))
+        dsp->compute_weights_line = ff_compute_weights_line_avx2_fma3;
+    if (EXTERNAL_AVX512(cpu_flags)) {
+        dsp->compute_safe_ssd_integral_image = ff_compute_safe_ssd_integral_image_avx512;
+        dsp->compute_weights_line = ff_compute_weights_line_avx512;
+    }
 #endif
 }

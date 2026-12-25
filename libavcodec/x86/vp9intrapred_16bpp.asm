@@ -28,6 +28,7 @@ SECTION_RODATA 32
 pd_2: times 8 dd 2
 pd_4: times 8 dd 4
 pd_8: times 8 dd 8
+pb_deinterleave_w16: times 2 db 0,1,4,5,8,9,12,13,2,3,6,7,10,11,14,15
 
 pb_2to15_14_15: db 2,3,4,5,6,7,8,9,10,11,12,13,14,15,14,15
 pb_4_5_8to13_8x0: db 4,5,8,9,10,11,12,13,0,0,0,0,0,0,0,0
@@ -2495,3 +2496,893 @@ INIT_XMM ssse3
 HD_FUNCS
 INIT_XMM avx
 HD_FUNCS
+
+; ============================================================================
+; Clean SSE2 4x4 16bpp intra prediction (replaces MMX/MMXEXT, zero EMMS hazard!)
+; ============================================================================
+INIT_XMM sse2
+cglobal vp9_ipred_v_4x4_16, 2, 4, 1, dst, stride, l, a
+    movifnidn               aq, amp
+    movq                    m0, [aq]
+    DEFINE_ARGS dst, stride, stride3
+    lea               stride3q, [strideq*3]
+    movq      [dstq+strideq*0], m0
+    movq      [dstq+strideq*1], m0
+    movq      [dstq+strideq*2], m0
+    movq      [dstq+stride3q ], m0
+    RET
+
+cglobal vp9_ipred_h_4x4_16, 3, 3, 4, dst, stride, l, a
+    movq                    m3, [lq]
+    DEFINE_ARGS dst, stride, stride3
+    lea               stride3q, [strideq*3]
+    pshuflw                 m0, m3, q3333
+    pshuflw                 m1, m3, q2222
+    pshuflw                 m2, m3, q1111
+    pshuflw                 m3, m3, q0000
+    movq      [dstq+strideq*0], m0
+    movq      [dstq+strideq*1], m1
+    movq      [dstq+strideq*2], m2
+    movq      [dstq+stride3q ], m3
+    RET
+
+cglobal vp9_ipred_dc_4x4_16, 4, 4, 2, dst, stride, l, a
+    movq                    m0, [lq]
+    movq                    m1, [aq]
+    DEFINE_ARGS dst, stride, stride3
+    lea               stride3q, [strideq*3]
+    paddw                   m0, m1
+    pmaddwd                 m0, [pw_1]
+    pshufd                  m1, m0, q1111
+    paddd                   m0, [pd_4]
+    paddd                   m0, m1
+    psrad                   m0, 3
+    pshuflw                 m0, m0, q0000
+    movq      [dstq+strideq*0], m0
+    movq      [dstq+strideq*1], m0
+    movq      [dstq+strideq*2], m0
+    movq      [dstq+stride3q ], m0
+    RET
+
+%macro DC_1D_4X4_SSE2 2
+cglobal vp9_ipred_dc_%1_4x4_16, 4, 4, 2, dst, stride, l, a
+    movq                    m0, [%2]
+    DEFINE_ARGS dst, stride, stride3
+    lea               stride3q, [strideq*3]
+    pmaddwd                 m0, [pw_1]
+    pshufd                  m1, m0, q1111
+    paddd                   m0, [pd_2]
+    paddd                   m0, m1
+    psrad                   m0, 2
+    pshuflw                 m0, m0, q0000
+    movq      [dstq+strideq*0], m0
+    movq      [dstq+strideq*1], m0
+    movq      [dstq+strideq*2], m0
+    movq      [dstq+stride3q ], m0
+    RET
+%endmacro
+
+DC_1D_4X4_SSE2 top,  aq
+DC_1D_4X4_SSE2 left, lq
+
+cglobal vp9_ipred_tm_4x4_10, 4, 4, 6, dst, stride, l, a
+    mova                    m5, [pw_1023]
+.body:
+    movq                    m4, [aq]
+    movq                    m3, [lq]
+    movd                    m0, [aq-4]
+    pshuflw                 m0, m0, q1111
+    psubw                   m4, m0
+    punpcklqdq              m4, m4
+    DEFINE_ARGS dst, stride, stride3
+    lea               stride3q, [strideq*3]
+    pshuflw                 m0, m3, q3333
+    pshuflw                 m1, m3, q2222
+    punpcklqdq              m0, m1
+    pshuflw                 m2, m3, q1111
+    pshuflw                 m3, m3, q0000
+    punpcklqdq              m2, m3
+    paddw                   m0, m4
+    paddw                   m2, m4
+    pxor                    m4, m4
+    pmaxsw                  m0, m4
+    pmaxsw                  m2, m4
+    pminsw                  m0, m5
+    pminsw                  m2, m5
+    movq      [dstq+strideq*0], m0
+    movhps    [dstq+strideq*1], m0
+    movq      [dstq+strideq*2], m2
+    movhps    [dstq+stride3q ], m2
+    RET
+
+cglobal vp9_ipred_tm_4x4_12, 4, 4, 6, dst, stride, l, a
+    mova                    m5, [pw_4095]
+    jmp mangle(private_prefix %+ _vp9_ipred_tm_4x4_10 %+ SUFFIX).body
+
+; ============================================================================
+; Full 256-bit AVX2 16bpp intra prediction (16x16 & 32x32)
+; ============================================================================
+%if HAVE_AVX2_EXTERNAL
+INIT_YMM avx2
+
+cglobal vp9_ipred_v_16x16_16, 2, 4, 1, dst, stride, l, a
+    movifnidn               aq, amp
+    mova                    m0, [aq]
+    DEFINE_ARGS dst, stride, stride3, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 4
+.loop:
+    mova      [dstq+strideq*0], m0
+    mova      [dstq+strideq*1], m0
+    mova      [dstq+strideq*2], m0
+    mova      [dstq+stride3q ], m0
+    lea                   dstq, [dstq+strideq*4]
+    dec                   cntd
+    jg .loop
+    RET
+
+cglobal vp9_ipred_v_32x32_16, 2, 4, 2, dst, stride, l, a
+    movifnidn               aq, amp
+    mova                    m0, [aq+ 0]
+    mova                    m1, [aq+32]
+    DEFINE_ARGS dst, stride, stride3, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 8
+.loop:
+    mova   [dstq+strideq*0+ 0], m0
+    mova   [dstq+strideq*0+32], m1
+    mova   [dstq+strideq*1+ 0], m0
+    mova   [dstq+strideq*1+32], m1
+    mova   [dstq+strideq*2+ 0], m0
+    mova   [dstq+strideq*2+32], m1
+    mova   [dstq+stride3q + 0], m0
+    mova   [dstq+stride3q +32], m1
+    lea                   dstq, [dstq+strideq*4]
+    dec                   cntd
+    jg .loop
+    RET
+
+cglobal vp9_ipred_h_16x16_16, 3, 5, 4, dst, stride, l, stride3, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 12
+.loop:
+    vpbroadcastw            m0, [lq+cntq*2+6]
+    vpbroadcastw            m1, [lq+cntq*2+4]
+    vpbroadcastw            m2, [lq+cntq*2+2]
+    vpbroadcastw            m3, [lq+cntq*2+0]
+    mova      [dstq+strideq*0], m0
+    mova      [dstq+strideq*1], m1
+    mova      [dstq+strideq*2], m2
+    mova      [dstq+stride3q ], m3
+    lea                   dstq, [dstq+strideq*4]
+    sub                   cntd, 4
+    jge .loop
+    RET
+
+cglobal vp9_ipred_h_32x32_16, 3, 5, 4, dst, stride, l, stride3, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 28
+.loop:
+    vpbroadcastw            m0, [lq+cntq*2+6]
+    vpbroadcastw            m1, [lq+cntq*2+4]
+    vpbroadcastw            m2, [lq+cntq*2+2]
+    vpbroadcastw            m3, [lq+cntq*2+0]
+    mova   [dstq+strideq*0+ 0], m0
+    mova   [dstq+strideq*0+32], m0
+    mova   [dstq+strideq*1+ 0], m1
+    mova   [dstq+strideq*1+32], m1
+    mova   [dstq+strideq*2+ 0], m2
+    mova   [dstq+strideq*2+32], m2
+    mova   [dstq+stride3q + 0], m3
+    mova   [dstq+stride3q +32], m3
+    lea                   dstq, [dstq+strideq*4]
+    sub                   cntd, 4
+    jge .loop
+    RET
+
+cglobal vp9_ipred_dc_16x16_16, 4, 4, 2, dst, stride, l, a
+    mova                    m0, [lq]
+    paddw                   m0, [aq]
+    DEFINE_ARGS dst, stride, stride3, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 4
+    pmaddwd                 m0, [pw_1]
+    vextracti128           xm1, m0, 1
+    paddd                  xm0, xm1
+    pshufd                 xm1, xm0, q3232
+    paddd                  xm0, xm1
+    pshufd                 xm1, xm0, q1111
+    paddd                  xm0, [pd_16]
+    paddd                  xm0, xm1
+    psrad                  xm0, 5
+    vpbroadcastw            m0, xm0
+.loop:
+    mova      [dstq+strideq*0], m0
+    mova      [dstq+strideq*1], m0
+    mova      [dstq+strideq*2], m0
+    mova      [dstq+stride3q ], m0
+    lea                   dstq, [dstq+strideq*4]
+    dec                   cntd
+    jg .loop
+    RET
+
+cglobal vp9_ipred_dc_32x32_16, 4, 4, 2, dst, stride, l, a
+    mova                    m0, [lq+ 0]
+    paddw                   m0, [lq+32]
+    mova                    m1, [aq+ 0]
+    paddw                   m1, [aq+32]
+    paddw                   m0, m1
+    DEFINE_ARGS dst, stride, stride3, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 8
+    pmaddwd                 m0, [pw_1]
+    vextracti128           xm1, m0, 1
+    paddd                  xm0, xm1
+    pshufd                 xm1, xm0, q3232
+    paddd                  xm0, xm1
+    pshufd                 xm1, xm0, q1111
+    paddd                  xm0, [pd_32]
+    paddd                  xm0, xm1
+    psrad                  xm0, 6
+    vpbroadcastw            m0, xm0
+.loop:
+    mova   [dstq+strideq*0+ 0], m0
+    mova   [dstq+strideq*0+32], m0
+    mova   [dstq+strideq*1+ 0], m0
+    mova   [dstq+strideq*1+32], m0
+    mova   [dstq+strideq*2+ 0], m0
+    mova   [dstq+strideq*2+32], m0
+    mova   [dstq+stride3q + 0], m0
+    mova   [dstq+stride3q +32], m0
+    lea                   dstq, [dstq+strideq*4]
+    dec                   cntd
+    jg .loop
+    RET
+
+%macro DC_1D_AVX2_FNS 2
+cglobal vp9_ipred_dc_%1_16x16_16, 4, 4, 2, dst, stride, l, a
+    mova                    m0, [%2]
+    DEFINE_ARGS dst, stride, stride3, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 4
+    pmaddwd                 m0, [pw_1]
+    vextracti128           xm1, m0, 1
+    paddd                  xm0, xm1
+    pshufd                 xm1, xm0, q3232
+    paddd                  xm0, xm1
+    pshufd                 xm1, xm0, q1111
+    paddd                  xm0, [pd_8]
+    paddd                  xm0, xm1
+    psrad                  xm0, 4
+    vpbroadcastw            m0, xm0
+.loop:
+    mova      [dstq+strideq*0], m0
+    mova      [dstq+strideq*1], m0
+    mova      [dstq+strideq*2], m0
+    mova      [dstq+stride3q ], m0
+    lea                   dstq, [dstq+strideq*4]
+    dec                   cntd
+    jg .loop
+    RET
+
+cglobal vp9_ipred_dc_%1_32x32_16, 4, 4, 2, dst, stride, l, a
+    mova                    m0, [%2+ 0]
+    paddw                   m0, [%2+32]
+    DEFINE_ARGS dst, stride, stride3, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 8
+    pmaddwd                 m0, [pw_1]
+    vextracti128           xm1, m0, 1
+    paddd                  xm0, xm1
+    pshufd                 xm1, xm0, q3232
+    paddd                  xm0, xm1
+    pshufd                 xm1, xm0, q1111
+    paddd                  xm0, [pd_16]
+    paddd                  xm0, xm1
+    psrad                  xm0, 5
+    vpbroadcastw            m0, xm0
+.loop:
+    mova   [dstq+strideq*0+ 0], m0
+    mova   [dstq+strideq*0+32], m0
+    mova   [dstq+strideq*1+ 0], m0
+    mova   [dstq+strideq*1+32], m0
+    mova   [dstq+strideq*2+ 0], m0
+    mova   [dstq+strideq*2+32], m0
+    mova   [dstq+stride3q + 0], m0
+    mova   [dstq+stride3q +32], m0
+    lea                   dstq, [dstq+strideq*4]
+    dec                   cntd
+    jg .loop
+    RET
+%endmacro
+
+DC_1D_AVX2_FNS top,  aq
+DC_1D_AVX2_FNS left, lq
+
+cglobal vp9_ipred_tm_16x16_10, 4, 5, 5, dst, stride, l, a
+    mova                    m4, [pw_1023]
+.body:
+    pxor                    m2, m2
+    mova                    m3, [aq]
+    vpbroadcastw            m0, [aq-2]
+    psubw                   m3, m0
+    DEFINE_ARGS dst, stride, l, stride3, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 12
+.loop:
+    vpbroadcastw            m0, [lq+cntq*2+6]
+    vpbroadcastw            m1, [lq+cntq*2+4]
+    paddw                   m0, m3
+    paddw                   m1, m3
+    pmaxsw                  m0, m2
+    pmaxsw                  m1, m2
+    pminsw                  m0, m4
+    pminsw                  m1, m4
+    mova      [dstq+strideq*0], m0
+    mova      [dstq+strideq*1], m1
+    vpbroadcastw            m0, [lq+cntq*2+2]
+    vpbroadcastw            m1, [lq+cntq*2+0]
+    paddw                   m0, m3
+    paddw                   m1, m3
+    pmaxsw                  m0, m2
+    pmaxsw                  m1, m2
+    pminsw                  m0, m4
+    pminsw                  m1, m4
+    mova      [dstq+strideq*2], m0
+    mova      [dstq+stride3q ], m1
+    lea                   dstq, [dstq+strideq*4]
+    sub                   cntd, 4
+    jge .loop
+    RET
+
+cglobal vp9_ipred_tm_16x16_12, 4, 5, 5, dst, stride, l, a
+    mova                    m4, [pw_4095]
+    jmp mangle(private_prefix %+ _vp9_ipred_tm_16x16_10 %+ SUFFIX).body
+
+cglobal vp9_ipred_tm_32x32_10, 4, 4, 6, dst, stride, l, a
+    mova                    m5, [pw_1023]
+.body:
+    pxor                    m4, m4
+    mova                    m2, [aq+ 0]
+    mova                    m3, [aq+32]
+    vpbroadcastw            m0, [aq-2]
+    psubw                   m2, m0
+    psubw                   m3, m0
+    DEFINE_ARGS dst, stride, l, cnt
+    mov                   cntd, 30
+.loop:
+    vpbroadcastw            m0, [lq+cntq*2+2]
+    paddw                   m1, m0, m3
+    paddw                   m0, m0, m2
+    pmaxsw                  m0, m4
+    pmaxsw                  m1, m4
+    pminsw                  m0, m5
+    pminsw                  m1, m5
+    mova   [dstq+strideq*0+ 0], m0
+    mova   [dstq+strideq*0+32], m1
+    vpbroadcastw            m0, [lq+cntq*2+0]
+    paddw                   m1, m0, m3
+    paddw                   m0, m0, m2
+    pmaxsw                  m0, m4
+    pmaxsw                  m1, m4
+    pminsw                  m0, m5
+    pminsw                  m1, m5
+    mova   [dstq+strideq*1+ 0], m0
+    mova   [dstq+strideq*1+32], m1
+    lea                   dstq, [dstq+strideq*2]
+    sub                   cntd, 2
+    jge .loop
+    RET
+
+cglobal vp9_ipred_tm_32x32_12, 4, 4, 6, dst, stride, l, a
+    mova                    m5, [pw_4095]
+    jmp mangle(private_prefix %+ _vp9_ipred_tm_32x32_10 %+ SUFFIX).body
+
+cglobal vp9_ipred_hu_16x16_16, 3, 6, 6, dst, stride, l, stride3, dst4, dst8
+    mova                    m0, [lq]
+    vpbroadcastw            m5, [lq+30]                ; P = l[15] x 16
+    vperm2i128              m1, m0, m5, 0x21           ; l[8..15], l15 x 8
+    vpalignr                m2, m1, m0, 2              ; l[1..15], l15
+    vpalignr                m3, m1, m0, 4              ; l[2..15], l15, l15
+    LOWPASS                  3,  2,  0                 ; o[0..15]
+    pavgw                   m2, m0                     ; e[0..15]
+    punpcklwd               m0, m2, m3                 ; v[0..7]  | v[16..23]
+    punpckhwd               m1, m2, m3                 ; v[8..15] | v[24..31]
+    vperm2i128              m2, m0, m1, 0x20           ; V0  = v[0..15]
+    vperm2i128              m3, m0, m1, 0x31           ; V1  = v[16..31]
+    vperm2i128              m0, m2, m3, 0x21           ; V01 = v[8..23]
+    vperm2i128              m1, m3, m5, 0x21           ; V1P = v[24..31], l15 x 8
+    DEFINE_ARGS dst, stride, dst12, stride3, dst4, dst8
+    lea               stride3q, [strideq*3]
+    lea                  dst4q, [dstq+strideq*4]
+    lea                  dst8q, [dstq+strideq*8]
+    lea                 dst12q, [dst8q+strideq*4]
+
+    mova      [dstq +strideq*0], m2                    ; row 0
+    mova      [dst4q+strideq*0], m0                    ; row 4
+    mova      [dst8q+strideq*0], m3                    ; row 8
+    mova     [dst12q+strideq*0], m1                    ; row 12
+    vpalignr                m4, m0, m2, 4
+    mova      [dstq +strideq*1], m4                    ; row 1
+    vpalignr                m4, m3, m0, 4
+    mova      [dst4q+strideq*1], m4                    ; row 5
+    vpalignr                m4, m1, m3, 4
+    mova      [dst8q+strideq*1], m4                    ; row 9
+    vpalignr                m4, m5, m1, 4
+    mova     [dst12q+strideq*1], m4                    ; row 13
+    vpalignr                m4, m0, m2, 8
+    mova      [dstq +strideq*2], m4                    ; row 2
+    vpalignr                m4, m3, m0, 8
+    mova      [dst4q+strideq*2], m4                    ; row 6
+    vpalignr                m4, m1, m3, 8
+    mova      [dst8q+strideq*2], m4                    ; row 10
+    vpalignr                m4, m5, m1, 8
+    mova     [dst12q+strideq*2], m4                    ; row 14
+    vpalignr                m4, m0, m2, 12
+    mova      [dstq +stride3q ], m4                    ; row 3
+    vpalignr                m4, m3, m0, 12
+    mova      [dst4q+stride3q ], m4                    ; row 7
+    vpalignr                m4, m1, m3, 12
+    mova      [dst8q+stride3q ], m4                    ; row 11
+    mova     [dst12q+stride3q ], m5                    ; row 15 = P
+    RET
+
+cglobal vp9_ipred_vr_16x16_16, 4, 6, 8, dst, stride, l, a
+    mova                    m0, [lq]                   ; l[0..15]
+    movu                    m1, [aq-2]                 ; tl, a[0..14]
+    mova                    m2, [aq]                   ; a[0..15]
+    pavgw                   m3, m1, m2                 ; VE_hi = ve[7..22]
+    vperm2i128              m4, m0, m1, 0x21           ; l[8..15] | tl, a[0..6]
+    vpalignr                m5, m1, m4, 14             ; l[15], tl, a[0..13]
+    LOWPASS                  5,  1,  2                 ; VO_hi = vo[7..22]
+    vpalignr                m6, m4, m0, 2              ; l[1..15], tl
+    vpalignr                m7, m4, m0, 4              ; l[2..15], tl, a[0]
+    LOWPASS                  0,  6,  7                 ; L_lp[0..15]
+    pshufb                  m0, [pb_deinterleave_w16]
+    vpermq                  m0, m0, q3120              ; L0=[?, ve0..6], L1=[vo0..6, ?]
+    vinserti128             m1, m0, xm3, 1             ; VE_mid = [?, ve0..6 | ve7..14]
+    vextracti128           xm2, m0, 1                  ; [vo0..6, ?]
+    pslldq                 xm2, xm2, 2                 ; [?, vo0..6]
+    vinserti128             m2, m2, xm5, 1             ; VO_mid = [?, vo0..6 | vo7..14]
+    DEFINE_ARGS dst, stride, stride3, dst4, dst8, dst12
+    lea               stride3q, [strideq*3]
+    lea                  dst4q, [dstq+strideq*4]
+    lea                  dst8q, [dstq+strideq*8]
+    lea                 dst12q, [dst8q+strideq*4]
+
+    mova      [dstq +strideq*0], m3                    ; row 0
+    mova      [dstq +strideq*1], m5                    ; row 1
+    vpalignr                m4, m3, m1, 14
+    vpalignr                m6, m5, m2, 14
+    mova      [dstq +strideq*2], m4                    ; row 2
+    mova      [dstq +stride3q ], m6                    ; row 3
+    vpalignr                m4, m3, m1, 12
+    vpalignr                m6, m5, m2, 12
+    mova      [dst4q+strideq*0], m4                    ; row 4
+    mova      [dst4q+strideq*1], m6                    ; row 5
+    vpalignr                m4, m3, m1, 10
+    vpalignr                m6, m5, m2, 10
+    mova      [dst4q+strideq*2], m4                    ; row 6
+    mova      [dst4q+stride3q ], m6                    ; row 7
+    vpalignr                m4, m3, m1, 8
+    vpalignr                m6, m5, m2, 8
+    mova      [dst8q+strideq*0], m4                    ; row 8
+    mova      [dst8q+strideq*1], m6                    ; row 9
+    vpalignr                m4, m3, m1, 6
+    vpalignr                m6, m5, m2, 6
+    mova      [dst8q+strideq*2], m4                    ; row 10
+    mova      [dst8q+stride3q ], m6                    ; row 11
+    vpalignr                m4, m3, m1, 4
+    vpalignr                m6, m5, m2, 4
+    mova     [dst12q+strideq*0], m4                    ; row 12
+    mova     [dst12q+strideq*1], m6                    ; row 13
+    vpalignr                m4, m3, m1, 2
+    vpalignr                m6, m5, m2, 2
+    mova     [dst12q+strideq*2], m4                    ; row 14
+    mova     [dst12q+stride3q ], m6                    ; row 15
+    RET
+
+%if ARCH_X86_64
+cglobal vp9_ipred_vl_32x32_16, 2, 5, 11, dst, stride, l, a
+    movifnidn               aq, amp
+    mova                    m0, [aq+ 0]                ; a[0..15]
+    mova                    m1, [aq+32]                ; a[16..31]
+    vpbroadcastw            m8, [aq+62]                ; P = a[31] x 16
+    movu                    m2, [aq+ 2]                ; a[1..16]
+    movu                    m3, [aq+ 4]                ; a[2..17]
+    LOWPASS                  3,  2,  0                 ; O0 = vo[0..15]
+    pavgw                   m2, m0                     ; E0 = ve[0..15]
+    vperm2i128              m4, m1, m8, 0x21           ; a[24..31], a31 x 8
+    vpalignr                m5, m4, m1, 2              ; a[17..31], a31
+    vpalignr                m6, m4, m1, 4              ; a[18..31], a31, a31
+    LOWPASS                  6,  5,  1                 ; O1 = vo[16..31]
+    pavgw                   m5, m1                     ; E1 = ve[16..31]
+    vperm2i128              m0, m2, m5, 0x21           ; E01
+    vperm2i128              m1, m5, m8, 0x21           ; E1P
+    vperm2i128              m4, m3, m6, 0x21           ; O01
+    vperm2i128              m7, m6, m8, 0x21           ; O1P
+    DEFINE_ARGS dst, stride, stride3, dst4, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 2
+.loop:
+    lea                  dst4q, [dstq+strideq*4]
+    mova   [dstq +strideq*0+ 0], m2
+    mova   [dstq +strideq*0+32], m5
+    mova   [dstq +strideq*1+ 0], m3
+    mova   [dstq +strideq*1+32], m6
+    vpalignr                m9, m0, m2, 2
+    vpalignr               m10, m1, m5, 2
+    mova   [dstq +strideq*2+ 0], m9
+    mova   [dstq +strideq*2+32], m10
+    vpalignr                m9, m4, m3, 2
+    vpalignr               m10, m7, m6, 2
+    mova   [dstq +stride3q + 0], m9
+    mova   [dstq +stride3q +32], m10
+    vpalignr                m9, m0, m2, 4
+    vpalignr               m10, m1, m5, 4
+    mova   [dst4q+strideq*0+ 0], m9
+    mova   [dst4q+strideq*0+32], m10
+    vpalignr                m9, m4, m3, 4
+    vpalignr               m10, m7, m6, 4
+    mova   [dst4q+strideq*1+ 0], m9
+    mova   [dst4q+strideq*1+32], m10
+    vpalignr                m9, m0, m2, 6
+    vpalignr               m10, m1, m5, 6
+    mova   [dst4q+strideq*2+ 0], m9
+    mova   [dst4q+strideq*2+32], m10
+    vpalignr                m9, m4, m3, 6
+    vpalignr               m10, m7, m6, 6
+    mova   [dst4q+stride3q + 0], m9
+    mova   [dst4q+stride3q +32], m10
+    lea                   dstq, [dstq +strideq*8]
+    lea                  dst4q, [dst4q+strideq*8]
+    vpalignr                m9, m0, m2, 8
+    vpalignr               m10, m1, m5, 8
+    mova   [dstq +strideq*0+ 0], m9
+    mova   [dstq +strideq*0+32], m10
+    vpalignr                m9, m4, m3, 8
+    vpalignr               m10, m7, m6, 8
+    mova   [dstq +strideq*1+ 0], m9
+    mova   [dstq +strideq*1+32], m10
+    vpalignr                m9, m0, m2, 10
+    vpalignr               m10, m1, m5, 10
+    mova   [dstq +strideq*2+ 0], m9
+    mova   [dstq +strideq*2+32], m10
+    vpalignr                m9, m4, m3, 10
+    vpalignr               m10, m7, m6, 10
+    mova   [dstq +stride3q + 0], m9
+    mova   [dstq +stride3q +32], m10
+    vpalignr                m9, m0, m2, 12
+    vpalignr               m10, m1, m5, 12
+    mova   [dst4q+strideq*0+ 0], m9
+    mova   [dst4q+strideq*0+32], m10
+    vpalignr                m9, m4, m3, 12
+    vpalignr               m10, m7, m6, 12
+    mova   [dst4q+strideq*1+ 0], m9
+    mova   [dst4q+strideq*1+32], m10
+    vpalignr                m9, m0, m2, 14
+    vpalignr               m10, m1, m5, 14
+    mova   [dst4q+strideq*2+ 0], m9
+    mova   [dst4q+strideq*2+32], m10
+    vpalignr                m9, m4, m3, 14
+    vpalignr               m10, m7, m6, 14
+    mova   [dst4q+stride3q + 0], m9
+    mova   [dst4q+stride3q +32], m10
+
+    mova                    m2, m0                     ; E0 = E01
+    mova                    m0, m5                     ; E01 = E1
+    mova                    m5, m1                     ; E1 = E1P
+    mova                    m1, m8                     ; E1P = P
+    mova                    m3, m4                     ; O0 = O01
+    mova                    m4, m6                     ; O01 = O1
+    mova                    m6, m7                     ; O1 = O1P
+    mova                    m7, m8                     ; O1P = P
+    lea                   dstq, [dstq+strideq*8]
+    dec                   cntd
+    jg .loop
+    RET
+
+cglobal vp9_ipred_vr_32x32_16, 4, 5, 14, dst, stride, l, a
+    mova                    m0, [lq+ 0]                ; l[0..15]
+    mova                    m1, [lq+32]                ; l[16..31]
+    movu                    m2, [aq- 2]                ; tl, a[0..14]
+    mova                    m3, [aq+ 0]                ; a[0..15]
+    movu                    m4, [aq+30]                ; a[15..30]
+    mova                    m5, [aq+32]                ; a[16..31]
+
+    pavgw                   m6, m2, m3                 ; VE_a0 = ve[15..30]
+    pavgw                   m7, m4, m5                 ; VE_a1 = ve[31..46]
+    movu                   m11, [aq+28]                ; a[14..29]
+    LOWPASS                 11,  4,  5                 ; VO_a1 = vo[31..46]
+    vperm2i128              m8, m1, m2, 0x21           ; l[24..31] | tl, a[0..6]
+    vpalignr               m10, m2, m8, 14             ; l[31], tl, a[0..13]
+    LOWPASS                 10,  2,  3                 ; VO_a0 = vo[15..30]
+
+    ; Left lowpass L_lp[0..15] and L_lp[16..31]
+    movu                    m2, [lq+ 2]
+    movu                    m3, [lq+ 4]
+    LOWPASS                  0,  2,  3                 ; L_lp[0..15]
+    vpalignr                m4, m8, m1, 2              ; l[17..31], tl
+    vpalignr                m5, m8, m1, 4              ; l[18..31], tl, a[0]
+    LOWPASS                  1,  4,  5                 ; L_lp[16..31]
+    mova                   m12, [pb_deinterleave_w16]
+    pshufb                  m0, m12
+    pshufb                  m1, m12
+    vpermq                  m0, m0, q3120              ; L0=[?, ve0..6],  L1=[vo0..7]
+    vpermq                  m1, m1, q3120              ; L0=[ve7..14],    L1=[vo8..14, ?]
+    vinserti128             m2, m0, xm1, 1             ; VE_l = [?, ve0..6 | ve7..14]
+    vperm2i128              m3, m0, m1, 0x31           ; T    = [vo0..7 | vo8..14, ?]
+    vperm2i128              m4, m3, m3, 0x08           ; [0x8 | vo0..7]
+    vpalignr                m3, m3, m4, 14             ; VO_l = [?, vo0..6 | vo7..14]
+
+    ; Shift helpers:
+    ; Even: VE_l (m2), VE_mid0 (m4), VE_a0 (m6), VE_mid1 (m5), VE_a1 (m7)
+    ; Odd:  VO_l (m3), VO_mid0 (m8), VO_a0 (m10), VO_mid1 (m9), VO_a1 (m11)
+    vperm2i128              m4, m2,  m6, 0x21          ; VE_mid0
+    vperm2i128              m5, m6,  m7, 0x21          ; VE_mid1
+    vperm2i128              m8, m3, m10, 0x21          ; VO_mid0
+    vperm2i128              m9, m10, m11, 0x21         ; VO_mid1
+    DEFINE_ARGS dst, stride, stride3, dst4, cnt
+    lea               stride3q, [strideq*3]
+    mov                   cntd, 2
+.loop:
+    lea                  dst4q, [dstq+strideq*4]
+    mova   [dstq +strideq*0+ 0], m6
+    mova   [dstq +strideq*0+32], m7
+    mova   [dstq +strideq*1+ 0], m10
+    mova   [dstq +strideq*1+32], m11
+    vpalignr               m12, m6,  m4, 14
+    vpalignr               m13, m7,  m5, 14
+    mova   [dstq +strideq*2+ 0], m12
+    mova   [dstq +strideq*2+32], m13
+    vpalignr               m12, m10, m8, 14
+    vpalignr               m13, m11, m9, 14
+    mova   [dstq +stride3q + 0], m12
+    mova   [dstq +stride3q +32], m13
+    vpalignr               m12, m6,  m4, 12
+    vpalignr               m13, m7,  m5, 12
+    mova   [dst4q+strideq*0+ 0], m12
+    mova   [dst4q+strideq*0+32], m13
+    vpalignr               m12, m10, m8, 12
+    vpalignr               m13, m11, m9, 12
+    mova   [dst4q+strideq*1+ 0], m12
+    mova   [dst4q+strideq*1+32], m13
+    vpalignr               m12, m6,  m4, 10
+    vpalignr               m13, m7,  m5, 10
+    mova   [dst4q+strideq*2+ 0], m12
+    mova   [dst4q+strideq*2+32], m13
+    vpalignr               m12, m10, m8, 10
+    vpalignr               m13, m11, m9, 10
+    mova   [dst4q+stride3q + 0], m12
+    mova   [dst4q+stride3q +32], m13
+    lea                   dstq, [dstq +strideq*8]
+    lea                  dst4q, [dst4q+strideq*8]
+    vpalignr               m12, m6,  m4, 8
+    vpalignr               m13, m7,  m5, 8
+    mova   [dstq +strideq*0+ 0], m12
+    mova   [dstq +strideq*0+32], m13
+    vpalignr               m12, m10, m8, 8
+    vpalignr               m13, m11, m9, 8
+    mova   [dstq +strideq*1+ 0], m12
+    mova   [dstq +strideq*1+32], m13
+    vpalignr               m12, m6,  m4, 6
+    vpalignr               m13, m7,  m5, 6
+    mova   [dstq +strideq*2+ 0], m12
+    mova   [dstq +strideq*2+32], m13
+    vpalignr               m12, m10, m8, 6
+    vpalignr               m13, m11, m9, 6
+    mova   [dstq +stride3q + 0], m12
+    mova   [dstq +stride3q +32], m13
+    vpalignr               m12, m6,  m4, 4
+    vpalignr               m13, m7,  m5, 4
+    mova   [dst4q+strideq*0+ 0], m12
+    mova   [dst4q+strideq*0+32], m13
+    vpalignr               m12, m10, m8, 4
+    vpalignr               m13, m11, m9, 4
+    mova   [dst4q+strideq*1+ 0], m12
+    mova   [dst4q+strideq*1+32], m13
+    vpalignr               m12, m6,  m4, 2
+    vpalignr               m13, m7,  m5, 2
+    mova   [dst4q+strideq*2+ 0], m12
+    mova   [dst4q+strideq*2+32], m13
+    vpalignr               m12, m10, m8, 2
+    vpalignr               m13, m11, m9, 2
+    mova   [dst4q+stride3q + 0], m12
+    mova   [dst4q+stride3q +32], m13
+
+    mova                    m7, m5                     ; VE_a1 = VE_mid1
+    mova                    m5, m6                     ; VE_mid1 = VE_a0
+    mova                    m6, m4                     ; VE_a0 = VE_mid0
+    mova                    m4, m2                     ; VE_mid0 = VE_l
+    mova                   m11, m9                     ; VO_a1 = VO_mid1
+    mova                    m9, m10                    ; VO_mid1 = VO_a0
+    mova                   m10, m8                     ; VO_a0 = VO_mid0
+    mova                    m8, m3                     ; VO_mid0 = VO_l
+    lea                   dstq, [dstq+strideq*8]
+    dec                   cntd
+    jg .loop
+    RET
+
+cglobal vp9_ipred_hu_32x32_16, 3, 7, 11, dst, stride, l, stride4, stride8, stride12, dst16
+    mova                    m0, [lq+ 0]                ; l[0..15]
+    mova                    m1, [lq+32]                ; l[16..31]
+    vpbroadcastw            m8, [lq+62]                ; P = l[31] x 16
+    movu                    m2, [lq+ 2]                ; l[1..16]
+    movu                    m3, [lq+ 4]                ; l[2..17]
+    LOWPASS                  3,  2,  0                 ; o0
+    pavgw                   m2, m0                     ; e0
+    punpcklwd               m4, m2, m3
+    punpckhwd               m5, m2, m3
+    vperm2i128              m0, m4, m5, 0x20           ; V0 = v[0..15]
+    vperm2i128              m2, m4, m5, 0x31           ; V1 = v[16..31]
+
+    vperm2i128              m4, m1, m8, 0x21           ; l[24..31], l31 x 8
+    vpalignr                m5, m4, m1, 2              ; l[17..31], l31
+    vpalignr                m6, m4, m1, 4              ; l[18..31], l31, l31
+    LOWPASS                  6,  5,  1                 ; o1
+    pavgw                   m5, m1                     ; e1
+    punpcklwd               m9, m5, m6
+    punpckhwd               m7, m5, m6
+    vperm2i128              m4, m9, m7, 0x20           ; V2 = v[32..47]
+    vperm2i128              m6, m9, m7, 0x31           ; V3 = v[48..63]
+
+    vperm2i128              m1, m0, m2, 0x21           ; V01
+    vperm2i128              m3, m2, m4, 0x21           ; V12
+    vperm2i128              m5, m4, m6, 0x21           ; V23
+    vperm2i128              m7, m6, m8, 0x21           ; V3P
+    lea               stride4q, [strideq*4]
+    lea               stride8q, [strideq*8]
+    lea              stride12q, [stride4q*3]
+    lea                 dst16q, [dstq+stride8q*2]
+
+    ; s = 0 (rows 0, 4, 8, 12, 16, 20, 24, 28)
+    mova   [dstq +stride4q*0+ 0], m0
+    mova   [dstq +stride4q*0+32], m2
+    mova   [dstq +stride4q*1+ 0], m1
+    mova   [dstq +stride4q*1+32], m3
+    mova   [dstq +stride8q  + 0], m2
+    mova   [dstq +stride8q  +32], m4
+    mova   [dstq +stride12q + 0], m3
+    mova   [dstq +stride12q +32], m5
+    mova   [dst16q+stride4q*0+ 0], m4
+    mova   [dst16q+stride4q*0+32], m6
+    mova   [dst16q+stride4q*1+ 0], m5
+    mova   [dst16q+stride4q*1+32], m7
+    mova   [dst16q+stride8q  + 0], m6
+    mova   [dst16q+stride8q  +32], m8
+    mova   [dst16q+stride12q + 0], m7
+    mova   [dst16q+stride12q +32], m8
+
+%assign _s 4
+%rep 3
+    add                   dstq, strideq
+    add                 dst16q, strideq
+    vpalignr                m9, m1, m0, _s
+    vpalignr               m10, m3, m2, _s
+    mova   [dstq +stride4q*0+ 0], m9
+    mova   [dstq +stride4q*0+32], m10
+    mova   [dstq +stride8q  + 0], m10
+    vpalignr                m9, m2, m1, _s
+    vpalignr               m10, m4, m3, _s
+    mova   [dstq +stride4q*1+ 0], m9
+    mova   [dstq +stride4q*1+32], m10
+    mova   [dstq +stride12q + 0], m10
+    vpalignr                m9, m5, m4, _s
+    vpalignr               m10, m6, m5, _s
+    mova   [dstq +stride8q  +32], m9
+    mova   [dst16q+stride4q*0+ 0], m9
+    mova   [dstq +stride12q +32], m10
+    mova   [dst16q+stride4q*1+ 0], m10
+    vpalignr                m9, m7, m6, _s
+    vpalignr               m10, m8, m7, _s
+    mova   [dst16q+stride4q*0+32], m9
+    mova   [dst16q+stride8q  + 0], m9
+    mova   [dst16q+stride4q*1+32], m10
+    mova   [dst16q+stride12q + 0], m10
+    mova   [dst16q+stride8q  +32], m8
+    mova   [dst16q+stride12q +32], m8
+%assign _s (_s+4)
+%endrep
+    RET
+
+cglobal vp9_ipred_hd_32x32_16, 4, 7, 13, dst, stride, l, a, stride4, stride8, stride12
+    mova                    m0, [lq+ 0]                ; l[0..15]
+    mova                    m1, [lq+32]                ; l[16..31]
+    movu                    m2, [lq+ 2]                ; l[1..16]
+    movu                    m3, [lq+ 4]                ; l[2..17]
+    LOWPASS                  3,  2,  0                 ; o0
+    pavgw                   m2, m0                     ; e0
+    punpcklwd               m4, m2, m3
+    punpckhwd               m5, m2, m3
+    vperm2i128              m0, m4, m5, 0x20           ; L0 = v[0..15]
+    vperm2i128              m2, m4, m5, 0x31           ; L1 = v[16..31]
+
+    movu                    m8, [aq- 2]                ; tl, a[0..14]
+    vperm2i128              m4, m1, m8, 0x21           ; l[24..31] | tl, a[0..6]
+    vpalignr                m5, m4, m1, 2              ; l[17..31], tl
+    vpalignr                m6, m4, m1, 4              ; l[18..31], tl, a[0]
+    LOWPASS                  6,  5,  1                 ; o1
+    pavgw                   m5, m1                     ; e1
+    punpcklwd              m11, m5, m6
+    punpckhwd               m7, m5, m6
+    vperm2i128              m4, m11, m7, 0x20          ; L2 = v[32..47]
+    vperm2i128              m6, m11, m7, 0x31          ; L3 = v[48..63]
+
+    mova                    m9, [aq+ 0]                ; a[0..15]
+    movu                   m11, [aq+ 2]                ; a[1..16]
+    LOWPASS                  8,  9, 11                 ; A0 = v[64..79]
+    movu                   m10, [aq+30]                ; a[15..30]
+    mova                   m11, [aq+32]                ; a[16..31]
+    vperm2i128             m12, m11, m11, 0x81         ; a[24..31], 0x8
+    vpalignr               m12, m12, m11, 2            ; a[17..31], 0
+    LOWPASS                 10, 11, 12                 ; A1 = v[80..93]
+
+    ; Half-shifted vectors:
+    ; m0=L0, m1=L01, m2=L1, m3=L12, m4=L2, m5=L23, m6=L3, m7=L3A0, m8=A0, m9=A0A1, m10=A1
+    vperm2i128              m1, m0,  m2, 0x21          ; L01
+    vperm2i128              m3, m2,  m4, 0x21          ; L12
+    vperm2i128              m5, m4,  m6, 0x21          ; L23
+    vperm2i128              m7, m6,  m8, 0x21          ; L3A0
+    vperm2i128              m9, m8, m10, 0x21          ; A0A1
+
+    DEFINE_ARGS dst, stride, dst16, stride3, stride4, stride8, stride12
+    lea               stride3q, [strideq*3]
+    lea               stride4q, [strideq*4]
+    lea               stride8q, [strideq*8]
+    lea              stride12q, [stride4q*3]
+    add                   dstq, stride3q               ; dstq  = row 3  (for r=28..31 descending)
+    lea                 dst16q, [dstq+stride8q*2]      ; dst16q = row 19 (for r=12..15 descending)
+
+    ; s = 0: rows 31(r=0), 27(r=4), 23(r=8), 19(r=12), 15(r=16), 11(r=20), 7(r=24), 3(r=28)
+    mova  [dst16q+stride12q + 0], m0                   ; row 31
+    mova  [dst16q+stride12q +32], m2
+    mova  [dst16q+stride8q  + 0], m1                   ; row 27
+    mova  [dst16q+stride8q  +32], m3
+    mova  [dst16q+stride4q  + 0], m2                   ; row 23
+    mova  [dst16q+stride4q  +32], m4
+    mova  [dst16q+stride4q*0+ 0], m3                   ; row 19
+    mova  [dst16q+stride4q*0+32], m5
+    mova  [dstq  +stride12q + 0], m4                   ; row 15
+    mova  [dstq  +stride12q +32], m6
+    mova  [dstq  +stride8q  + 0], m5                   ; row 11
+    mova  [dstq  +stride8q  +32], m7
+    mova  [dstq  +stride4q  + 0], m6                   ; row 7
+    mova  [dstq  +stride4q  +32], m8
+    mova  [dstq  +stride4q*0+ 0], m7                   ; row 3
+    mova  [dstq  +stride4q*0+32], m9
+
+%assign _s 4
+%rep 3
+    sub                   dstq, strideq
+    sub                 dst16q, strideq
+    vpalignr               m11, m1, m0, _s
+    vpalignr               m12, m3, m2, _s
+    mova  [dst16q+stride12q + 0], m11
+    mova  [dst16q+stride12q +32], m12
+    mova  [dst16q+stride4q  + 0], m12
+    vpalignr               m11, m2, m1, _s
+    vpalignr               m12, m4, m3, _s
+    mova  [dst16q+stride8q  + 0], m11
+    mova  [dst16q+stride8q  +32], m12
+    mova  [dst16q+stride4q*0+ 0], m12
+    vpalignr               m11, m5, m4, _s
+    vpalignr               m12, m6, m5, _s
+    mova  [dst16q+stride4q  +32], m11
+    mova  [dstq  +stride12q + 0], m11
+    mova  [dst16q+stride4q*0+32], m12
+    mova  [dstq  +stride8q  + 0], m12
+    vpalignr               m11, m7, m6, _s
+    vpalignr               m12, m8, m7, _s
+    mova  [dstq  +stride12q +32], m11
+    mova  [dstq  +stride4q  + 0], m11
+    mova  [dstq  +stride8q  +32], m12
+    mova  [dstq  +stride4q*0+ 0], m12
+    vpalignr               m11, m9,  m8, _s
+    vpalignr               m12, m10, m9, _s
+    mova  [dstq  +stride4q  +32], m11
+    mova  [dstq  +stride4q*0+32], m12
+%assign _s (_s+4)
+%endrep
+    RET
+%endif ; ARCH_X86_64
+%endif ; HAVE_AVX2_EXTERNAL

@@ -46,7 +46,17 @@ decl_mc_funcs(4, ssse3, int8_t, 32, 8);
 decl_mc_funcs(8, ssse3, int8_t, 32, 8);
 #if ARCH_X86_64
 decl_mc_funcs(16, ssse3, int8_t, 32, 8);
+decl_mc_funcs(16, avx2, int8_t, 32, 8);
 decl_mc_funcs(32, avx2, int8_t, 32, 8);
+decl_mc_hv_funcs(16, avx2, int8_t, 32, 8);
+decl_mc_hv_funcs(32, avx2, int8_t, 32, 8);
+decl_mc_hv_funcs(64, avx2, int8_t, 32, 8);
+decl_mc_hv_funcs(16, avx2, int16_t, 16, 10);
+decl_mc_hv_funcs(32, avx2, int16_t, 16, 10);
+decl_mc_hv_funcs(64, avx2, int16_t, 16, 10);
+decl_mc_hv_funcs(16, avx2, int16_t, 16, 12);
+decl_mc_hv_funcs(32, avx2, int16_t, 16, 12);
+decl_mc_hv_funcs(64, avx2, int16_t, 16, 12);
 decl_subpel_asm( 4, 8, avx512icl);
 decl_subpel_asm( 8, 8, avx512icl);
 decl_subpel_asm(16, 8, avx512icl);
@@ -68,6 +78,7 @@ mc_rep_funcs(64, 32, 32, avx2,  int8_t,  32, 8)
 
 extern const int8_t ff_filters_ssse3[3][15][4][32];
 extern const int16_t ff_filters_sse2[3][15][8][8];
+extern const int16_t ff_filters_16bpp[3][15][4][16];
 
 filters_8tap_2d_fn2(put, 16, 8, 1, sse2, sse2)
 filters_8tap_2d_fn2(avg, 16, 8, 1, sse2, sse2)
@@ -75,10 +86,24 @@ filters_8tap_2d_fn3(put, 16, 8, 1, ssse3, ssse3)
 filters_8tap_2d_fn3(avg, 16, 8, 1, ssse3, ssse3)
 
 #if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
-filters_8tap_2d_fn(put, 64, 32, 8, 1, avx2, ssse3)
-filters_8tap_2d_fn(put, 32, 32, 8, 1, avx2, ssse3)
-filters_8tap_2d_fn(avg, 64, 32, 8, 1, avx2, ssse3)
-filters_8tap_2d_fn(avg, 32, 32, 8, 1, avx2, ssse3)
+filters_8tap_2d_fused_fn(put, 64, 8, avx2, ssse3)
+filters_8tap_2d_fused_fn(put, 32, 8, avx2, ssse3)
+filters_8tap_2d_fused_fn(put, 16, 8, avx2, ssse3)
+filters_8tap_2d_fused_fn(avg, 64, 8, avx2, ssse3)
+filters_8tap_2d_fused_fn(avg, 32, 8, avx2, ssse3)
+filters_8tap_2d_fused_fn(avg, 16, 8, avx2, ssse3)
+filters_8tap_2d_fused_fn(put, 64, 10, avx2, 16bpp)
+filters_8tap_2d_fused_fn(put, 32, 10, avx2, 16bpp)
+filters_8tap_2d_fused_fn(put, 16, 10, avx2, 16bpp)
+filters_8tap_2d_fused_fn(avg, 64, 10, avx2, 16bpp)
+filters_8tap_2d_fused_fn(avg, 32, 10, avx2, 16bpp)
+filters_8tap_2d_fused_fn(avg, 16, 10, avx2, 16bpp)
+filters_8tap_2d_fused_fn(put, 64, 12, avx2, 16bpp)
+filters_8tap_2d_fused_fn(put, 32, 12, avx2, 16bpp)
+filters_8tap_2d_fused_fn(put, 16, 12, avx2, 16bpp)
+filters_8tap_2d_fused_fn(avg, 64, 12, avx2, 16bpp)
+filters_8tap_2d_fused_fn(avg, 32, 12, avx2, 16bpp)
+filters_8tap_2d_fused_fn(avg, 16, 12, avx2, 16bpp)
 #endif
 
 filters_8tap_1d_fn3(put, 8, sse2, sse2)
@@ -88,8 +113,10 @@ filters_8tap_1d_fn4(avg, 8, ssse3, ssse3)
 #if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
 filters_8tap_1d_fn2(put, 64, 8, avx2, ssse3)
 filters_8tap_1d_fn2(put, 32, 8, avx2, ssse3)
+filters_8tap_1d_fn2(put, 16, 8, avx2, ssse3)
 filters_8tap_1d_fn2(avg, 64, 8, avx2, ssse3)
 filters_8tap_1d_fn2(avg, 32, 8, avx2, ssse3)
+filters_8tap_1d_fn2(avg, 16, 8, avx2, ssse3)
 #endif
 
 #define itxfm_func(typea, typeb, size, opt) \
@@ -222,6 +249,13 @@ ipred_dir_tm_h_funcs(32, avx);
 ipred_all_funcs(32, avx2);
 ipred_func(32, v, avx2);
 
+decl_ipred_fn(tm,  4, 10, sse2);
+decl_ipred_fn(tm,  4, 12, sse2);
+decl_ipred_fn(tm, 16, 10, avx2);
+decl_ipred_fn(tm, 32, 10, avx2);
+decl_ipred_fn(tm, 16, 12, avx2);
+decl_ipred_fn(tm, 32, 12, avx2);
+
 #undef ipred_func
 #undef ipred_dir_tm_h_funcs
 #undef ipred_dir_tm_funcs
@@ -233,9 +267,41 @@ av_cold void ff_vp9dsp_init_x86(VP9DSPContext *dsp, int bpp, int bitexact)
 
     if (bpp == 10) {
         ff_vp9dsp_init_10bpp_x86(dsp, bitexact);
+        cpu_flags = av_get_cpu_flags();
+        if (EXTERNAL_SSE2(cpu_flags)) {
+            init_ipred_func(tm, TM_VP8, 4, 10, sse2);
+        }
+        if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+            init_ipred_func(tm, TM_VP8, 16, 10, avx2);
+            init_ipred_func(tm, TM_VP8, 32, 10, avx2);
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+            init_subpel1(0, 0, 1, 1, 64, hv, put, 10, avx2);
+            init_subpel1(1, 0, 1, 1, 32, hv, put, 10, avx2);
+            init_subpel1(2, 0, 1, 1, 16, hv, put, 10, avx2);
+            init_subpel1(0, 1, 1, 1, 64, hv, avg, 10, avx2);
+            init_subpel1(1, 1, 1, 1, 32, hv, avg, 10, avx2);
+            init_subpel1(2, 1, 1, 1, 16, hv, avg, 10, avx2);
+#endif
+        }
         return;
     } else if (bpp == 12) {
         ff_vp9dsp_init_12bpp_x86(dsp, bitexact);
+        cpu_flags = av_get_cpu_flags();
+        if (EXTERNAL_SSE2(cpu_flags)) {
+            init_ipred_func(tm, TM_VP8, 4, 12, sse2);
+        }
+        if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+            init_ipred_func(tm, TM_VP8, 16, 12, avx2);
+            init_ipred_func(tm, TM_VP8, 32, 12, avx2);
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+            init_subpel1(0, 0, 1, 1, 64, hv, put, 12, avx2);
+            init_subpel1(1, 0, 1, 1, 32, hv, put, 12, avx2);
+            init_subpel1(2, 0, 1, 1, 16, hv, put, 12, avx2);
+            init_subpel1(0, 1, 1, 1, 64, hv, avg, 12, avx2);
+            init_subpel1(1, 1, 1, 1, 32, hv, avg, 12, avx2);
+            init_subpel1(2, 1, 1, 1, 16, hv, avg, 12, avx2);
+#endif
+        }
         return;
     }
 
@@ -423,6 +489,8 @@ av_cold void ff_vp9dsp_init_x86(VP9DSPContext *dsp, int bpp, int bitexact)
             dsp->itxfm_add[TX_32X32][DCT_DCT] = ff_vp9_idct_idct_32x32_add_avx2;
             init_subpel3_32_64(0, put, 8, avx2);
             init_subpel3_32_64(1, avg, 8, avx2);
+            init_subpel2(2, 0, 16, put, 8, avx2);
+            init_subpel2(2, 1, 16, avg, 8, avx2);
             init_lpf(avx2);
             dsp->loop_filter_8[0][0] = ff_vp9_loop_filter_h_4_8_avx2;
             dsp->loop_filter_8[0][1] = ff_vp9_loop_filter_v_4_8_avx2;
