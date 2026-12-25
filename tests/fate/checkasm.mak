@@ -20,6 +20,7 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-dcadsp                                    \
                 fate-checkasm-diracdsp                                  \
                 fate-checkasm-dnxhdenc                                  \
+                fate-checkasm-dpxdsp                                    \
                 fate-checkasm-exrdsp                                    \
                 fate-checkasm-fdctdsp                                   \
                 fate-checkasm-ffv1encdsp                                \
@@ -51,6 +52,7 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-llviddsp                                  \
                 fate-checkasm-llvidencdsp                               \
                 fate-checkasm-lpc                                       \
+                fate-checkasm-mjpegdsp                                  \
                 fate-checkasm-motion                                    \
                 fate-checkasm-mpeg4videodsp                             \
                 fate-checkasm-mpegvideo_unquantize                      \

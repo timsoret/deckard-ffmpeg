@@ -24,6 +24,7 @@
 
 #include "libavutil/frame.h"
 #include "libavutil/pixfmt.h"
+#include "dpxdsp.h"
 
 enum DPX_TRC {
     DPX_TRC_USER_DEFINED       = 0,
@@ -68,6 +69,8 @@ typedef struct DPXDecContext {
     int components;
     int unpadded_10bit;
     int need_align;
+
+    DPXDSPContext dsp;
 } DPXDecContext;
 
 #endif /* AVCODEC_DPX_H */

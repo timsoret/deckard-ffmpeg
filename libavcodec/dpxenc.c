@@ -28,6 +28,7 @@
 #include "encode.h"
 #include "version.h"
 #include "dpx.h"
+#include "dpxdsp.h"
 
 typedef struct DPXContext {
     int big_endian;
@@ -35,6 +36,7 @@ typedef struct DPXContext {
     int num_components;
     int descriptor;
     int planar;
+    DPXDSPContext dsp;
 } DPXContext;
 
 static av_cold int encode_init(AVCodecContext *avctx)
@@ -77,6 +79,8 @@ static av_cold int encode_init(AVCodecContext *avctx)
         break;
     }
 
+    ff_dpxdsp_init(&s->dsp);
+
     return 0;
 }
 
@@ -95,94 +99,95 @@ static av_always_inline void write32_internal(int big_endian, void *p, int value
 #define write16(p, value) write16_internal(s->big_endian, p, value)
 #define write32(p, value) write32_internal(s->big_endian, p, value)
 
-static void encode_rgb48_10bit(AVCodecContext *avctx, const AVFrame *pic,
-                               uint8_t *dst)
+typedef struct DPXEncSliceArg {
+    const AVFrame *frame;
+    uint8_t *dst;
+    int len;
+    int need_align;
+    int nb_jobs;
+} DPXEncSliceArg;
+
+static void encode_slice_rows(AVCodecContext *avctx, const DPXEncSliceArg *sa,
+                              int y_start, int y_end)
 {
     DPXContext *s = avctx->priv_data;
-    const uint8_t *src = pic->data[0];
-    int x, y;
+    const AVFrame *pic = sa->frame;
+    const int width = avctx->width;
 
-    for (y = 0; y < avctx->height; y++) {
-        for (x = 0; x < avctx->width; x++) {
-            int value;
-            if (s->big_endian) {
-                value = ((AV_RB16(src + 6*x + 4) & 0xFFC0U) >> 4)
-                      | ((AV_RB16(src + 6*x + 2) & 0xFFC0U) << 6)
-                      | ((AV_RB16(src + 6*x + 0) & 0xFFC0U) << 16);
-            } else {
-                value = ((AV_RL16(src + 6*x + 4) & 0xFFC0U) >> 4)
-                      | ((AV_RL16(src + 6*x + 2) & 0xFFC0U) << 6)
-                      | ((AV_RL16(src + 6*x + 0) & 0xFFC0U) << 16);
-            }
-            write32(dst, value);
-            dst += 4;
+    switch (s->bits_per_component) {
+    case 8:
+    case 16: {
+        const ptrdiff_t dst_stride = sa->len + sa->need_align;
+        for (int y = y_start; y < y_end; y++) {
+            uint8_t *dst = sa->dst + (ptrdiff_t)y * dst_stride;
+            const uint8_t *src = pic->data[0] + (ptrdiff_t)y * pic->linesize[0];
+            memcpy(dst, src, sa->len);
+            if (sa->need_align)
+                memset(dst + sa->len, 0, sa->need_align);
         }
-        src += pic->linesize[0];
+        break;
+    }
+    case 10: {
+        const ptrdiff_t dst_stride = (ptrdiff_t)width * 4;
+        if (s->planar) {
+            void (*pack_fn)(uint8_t *, const uint16_t *, const uint16_t *,
+                            const uint16_t *, int) =
+                s->big_endian ? s->dsp.pack_gbrp10_be : s->dsp.pack_gbrp10_le;
+            for (int y = y_start; y < y_end; y++) {
+                uint8_t *dst = sa->dst + (ptrdiff_t)y * dst_stride;
+                const uint16_t *src_g = (const uint16_t *)(pic->data[0] + (ptrdiff_t)y * pic->linesize[0]);
+                const uint16_t *src_b = (const uint16_t *)(pic->data[1] + (ptrdiff_t)y * pic->linesize[1]);
+                const uint16_t *src_r = (const uint16_t *)(pic->data[2] + (ptrdiff_t)y * pic->linesize[2]);
+                pack_fn(dst, src_g, src_b, src_r, width);
+            }
+        } else {
+            void (*pack_fn)(uint8_t *, const uint8_t *, int) =
+                s->big_endian ? s->dsp.pack_rgb48_10bit_be : s->dsp.pack_rgb48_10bit_le;
+            for (int y = y_start; y < y_end; y++) {
+                uint8_t *dst = sa->dst + (ptrdiff_t)y * dst_stride;
+                const uint8_t *src = pic->data[0] + (ptrdiff_t)y * pic->linesize[0];
+                pack_fn(dst, src, width);
+            }
+        }
+        break;
+    }
+    case 12: {
+        const ptrdiff_t dst_stride = sa->len + sa->need_align;
+        void (*pack_fn)(uint8_t *, const uint16_t *, const uint16_t *,
+                        const uint16_t *, int) =
+            s->big_endian ? s->dsp.pack_gbrp12_be : s->dsp.pack_gbrp12_le;
+        for (int y = y_start; y < y_end; y++) {
+            uint8_t *dst = sa->dst + (ptrdiff_t)y * dst_stride;
+            const uint16_t *src_g = (const uint16_t *)(pic->data[0] + (ptrdiff_t)y * pic->linesize[0]);
+            const uint16_t *src_b = (const uint16_t *)(pic->data[1] + (ptrdiff_t)y * pic->linesize[1]);
+            const uint16_t *src_r = (const uint16_t *)(pic->data[2] + (ptrdiff_t)y * pic->linesize[2]);
+            pack_fn(dst, src_g, src_b, src_r, width);
+            if (sa->need_align)
+                memset(dst + sa->len, 0, sa->need_align);
+        }
+        break;
+    }
     }
 }
 
-static void encode_gbrp10(AVCodecContext *avctx, const AVFrame *pic, uint8_t *dst)
+static int dpx_encode_slice(AVCodecContext *avctx, void *arg,
+                            int jobnr, int threadnr)
 {
-    DPXContext *s = avctx->priv_data;
-    const uint8_t *src[3] = {pic->data[0], pic->data[1], pic->data[2]};
-    int x, y, i;
+    const DPXEncSliceArg *sa = arg;
+    const int height  = avctx->height;
+    const int y_start = (jobnr * height) / sa->nb_jobs;
+    const int y_end   = ((jobnr + 1) * height) / sa->nb_jobs;
 
-    for (y = 0; y < avctx->height; y++) {
-        for (x = 0; x < avctx->width; x++) {
-            int value;
-            if (s->big_endian) {
-                value = (AV_RB16(src[0] + 2*x) << 12)
-                      | (AV_RB16(src[1] + 2*x) << 2)
-                      | ((unsigned)AV_RB16(src[2] + 2*x) << 22);
-            } else {
-                value = (AV_RL16(src[0] + 2*x) << 12)
-                      | (AV_RL16(src[1] + 2*x) << 2)
-                      | ((unsigned)AV_RL16(src[2] + 2*x) << 22);
-            }
-            write32(dst, value);
-            dst += 4;
-        }
-        for (i = 0; i < 3; i++)
-            src[i] += pic->linesize[i];
-    }
-}
-
-static void encode_gbrp12(AVCodecContext *avctx, const AVFrame *pic, uint8_t *dst)
-{
-    DPXContext *s = avctx->priv_data;
-    const uint16_t *src[3] = {(uint16_t*)pic->data[0],
-                              (uint16_t*)pic->data[1],
-                              (uint16_t*)pic->data[2]};
-    int x, y, i, pad;
-    pad = avctx->width*6;
-    pad = (FFALIGN(pad, 4) - pad) >> 1;
-    for (y = 0; y < avctx->height; y++) {
-        for (x = 0; x < avctx->width; x++) {
-            uint16_t value[3];
-            if (s->big_endian) {
-                value[1] = AV_RB16(src[0] + x) << 4;
-                value[2] = AV_RB16(src[1] + x) << 4;
-                value[0] = AV_RB16(src[2] + x) << 4;
-            } else {
-                value[1] = AV_RL16(src[0] + x) << 4;
-                value[2] = AV_RL16(src[1] + x) << 4;
-                value[0] = AV_RL16(src[2] + x) << 4;
-            }
-            for (i = 0; i < 3; i++, dst += 2)
-                write16(dst, value[i]);
-        }
-        for (i = 0; i < pad; i++, dst += 2)
-            AV_WN16(dst, 0);
-        for (i = 0; i < 3; i++)
-            src[i] += pic->linesize[i]/2;
-    }
+    if (y_start < y_end)
+        encode_slice_rows(avctx, sa, y_start, y_end);
+    return 0;
 }
 
 static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                         const AVFrame *frame, int *got_packet)
 {
     DPXContext *s = avctx->priv_data;
-    int size, ret, need_align, len;
+    int size, ret, need_align = 0, len = 0;
     uint8_t *buf;
     int color_trc, color_spec;
 
@@ -275,38 +280,27 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     write32(buf + 1628, avctx->sample_aspect_ratio.num);
     write32(buf + 1632, avctx->sample_aspect_ratio.den);
 
-    switch(s->bits_per_component) {
+    switch (s->bits_per_component) {
     case 8:
-    case 16:
-        if (need_align) {
-            int j;
-            const uint8_t *src = frame->data[0];
-            uint8_t *dst = pkt->data + HEADER_SIZE;
-            size = (len + need_align) * avctx->height;
-            for (j=0; j<avctx->height; j++) {
-                memcpy(dst, src, len);
-                memset(dst + len, 0, need_align);
-                dst += len + need_align;
-                src += frame->linesize[0];
-            }
-        } else {
-            size = av_image_copy_to_buffer(buf + HEADER_SIZE, pkt->size - HEADER_SIZE,
-                                           (const uint8_t**)frame->data, frame->linesize,
-                                           avctx->pix_fmt,
-                                           avctx->width, avctx->height, 1);
-        }
-        if (size < 0)
-            return size;
-        break;
     case 10:
-        if (s->planar)
-            encode_gbrp10(avctx, frame, buf + HEADER_SIZE);
-        else
-            encode_rgb48_10bit(avctx, frame, buf + HEADER_SIZE);
-        break;
     case 12:
-        encode_gbrp12(avctx, frame, buf + HEADER_SIZE);
+    case 16: {
+        DPXEncSliceArg sa = {
+            .frame      = frame,
+            .dst        = buf + HEADER_SIZE,
+            .len        = len,
+            .need_align = need_align,
+            .nb_jobs    = 1,
+        };
+        if ((avctx->active_thread_type & FF_THREAD_SLICE) &&
+            avctx->thread_count > 1 && avctx->height > 1) {
+            sa.nb_jobs = FFMIN(avctx->height, avctx->thread_count * 2);
+            avctx->execute2(avctx, dpx_encode_slice, &sa, NULL, sa.nb_jobs);
+        } else {
+            encode_slice_rows(avctx, &sa, 0, avctx->height);
+        }
         break;
+    }
     default:
         av_log(avctx, AV_LOG_ERROR, "Unsupported bit depth: %d\n", s->bits_per_component);
         return -1;
@@ -326,7 +320,7 @@ const FFCodec ff_dpx_encoder = {
     CODEC_LONG_NAME("DPX (Digital Picture Exchange) image"),
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_DPX,
-    .p.capabilities = AV_CODEC_CAP_DR1,
+    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_SLICE_THREADS,
     .priv_data_size = sizeof(DPXContext),
     .init           = encode_init,
     FF_CODEC_ENCODE_CB(encode_frame),

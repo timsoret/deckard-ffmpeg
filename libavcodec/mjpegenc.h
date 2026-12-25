@@ -36,6 +36,7 @@
 #include <stdint.h>
 
 #include "mjpeg.h"
+#include "mjpegdsp.h"
 #include "put_bits.h"
 
 /**
@@ -77,7 +78,9 @@ typedef struct MJpegContext {
     uint8_t val_ac_chrominance[256]; ///< AC chrominance Huffman values.
 
     size_t huff_ncode;               ///< Number of current entries in the buffer.
+    size_t huff_total_bits;          ///< Exact total bits for optimal Huffman emission.
     struct MJpegHuffmanCode *huff_buffer; ///< Buffer for Huffman code values.
+    MJpegDSPContext dsp;
 } MJpegContext;
 
 /**

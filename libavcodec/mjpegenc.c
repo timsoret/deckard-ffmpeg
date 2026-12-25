@@ -32,7 +32,9 @@
 
 #include "config_components.h"
 
+#include "libavutil/intmath.h"
 #include "libavutil/mem.h"
+#include "libavutil/mem_internal.h"
 
 #include "avcodec.h"
 #include "codec_internal.h"
@@ -116,6 +118,27 @@ static int mjpeg_amv_encode_picture_header(MPVMainEncContext *const m)
     return 0;
 }
 
+#if BUF_BITS == 64
+#define MJPEG_WB_BITBUF(p, v) AV_WB64((p), (v))
+#else
+#define MJPEG_WB_BITBUF(p, v) AV_WB32((p), (v))
+#endif
+
+#define MJPEG_PUT_BITS_REG(bit_buf, bit_left, buf_ptr, n, val) do {            \
+    int    _n = (n);                                                           \
+    BitBuf _v = (val);                                                         \
+    if (_n < (bit_left)) {                                                     \
+        (bit_buf)   = ((bit_buf) << _n) | _v;                                  \
+        (bit_left) -= _n;                                                      \
+    } else {                                                                   \
+        (bit_buf)   = ((bit_buf) << (bit_left)) | (_v >> (_n - (bit_left)));   \
+        MJPEG_WB_BITBUF((buf_ptr), (bit_buf));                                 \
+        (buf_ptr)  += sizeof(BitBuf);                                          \
+        (bit_left) += BUF_BITS - _n;                                           \
+        (bit_buf)   = _v;                                                      \
+    }                                                                          \
+} while (0)
+
 #if CONFIG_MJPEG_ENCODER
 /**
  * Encodes and outputs the entire frame in the JPEG format.
@@ -125,41 +148,42 @@ static int mjpeg_amv_encode_picture_header(MPVMainEncContext *const m)
 static void mjpeg_encode_picture_frame(MPVMainEncContext *const main)
 {
     MPVEncContext *const s = &main->s;
-    int nbits, code, table_id;
     MJpegContext *m = s->mjpeg_ctx;
-    uint8_t  *huff_size[4] = { m->huff_size_dc_luminance,
-                               m->huff_size_dc_chrominance,
-                               m->huff_size_ac_luminance,
-                               m->huff_size_ac_chrominance };
-    uint16_t *huff_code[4] = { m->huff_code_dc_luminance,
-                               m->huff_code_dc_chrominance,
-                               m->huff_code_ac_luminance,
-                               m->huff_code_ac_chrominance };
-    size_t total_bits = 0;
+    const uint8_t  *huff_size[4] = { m->huff_size_dc_luminance,
+                                     m->huff_size_dc_chrominance,
+                                     m->huff_size_ac_luminance,
+                                     m->huff_size_ac_chrominance };
+    const uint16_t *huff_code[4] = { m->huff_code_dc_luminance,
+                                     m->huff_code_dc_chrominance,
+                                     m->huff_code_ac_luminance,
+                                     m->huff_code_ac_chrominance };
+    const MJpegHuffmanCode *const hb = m->huff_buffer;
+    const size_t ncode = m->huff_ncode;
     size_t bytes_needed;
 
     main->header_bits = get_bits_diff(s);
-    // Estimate the total size first
-    for (int i = 0; i < m->huff_ncode; i++) {
-        table_id = m->huff_buffer[i].table_id;
-        code = m->huff_buffer[i].code;
-        nbits = code & 0xf;
 
-        total_bits += huff_size[table_id][code] + nbits;
-    }
-
-    bytes_needed = (total_bits + 7) / 8;
+    bytes_needed = (m->huff_total_bits + 7) / 8 + 16;
     ff_mpv_reallocate_putbitbuffer(s, bytes_needed, bytes_needed);
 
-    for (int i = 0; i < m->huff_ncode; i++) {
-        table_id = m->huff_buffer[i].table_id;
-        code = m->huff_buffer[i].code;
-        nbits = code & 0xf;
+    {
+        BitBuf   bit_buf  = s->pb.bit_buf;
+        int      bit_left = s->pb.bit_left;
+        uint8_t *buf_ptr  = s->pb.buf_ptr;
 
-        put_bits(&s->pb, huff_size[table_id][code], huff_code[table_id][code]);
-        if (nbits != 0) {
-            put_sbits(&s->pb, nbits, m->huff_buffer[i].mant);
+        for (size_t i = 0; i < ncode; i++) {
+            int table_id = hb[i].table_id;
+            int code     = hb[i].code;
+            int nbits    = code & 0xf;
+            uint32_t bits = ((uint32_t)huff_code[table_id][code] << nbits) |
+                            (hb[i].mant & ((1U << nbits) - 1));
+            int total     = huff_size[table_id][code] + nbits;
+            MJPEG_PUT_BITS_REG(bit_buf, bit_left, buf_ptr, total, bits);
         }
+
+        s->pb.bit_buf  = bit_buf;
+        s->pb.bit_left = bit_left;
+        s->pb.buf_ptr  = buf_ptr;
     }
 
     m->huff_ncode = 0;
@@ -184,15 +208,19 @@ static void mjpeg_build_optimal_huffman(MJpegContext *m)
                                        &dc_chrominance_ctx,
                                        &ac_luminance_ctx,
                                        &ac_chrominance_ctx };
+    const MJpegHuffmanCode *const hb = m->huff_buffer;
+    const size_t ncode = m->huff_ncode;
+    const uint8_t *huff_size[4] = { m->huff_size_dc_luminance,
+                                    m->huff_size_dc_chrominance,
+                                    m->huff_size_ac_luminance,
+                                    m->huff_size_ac_chrominance };
+    size_t total_bits = 0;
+
     for (int i = 0; i < 4; i++)
         ff_mjpeg_encode_huffman_init(ctx[i]);
 
-    for (int i = 0; i < m->huff_ncode; i++) {
-        int table_id = m->huff_buffer[i].table_id;
-        int code     = m->huff_buffer[i].code;
-
-        ff_mjpeg_encode_huffman_increment(ctx[table_id], code);
-    }
+    for (size_t i = 0; i < ncode; i++)
+        ctx[hb[i].table_id]->val_count[hb[i].code]++;
 
     ff_mjpeg_encode_huffman_close(&dc_luminance_ctx,
                                   m->bits_dc_luminance,
@@ -223,6 +251,17 @@ static void mjpeg_build_optimal_huffman(MJpegContext *m)
                                  m->huff_code_ac_chrominance,
                                  m->bits_ac_chrominance,
                                  m->val_ac_chrominance);
+
+    for (int t = 0; t < 4; t++) {
+        const int *vc = ctx[t]->val_count;
+        const uint8_t *hs = huff_size[t];
+        int max_c = (t < 2) ? 12 : 256;
+        for (int c = 0; c < max_c; c++) {
+            if (vc[c])
+                total_bits += (size_t)vc[c] * (hs[c] + (c & 0xf));
+        }
+    }
+    m->huff_total_bits = total_bits;
 }
 #endif
 
@@ -311,155 +350,235 @@ static av_cold int mjpeg_encode_close(AVCodecContext *avctx)
     return 0;
 }
 
-/**
- * Add code and table_id to the JPEG buffer.
- *
- * @param s The MJpegContext which contains the JPEG buffer.
- * @param table_id Which Huffman table the code belongs to.
- * @param code The encoded exponent of the coefficients and the run-bits.
- */
-static inline void mjpeg_encode_code(MJpegContext *s, uint8_t table_id, int code)
+static void record_block(MPVEncContext *const s, int16_t block[], int n)
 {
-    MJpegHuffmanCode *c = &s->huff_buffer[s->huff_ncode++];
-    c->table_id = table_id;
-    c->code = code;
-}
+    int component = (n <= 3 ? 0 : (n & 1) + 1);
+    uint8_t table_id = (n <= 3 ? 0 : 1);
+    int dc = block[0];
+    int val = dc - s->last_dc[component];
+    int last_index = s->c.block_last_index[n];
+    MJpegContext *m = s->mjpeg_ctx;
+    MJpegHuffmanCode *c = &m->huff_buffer[m->huff_ncode];
 
-/**
- * Add the coefficient's data to the JPEG buffer.
- *
- * @param s The MJpegContext which contains the JPEG buffer.
- * @param table_id Which Huffman table the code belongs to.
- * @param val The coefficient.
- * @param run The run-bits.
- */
-static void mjpeg_encode_coef(MJpegContext *s, uint8_t table_id, int val, int run)
-{
-    int mant, code;
-
+    /* DC coef */
+    s->last_dc[component] = dc;
     if (val == 0) {
-        av_assert0(run == 0);
-        mjpeg_encode_code(s, table_id, 0);
+        c->table_id = table_id;
+        c->code     = 0;
+        c->mant     = 0;
+        c++;
     } else {
-        mant = val;
+        int mant = val;
         if (val < 0) {
             val = -val;
             mant--;
         }
-
-        code = (run << 4) | (av_log2_16bit(val) + 1);
-
-        s->huff_buffer[s->huff_ncode].mant = mant;
-        mjpeg_encode_code(s, table_id, code);
+        c->table_id = table_id;
+        c->code     = (uint8_t)(av_log2_16bit(val) + 1);
+        c->mant     = (uint16_t)mant;
+        c++;
     }
-}
-
-/**
- * Add the block's data into the JPEG buffer.
- *
- * @param s The MPVEncContext that contains the JPEG buffer.
- * @param block The block.
- * @param n The block's index or number.
- */
-static void record_block(MPVEncContext *const s, int16_t block[], int n)
-{
-    int i, j, table_id;
-    int component, dc, last_index, val, run;
-    MJpegContext *m = s->mjpeg_ctx;
-
-    /* DC coef */
-    component = (n <= 3 ? 0 : (n&1) + 1);
-    table_id = (n <= 3 ? 0 : 1);
-    dc = block[0]; /* overflow is impossible */
-    val = dc - s->last_dc[component];
-
-    mjpeg_encode_coef(m, table_id, val, 0);
-
-    s->last_dc[component] = dc;
 
     /* AC coefs */
-
-    run = 0;
-    last_index = s->c.block_last_index[n];
     table_id |= 2;
+    if (last_index > 0) {
+        LOCAL_ALIGNED_64(int16_t, zz, [64]);
+        uint64_t nz = m->dsp.zigzag_nz_mask(zz, block,
+                                            s->c.intra_scantable.permutated,
+                                            last_index);
+        int prev = 0;
 
-    for(i=1;i<=last_index;i++) {
-        j = s->c.intra_scantable.permutated[i];
-        val = block[j];
+        while (nz) {
+            int i = ff_ctzll(nz);
+            int run = i - prev - 1;
+            int aval, mant;
+            nz &= nz - 1;
+            prev = i;
 
-        if (val == 0) {
-            run++;
-        } else {
             while (run >= 16) {
-                mjpeg_encode_code(m, table_id, 0xf0);
+                c->table_id = table_id;
+                c->code     = 0xf0;
+                c->mant     = 0;
+                c++;
                 run -= 16;
             }
-            mjpeg_encode_coef(m, table_id, val, run);
-            run = 0;
+            aval = zz[i];
+            mant = aval;
+            if (aval < 0) {
+                aval = -aval;
+                mant--;
+            }
+            c->table_id = table_id;
+            c->code     = (uint8_t)((run << 4) | (av_log2_16bit(aval) + 1));
+            c->mant     = (uint16_t)mant;
+            c++;
         }
+
+        if (prev < 63) {
+            c->table_id = table_id;
+            c->code     = 0;
+            c->mant     = 0;
+            c++;
+        }
+    } else {
+        c->table_id = table_id;
+        c->code     = 0;
+        c->mant     = 0;
+        c++;
     }
 
-    /* output EOB only if not already 64 values */
-    if (last_index < 63 || run != 0)
-        mjpeg_encode_code(m, table_id, 0);
+    m->huff_ncode = (size_t)(c - m->huff_buffer);
 }
 
 static void encode_block(MPVEncContext *const s, int16_t block[], int n)
 {
-    int mant, nbits, code, i, j;
-    int component, dc, run, last_index, val;
     const MJpegContext *const m = s->mjpeg_ctx;
-    const uint16_t *huff_code_ac;
-    const uint8_t  *huff_size_ac;
+    int component = (n <= 3 ? 0 : (n & 1) + 1);
+    int dc = block[0];
+    int val = dc - s->last_dc[component];
+    int last_index = s->c.block_last_index[n];
+    const uint8_t  *huff_size_dc, *huff_size_ac;
+    const uint16_t *huff_code_dc, *huff_code_ac;
+    PutBitContext *const pb = &s->pb;
 
-    /* DC coef */
-    component = (n <= 3 ? 0 : (n&1) + 1);
-    dc = block[0]; /* overflow is impossible */
-    val = dc - s->last_dc[component];
     if (n < 4) {
-        ff_mjpeg_encode_dc(&s->pb, val, m->huff_size_dc_luminance, m->huff_code_dc_luminance);
+        huff_size_dc = m->huff_size_dc_luminance;
+        huff_code_dc = m->huff_code_dc_luminance;
         huff_size_ac = m->huff_size_ac_luminance;
         huff_code_ac = m->huff_code_ac_luminance;
     } else {
-        ff_mjpeg_encode_dc(&s->pb, val, m->huff_size_dc_chrominance, m->huff_code_dc_chrominance);
+        huff_size_dc = m->huff_size_dc_chrominance;
+        huff_code_dc = m->huff_code_dc_chrominance;
         huff_size_ac = m->huff_size_ac_chrominance;
         huff_code_ac = m->huff_code_ac_chrominance;
     }
     s->last_dc[component] = dc;
 
-    /* AC coefs */
+    if (pb->buf_end - pb->buf_ptr >= 512) {
+        BitBuf   bit_buf  = pb->bit_buf;
+        int      bit_left = pb->bit_left;
+        uint8_t *buf_ptr  = pb->buf_ptr;
 
-    run = 0;
-    last_index = s->c.block_last_index[n];
-    for(i=1;i<=last_index;i++) {
-        j = s->c.intra_scantable.permutated[i];
-        val = block[j];
+        /* DC coef (combined single put) */
         if (val == 0) {
-            run++;
+            MJPEG_PUT_BITS_REG(bit_buf, bit_left, buf_ptr,
+                               huff_size_dc[0], huff_code_dc[0]);
         } else {
-            while (run >= 16) {
-                put_bits(&s->pb, huff_size_ac[0xf0], huff_code_ac[0xf0]);
-                run -= 16;
-            }
-            mant = val;
+            int mant = val;
+            int nbits;
+            uint32_t bits;
             if (val < 0) {
                 val = -val;
                 mant--;
             }
+            nbits = av_log2_16bit(val) + 1;
+            bits = ((uint32_t)huff_code_dc[nbits] << nbits) |
+                   av_zero_extend(mant, nbits);
+            MJPEG_PUT_BITS_REG(bit_buf, bit_left, buf_ptr,
+                               huff_size_dc[nbits] + nbits, bits);
+        }
 
-            nbits= av_log2_16bit(val) + 1;
-            code = (run << 4) | nbits;
+        /* AC coefs */
+        if (last_index > 0) {
+            LOCAL_ALIGNED_64(int16_t, zz, [64]);
+            uint64_t nz = m->dsp.zigzag_nz_mask(zz, block,
+                                                s->c.intra_scantable.permutated,
+                                                last_index);
+            int prev = 0;
+            const int zrl_size = huff_size_ac[0xf0];
+            const uint32_t zrl_code = huff_code_ac[0xf0];
 
-            put_bits(&s->pb, huff_size_ac[code], huff_code_ac[code]);
+            while (nz) {
+                int i = ff_ctzll(nz);
+                int run = i - prev - 1;
+                int aval, mant, nbits, code;
+                uint32_t bits;
+                nz &= nz - 1;
+                prev = i;
 
-            put_sbits(&s->pb, nbits, mant);
-            run = 0;
+                while (run >= 16) {
+                    MJPEG_PUT_BITS_REG(bit_buf, bit_left, buf_ptr, zrl_size, zrl_code);
+                    run -= 16;
+                }
+                aval = zz[i];
+                mant = aval;
+                if (aval < 0) {
+                    aval = -aval;
+                    mant--;
+                }
+                nbits = av_log2_16bit(aval) + 1;
+                code = (run << 4) | nbits;
+                bits = ((uint32_t)huff_code_ac[code] << nbits) |
+                       av_zero_extend(mant, nbits);
+                MJPEG_PUT_BITS_REG(bit_buf, bit_left, buf_ptr,
+                                   huff_size_ac[code] + nbits, bits);
+            }
+
+            if (prev < 63)
+                MJPEG_PUT_BITS_REG(bit_buf, bit_left, buf_ptr,
+                                   huff_size_ac[0], huff_code_ac[0]);
+        } else {
+            MJPEG_PUT_BITS_REG(bit_buf, bit_left, buf_ptr,
+                               huff_size_ac[0], huff_code_ac[0]);
+        }
+
+        pb->bit_buf  = bit_buf;
+        pb->bit_left = bit_left;
+        pb->buf_ptr  = buf_ptr;
+    } else {
+        /* Fallback when near buffer end */
+        if (val == 0) {
+            put_bits(pb, huff_size_dc[0], huff_code_dc[0]);
+        } else {
+            int mant = val;
+            int nbits;
+            if (val < 0) {
+                val = -val;
+                mant--;
+            }
+            nbits = av_log2_16bit(val) + 1;
+            put_bits(pb, huff_size_dc[nbits] + nbits,
+                     ((uint32_t)huff_code_dc[nbits] << nbits) |
+                     av_zero_extend(mant, nbits));
+        }
+
+        if (last_index > 0) {
+            LOCAL_ALIGNED_64(int16_t, zz, [64]);
+            uint64_t nz = m->dsp.zigzag_nz_mask(zz, block,
+                                                s->c.intra_scantable.permutated,
+                                                last_index);
+            int prev = 0;
+
+            while (nz) {
+                int i = ff_ctzll(nz);
+                int run = i - prev - 1;
+                int aval, mant, nbits, code;
+                nz &= nz - 1;
+                prev = i;
+
+                while (run >= 16) {
+                    put_bits(pb, huff_size_ac[0xf0], huff_code_ac[0xf0]);
+                    run -= 16;
+                }
+                aval = zz[i];
+                mant = aval;
+                if (aval < 0) {
+                    aval = -aval;
+                    mant--;
+                }
+                nbits = av_log2_16bit(aval) + 1;
+                code = (run << 4) | nbits;
+                put_bits(pb, huff_size_ac[code] + nbits,
+                         ((uint32_t)huff_code_ac[code] << nbits) |
+                         av_zero_extend(mant, nbits));
+            }
+
+            if (prev < 63)
+                put_bits(pb, huff_size_ac[0], huff_code_ac[0]);
+        } else {
+            put_bits(pb, huff_size_ac[0], huff_code_ac[0]);
         }
     }
-
-    /* output EOB only if not already 64 values */
-    if (last_index < 63 || run != 0)
-        put_bits(&s->pb, huff_size_ac[0], huff_code_ac[0]);
 }
 
 static void mjpeg_record_mb(MPVEncContext *const s, int16_t block[][64],
@@ -536,6 +655,7 @@ static av_cold int mjpeg_encode_init(AVCodecContext *avctx)
     int ret;
 
     s->mjpeg_ctx = m;
+    ff_mjpegdsp_init(&m->dsp);
     m2->mpeg.encode_picture_header = mjpeg_amv_encode_picture_header;
     // May be overridden below
     s->encode_mb                   = mjpeg_encode_mb;

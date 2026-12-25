@@ -42,6 +42,7 @@
 #include "get_bits.h"
 #include "hpeldsp.h"
 #include "idctdsp.h"
+#include "mjpegdsp.h"
 
 #undef near /* This file uses struct member 'near' which in windows.h is defined as empty. */
 
@@ -129,6 +130,7 @@ typedef struct MJpegDecodeContext {
     uint8_t permutated_scantable[64];
     BlockDSPContext bdsp;
     IDCTDSPContext idsp;
+    MJpegDSPContext dsp;
     op_pixels_func copy_block;             ///< only set and used by mxpeg
 
     int restart_interval;
@@ -146,6 +148,12 @@ typedef struct MJpegDecodeContext {
 
     uint16_t (*ljpeg_buffer)[4];
     unsigned int ljpeg_buffer_size;
+    int16_t *ljpeg_diff_buf;
+    unsigned int ljpeg_diff_buf_size;
+
+    uint8_t **slice_bufs;
+    unsigned int *slice_buf_sizes;
+    int nb_slice_bufs;
 
 #if FF_API_MJPEG_EXTERN_HUFF
     int extern_huff;

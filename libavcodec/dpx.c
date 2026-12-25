@@ -124,143 +124,254 @@ static uint16_t read12in32(const uint8_t **ptr, uint32_t *lbuf,
     }
 }
 
-static void unpack_frame(AVCodecContext *avctx, AVFrame *p, const uint8_t *buf,
-                         int elements, int endian)
+typedef struct DPXSliceArg {
+    AVFrame *p;
+    const uint8_t *buf;
+    int nb_jobs;
+} DPXSliceArg;
+
+static void unpack_slice_rows(AVCodecContext *avctx, AVFrame *p,
+                              const uint8_t *base_buf, int y_start, int y_end)
 {
-    int i, x, y;
     DPXDecContext *dpx = avctx->priv_data;
-
-    uint8_t *ptr[AV_NUM_DATA_POINTERS];
-    unsigned int rgbBuffer = 0;
-    int n_datum = 0;
-
-    for (i=0; i<AV_NUM_DATA_POINTERS; i++)
-        ptr[i] = p->data[i];
+    const int elements = dpx->components;
+    const int endian   = dpx->endian;
+    const int width    = avctx->width;
+    const int stride   = dpx->stride;
 
     switch (avctx->bits_per_raw_sample) {
     case 10:
-        for (x = 0; x < avctx->height; x++) {
-            uint16_t *dst[4] = {(uint16_t*)ptr[0],
-                                (uint16_t*)ptr[1],
-                                (uint16_t*)ptr[2],
-                                (uint16_t*)ptr[3]};
-            int shift = elements > 1 ? dpx->packing == 1 ? 22 : 20 : dpx->packing == 1 ? 2 : 0;
-            for (y = 0; y < avctx->width; y++) {
-                if (elements >= 3)
-                    *dst[2]++ = read10in32(&buf, &rgbBuffer,
-                                           &n_datum, endian, shift);
-                if (elements == 1)
-                    *dst[0]++ = read10in32_gray(&buf, &rgbBuffer,
-                                                &n_datum, endian, shift);
-                else
-                    *dst[0]++ = read10in32(&buf, &rgbBuffer,
-                                           &n_datum, endian, shift);
-                if (elements >= 2)
-                    *dst[1]++ = read10in32(&buf, &rgbBuffer,
-                                           &n_datum, endian, shift);
-                if (elements == 4)
-                    *dst[3]++ =
-                    read10in32(&buf, &rgbBuffer,
-                               &n_datum, endian, shift);
+        if (elements == 3) {
+            void (*unpack_fn)(uint16_t *, uint16_t *, uint16_t *,
+                              const uint8_t *, int, int) =
+                endian ? dpx->dsp.unpack_10bit_rgb_be : dpx->dsp.unpack_10bit_rgb_le;
+            for (int y = y_start; y < y_end; y++) {
+                const uint8_t *row_src = base_buf + (ptrdiff_t)y * stride;
+                uint16_t *dst_g = (uint16_t *)(p->data[0] + (ptrdiff_t)y * p->linesize[0]);
+                uint16_t *dst_b = (uint16_t *)(p->data[1] + (ptrdiff_t)y * p->linesize[1]);
+                uint16_t *dst_r = (uint16_t *)(p->data[2] + (ptrdiff_t)y * p->linesize[2]);
+                unpack_fn(dst_g, dst_b, dst_r, row_src, width, dpx->packing);
             }
-            if (!dpx->unpadded_10bit)
-                n_datum = 0;
-            for (i = 0; i < elements; i++)
-                ptr[i] += p->linesize[i];
+        } else if (elements == 1) {
+            void (*unpack_fn)(uint16_t *, const uint8_t *, int, int) =
+                endian ? dpx->dsp.unpack_10bit_gray_be : dpx->dsp.unpack_10bit_gray_le;
+            for (int y = y_start; y < y_end; y++) {
+                const uint8_t *row_src = base_buf + (ptrdiff_t)y * stride;
+                uint16_t *dst_g = (uint16_t *)(p->data[0] + (ptrdiff_t)y * p->linesize[0]);
+                unpack_fn(dst_g, row_src, width, dpx->packing);
+            }
+        } else if (elements == 4) {
+            void (*unpack_fn)(uint16_t *const [4], const uint8_t *, int, int) =
+                endian ? dpx->dsp.unpack_10bit_rgba_be : dpx->dsp.unpack_10bit_rgba_le;
+            for (int y = y_start; y < y_end; y++) {
+                const uint8_t *row_src = base_buf + (ptrdiff_t)y * stride;
+                uint16_t *dst[4] = {
+                    (uint16_t *)(p->data[0] + (ptrdiff_t)y * p->linesize[0]),
+                    (uint16_t *)(p->data[1] + (ptrdiff_t)y * p->linesize[1]),
+                    (uint16_t *)(p->data[2] + (ptrdiff_t)y * p->linesize[2]),
+                    (uint16_t *)(p->data[3] + (ptrdiff_t)y * p->linesize[3]),
+                };
+                unpack_fn(dst, row_src, width, dpx->packing);
+            }
+        } else {
+            int shift = dpx->packing == 1 ? 22 : 20;
+            for (int y = y_start; y < y_end; y++) {
+                const uint8_t *buf = base_buf + (ptrdiff_t)y * stride;
+                uint16_t *dst0 = (uint16_t *)(p->data[0] + (ptrdiff_t)y * p->linesize[0]);
+                uint16_t *dst1 = (uint16_t *)(p->data[1] + (ptrdiff_t)y * p->linesize[1]);
+                unsigned int rgbBuffer = 0;
+                int n_datum = 0;
+                for (int x = 0; x < width; x++) {
+                    *dst0++ = read10in32(&buf, &rgbBuffer, &n_datum, endian, shift);
+                    *dst1++ = read10in32(&buf, &rgbBuffer, &n_datum, endian, shift);
+                }
+            }
         }
         break;
     case 12:
-        for (x = 0; x < avctx->height; x++) {
-            uint16_t *dst[4] = {(uint16_t*)ptr[0],
-                                (uint16_t*)ptr[1],
-                                (uint16_t*)ptr[2],
-                                (uint16_t*)ptr[3]};
+        if (elements == 3 && dpx->packing) {
+            void (*unpack_fn)(uint16_t *, uint16_t *, uint16_t *,
+                              const uint8_t *, int, int) =
+                endian ? dpx->dsp.unpack_12bit_rgb_padded_be
+                       : dpx->dsp.unpack_12bit_rgb_padded_le;
+            for (int y = y_start; y < y_end; y++) {
+                const uint8_t *row_src = base_buf + (ptrdiff_t)y * stride;
+                uint16_t *dst_g = (uint16_t *)(p->data[0] + (ptrdiff_t)y * p->linesize[0]);
+                uint16_t *dst_b = (uint16_t *)(p->data[1] + (ptrdiff_t)y * p->linesize[1]);
+                uint16_t *dst_r = (uint16_t *)(p->data[2] + (ptrdiff_t)y * p->linesize[2]);
+                unpack_fn(dst_g, dst_b, dst_r, row_src, width, dpx->packing);
+            }
+        } else if (elements == 3 && !dpx->packing) {
+            void (*unpack_fn)(uint16_t *, uint16_t *, uint16_t *,
+                              const uint8_t *, int) =
+                endian ? dpx->dsp.unpack_12bit_rgb_packed_be
+                       : dpx->dsp.unpack_12bit_rgb_packed_le;
+            for (int y = y_start; y < y_end; y++) {
+                const uint8_t *row_src = base_buf + (ptrdiff_t)y * stride;
+                uint16_t *dst_g = (uint16_t *)(p->data[0] + (ptrdiff_t)y * p->linesize[0]);
+                uint16_t *dst_b = (uint16_t *)(p->data[1] + (ptrdiff_t)y * p->linesize[1]);
+                uint16_t *dst_r = (uint16_t *)(p->data[2] + (ptrdiff_t)y * p->linesize[2]);
+                unpack_fn(dst_g, dst_b, dst_r, row_src, width);
+            }
+        } else {
             int shift = dpx->packing == 1 ? 4 : 0;
-            for (y = 0; y < avctx->width; y++) {
-                if (dpx->packing) {
-                    if (elements >= 3)
-                        *dst[2]++ = read16(&buf, endian) >> shift & 0xFFF;
-                    *dst[0]++ = read16(&buf, endian) >> shift & 0xFFF;
-                    if (elements >= 2)
-                        *dst[1]++ = read16(&buf, endian) >> shift & 0xFFF;
-                    if (elements == 4)
-                        *dst[3]++ = read16(&buf, endian) >> shift & 0xFFF;
-                } else {
-                    if (elements >= 3)
-                        *dst[2]++ = read12in32(&buf, &rgbBuffer,
-                                               &n_datum, endian);
-                    *dst[0]++ = read12in32(&buf, &rgbBuffer,
-                                           &n_datum, endian);
-                    if (elements >= 2)
-                        *dst[1]++ = read12in32(&buf, &rgbBuffer,
-                                               &n_datum, endian);
-                    if (elements == 4)
-                        *dst[3]++ = read12in32(&buf, &rgbBuffer,
-                                               &n_datum, endian);
+            for (int y = y_start; y < y_end; y++) {
+                const uint8_t *buf = base_buf + (ptrdiff_t)y * stride;
+                uint16_t *dst[4] = {
+                    (uint16_t *)(p->data[0] + (ptrdiff_t)y * p->linesize[0]),
+                    (uint16_t *)(p->data[1] + (ptrdiff_t)y * p->linesize[1]),
+                    (uint16_t *)(p->data[2] + (ptrdiff_t)y * p->linesize[2]),
+                    (uint16_t *)(p->data[3] + (ptrdiff_t)y * p->linesize[3]),
+                };
+                unsigned int rgbBuffer = 0;
+                int n_datum = 0;
+                for (int x = 0; x < width; x++) {
+                    if (dpx->packing) {
+                        if (elements >= 3)
+                            *dst[2]++ = read16(&buf, endian) >> shift & 0xFFF;
+                        *dst[0]++ = read16(&buf, endian) >> shift & 0xFFF;
+                        if (elements >= 2)
+                            *dst[1]++ = read16(&buf, endian) >> shift & 0xFFF;
+                        if (elements == 4)
+                            *dst[3]++ = read16(&buf, endian) >> shift & 0xFFF;
+                    } else {
+                        if (elements >= 3)
+                            *dst[2]++ = read12in32(&buf, &rgbBuffer, &n_datum, endian);
+                        *dst[0]++ = read12in32(&buf, &rgbBuffer, &n_datum, endian);
+                        if (elements >= 2)
+                            *dst[1]++ = read12in32(&buf, &rgbBuffer, &n_datum, endian);
+                        if (elements == 4)
+                            *dst[3]++ = read12in32(&buf, &rgbBuffer, &n_datum, endian);
+                    }
                 }
             }
-            n_datum = 0;
-            for (i = 0; i < elements; i++)
-                ptr[i] += p->linesize[i];
-            // Jump to next aligned position
-            buf += dpx->need_align;
         }
         break;
     case 32:
         if (elements == 1) {
-            av_image_copy_plane(ptr[0], p->linesize[0],
-                                buf, dpx->stride,
-                                elements * avctx->width * 4, avctx->height);
+            av_image_copy_plane(p->data[0] + (ptrdiff_t)y_start * p->linesize[0],
+                                p->linesize[0],
+                                base_buf + (ptrdiff_t)y_start * stride, stride,
+                                elements * width * 4, y_end - y_start);
         } else {
-            for (y = 0; y < avctx->height; y++) {
-                ptr[0] = p->data[0] + y * p->linesize[0];
-                ptr[1] = p->data[1] + y * p->linesize[1];
-                ptr[2] = p->data[2] + y * p->linesize[2];
-                ptr[3] = p->data[3] + y * p->linesize[3];
-                for (x = 0; x < avctx->width; x++) {
-                    AV_WN32(ptr[2], AV_RN32(buf));
-                    AV_WN32(ptr[0], AV_RN32(buf + 4));
-                    AV_WN32(ptr[1], AV_RN32(buf + 8));
-                    if (avctx->pix_fmt == AV_PIX_FMT_GBRAPF32BE ||
-                        avctx->pix_fmt == AV_PIX_FMT_GBRAPF32LE) {
-                        AV_WN32(ptr[3], AV_RN32(buf + 12));
-                        buf += 4;
-                        ptr[3] += 4;
+            const int has_alpha = (avctx->pix_fmt == AV_PIX_FMT_GBRAPF32BE ||
+                                   avctx->pix_fmt == AV_PIX_FMT_GBRAPF32LE);
+            for (int y = y_start; y < y_end; y++) {
+                const uint8_t *buf = base_buf + (ptrdiff_t)y * stride;
+                uint8_t *ptr0 = p->data[0] + (ptrdiff_t)y * p->linesize[0];
+                uint8_t *ptr1 = p->data[1] + (ptrdiff_t)y * p->linesize[1];
+                uint8_t *ptr2 = p->data[2] + (ptrdiff_t)y * p->linesize[2];
+                uint8_t *ptr3 = p->data[3] + (ptrdiff_t)y * p->linesize[3];
+                for (int x = 0; x < width; x++) {
+                    AV_WN32(ptr2, AV_RN32(buf));
+                    AV_WN32(ptr0, AV_RN32(buf + 4));
+                    AV_WN32(ptr1, AV_RN32(buf + 8));
+                    if (has_alpha) {
+                        AV_WN32(ptr3, AV_RN32(buf + 12));
+                        buf  += 4;
+                        ptr3 += 4;
                     }
-
-                    buf += 12;
-                    ptr[2] += 4;
-                    ptr[0] += 4;
-                    ptr[1] += 4;
+                    buf  += 12;
+                    ptr2 += 4;
+                    ptr0 += 4;
+                    ptr1 += 4;
                 }
             }
         }
         break;
     case 16:
-        elements *= 2;
-        av_fallthrough;
-    case 8:
-        if (   avctx->pix_fmt == AV_PIX_FMT_YUVA444P
-            || avctx->pix_fmt == AV_PIX_FMT_YUV444P) {
-            for (x = 0; x < avctx->height; x++) {
-                ptr[0] = p->data[0] + x * p->linesize[0];
-                ptr[1] = p->data[1] + x * p->linesize[1];
-                ptr[2] = p->data[2] + x * p->linesize[2];
-                ptr[3] = p->data[3] + x * p->linesize[3];
-                for (y = 0; y < avctx->width; y++) {
-                    *ptr[1]++ = *buf++;
-                    *ptr[0]++ = *buf++;
-                    *ptr[2]++ = *buf++;
-                    if (avctx->pix_fmt == AV_PIX_FMT_YUVA444P)
-                        *ptr[3]++ = *buf++;
+    case 8: {
+        const int elem_bytes = (avctx->bits_per_raw_sample == 16) ? elements * 2 : elements;
+        if (avctx->pix_fmt == AV_PIX_FMT_YUVA444P ||
+            avctx->pix_fmt == AV_PIX_FMT_YUV444P) {
+            const int has_alpha = (avctx->pix_fmt == AV_PIX_FMT_YUVA444P);
+            const ptrdiff_t row_bytes = (ptrdiff_t)width * (3 + has_alpha);
+            for (int y = y_start; y < y_end; y++) {
+                const uint8_t *buf = base_buf + (ptrdiff_t)y * row_bytes;
+                uint8_t *ptr0 = p->data[0] + (ptrdiff_t)y * p->linesize[0];
+                uint8_t *ptr1 = p->data[1] + (ptrdiff_t)y * p->linesize[1];
+                uint8_t *ptr2 = p->data[2] + (ptrdiff_t)y * p->linesize[2];
+                uint8_t *ptr3 = p->data[3] + (ptrdiff_t)y * p->linesize[3];
+                for (int x = 0; x < width; x++) {
+                    *ptr1++ = *buf++;
+                    *ptr0++ = *buf++;
+                    *ptr2++ = *buf++;
+                    if (has_alpha)
+                        *ptr3++ = *buf++;
                 }
             }
         } else {
-        av_image_copy_plane(ptr[0], p->linesize[0],
-                            buf, dpx->stride,
-                            elements * avctx->width, avctx->height);
+            av_image_copy_plane(p->data[0] + (ptrdiff_t)y_start * p->linesize[0],
+                                p->linesize[0],
+                                base_buf + (ptrdiff_t)y_start * stride, stride,
+                                elem_bytes * width, y_end - y_start);
         }
         break;
+    }
+    }
+}
+
+static int dpx_decode_slice(AVCodecContext *avctx, void *arg,
+                            int jobnr, int threadnr)
+{
+    const DPXSliceArg *sa = arg;
+    const int height  = avctx->height;
+    const int y_start = (jobnr * height) / sa->nb_jobs;
+    const int y_end   = ((jobnr + 1) * height) / sa->nb_jobs;
+
+    if (y_start < y_end)
+        unpack_slice_rows(avctx, sa->p, sa->buf, y_start, y_end);
+    return 0;
+}
+
+static void unpack_frame(AVCodecContext *avctx, AVFrame *p, const uint8_t *buf,
+                         int elements, int endian)
+{
+    DPXDecContext *dpx = avctx->priv_data;
+
+    if (dpx->unpadded_10bit) {
+        uint8_t *ptr[AV_NUM_DATA_POINTERS];
+        unsigned int rgbBuffer = 0;
+        int n_datum = 0;
+        int shift = elements > 1 ? (dpx->packing == 1 ? 22 : 20)
+                                 : (dpx->packing == 1 ? 2 : 0);
+
+        for (int i = 0; i < AV_NUM_DATA_POINTERS; i++)
+            ptr[i] = p->data[i];
+
+        for (int x = 0; x < avctx->height; x++) {
+            uint16_t *dst[4] = {(uint16_t *)ptr[0],
+                                (uint16_t *)ptr[1],
+                                (uint16_t *)ptr[2],
+                                (uint16_t *)ptr[3]};
+            for (int y = 0; y < avctx->width; y++) {
+                if (elements >= 3)
+                    *dst[2]++ = read10in32(&buf, &rgbBuffer, &n_datum, endian, shift);
+                if (elements == 1)
+                    *dst[0]++ = read10in32_gray(&buf, &rgbBuffer, &n_datum, endian, shift);
+                else
+                    *dst[0]++ = read10in32(&buf, &rgbBuffer, &n_datum, endian, shift);
+                if (elements >= 2)
+                    *dst[1]++ = read10in32(&buf, &rgbBuffer, &n_datum, endian, shift);
+                if (elements == 4)
+                    *dst[3]++ = read10in32(&buf, &rgbBuffer, &n_datum, endian, shift);
+            }
+            for (int i = 0; i < elements; i++)
+                ptr[i] += p->linesize[i];
+        }
+        return;
+    }
+
+    if ((avctx->active_thread_type & FF_THREAD_SLICE) &&
+        avctx->thread_count > 1 && avctx->height > 1) {
+        DPXSliceArg sa = {
+            .p       = p,
+            .buf     = buf,
+            .nb_jobs = FFMIN(avctx->height, avctx->thread_count * 2),
+        };
+        avctx->execute2(avctx, dpx_decode_slice, &sa, NULL, sa.nb_jobs);
+    } else {
+        unpack_slice_rows(avctx, p, buf, 0, avctx->height);
     }
 }
 
@@ -833,6 +944,7 @@ static av_cold int decode_init(AVCodecContext *avctx)
 {
     DPXDecContext *dpx = avctx->priv_data;
     dpx->pix_fmt = AV_PIX_FMT_NONE;
+    ff_dpxdsp_init(&dpx->dsp);
     return 0;
 }
 
@@ -846,7 +958,8 @@ const FFCodec ff_dpx_decoder = {
     .init           = decode_init,
     .close          = decode_end,
     UPDATE_THREAD_CONTEXT(update_thread_context),
-    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS,
+    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS |
+                      AV_CODEC_CAP_SLICE_THREADS,
     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP |
                       FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM,
     .hw_configs     = (const AVCodecHWConfigInternal *const []) {

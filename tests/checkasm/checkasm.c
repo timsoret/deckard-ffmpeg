@@ -112,6 +112,9 @@ static const CheckasmTest tests[] = {
     #if CONFIG_DNXHD_ENCODER
         { "dnxhdenc", checkasm_check_dnxhdenc },
     #endif
+    #if CONFIG_DPX_DECODER || CONFIG_DPX_ENCODER
+        { "dpxdsp", checkasm_check_dpxdsp },
+    #endif
     #if CONFIG_EXR_DECODER || CONFIG_EXR_ENCODER
         { "exrdsp", checkasm_check_exrdsp },
     #endif
@@ -183,6 +186,9 @@ static const CheckasmTest tests[] = {
     #endif
     #if CONFIG_ME_CMP
         { "motion", checkasm_check_motion },
+    #endif
+    #if CONFIG_MJPEG_DECODER || CONFIG_MJPEG_ENCODER || CONFIG_LJPEG_ENCODER || CONFIG_AMV_ENCODER
+        { "mjpegdsp", checkasm_check_mjpegdsp },
     #endif
     #if CONFIG_MPEG4_DECODER
         { "mpeg4videodsp", checkasm_check_mpeg4videodsp },
