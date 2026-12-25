@@ -2,6 +2,7 @@
  * Audio resampling
  *
  * Copyright (c) 2004-2012 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (c) 2026 Deckard Player Contributors
  *
  * This file is part of FFmpeg.
  *
@@ -29,79 +30,55 @@
 #include "libavutil/aarch64/cpu.h"
 #include "libswresample/resample.h"
 
-#define DECLARE_RESAMPLE_COMMON_TEMPLATE(TYPE, DELEM, FELEM, FELEM2, OUT)                         \
-                                                                                                  \
-void ff_resample_common_apply_filter_x4_##TYPE##_neon(FELEM2 *acc, const DELEM *src,              \
-                                                      const FELEM *filter, int length);           \
-                                                                                                  \
-void ff_resample_common_apply_filter_x8_##TYPE##_neon(FELEM2 *acc, const DELEM *src,              \
-                                                      const FELEM *filter, int length);           \
-                                                                                                  \
-static int ff_resample_common_##TYPE##_neon(ResampleContext *c, void *dest, const void *source,   \
-                                            int n, int update_ctx)                                \
-{                                                                                                 \
-    DELEM *dst = dest;                                                                            \
-    const DELEM *src = source;                                                                    \
-    int dst_index;                                                                                \
-    int index = c->index;                                                                         \
-    int frac = c->frac;                                                                           \
-    int sample_index = 0;                                                                         \
-    int x4_aligned_filter_length = c->filter_length & ~3;                                         \
-    int x8_aligned_filter_length = c->filter_length & ~7;                                         \
-                                                                                                  \
-    while (index >= c->phase_count) {                                                             \
-        sample_index++;                                                                           \
-        index -= c->phase_count;                                                                  \
-    }                                                                                             \
-                                                                                                  \
-    for (dst_index = 0; dst_index < n; dst_index++) {                                             \
-        FELEM *filter = ((FELEM *) c->filter_bank) + c->filter_alloc * index;                     \
-                                                                                                  \
-        FELEM2 val = 0;                                                                             \
-        int i = 0;                                                                                \
-        if (x8_aligned_filter_length >= 8) {                                                      \
-            ff_resample_common_apply_filter_x8_##TYPE##_neon(&val, &src[sample_index],            \
-                                                             filter, x8_aligned_filter_length);   \
-            i += x8_aligned_filter_length;                                                        \
-                                                                                                  \
-        } else if (x4_aligned_filter_length >= 4) {                                               \
-            ff_resample_common_apply_filter_x4_##TYPE##_neon(&val, &src[sample_index],            \
-                                                             filter, x4_aligned_filter_length);   \
-            i += x4_aligned_filter_length;                                                        \
-        }                                                                                         \
-        for (; i < c->filter_length; i++) {                                                       \
-            val += src[sample_index + i] * (FELEM2)filter[i];                                     \
-        }                                                                                         \
-        OUT(dst[dst_index], val);                                                                 \
-                                                                                                  \
-        frac  += c->dst_incr_mod;                                                                 \
-        index += c->dst_incr_div;                                                                 \
-        if (frac >= c->src_incr) {                                                                \
-            frac -= c->src_incr;                                                                  \
-            index++;                                                                              \
-        }                                                                                         \
-                                                                                                  \
-        while (index >= c->phase_count) {                                                         \
-            sample_index++;                                                                       \
-            index -= c->phase_count;                                                              \
-        }                                                                                         \
-    }                                                                                             \
-                                                                                                  \
-    if (update_ctx) {                                                                             \
-        c->frac = frac;                                                                           \
-        c->index = index;                                                                         \
-    }                                                                                             \
-                                                                                                  \
-    return sample_index;                                                                          \
-}                                                                                                 \
+void ff_resample_common_float_loop_neon(float *dst, const float *src,
+                                        const float *filter_bank, int n,
+                                        int state[3], const int params[6]);
 
-#define OUT(d, v) d = v
-DECLARE_RESAMPLE_COMMON_TEMPLATE(float, float, float, float, OUT)
-#undef OUT
+void ff_resample_common_s16_loop_neon(int16_t *dst, const int16_t *src,
+                                      const int16_t *filter_bank, int n,
+                                      int state[3], const int params[6]);
 
-#define OUT(d, v) (v) = ((v) + (1<<(14)))>>15; (d) = av_clip_int16(v)
-DECLARE_RESAMPLE_COMMON_TEMPLATE(s16, int16_t, int16_t, int32_t, OUT)
-#undef OUT
+#define DEFINE_RESAMPLE_COMMON_NEON(TYPE, ELEM)                                            \
+static int ff_resample_common_##TYPE##_neon(ResampleContext *c, void *dest,                \
+                                            const void *source, int n, int update_ctx)     \
+{                                                                                          \
+    ELEM *dst = dest;                                                                      \
+    const ELEM *src = source;                                                              \
+    int state[3];                                                                          \
+    int params[6];                                                                         \
+    int index = c->index;                                                                  \
+    int sample_index = 0;                                                                  \
+                                                                                           \
+    while (index >= c->phase_count) {                                                      \
+        sample_index++;                                                                    \
+        index -= c->phase_count;                                                           \
+    }                                                                                      \
+                                                                                           \
+    state[0] = sample_index;                                                               \
+    state[1] = index;                                                                      \
+    state[2] = c->frac;                                                                    \
+                                                                                           \
+    params[0] = c->filter_length;                                                          \
+    params[1] = c->filter_alloc * (int)sizeof(ELEM);                                       \
+    params[2] = c->dst_incr_div;                                                           \
+    params[3] = c->dst_incr_mod;                                                           \
+    params[4] = c->src_incr;                                                               \
+    params[5] = c->phase_count;                                                            \
+                                                                                           \
+    ff_resample_common_##TYPE##_loop_neon(dst, src + sample_index,                         \
+                                          (const ELEM *)c->filter_bank, n,                 \
+                                          state, params);                                  \
+                                                                                           \
+    if (update_ctx) {                                                                      \
+        c->index = state[1];                                                               \
+        c->frac  = state[2];                                                               \
+    }                                                                                      \
+                                                                                           \
+    return state[0];                                                                       \
+}
+
+DEFINE_RESAMPLE_COMMON_NEON(float, float)
+DEFINE_RESAMPLE_COMMON_NEON(s16,   int16_t)
 
 av_cold void swri_resample_dsp_aarch64_init(ResampleContext *c)
 {
@@ -110,7 +87,7 @@ av_cold void swri_resample_dsp_aarch64_init(ResampleContext *c)
     if (!have_neon(cpu_flags))
         return;
 
-    switch(c->format) {
+    switch (c->format) {
     case AV_SAMPLE_FMT_FLTP:
         c->dsp.resample_common = ff_resample_common_float_neon;
         break;

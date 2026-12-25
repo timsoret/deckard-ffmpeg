@@ -725,3 +725,196 @@ function ff_hevc_sao_edge_filter_8x8_10_neon, export=1
 3:
         ret
 endfunc
+
+// Build zero-stack 1-register signed int8 offset table for 10/12-bit band filter.
+// HEVC/VVC spec guarantees |sao_offset_val| <= 31 (10-bit) and <= 124 (12-bit),
+// and checkasm uses [0, 2^(bd-5)-1] <= 127, strictly within int8_t.
+// Input:  x4 = int16_t *sao_offset_val (uses [1..4]), w5 = sao_left_class
+// Output: v0.16b = [off1,off2,off3,off4, 0..0], v2.16b = dup(sao_left_class),
+//         v19.16b = dup(31), v30.8h = dup(0)
+.macro sao_band_init_16bit
+        ldr             d4, [x4, #2]                // sao_offset_val[1..4], upper 64b zeroed
+        dup             v2.16b, w5                  // sao_left_class
+        xtn             v0.8b, v4.8h                // int8 offsets [1..4], bytes 4..15 = 0
+        movi            v19.16b, #31
+        movi            v30.8h, #0
+.endm
+
+// Filter 16x 16-bit pixels in \p0, \p1 using v0 (offsets), v2 (left_class),
+// v19 (31), v30 (0), v31 (max_val). Clobbers \idx, \off.
+.macro sao_band_apply16_16bit p0, p1, idx, off, shift
+        shrn            \idx\().8b,  \p0\().8h, #\shift
+        shrn2           \idx\().16b, \p1\().8h, #\shift
+        sub             \idx\().16b, \idx\().16b, v2.16b
+        and             \idx\().16b, \idx\().16b, v19.16b
+        tbl             \off\().16b, {v0.16b}, \idx\().16b
+        saddw           \p0\().8h,   \p0\().8h, \off\().8b
+        saddw2          \p1\().8h,   \p1\().8h, \off\().16b
+        smax            \p0\().8h,   \p0\().8h, v30.8h
+        smax            \p1\().8h,   \p1\().8h, v30.8h
+        smin            \p0\().8h,   \p0\().8h, v31.8h
+        smin            \p1\().8h,   \p1\().8h, v31.8h
+.endm
+
+// Filter 8x 16-bit pixels in \p0. Clobbers \idx, \off.
+.macro sao_band_apply8_16bit p0, idx, off, shift
+        shrn            \idx\().8b, \p0\().8h, #\shift
+        sub             \idx\().8b, \idx\().8b, v2.8b
+        and             \idx\().8b, \idx\().8b, v19.8b
+        tbl             \off\().8b, {v0.16b}, \idx\().8b
+        saddw           \p0\().8h,  \p0\().8h, \off\().8b
+        smax            \p0\().8h,  \p0\().8h, v30.8h
+        smin            \p0\().8h,  \p0\().8h, v31.8h
+.endm
+
+// void ff_h26x_sao_band_filter_{8x8,16x16}_{10,12}_neon(
+//     uint8_t *_dst, const uint8_t *_src, ptrdiff_t stride_dst, ptrdiff_t stride_src,
+//     const int16_t *sao_offset_val, int sao_left_class, int width, int height)
+.macro sao_band_funcs_16bit bd, shift, max_inv
+function ff_h26x_sao_band_filter_8x8_\bd\()_neon, export=1
+        sao_band_init_16bit
+        mvni            v31.8h, #\max_inv, lsl #8
+        subs            w7, w7, #2
+        b.lt            2f
+        add             x9,  x1, x3
+        add             x11, x0, x2
+        lsl             x10, x3, #1
+        lsl             x12, x2, #1
+1:
+        ldr             q3, [x1]
+        ldr             q4, [x9]
+        add             x1, x1, x10
+        add             x9, x9, x10
+        subs            w7, w7, #2
+        sao_band_apply16_16bit v3, v4, v5, v6, \shift
+        str             q3, [x0]
+        str             q4, [x11]
+        add             x0,  x0,  x12
+        add             x11, x11, x12
+        b.ge            1b
+2:
+        adds            w7, w7, #2
+        cbz             w7, 3f
+        ldr             q3, [x1]
+        sao_band_apply8_16bit v3, v5, v6, \shift
+        str             q3, [x0]
+3:
+        ret
+endfunc
+
+function ff_h26x_sao_band_filter_16x16_\bd\()_neon, export=1
+        sao_band_init_16bit
+        mvni            v31.8h, #\max_inv, lsl #8
+        add             w6, w6, #7
+        bic             w6, w6, #7
+        lsl             w6, w6, #1                  // width in bytes, multiple of 16
+        cmp             w6, #32
+        b.eq            5f
+        sub             x2, x2, x6
+        sub             x3, x3, x6
+1:
+        mov             w8, w6
+        cmp             w8, #64
+        b.lt            3f
+2:
+        ldp             q3,  q4,  [x1], #32
+        ldp             q16, q17, [x1], #32
+        subs            w8, w8, #64
+        shrn            v5.8b,   v3.8h,  #\shift
+        shrn2           v5.16b,  v4.8h,  #\shift
+        shrn            v18.8b,  v16.8h, #\shift
+        shrn2           v18.16b, v17.8h, #\shift
+        sub             v5.16b,  v5.16b,  v2.16b
+        sub             v18.16b, v18.16b, v2.16b
+        and             v5.16b,  v5.16b,  v19.16b
+        and             v18.16b, v18.16b, v19.16b
+        tbl             v6.16b,  {v0.16b}, v5.16b
+        tbl             v20.16b, {v0.16b}, v18.16b
+        saddw           v3.8h,   v3.8h,  v6.8b
+        saddw2          v4.8h,   v4.8h,  v6.16b
+        saddw           v16.8h,  v16.8h, v20.8b
+        saddw2          v17.8h,  v17.8h, v20.16b
+        smax            v3.8h,   v3.8h,  v30.8h
+        smax            v4.8h,   v4.8h,  v30.8h
+        smax            v16.8h,  v16.8h, v30.8h
+        smax            v17.8h,  v17.8h, v30.8h
+        smin            v3.8h,   v3.8h,  v31.8h
+        smin            v4.8h,   v4.8h,  v31.8h
+        smin            v16.8h,  v16.8h, v31.8h
+        smin            v17.8h,  v17.8h, v31.8h
+        stp             q3,  q4,  [x0], #32
+        stp             q16, q17, [x0], #32
+        cmp             w8, #64
+        b.ge            2b
+3:
+        cmp             w8, #32
+        b.lt            35f
+        ldp             q3, q4, [x1], #32
+        sub             w8, w8, #32
+        sao_band_apply16_16bit v3, v4, v5, v6, \shift
+        stp             q3, q4, [x0], #32
+35:
+        cbz             w8, 4f
+        ldr             q3, [x1], #16
+        sao_band_apply8_16bit v3, v5, v6, \shift
+        str             q3, [x0], #16
+4:
+        subs            w7, w7, #1
+        add             x0, x0, x2
+        add             x1, x1, x3
+        b.ne            1b
+        ret
+5:
+        // Fast path for width == 16 pixels (32 bytes): 2 rows (32 px) per iteration
+        subs            w7, w7, #2
+        b.lt            7f
+        add             x9,  x1, x3
+        add             x11, x0, x2
+        lsl             x10, x3, #1
+        lsl             x12, x2, #1
+6:
+        ldp             q3,  q4,  [x1]
+        ldp             q16, q17, [x9]
+        add             x1, x1, x10
+        add             x9, x9, x10
+        subs            w7, w7, #2
+        shrn            v5.8b,   v3.8h,  #\shift
+        shrn2           v5.16b,  v4.8h,  #\shift
+        shrn            v18.8b,  v16.8h, #\shift
+        shrn2           v18.16b, v17.8h, #\shift
+        sub             v5.16b,  v5.16b,  v2.16b
+        sub             v18.16b, v18.16b, v2.16b
+        and             v5.16b,  v5.16b,  v19.16b
+        and             v18.16b, v18.16b, v19.16b
+        tbl             v6.16b,  {v0.16b}, v5.16b
+        tbl             v20.16b, {v0.16b}, v18.16b
+        saddw           v3.8h,   v3.8h,  v6.8b
+        saddw2          v4.8h,   v4.8h,  v6.16b
+        saddw           v16.8h,  v16.8h, v20.8b
+        saddw2          v17.8h,  v17.8h, v20.16b
+        smax            v3.8h,   v3.8h,  v30.8h
+        smax            v4.8h,   v4.8h,  v30.8h
+        smax            v16.8h,  v16.8h, v30.8h
+        smax            v17.8h,  v17.8h, v30.8h
+        smin            v3.8h,   v3.8h,  v31.8h
+        smin            v4.8h,   v4.8h,  v31.8h
+        smin            v16.8h,  v16.8h, v31.8h
+        smin            v17.8h,  v17.8h, v31.8h
+        stp             q3,  q4,  [x0]
+        stp             q16, q17, [x11]
+        add             x0,  x0,  x12
+        add             x11, x11, x12
+        b.ge            6b
+7:
+        adds            w7, w7, #2
+        cbz             w7, 8f
+        ldp             q3, q4, [x1]
+        sao_band_apply16_16bit v3, v4, v5, v6, \shift
+        stp             q3, q4, [x0]
+8:
+        ret
+endfunc
+.endm
+
+sao_band_funcs_16bit 10, 5, 0xfc
+sao_band_funcs_16bit 12, 7, 0xf0

@@ -32,6 +32,22 @@ void ff_h26x_sao_band_filter_16x16_8_neon(uint8_t *_dst, const uint8_t *_src,
                                         ptrdiff_t stride_dst, ptrdiff_t stride_src,
                                         const int16_t *sao_offset_val, int sao_left_class,
                                         int width, int height);
+void ff_h26x_sao_band_filter_8x8_10_neon(uint8_t *_dst, const uint8_t *_src,
+                                         ptrdiff_t stride_dst, ptrdiff_t stride_src,
+                                         const int16_t *sao_offset_val, int sao_left_class,
+                                         int width, int height);
+void ff_h26x_sao_band_filter_16x16_10_neon(uint8_t *_dst, const uint8_t *_src,
+                                           ptrdiff_t stride_dst, ptrdiff_t stride_src,
+                                           const int16_t *sao_offset_val, int sao_left_class,
+                                           int width, int height);
+void ff_h26x_sao_band_filter_8x8_12_neon(uint8_t *_dst, const uint8_t *_src,
+                                         ptrdiff_t stride_dst, ptrdiff_t stride_src,
+                                         const int16_t *sao_offset_val, int sao_left_class,
+                                         int width, int height);
+void ff_h26x_sao_band_filter_16x16_12_neon(uint8_t *_dst, const uint8_t *_src,
+                                           ptrdiff_t stride_dst, ptrdiff_t stride_src,
+                                           const int16_t *sao_offset_val, int sao_left_class,
+                                           int width, int height);
 #define SAO_EDGE_FILTER_PROTO(codec, size, depth)                          \
     void ff_##codec##_sao_edge_filter_##size##_##depth##_neon(             \
         uint8_t *dst, const uint8_t *src, ptrdiff_t stride_dst,            \
@@ -327,5 +343,73 @@ NEON8_FNPROTO_PARTIAL_6(epel_hv, (int16_t *dst,
 NEON8_FNPROTO_PARTIAL_6(epel_hv, (int16_t *dst,
         const uint8_t *src, ptrdiff_t srcstride, int height,
         const int8_t *hf, const int8_t *vf, int width), _i8mm);
+
+#define NEON10_FNPROTO(fn, args)                                    \
+    void ff_hevc_put_hevc_##fn##4_10_neon args;                     \
+    void ff_hevc_put_hevc_##fn##6_10_neon args;                     \
+    void ff_hevc_put_hevc_##fn##8_10_neon args;                     \
+    void ff_hevc_put_hevc_##fn##12_10_neon args;                    \
+    void ff_hevc_put_hevc_##fn##16_10_neon args;                    \
+    void ff_hevc_put_hevc_##fn##24_10_neon args;                    \
+    void ff_hevc_put_hevc_##fn##32_10_neon args;                    \
+    void ff_hevc_put_hevc_##fn##48_10_neon args;                    \
+    void ff_hevc_put_hevc_##fn##64_10_neon args
+
+#define HEVC_PUT_ARGS (int16_t *dst, const uint8_t *src, ptrdiff_t srcstride, \
+                       int height, intptr_t mx, intptr_t my, int width)
+#define HEVC_UNI_ARGS (uint8_t *dst, ptrdiff_t dststride, const uint8_t *src, ptrdiff_t srcstride, \
+                       int height, intptr_t mx, intptr_t my, int width)
+#define HEVC_BI_ARGS  (uint8_t *dst, ptrdiff_t dststride, const uint8_t *src, ptrdiff_t srcstride, \
+                       const int16_t *src2, int height, intptr_t mx, intptr_t my, int width)
+#define HEVC_UNIW_ARGS (uint8_t *dst, ptrdiff_t dststride, const uint8_t *src, ptrdiff_t srcstride, \
+                        int height, int denom, int wx, int ox, intptr_t mx, intptr_t my, int width)
+#define HEVC_BIW_ARGS  (uint8_t *dst, ptrdiff_t dststride, const uint8_t *src, ptrdiff_t srcstride, \
+                        const int16_t *src2, int height, int denom, int wx0, int wx1, \
+                        int ox, intptr_t mx, intptr_t my, int width)
+
+NEON10_FNPROTO(pel_pixels,       HEVC_PUT_ARGS);
+NEON10_FNPROTO(pel_uni_pixels,   HEVC_UNI_ARGS);
+NEON10_FNPROTO(pel_bi_pixels,    HEVC_BI_ARGS);
+NEON10_FNPROTO(pel_uni_w_pixels, HEVC_UNIW_ARGS);
+NEON10_FNPROTO(pel_bi_w_pixels,  HEVC_BIW_ARGS);
+
+NEON10_FNPROTO(qpel_h,           HEVC_PUT_ARGS);
+NEON10_FNPROTO(qpel_v,           HEVC_PUT_ARGS);
+NEON10_FNPROTO(qpel_hv,          HEVC_PUT_ARGS);
+NEON10_FNPROTO(qpel_uni_h,       HEVC_UNI_ARGS);
+NEON10_FNPROTO(qpel_uni_v,       HEVC_UNI_ARGS);
+NEON10_FNPROTO(qpel_uni_hv,      HEVC_UNI_ARGS);
+NEON10_FNPROTO(qpel_bi_h,        HEVC_BI_ARGS);
+NEON10_FNPROTO(qpel_bi_v,        HEVC_BI_ARGS);
+NEON10_FNPROTO(qpel_bi_hv,       HEVC_BI_ARGS);
+NEON10_FNPROTO(qpel_uni_w_h,     HEVC_UNIW_ARGS);
+NEON10_FNPROTO(qpel_uni_w_v,     HEVC_UNIW_ARGS);
+NEON10_FNPROTO(qpel_uni_w_hv,    HEVC_UNIW_ARGS);
+NEON10_FNPROTO(qpel_bi_w_h,      HEVC_BIW_ARGS);
+NEON10_FNPROTO(qpel_bi_w_v,      HEVC_BIW_ARGS);
+NEON10_FNPROTO(qpel_bi_w_hv,     HEVC_BIW_ARGS);
+
+NEON10_FNPROTO(epel_h,           HEVC_PUT_ARGS);
+NEON10_FNPROTO(epel_v,           HEVC_PUT_ARGS);
+NEON10_FNPROTO(epel_hv,          HEVC_PUT_ARGS);
+NEON10_FNPROTO(epel_uni_h,       HEVC_UNI_ARGS);
+NEON10_FNPROTO(epel_uni_v,       HEVC_UNI_ARGS);
+NEON10_FNPROTO(epel_uni_hv,      HEVC_UNI_ARGS);
+NEON10_FNPROTO(epel_bi_h,        HEVC_BI_ARGS);
+NEON10_FNPROTO(epel_bi_v,        HEVC_BI_ARGS);
+NEON10_FNPROTO(epel_bi_hv,       HEVC_BI_ARGS);
+NEON10_FNPROTO(epel_uni_w_h,     HEVC_UNIW_ARGS);
+NEON10_FNPROTO(epel_uni_w_v,     HEVC_UNIW_ARGS);
+NEON10_FNPROTO(epel_uni_w_hv,    HEVC_UNIW_ARGS);
+NEON10_FNPROTO(epel_bi_w_h,      HEVC_BIW_ARGS);
+NEON10_FNPROTO(epel_bi_w_v,      HEVC_BIW_ARGS);
+NEON10_FNPROTO(epel_bi_w_hv,     HEVC_BIW_ARGS);
+
+#undef NEON10_FNPROTO
+#undef HEVC_PUT_ARGS
+#undef HEVC_UNI_ARGS
+#undef HEVC_BI_ARGS
+#undef HEVC_UNIW_ARGS
+#undef HEVC_BIW_ARGS
 
 #endif

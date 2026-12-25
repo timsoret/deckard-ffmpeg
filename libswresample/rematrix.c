@@ -750,6 +750,10 @@ av_cold int swri_rematrix_build(SwrContext *s)
     return 0;
 }
 
+#if ARCH_AARCH64
+int swri_rematrix_init_aarch64(struct SwrContext *s);
+#endif
+
 av_cold int swri_rematrix_init(SwrContext *s){
     int i, j;
     int nb_in  = s->used_ch_layout.nb_channels;
@@ -854,6 +858,8 @@ av_cold int swri_rematrix_init(SwrContext *s){
 
 #if ARCH_X86 && HAVE_X86ASM
     return swri_rematrix_init_x86(s);
+#elif ARCH_AARCH64
+    return swri_rematrix_init_aarch64(s);
 #endif
 
     return 0;
