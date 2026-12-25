@@ -22,7 +22,7 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA
+SECTION_RODATA 32
 
 pw_27:    times 8 dw 27
 pw_63:    times 8 dw 63
@@ -33,6 +33,22 @@ pb_FE:    times 16 db 0xFE
 pb_27_63: times 8 db 27, 63
 pb_18_63: times 8 db 18, 63
 pb_9_63:  times 8 db  9, 63
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+ALIGN 32
+pb_1_y:      times 32 db 1
+pb_8_y:      times 32 db 8
+pb_10_y:     times 32 db 0x10
+pb_80_y:     times 32 db 0x80
+pb_F8_y:     times 32 db 0xF8
+pb_FE_y:     times 32 db 0xFE
+pb_3_4_y:    times 2  db 3,3,3,3,3,3,3,3, 4,4,4,4,4,4,4,4
+pb_p1_m1_y:  times 2  db 1,1,1,1,1,1,1,1, -1,-1,-1,-1,-1,-1,-1,-1
+pb_27_63_y:  times 16 db 27, 63
+pb_18_63_y:  times 16 db 18, 63
+pb_9_63_y:   times 16 db  9, 63
+shuf_4x4b_y: times 2  db 0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15
+%endif
 
 cextern pb_1
 cextern pb_3
@@ -1225,3 +1241,760 @@ MBEDGE_LOOPFILTER h,  8
 INIT_XMM sse4
 MBEDGE_LOOPFILTER h, 16
 MBEDGE_LOOPFILTER h,  8
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+
+;-----------------------------------------------------------------------------
+; AVX2 simple loop filters (zero spills for v, fast YMM transpose for h!)
+;-----------------------------------------------------------------------------
+
+INIT_XMM avx2
+cglobal vp8_v_loop_filter_simple, 3, 4, 6, dst, stride, flim, mstride
+    mov           mstrideq, strideq
+    neg           mstrideq
+
+    movu          m0, [dstq + mstrideq*2] ; p1
+    movu          m3, [dstq + strideq]    ; q1
+    psubusb       m4, m0, m3
+    psubusb       m5, m3, m0
+    por           m4, m4, m5              ; |p1 - q1|
+    pand          m4, m4, [pb_FE_y]
+    psrlq         m4, m4, 1               ; |p1 - q1| / 2
+    mova          m5, [pb_80_y]
+    pxor          m0, m0, m5              ; p1_s
+    pxor          m3, m3, m5              ; q1_s
+    psubsb        m0, m0, m3              ; p1_s - q1_s
+
+    movu          m1, [dstq + mstrideq]   ; p0
+    movu          m2, [dstq]              ; q0
+    psubusb       m3, m1, m2
+    psubusb       m5, m2, m1
+    por           m3, m3, m5              ; |p0 - q0|
+    paddusb       m3, m3, m3              ; 2*|p0 - q0|
+    paddusb       m3, m3, m4              ; 2*|p0 - q0| + |p1 - q1|/2
+    movd          m4, flimd
+    vpbroadcastb  m4, m4
+    psubusb       m3, m3, m4
+    pxor          m5, m5, m5
+    pcmpeqb       m3, m3, m5              ; mask
+
+    mova          m5, [pb_80_y]
+    pxor          m1, m1, m5              ; p0_s
+    pxor          m2, m2, m5              ; q0_s
+    psubsb        m4, m2, m1              ; q0_s - p0_s
+    paddsb        m0, m0, m4
+    paddsb        m0, m0, m4
+    paddsb        m0, m0, m4
+    pand          m0, m0, m3              ; a & mask
+
+    paddsb        m3, m0, [pb_3]
+    paddsb        m0, m0, [pb_4]
+    mova          m4, [pb_F8_y]
+    pand          m3, m3, m4
+    pand          m0, m0, m4
+    mova          m4, [pb_10_y]
+    psrlq         m3, m3, 3
+    psrlq         m0, m0, 3
+    pxor          m3, m3, m4
+    pxor          m0, m0, m4
+    psubb         m3, m3, m4              ; f2
+    psubb         m0, m0, m4              ; f1
+
+    paddsb        m1, m1, m3              ; (p0 + f2)_s
+    psubsb        m2, m2, m0              ; (q0 - f1)_s
+    pxor          m1, m1, m5
+    pxor          m2, m2, m5
+    movu          [dstq + mstrideq], m1
+    movu          [dstq], m2
+    RET
+
+INIT_XMM avx2
+cglobal vp8_h_loop_filter_simple, 3, 7, 6, dst, stride, flim, s3, dst4, dst8, dst12
+    lea           s3q, [strideq + strideq*2]
+    lea           dstq, [dstq - 2]
+    lea           dst4q, [dstq + strideq*4]
+    lea           dst8q, [dst4q + strideq*4]
+    lea           dst12q, [dst8q + strideq*4]
+
+    ; Parallel 4x4B loads + in-lane byte transpose (pure XMM, 6 regs = 0 spills, 0 vzeroupper!)
+    movd          m0, [dstq]
+    movd          m4, [dstq + strideq]
+    movd          m5, [dstq + strideq*2]
+    movd          m1, [dstq + s3q]
+    punpckldq     m0, m0, m4
+    punpckldq     m5, m5, m1
+    punpcklqdq    m0, m0, m5
+    pshufb        m0, m0, [shuf_4x4b_y]
+
+    movd          m1, [dst4q]
+    movd          m4, [dst4q + strideq]
+    movd          m5, [dst4q + strideq*2]
+    movd          m2, [dst4q + s3q]
+    punpckldq     m1, m1, m4
+    punpckldq     m5, m5, m2
+    punpcklqdq    m1, m1, m5
+    pshufb        m1, m1, [shuf_4x4b_y]
+
+    movd          m2, [dst8q]
+    movd          m4, [dst8q + strideq]
+    movd          m5, [dst8q + strideq*2]
+    movd          m3, [dst8q + s3q]
+    punpckldq     m2, m2, m4
+    punpckldq     m5, m5, m3
+    punpcklqdq    m2, m2, m5
+    pshufb        m2, m2, [shuf_4x4b_y]
+
+    movd          m3, [dst12q]
+    movd          m4, [dst12q + strideq]
+    movd          m5, [dst12q + strideq*2]
+    punpckldq     m3, m3, m4
+    pinsrd        m5, [dst12q + s3q], 1
+    punpcklqdq    m3, m3, m5
+    pshufb        m3, m3, [shuf_4x4b_y]
+
+    TRANSPOSE4x4D 0, 1, 2, 3, 4           ; m0=p1, m1=p0, m2=q0, m3=q1 (natural order 0..15!)
+
+    psubusb       m4, m0, m3
+    psubusb       m5, m3, m0
+    por           m4, m4, m5
+    pand          m4, m4, [pb_FE_y]
+    psrlq         m4, m4, 1
+    mova          m5, [pb_80_y]
+    pxor          m0, m0, m5
+    pxor          m3, m3, m5
+    psubsb        m0, m0, m3
+
+    psubusb       m3, m1, m2
+    psubusb       m5, m2, m1
+    por           m3, m3, m5
+    paddusb       m3, m3, m3
+    paddusb       m3, m3, m4
+    movd          m4, flimd
+    vpbroadcastb  m4, m4
+    psubusb       m3, m3, m4
+    pxor          m5, m5, m5
+    pcmpeqb       m3, m3, m5
+
+    mova          m5, [pb_80_y]
+    pxor          m1, m1, m5
+    pxor          m2, m2, m5
+    psubsb        m4, m2, m1
+    paddsb        m0, m0, m4
+    paddsb        m0, m0, m4
+    paddsb        m0, m0, m4
+    pand          m0, m0, m3
+
+    paddsb        m3, m0, [pb_3]
+    paddsb        m0, m0, [pb_4]
+    mova          m4, [pb_F8_y]
+    pand          m3, m3, m4
+    pand          m0, m0, m4
+    mova          m4, [pb_10_y]
+    psrlq         m3, m3, 3
+    psrlq         m0, m0, 3
+    pxor          m3, m3, m4
+    pxor          m0, m0, m4
+    psubb         m3, m3, m4
+    psubb         m0, m0, m4
+
+    paddsb        m1, m1, m3
+    psubsb        m2, m2, m0
+    pxor          m1, m1, m5
+    pxor          m2, m2, m5
+
+    punpcklbw     m0, m1, m2              ; rows 0..7 as 8 words
+    punpckhbw     m1, m1, m2              ; rows 8..15 as 8 words
+
+    movq          flimq, m0
+    mov           [dstq + 1], flimw
+    shr           flimq, 16
+    mov           [dstq + strideq + 1], flimw
+    shr           flimq, 16
+    mov           [dstq + strideq*2 + 1], flimw
+    shr           flimd, 16
+    mov           [dstq + s3q + 1], flimw
+
+    pextrq        flimq, m0, 1
+    movq          dstq, m1
+    mov           [dst4q + 1], flimw
+    mov           [dst8q + 1], dstw
+    shr           flimq, 16
+    shr           dstq, 16
+    mov           [dst4q + strideq + 1], flimw
+    mov           [dst8q + strideq + 1], dstw
+    shr           flimq, 16
+    shr           dstq, 16
+    mov           [dst4q + strideq*2 + 1], flimw
+    mov           [dst8q + strideq*2 + 1], dstw
+    shr           flimd, 16
+    shr           dstd, 16
+    mov           [dst4q + s3q + 1], flimw
+    mov           [dst8q + s3q + 1], dstw
+
+    pextrq        flimq, m1, 1
+    mov           [dst12q + 1], flimw
+    shr           flimq, 16
+    mov           [dst12q + strideq + 1], flimw
+    shr           flimq, 16
+    mov           [dst12q + strideq*2 + 1], flimw
+    shr           flimd, 16
+    mov           [dst12q + s3q + 1], flimw
+    RET
+
+;-----------------------------------------------------------------------------
+; Pure 8-XMM vertical loop filters (ZERO sub rsp, ZERO vzeroupper, ZERO lane crosses!)
+;-----------------------------------------------------------------------------
+
+%macro AVX2_V_LIMITS_XMM 1 ; 16 or 8
+%if %1 == 16
+    lea           t0q, [dstq + mstrideq*4]
+    movu          m0, [t0q]               ; p3
+    movu          m1, [t0q + strideq]     ; p2
+    movu          m2, [dstq + mstrideq*2] ; p1
+    movu          m5, [dstq + strideq]    ; q1
+    movu          m6, [dstq + strideq*2]  ; q2
+    lea           t0q, [strideq + strideq*2]
+    movu          m7, [dstq + t0q]        ; q3
+%else
+    movq          m0, [dstUq + mstrideq*4] ; p3_U
+    movq          m2, [dstUq + mstrideq*2] ; p1_U
+    add           dstUq, strideq
+    movq          m1, [dstUq + mstrideq*4] ; p2_U
+    movq          m5, [dstUq]              ; q1_U
+    movq          m6, [dstUq + strideq]    ; q2_U
+    movq          m7, [dstUq + strideq*2]  ; q3_U
+    add           dstUq, mstrideq
+
+    movhps        m0, m0, [dstVq + mstrideq*4]
+    movhps        m2, m2, [dstVq + mstrideq*2]
+    add           dstVq, strideq
+    movhps        m1, m1, [dstVq + mstrideq*4]
+    movhps        m5, m5, [dstVq]
+    movhps        m6, m6, [dstVq + strideq]
+    movhps        m7, m7, [dstVq + strideq*2]
+    add           dstVq, mstrideq
+%endif
+
+    ; Outer 4 interior diffs -> max in m0
+    psubusb       m3, m0, m1
+    psubusb       m4, m1, m0
+    por           m0, m3, m4
+    psubusb       m3, m1, m2
+    psubusb       m4, m2, m1
+    por           m1, m3, m4
+    pmaxub        m0, m0, m1
+
+    psubusb       m3, m7, m6
+    psubusb       m4, m6, m7
+    por           m7, m3, m4
+    psubusb       m3, m6, m5
+    psubusb       m4, m5, m6
+    por           m6, m3, m4
+    pmaxub        m7, m7, m6
+    pmaxub        m0, m0, m7
+
+    ; Precompute |p1 - q1| / 2 into m4 while m4, m6 are free
+    psubusb       m4, m2, m5
+    psubusb       m6, m5, m2
+    por           m4, m4, m6
+    pand          m4, m4, [pb_FE_y]
+    psrlq         m4, m4, 1
+
+    ; Load p0 into m3, compute |p1 - p0| -> m1
+%if %1 == 16
+    movu          m3, [dstq + mstrideq]
+%else
+    movq          m3, [dstUq + mstrideq]
+    movhps        m3, m3, [dstVq + mstrideq]
+%endif
+    psubusb       m1, m2, m3
+    psubusb       m6, m3, m2
+    por           m1, m1, m6
+    pmaxub        m0, m0, m1
+
+    ; Load q0 into m6, compute |q1 - q0| -> m7
+%if %1 == 16
+    movu          m6, [dstq]
+%else
+    movq          m6, [dstUq]
+    movhps        m6, m6, [dstVq]
+%endif
+    psubusb       m7, m5, m6
+    psubusb       m6, m6, m5
+    por           m7, m7, m6
+    pmaxub        m0, m0, m7              ; max_I
+    pmaxub        m1, m1, m7              ; max_hev
+
+    ; Compare against flimI and hevthr
+    movd          m6, flimId
+    vpbroadcastb  m6, m6
+    pxor          m7, m7, m7
+    psubusb       m0, m0, m6
+    pcmpeqb       m0, m0, m7              ; interior mask
+    movd          m6, hevthrd
+    vpbroadcastb  m6, m6
+    psubusb       m1, m1, m6
+    pcmpeqb       m1, m1, m7              ; not_hev_mask
+
+    ; Simple limit: 2*|p0 - q0| + |p1 - q1|/2 <= flimE
+%if %1 == 16
+    movu          m6, [dstq]
+%else
+    movq          m6, [dstUq]
+    movhps        m6, m6, [dstVq]
+%endif
+    psubusb       m7, m3, m6
+    psubusb       m6, m6, m3
+    por           m6, m6, m7
+    paddusb       m6, m6, m6
+    paddusb       m6, m6, m4              ; frees m4!
+    movd          m7, flimEd
+    vpbroadcastb  m7, m7
+    psubusb       m6, m6, m7
+    pxor          m7, m7, m7
+    pcmpeqb       m6, m6, m7
+    pand          m0, m0, m6              ; m0 = normal_limit mask
+
+    ; Load q0 into m4
+%if %1 == 16
+    movu          m4, [dstq]
+%else
+    movq          m4, [dstUq]
+    movhps        m4, m4, [dstVq]
+%endif
+%endmacro
+
+%macro AVX2_V_INNER_XMM 1 ; 16 or 8
+INIT_XMM avx2
+%if %1 == 8
+cglobal vp8_v_loop_filter8uv_inner, 6, 7, 8, dstU, dstV, stride, flimE, flimI, hevthr, mstride
+%else
+cglobal vp8_v_loop_filter16y_inner, 5, 7, 8, dst, stride, flimE, flimI, hevthr, mstride, t0
+%endif
+    mov           mstrideq, strideq
+    neg           mstrideq
+    AVX2_V_LIMITS_XMM %1
+
+    mova          m7, [pb_80_y]
+    pxor          m2, m2, m7              ; p1_s
+    pxor          m3, m3, m7              ; p0_s
+    pxor          m4, m4, m7              ; q0_s
+    pxor          m5, m5, m7              ; q1_s
+    psubsb        m6, m4, m3              ; q0_s - p0_s
+    psubsb        m7, m2, m5              ; p1_s - q1_s
+    pandn         m7, m1, m7              ; hev ? (p1-q1) : 0
+    paddsb        m7, m7, m6
+    paddsb        m7, m7, m6
+    paddsb        m7, m7, m6
+    pand          m7, m7, m0              ; a & mask
+
+    paddsb        m6, m7, [pb_3]
+    paddsb        m7, m7, [pb_4]
+    mova          m0, [pb_F8_y]
+    pand          m6, m6, m0
+    pand          m7, m7, m0
+    mova          m0, [pb_10_y]
+    psrlq         m6, m6, 3
+    psrlq         m7, m7, 3
+    pxor          m6, m6, m0
+    pxor          m7, m7, m0              ; u1 = f1 + 16
+    psubb         m6, m6, m0              ; f2
+    psubb         m0, m7, m0              ; f1
+
+    paddsb        m3, m3, m6              ; (p0 + f2)_s
+    psubsb        m4, m4, m0              ; (q0 - f1)_s
+
+    pxor          m6, m6, m6
+    pavgb         m7, m7, m6
+    psubb         m7, m7, [pb_8_y]
+    pand          m7, m7, m1              ; a1 & not_hev
+    paddsb        m2, m2, m7              ; (p1 + a1)_s
+    psubsb        m5, m5, m7              ; (q1 - a1)_s
+
+    mova          m0, [pb_80_y]
+    pxor          m2, m2, m0
+    pxor          m3, m3, m0
+    pxor          m4, m4, m0
+    pxor          m5, m5, m0
+%if %1 == 16
+    movu          [dstq + mstrideq*2], m2
+    movu          [dstq + mstrideq],   m3
+    movu          [dstq],              m4
+    movu          [dstq + strideq],    m5
+%else
+    movq          [dstUq + mstrideq*2], m2
+    movq          [dstUq + mstrideq],   m3
+    movq          [dstUq],              m4
+    movq          [dstUq + strideq],    m5
+    movhps        [dstVq + mstrideq*2], m2
+    movhps        [dstVq + mstrideq],   m3
+    movhps        [dstVq],              m4
+    movhps        [dstVq + strideq],    m5
+%endif
+    RET
+%endmacro
+
+AVX2_V_INNER_XMM 16
+AVX2_V_INNER_XMM  8
+
+%macro AVX2_V_MBEDGE_XMM 1 ; 16 or 8
+INIT_XMM avx2
+%if %1 == 8
+cglobal vp8_v_loop_filter8uv_mbedge, 6, 7, 8, dstU, dstV, stride, flimE, flimI, hevthr, mstride
+%else
+cglobal vp8_v_loop_filter16y_mbedge, 5, 7, 8, dst, stride, flimE, flimI, hevthr, mstride, t0
+%endif
+    mov           mstrideq, strideq
+    neg           mstrideq
+    AVX2_V_LIMITS_XMM %1
+
+    mova          m7, [pb_80_y]
+    pxor          m2, m2, m7              ; p1_s
+    pxor          m3, m3, m7              ; p0_s
+    pxor          m4, m4, m7              ; q0_s
+    pxor          m5, m5, m7              ; q1_s
+    psubsb        m6, m4, m3              ; q0_s - p0_s
+    psubsb        m7, m2, m5              ; p1_s - q1_s
+    paddsb        m7, m7, m6
+    paddsb        m7, m7, m6
+    paddsb        m7, m7, m6
+    pand          m7, m7, m0              ; w & mask
+
+    pandn         m6, m1, m7              ; w_hev
+    pand          m0, m1, m7              ; w_mb
+
+    ; Apply hev filter to p0_s, q0_s (mutually exclusive with w_mb!)
+    paddsb        m1, m6, [pb_3]
+    paddsb        m6, m6, [pb_4]
+    mova          m7, [pb_F8_y]
+    pand          m1, m1, m7
+    pand          m6, m6, m7
+    mova          m7, [pb_10_y]
+    psrlq         m1, m1, 3
+    psrlq         m6, m6, 3
+    pxor          m1, m1, m7
+    pxor          m6, m6, m7
+    psubb         m1, m1, m7              ; f2
+    psubb         m6, m6, m7              ; f1
+    paddsb        m3, m3, m1
+    psubsb        m4, m4, m6
+
+    ; Apply mbedge filter (a0, a1, a2) from m0=w_mb
+    mova          m7, [pb_1_y]
+    punpcklbw     m1, m0, m7              ; lo 8 pairs (w_mb, 1)
+    punpckhbw     m0, m0, m7              ; hi 8 pairs (w_mb, 1)
+
+    ; a0 -> p0, q0
+    mova          m6, [pb_27_63_y]
+    pmaddubsw     m7, m6, m1
+    pmaddubsw     m6, m6, m0
+    psraw         m7, m7, 7
+    psraw         m6, m6, 7
+    packsswb      m7, m7, m6
+    paddsb        m3, m3, m7
+    psubsb        m4, m4, m7
+    mova          m6, [pb_80_y]
+    pxor          m3, m3, m6
+    pxor          m4, m4, m6
+%if %1 == 16
+    movu          [dstq + mstrideq], m3
+    movu          [dstq],            m4
+%else
+    movq          [dstUq + mstrideq], m3
+    movq          [dstUq],            m4
+    movhps        [dstVq + mstrideq], m3
+    movhps        [dstVq],            m4
+%endif
+
+    ; a1 -> p1, q1
+    mova          m6, [pb_18_63_y]
+    pmaddubsw     m7, m6, m1
+    pmaddubsw     m6, m6, m0
+    psraw         m7, m7, 7
+    psraw         m6, m6, 7
+    packsswb      m7, m7, m6
+    paddsb        m2, m2, m7
+    psubsb        m5, m5, m7
+    mova          m6, [pb_80_y]
+    pxor          m2, m2, m6
+    pxor          m5, m5, m6
+%if %1 == 16
+    movu          [dstq + mstrideq*2], m2
+    movu          [dstq + strideq],    m5
+%else
+    movq          [dstUq + mstrideq*2], m2
+    movq          [dstUq + strideq],    m5
+    movhps        [dstVq + mstrideq*2], m2
+    movhps        [dstVq + strideq],    m5
+%endif
+
+    ; a2 -> p2, q2 (reload p2, q2 from L1D -> saves 2 XMM regs = 0 stack sub!)
+    mova          m6, [pb_9_63_y]
+    pmaddubsw     m7, m6, m1
+    pmaddubsw     m6, m6, m0
+    psraw         m7, m7, 7
+    psraw         m6, m6, 7
+    packsswb      m7, m7, m6
+    mova          m4, [pb_80_y]
+%if %1 == 16
+    lea           t0q, [dstq + mstrideq*4]
+    movu          m2, [t0q + strideq]     ; p2
+    movu          m5, [dstq + strideq*2]  ; q2
+    pxor          m2, m2, m4
+    pxor          m5, m5, m4
+    paddsb        m2, m2, m7
+    psubsb        m5, m5, m7
+    pxor          m2, m2, m4
+    pxor          m5, m5, m4
+    movu          [t0q + strideq],    m2
+    movu          [dstq + strideq*2], m5
+%else
+    add           dstUq, strideq
+    add           dstVq, strideq
+    movq          m2, [dstUq + mstrideq*4] ; p2_U
+    movq          m5, [dstUq + strideq]    ; q2_U
+    movhps        m2, m2, [dstVq + mstrideq*4]
+    movhps        m5, m5, [dstVq + strideq]
+    pxor          m2, m2, m4
+    pxor          m5, m5, m4
+    paddsb        m2, m2, m7
+    psubsb        m5, m5, m7
+    pxor          m2, m2, m4
+    pxor          m5, m5, m4
+    movq          [dstUq + mstrideq*4], m2
+    movq          [dstUq + strideq],    m5
+    movhps        [dstVq + mstrideq*4], m2
+    movhps        [dstVq + strideq],    m5
+%endif
+    RET
+%endmacro
+
+AVX2_V_MBEDGE_XMM 16
+AVX2_V_MBEDGE_XMM  8
+
+;-----------------------------------------------------------------------------
+; Horizontal AVX2 YMM loop filters (8 mmregs = ZERO sub rsp + direct stores!)
+;-----------------------------------------------------------------------------
+
+%macro AVX2_LOAD_TRANSPOSE_H 1 ; 16 or 8
+    lea           base0q, [base0q - 4]
+%if %1 == 16
+    lea           base8q, [base0q + strideq*8]
+%else
+    lea           base8q, [base8q - 4]
+%endif
+    lea           base4q,  [base0q + strideq*4]
+    lea           base12q, [base8q + strideq*4]
+    lea           s3q,     [strideq + strideq*2]
+
+    movq          xm0, [base0q]
+    movhps        xm0, xm0, [base4q]
+    movq          xm4, [base8q]
+    movhps        xm4, xm4, [base12q]
+    vinserti128   m0, m0, xm4, 1
+
+    movq          xm1, [base0q + strideq]
+    movhps        xm1, xm1, [base4q + strideq]
+    movq          xm4, [base8q + strideq]
+    movhps        xm4, xm4, [base12q + strideq]
+    vinserti128   m1, m1, xm4, 1
+
+    movq          xm2, [base0q + strideq*2]
+    movhps        xm2, xm2, [base4q + strideq*2]
+    movq          xm4, [base8q + strideq*2]
+    movhps        xm4, xm4, [base12q + strideq*2]
+    vinserti128   m2, m2, xm4, 1
+
+    movq          xm3, [base0q + s3q]
+    movhps        xm3, xm3, [base4q + s3q]
+    movq          xm4, [base8q + s3q]
+    movhps        xm4, xm4, [base12q + s3q]
+    vinserti128   m3, m3, xm4, 1
+
+    SBUTTERFLY    bw, 0, 1, 4
+    SBUTTERFLY    bw, 2, 3, 4
+    SBUTTERFLY    wd, 0, 2, 4
+    SBUTTERFLY    wd, 1, 3, 4
+    SBUTTERFLY    dq, 0, 1, 4
+    SBUTTERFLY    dq, 2, 3, 4
+    pshufd        m2, m2, q1032
+    pshufd        m3, m3, q1032
+    SBUTTERFLY    qdq, 0, 3, 4
+    SBUTTERFLY    qdq, 1, 2, 4
+    SWAP          1, 3
+    SWAP          2, 3                    ; m0=Y_3, m1=Y_2, m2=Y_1, m3=Y_0
+%endmacro
+
+%macro AVX2_LPF_LIMITS_8REG 0
+    psubusb       m4, m0, m1
+    psubusb       m5, m1, m0
+    por           m4, m4, m5
+
+    psubusb       m5, m1, m2
+    psubusb       m6, m2, m1
+    por           m5, m5, m6
+    pmaxub        m4, m4, m5
+
+    psubusb       m6, m2, m3
+    psubusb       m7, m3, m2
+    por           m6, m6, m7
+    pmaxub        m4, m4, m6
+
+    pshufd        m5, m4, q1032
+    pmaxub        m4, m4, m5              ; max_I
+    pshufd        m5, m6, q1032
+    pmaxub        m6, m6, m5              ; max_hev
+
+    movd          xm7, t0d
+    vpbroadcastb  m7, xm7                 ; splat flimI
+    pxor          m0, m0, m0
+    psubusb       m4, m4, m7
+    pcmpeqb       m4, m4, m0              ; interior mask
+    shr           t0d, 8
+    movd          xm7, t0d
+    vpbroadcastb  m7, xm7                 ; splat hevthr
+    psubusb       m6, m6, m7
+    pcmpeqb       m6, m6, m0              ; not_hev_mask
+
+    pshufd        m5, m3, q1032
+    psubusb       m5, m3, m5
+    pshufd        m7, m5, q1032
+    por           m5, m5, m7
+    paddusb       m5, m5, m5
+
+    pshufd        m7, m2, q1032
+    psubusb       m7, m2, m7
+    pshufd        m0, m7, q1032
+    por           m7, m7, m0
+    pand          m7, m7, [pb_FE_y]
+    psrlq         m7, m7, 1
+    paddusb       m5, m5, m7
+    shr           t0d, 8
+    movd          xm7, t0d
+    vpbroadcastb  m7, xm7                 ; splat flimE
+    pxor          m0, m0, m0
+    psubusb       m5, m5, m7
+    pcmpeqb       m5, m5, m0
+    pand          m5, m5, m4              ; m5 = normal_limit mask
+%endmacro
+
+%macro AVX2_STORE_4D_DIRECT 5 ; reg_xmm, base_ptr, stride, s3, disp
+    movd          [%2 + %5], %1
+    pextrd        [%2 + %3 + %5], %1, 1
+    pextrd        [%2 + %3*2 + %5], %1, 2
+    pextrd        [%2 + %4 + %5], %1, 3
+%endmacro
+
+%macro AVX2_STORE_8W_DIRECT 6 ; reg_xmm, baseA, baseB, stride, s3, disp
+    pextrw        [%2 + %6], %1, 0
+    pextrw        [%2 + %4 + %6], %1, 1
+    pextrw        [%2 + %4*2 + %6], %1, 2
+    pextrw        [%2 + %5 + %6], %1, 3
+    pextrw        [%3 + %6], %1, 4
+    pextrw        [%3 + %4 + %6], %1, 5
+    pextrw        [%3 + %4*2 + %6], %1, 6
+    pextrw        [%3 + %5 + %6], %1, 7
+%endmacro
+
+%macro AVX2_H_MBEDGE_YMM 1 ; 16 or 8
+INIT_YMM avx2
+%if %1 == 8
+cglobal vp8_h_loop_filter8uv_mbedge, 6, 7, 8, dstU, dstV, stride, flimE, flimI, hevthr, t0
+%else
+cglobal vp8_h_loop_filter16y_mbedge, 5, 7, 8, dst, stride, flimE, flimI, hevthr, s3, t0
+%endif
+    shl           hevthrd, 8
+    shl           flimEd, 16
+    or            flimId, hevthrd
+    or            flimId, flimEd
+    mov           t0d, flimId
+
+%if %1 == 16
+    DEFINE_ARGS base0, stride, base8, base4, base12, s3, t0
+    AVX2_LOAD_TRANSPOSE_H 16
+%else
+    DEFINE_ARGS base0, base8, stride, base4, base12, s3, t0
+    AVX2_LOAD_TRANSPOSE_H 8
+%endif
+
+    AVX2_LPF_LIMITS_8REG
+
+    mova          m4, [pb_80_y]
+    pxor          m2, m2, m4
+    pxor          m3, m3, m4
+    pshufd        m0, m3, q1032
+    psubsb        m0, m0, m3
+    pshufd        m4, m2, q1032
+    psubsb        m4, m2, m4
+    paddsb        m4, m4, m0
+    paddsb        m4, m4, m0
+    paddsb        m4, m4, m0
+    pand          m4, m4, m5
+
+    pandn         m5, m6, m4              ; w_hev
+    pand          m6, m6, m4              ; w_mb
+
+    pshufd        m5, m5, q1010
+    paddsb        m5, m5, [pb_3_4_y]
+    pand          m5, m5, [pb_F8_y]
+    psrlq         m5, m5, 3
+    mova          m7, [pb_10_y]
+    pxor          m5, m5, m7
+    psubb         m5, m5, m7
+    psignb        m5, m5, [pb_p1_m1_y]    ; (+f2, -f1)
+
+    punpcklbw     m6, m6, [pb_1_y]        ; (w_mb, 1)
+
+    mova          m4, [pb_27_63_y]
+    mova          m7, [pb_18_63_y]
+    mova          m0, [pb_9_63_y]
+    pmaddubsw     m4, m4, m6
+    pmaddubsw     m7, m7, m6
+    pmaddubsw     m0, m0, m6
+    psraw         m4, m4, 7
+    psraw         m7, m7, 7
+    psraw         m0, m0, 7
+    packsswb      m4, m4, m4
+    packsswb      m7, m7, m7
+    packsswb      m0, m0, m0
+    mova          m6, [pb_p1_m1_y]
+    psignb        m4, m4, m6
+    psignb        m7, m7, m6
+    psignb        m0, m0, m6
+
+    por           m4, m4, m5
+    paddsb        m3, m3, m4
+    mova          m4, [pb_80_y]
+    pxor          m3, m3, m4
+
+    paddsb        m2, m2, m7
+    pxor          m2, m2, m4
+
+    pxor          m1, m1, m4
+    paddsb        m1, m1, m0
+    pxor          m1, m1, m4
+
+    punpcklbw     m0, m1, m2
+    pshufd        m4, m3, q1032
+    punpcklbw     m4, m3, m4
+    punpckhbw     m5, m2, m1
+    punpcklwd     m2, m0, m4
+    punpckhwd     m3, m0, m4
+
+    AVX2_STORE_4D_DIRECT xm2, base0q,  strideq, s3q, 1
+    AVX2_STORE_4D_DIRECT xm3, base4q,  strideq, s3q, 1
+    vextracti128  xm2, m2, 1
+    vextracti128  xm3, m3, 1
+    AVX2_STORE_4D_DIRECT xm2, base8q,  strideq, s3q, 1
+    AVX2_STORE_4D_DIRECT xm3, base12q, strideq, s3q, 1
+
+    AVX2_STORE_8W_DIRECT xm5, base0q, base4q, strideq, s3q, 5
+    vextracti128  xm5, m5, 1
+    AVX2_STORE_8W_DIRECT xm5, base8q, base12q, strideq, s3q, 5
+    RET
+%endmacro
+
+AVX2_H_MBEDGE_YMM 16
+AVX2_H_MBEDGE_YMM  8
+
+%endif ; ARCH_X86_64 && HAVE_AVX2_EXTERNAL

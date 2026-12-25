@@ -45,6 +45,7 @@
 
 #include "config_components.h"
 
+#include "libavutil/bswap.h"
 #include "libavutil/colorspace.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
@@ -59,6 +60,7 @@
 #include "thread.h"
 #include "tiff_common.h"
 #include "vp8.h"
+#include "webpdsp.h"
 
 #define VP8X_FLAG_ANIMATION             0x02
 #define VP8X_FLAG_XMP_METADATA          0x04
@@ -178,9 +180,10 @@ enum ImageRole {
 
 typedef struct HuffReader {
     VLC vlc;                            /* Huffman decoder context */
-    int simple;                         /* whether to use simple mode */
-    int nb_symbols;                     /* number of coded symbols */
-    uint16_t simple_symbols[2];         /* symbols for simple mode */
+    const VLCElem *table;               /* unified lookup table */
+    unsigned mask;                      /* (1 << vlc_bits) - 1, or 1, or 0 */
+    int vlc_bits;                       /* 0 (1-sym), 1 (2-sym), 8, or 10 */
+    VLCElem simple_vlc[2];              /* inline VLC table for simple mode */
 } HuffReader;
 
 typedef struct ImageContext {
@@ -200,6 +203,8 @@ typedef struct ImageContext {
 typedef struct WebPContext {
     VP8Context v;                       /* VP8 Context used for lossy decoding */
     GetBitContext gb;                   /* bitstream reader for main image chunk */
+    const uint8_t *gb_buf;              /* base buffer pointer for fast LE bit reader */
+    size_t gb_size_bytes;               /* buffer byte length for bounds-safe fast reader */
     AVFrame *alpha_frame;               /* AVFrame for alpha data decompressed from VP8L */
     AVPacket *pkt;                      /* AVPacket to be passed to the underlying VP8 decoder */
     AVCodecContext *avctx;              /* parent AVCodecContext */
@@ -222,6 +227,7 @@ typedef struct WebPContext {
     int reduced_width;
     int nb_huffman_groups;              /* number of huffman groups in the primary image */
     ImageContext image[IMAGE_ROLE_NB];  /* image context for each role */
+    WebPDSPContext dsp;                 /* SIMD DSP kernels for lossless & alpha */
 } WebPContext;
 
 #define GET_PIXEL(frame, x, y) \
@@ -247,21 +253,57 @@ static void image_ctx_free(ImageContext *img)
     memset(img, 0, sizeof(*img));
 }
 
-static int huff_reader_get_symbol(HuffReader *r, GetBitContext *gb)
+static const uint8_t prefix_extra_bits[NUM_DISTANCE_CODES] = {
+     0,  0,  0,  0,  1,  1,  2,  2,  3,  3,
+     4,  4,  5,  5,  6,  6,  7,  7,  8,  8,
+     9,  9, 10, 10, 11, 11, 12, 12, 13, 13,
+    14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+};
+
+static const uint32_t prefix_offset[NUM_DISTANCE_CODES] = {
+         1,      2,      3,      4,      5,      7,      9,     13,     17,     25,
+        33,     49,     65,     97,    129,    193,    257,    385,    513,    769,
+      1025,   1537,   2049,   3073,   4097,   6145,   8193,  12289,  16385,  24577,
+     32769,  49153,  65537,  98305, 131073, 196609, 262145, 393217, 524289, 786433,
+};
+
+static av_always_inline int huff_reader_get_symbol(const HuffReader *r, GetBitContext *gb)
 {
-    if (r->simple) {
-        if (r->nb_symbols == 1)
-            return r->simple_symbols[0];
-        else
-            return r->simple_symbols[get_bits1(gb)];
-    } else
-        return get_vlc2(gb, r->vlc.table, 8, 2);
+    if (!r->vlc_bits)
+        return r->simple_vlc[0].sym;
+    if (r->vlc_bits == 1)
+        return r->simple_vlc[get_bits1(gb)].sym;
+    return get_vlc2(gb, r->table, r->vlc_bits, 2);
 }
+
+#define WEBP_REFILL_32(bb, nbits, ptr) do {                                   \
+    unsigned need_ = (unsigned)((nbits) <= 32);                               \
+    uint64_t word_ = (uint64_t)AV_RL32(ptr) & (0ULL - (uint64_t)need_);       \
+    (bb)    |= word_ << ((unsigned)(nbits) & 63u);                            \
+    (ptr)   += (size_t)need_ * 4u;                                            \
+    (nbits) += (int)(need_ * 32u);                                            \
+} while (0)
+
+#define WEBP_HUFF_READ(sym_out, tab, mask, vlc_bits, bb, nbits) do {          \
+    unsigned idx_ = (unsigned)(bb) & (mask);                                  \
+    int sym_ = (tab)[idx_].sym;                                               \
+    int len_ = (tab)[idx_].len;                                               \
+    if (len_ < 0) {                                                           \
+        (bb)    >>= (vlc_bits);                                               \
+        (nbits)  -= (vlc_bits);                                               \
+        idx_      = (unsigned)sym_ + ((unsigned)(bb) & ((1u << (-len_)) - 1u)); \
+        sym_      = (tab)[idx_].sym;                                          \
+        len_      = (tab)[idx_].len;                                          \
+    }                                                                         \
+    (bb)    >>= len_;                                                         \
+    (nbits)  -= len_;                                                         \
+    (sym_out) = sym_;                                                         \
+} while (0)
 
 static int huff_reader_build_canonical(HuffReader *r, const uint8_t *code_lengths,
                                        uint16_t len_counts[MAX_HUFFMAN_CODE_LENGTH + 1],
                                        uint8_t lens[], uint16_t syms[],
-                                       int alphabet_size, void *logctx)
+                                       int alphabet_size, int vlc_bits, void *logctx)
 {
     unsigned nb_codes = 0;
     int ret;
@@ -288,40 +330,56 @@ static int huff_reader_build_canonical(HuffReader *r, const uint8_t *code_length
     }
     if (nb_codes == 1) {
         // Special-case 1 symbol since the VLC reader cannot handle it
-        r->nb_symbols = 1;
-        r->simple = 1;
-        r->simple_symbols[0] = syms[0];
+        r->simple_vlc[0].sym = syms[0];
+        r->simple_vlc[0].len = 0;
+        r->table             = r->simple_vlc;
+        r->mask              = 0;
+        r->vlc_bits          = 0;
         return 0;
     }
 
-    ret = ff_vlc_init_from_lengths(&r->vlc, 8, nb_codes, lens, 1,
+    ret = ff_vlc_init_from_lengths(&r->vlc, vlc_bits, nb_codes, lens, 1,
                                    syms, 2, 2, 0, VLC_INIT_OUTPUT_LE, logctx);
     if (ret < 0)
         return ret;
-    r->simple = 0;
+    r->table    = r->vlc.table;
+    r->mask     = (1u << vlc_bits) - 1u;
+    r->vlc_bits = vlc_bits;
 
     return 0;
 }
 
 static void read_huffman_code_simple(WebPContext *s, HuffReader *hc)
 {
-    hc->nb_symbols = get_bits1(&s->gb) + 1;
+    int nb_symbols = get_bits1(&s->gb) + 1;
+    uint16_t sym0;
 
     if (get_bits1(&s->gb))
-        hc->simple_symbols[0] = get_bits(&s->gb, 8);
+        sym0 = get_bits(&s->gb, 8);
     else
-        hc->simple_symbols[0] = get_bits1(&s->gb);
+        sym0 = get_bits1(&s->gb);
 
-    if (hc->nb_symbols == 2)
-        hc->simple_symbols[1] = get_bits(&s->gb, 8);
-
-    hc->simple = 1;
+    if (nb_symbols == 1) {
+        hc->simple_vlc[0].sym = sym0;
+        hc->simple_vlc[0].len = 0;
+        hc->table             = hc->simple_vlc;
+        hc->mask              = 0;
+        hc->vlc_bits          = 0;
+    } else {
+        hc->simple_vlc[0].sym = sym0;
+        hc->simple_vlc[0].len = 1;
+        hc->simple_vlc[1].sym = get_bits(&s->gb, 8);
+        hc->simple_vlc[1].len = 1;
+        hc->table             = hc->simple_vlc;
+        hc->mask              = 1;
+        hc->vlc_bits          = 1;
+    }
 }
 
 static int read_huffman_code_normal(WebPContext *s, HuffReader *hc,
-                                    int alphabet_size)
+                                    int alphabet_size, int vlc_bits)
 {
-    HuffReader code_len_hc = { { 0 }, 0, 0, { 0 } };
+    HuffReader code_len_hc = { { 0 } };
     uint8_t *code_lengths;
     uint8_t code_length_code_lengths[NUM_CODE_LENGTH_CODES] = { 0 };
     uint8_t reordered_code_length_code_lengths[NUM_CODE_LENGTH_CODES];
@@ -353,7 +411,7 @@ static int read_huffman_code_normal(WebPContext *s, HuffReader *hc,
     ret = huff_reader_build_canonical(&code_len_hc, code_length_code_lengths, len_counts,
                                       reordered_code_length_code_lengths,
                                       reordered_code_length_syms,
-                                      NUM_CODE_LENGTH_CODES, s->avctx);
+                                      NUM_CODE_LENGTH_CODES, 8, s->avctx);
     if (ret < 0)
         return ret;
 
@@ -418,7 +476,7 @@ static int read_huffman_code_normal(WebPContext *s, HuffReader *hc,
     ret = huff_reader_build_canonical(hc, code_lengths, len_counts,
                                       code_lengths + symbol,
                                       (uint16_t*)(code_lengths + 2 * symbol),
-                                      symbol, s->avctx);
+                                      symbol, vlc_bits, s->avctx);
 
 finish:
     ff_vlc_free(&code_len_hc.vlc);
@@ -532,27 +590,131 @@ static int parse_transform_color_indexing(WebPContext *s)
     return 0;
 }
 
-static HuffReader *get_huffman_group(WebPContext *s, ImageContext *img,
-                                     int x, int y)
+static av_always_inline uint32_t pack_argb_native(int a, int r, int g, int b)
 {
-    ImageContext *gimg = &s->image[IMAGE_ROLE_ENTROPY];
-    int group = 0;
-
-    if (gimg->size_reduction > 0) {
-        int group_x = x >> gimg->size_reduction;
-        int group_y = y >> gimg->size_reduction;
-        int g0      = GET_PIXEL_COMP(gimg->frame, group_x, group_y, 1);
-        int g1      = GET_PIXEL_COMP(gimg->frame, group_x, group_y, 2);
-        group       = g0 << 8 | g1;
-    }
-
-    return &img->huffman_groups[group * HUFFMAN_CODES_PER_META_CODE];
+#if HAVE_BIGENDIAN
+    return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+#else
+    return (uint32_t)a | ((uint32_t)r << 8) | ((uint32_t)g << 16) | ((uint32_t)b << 24);
+#endif
 }
 
-static av_always_inline void color_cache_put(ImageContext *img, uint32_t c)
+static av_always_inline void color_cache_put_native(uint32_t *color_cache,
+                                                    int cache_shift,
+                                                    uint32_t px_native)
 {
-    uint32_t cache_idx = (0x1E35A7BD * c) >> (32 - img->color_cache_bits);
-    img->color_cache[cache_idx] = c;
+    uint32_t c_be = av_be2ne32(px_native);
+    color_cache[(0x1E35A7BDu * c_be) >> cache_shift] = px_native;
+}
+
+static av_always_inline int lz77_copy_pixels(
+    uint8_t *frame_data, int stride, int width, int height,
+    uint32_t *color_cache, int cache_shift, int use_cache,
+    int length, int distance,
+    int *x_p, int *y_p, uint8_t **row_p)
+{
+    int x = *x_p;
+    int y = *y_p;
+    uint8_t *row = *row_p;
+    int ref_x, ref_y;
+
+    if (distance <= NUM_SHORT_DISTANCES) {
+        int xi = lz77_distance_offsets[distance - 1][0];
+        int yi = lz77_distance_offsets[distance - 1][1];
+        distance = FFMAX(1, xi + yi * width);
+    } else {
+        distance -= NUM_SHORT_DISTANCES;
+    }
+
+    if (distance <= x) {
+        ref_x = x - distance;
+        ref_y = y;
+    } else if (distance == width && y > 0) {
+        ref_x = x;
+        ref_y = y - 1;
+    } else {
+        int d = distance - x;
+        int rows_back = d / width;
+        int rem = d - rows_back * width;
+        if (rem > 0) {
+            ref_x = width - rem;
+            ref_y = y - rows_back - 1;
+        } else {
+            ref_x = 0;
+            ref_y = y - rows_back;
+        }
+        if (ref_y < 0)
+            ref_y = 0;
+    }
+
+    if (ref_y == y && ref_x >= x)
+        return AVERROR_INVALIDDATA;
+
+    uint8_t *ref_row = frame_data + (ptrdiff_t)ref_y * stride;
+    while (length > 0) {
+        int rem_dst = width - x;
+        int rem_src = width - ref_x;
+        int n = FFMIN(length, FFMIN(rem_dst, rem_src));
+        uint8_t *dst = row + 4 * x;
+        const uint8_t *src = ref_row + 4 * ref_x;
+
+        if (ref_y == y && x - ref_x == 1) {
+            uint32_t px = AV_RN32(src);
+            uint32_t *d32 = (uint32_t *)dst;
+            int k = 0;
+            for (; k + 3 < n; k += 4) {
+                AV_WN32(&d32[k + 0], px);
+                AV_WN32(&d32[k + 1], px);
+                AV_WN32(&d32[k + 2], px);
+                AV_WN32(&d32[k + 3], px);
+            }
+            for (; k < n; k++)
+                AV_WN32(&d32[k], px);
+            if (use_cache)
+                color_cache_put_native(color_cache, cache_shift, px);
+        } else if (ref_y != y || x - ref_x >= n) {
+            memcpy(dst, src, (size_t)n * 4);
+            if (use_cache) {
+                const uint32_t *d32 = (const uint32_t *)dst;
+                for (int k = 0; k < n; k++)
+                    color_cache_put_native(color_cache, cache_shift, AV_RN32(&d32[k]));
+            }
+        } else {
+            int off = x - ref_x;
+            uint32_t *d32 = (uint32_t *)dst;
+            if (use_cache) {
+                for (int k = 0; k < n; k++) {
+                    uint32_t px = AV_RN32(&d32[k - off]);
+                    AV_WN32(&d32[k], px);
+                    color_cache_put_native(color_cache, cache_shift, px);
+                }
+            } else {
+                for (int k = 0; k < n; k++)
+                    AV_WN32(&d32[k], AV_RN32(&d32[k - off]));
+            }
+        }
+
+        length -= n;
+        x      += n;
+        ref_x  += n;
+        if (x == width) {
+            x = 0;
+            y++;
+            row += stride;
+        }
+        if (ref_x == width) {
+            ref_x = 0;
+            ref_y++;
+            ref_row += stride;
+        }
+        if (y == height || ref_y == height)
+            break;
+    }
+
+    *x_p   = x;
+    *y_p   = y;
+    *row_p = row;
+    return 0;
 }
 
 static int decode_entropy_coded_image(WebPContext *s, enum ImageRole role,
@@ -560,7 +722,7 @@ static int decode_entropy_coded_image(WebPContext *s, enum ImageRole role,
 {
     ImageContext *img;
     HuffReader *hg;
-    int i, j, ret, x, y, width;
+    int i, j, ret, x, y, width, height, stride, primary_bits;
 
     img       = &s->image[role];
     img->role = role;
@@ -589,7 +751,7 @@ static int decode_entropy_coded_image(WebPContext *s, enum ImageRole role,
                    img->color_cache_bits);
             return AVERROR_INVALIDDATA;
         }
-        img->color_cache = av_calloc(1 << img->color_cache_bits,
+        img->color_cache = av_calloc((size_t)1 << img->color_cache_bits,
                                      sizeof(*img->color_cache));
         if (!img->color_cache)
             return AVERROR(ENOMEM);
@@ -610,150 +772,235 @@ static int decode_entropy_coded_image(WebPContext *s, enum ImageRole role,
     if (!img->huffman_groups)
         return AVERROR(ENOMEM);
 
+    primary_bits = (role == IMAGE_ROLE_ARGB && img->nb_huffman_groups <= 256 &&
+                    (int64_t)w * h >= (int64_t)img->nb_huffman_groups * 4096) ? 10 : 8;
+
     for (i = 0; i < img->nb_huffman_groups; i++) {
         hg = &img->huffman_groups[i * HUFFMAN_CODES_PER_META_CODE];
         for (j = 0; j < HUFFMAN_CODES_PER_META_CODE; j++) {
             int alphabet_size = alphabet_sizes[j];
+            int vlc_bits = (j == HUFF_IDX_DIST) ? 8 : primary_bits;
             if (!j && img->color_cache_bits > 0)
                 alphabet_size += 1 << img->color_cache_bits;
 
             if (get_bits1(&s->gb)) {
                 read_huffman_code_simple(s, &hg[j]);
             } else {
-                ret = read_huffman_code_normal(s, &hg[j], alphabet_size);
+                ret = read_huffman_code_normal(s, &hg[j], alphabet_size, vlc_bits);
                 if (ret < 0)
                     return ret;
             }
         }
     }
 
-    width = img->frame->width;
-    if (role == IMAGE_ROLE_ARGB)
-        width = s->reduced_width;
+    if (get_bits_left(&s->gb) < 0)
+        return AVERROR_INVALIDDATA;
 
-    x = 0; y = 0;
-    while (y < img->frame->height) {
-        int v;
+    width  = (role == IMAGE_ROLE_ARGB) ? s->reduced_width : img->frame->width;
+    height = img->frame->height;
+    stride = img->frame->linesize[0];
 
-        if (get_bits_left(&s->gb) < 0)
-            return AVERROR_INVALIDDATA;
+    {
+        uint8_t * const frame_data   = img->frame->data[0];
+        uint32_t * const color_cache = img->color_cache;
+        const int use_cache          = img->color_cache_bits > 0;
+        const int cache_shift        = 32 - img->color_cache_bits;
+        const int cache_size         = use_cache ? (1 << img->color_cache_bits) : 0;
+        const ImageContext *gimg     = &s->image[IMAGE_ROLE_ENTROPY];
+        const int use_meta           = (gimg->size_reduction > 0);
+        const int tile_bits          = gimg->size_reduction;
+        const uint8_t *g_data        = use_meta ? gimg->frame->data[0] : NULL;
+        const int g_stride           = use_meta ? gimg->frame->linesize[0] : 0;
+        const uint8_t *buf           = s->gb_buf;
+        const size_t start_bitpos    = (size_t)get_bits_count(&s->gb);
+        uint8_t *row                 = frame_data;
 
-        hg = get_huffman_group(s, img, x, y);
-        v = huff_reader_get_symbol(&hg[HUFF_IDX_GREEN], &s->gb);
-        if (v < NUM_LITERAL_CODES) {
-            /* literal pixel values */
-            uint8_t *p = GET_PIXEL(img->frame, x, y);
-            p[2] = v;
-            p[1] = huff_reader_get_symbol(&hg[HUFF_IDX_RED],   &s->gb);
-            p[3] = huff_reader_get_symbol(&hg[HUFF_IDX_BLUE],  &s->gb);
-            p[0] = huff_reader_get_symbol(&hg[HUFF_IDX_ALPHA], &s->gb);
-            if (img->color_cache_bits)
-                color_cache_put(img, AV_RB32(p));
-            x++;
-            if (x == width) {
-                x = 0;
-                y++;
-            }
-        } else if (v < NUM_LITERAL_CODES + NUM_LENGTH_CODES) {
-            /* LZ77 backwards mapping */
-            int prefix_code, length, distance, ref_x, ref_y;
+        hg = img->huffman_groups;
+        x  = 0;
+        y  = 0;
 
-            /* parse length and distance */
-            prefix_code = v - NUM_LITERAL_CODES;
-            if (prefix_code < 4) {
-                length = prefix_code + 1;
-            } else {
-                int extra_bits = (prefix_code - 2) >> 1;
-                int offset     = 2 + (prefix_code & 1) << extra_bits;
-                length = offset + get_bits(&s->gb, extra_bits) + 1;
-            }
-            prefix_code = huff_reader_get_symbol(&hg[HUFF_IDX_DIST], &s->gb);
-            if (prefix_code > 39U) {
-                av_log(s->avctx, AV_LOG_ERROR,
-                       "distance prefix code too large: %d\n", prefix_code);
-                return AVERROR_INVALIDDATA;
-            }
-            if (prefix_code < 4) {
-                distance = prefix_code + 1;
-            } else {
-                int extra_bits = prefix_code - 2 >> 1;
-                int offset     = 2 + (prefix_code & 1) << extra_bits;
-                distance = offset + get_bits(&s->gb, extra_bits) + 1;
-            }
+        /* Fast branchless 32-bit-refill 64-bit LE loop while >= 16 bytes remain */
+        if (s->gb_size_bytes >= 16 && (start_bitpos >> 3) + 16 <= s->gb_size_bytes) {
+            const uint8_t *ptr          = buf + (start_bitpos >> 3);
+            const uint8_t *ptr_safe_end = buf + s->gb_size_bytes - 12;
+            int rem_bits                = (int)(start_bitpos & 7);
+            uint64_t bb                 = (uint64_t)AV_RL32(ptr) >> rem_bits;
+            int nbits                   = 32 - rem_bits;
+            ptr += 4;
 
-            /* find reference location */
-            if (distance <= NUM_SHORT_DISTANCES) {
-                int xi = lz77_distance_offsets[distance - 1][0];
-                int yi = lz77_distance_offsets[distance - 1][1];
-                distance = FFMAX(1, xi + yi * width);
-            } else {
-                distance -= NUM_SHORT_DISTANCES;
-            }
-            ref_x = x;
-            ref_y = y;
-            if (distance <= x) {
-                ref_x -= distance;
-                distance = 0;
-            } else {
-                ref_x = 0;
-                distance -= x;
-            }
-            while (distance >= width) {
-                ref_y--;
-                distance -= width;
-            }
-            if (distance > 0) {
-                ref_x = width - distance;
-                ref_y--;
-            }
-            ref_x = FFMAX(0, ref_x);
-            ref_y = FFMAX(0, ref_y);
+            while (y < height && ptr < ptr_safe_end) {
+                int run_end = width;
+                if (use_meta) {
+                    const uint8_t *grow = g_data + (ptrdiff_t)(y >> tile_bits) * g_stride;
+                    int gx = x >> tile_bits;
+                    int group = ((int)grow[4 * gx + 1] << 8) | grow[4 * gx + 2];
+                    hg = &img->huffman_groups[group * HUFFMAN_CODES_PER_META_CODE];
+                    run_end = FFMIN((gx + 1) << tile_bits, width);
+                }
 
-            if (ref_y == y && ref_x >= x)
-                return AVERROR_INVALIDDATA;
+                /* Hoist active Huffman group pointers/masks into registers */
+                const VLCElem *g_tab = hg[HUFF_IDX_GREEN].table;
+                const unsigned g_msk = hg[HUFF_IDX_GREEN].mask;
+                const int      g_bts = hg[HUFF_IDX_GREEN].vlc_bits;
+                const VLCElem *r_tab = hg[HUFF_IDX_RED].table;
+                const unsigned r_msk = hg[HUFF_IDX_RED].mask;
+                const int      r_bts = hg[HUFF_IDX_RED].vlc_bits;
+                const VLCElem *b_tab = hg[HUFF_IDX_BLUE].table;
+                const unsigned b_msk = hg[HUFF_IDX_BLUE].mask;
+                const int      b_bts = hg[HUFF_IDX_BLUE].vlc_bits;
+                const VLCElem *a_tab = hg[HUFF_IDX_ALPHA].table;
+                const unsigned a_msk = hg[HUFF_IDX_ALPHA].mask;
+                const int      a_bts = hg[HUFF_IDX_ALPHA].vlc_bits;
+                const int      a_cst = a_tab[0].sym;
+                const VLCElem *d_tab = hg[HUFF_IDX_DIST].table;
+                const unsigned d_msk = hg[HUFF_IDX_DIST].mask;
+                const int      d_bts = hg[HUFF_IDX_DIST].vlc_bits;
 
-            /* copy pixels
-             * source and dest regions can overlap and wrap lines, so just
-             * copy per-pixel */
-            for (i = 0; i < length; i++) {
-                uint8_t *p_ref = GET_PIXEL(img->frame, ref_x, ref_y);
-                uint8_t *p     = GET_PIXEL(img->frame,     x,     y);
+                while (x < run_end && ptr < ptr_safe_end) {
+                    int v;
+                    WEBP_REFILL_32(bb, nbits, ptr);
+                    WEBP_HUFF_READ(v, g_tab, g_msk, g_bts, bb, nbits);
 
-                AV_COPY32(p, p_ref);
-                if (img->color_cache_bits)
-                    color_cache_put(img, AV_RB32(p));
-                x++;
-                ref_x++;
+                    if (v < NUM_LITERAL_CODES) {
+                        int r, b, a;
+                        WEBP_HUFF_READ(r, r_tab, r_msk, r_bts, bb, nbits);
+                        WEBP_REFILL_32(bb, nbits, ptr);
+                        WEBP_HUFF_READ(b, b_tab, b_msk, b_bts, bb, nbits);
+                        if (a_bts) {
+                            WEBP_HUFF_READ(a, a_tab, a_msk, a_bts, bb, nbits);
+                        } else {
+                            a = a_cst;
+                        }
+                        uint32_t px = pack_argb_native(a, r, v, b);
+                        AV_WN32(row + 4 * x, px);
+                        if (use_cache)
+                            color_cache_put_native(color_cache, cache_shift, px);
+                        x++;
+                    } else if (v < NUM_LITERAL_CODES + NUM_LENGTH_CODES) {
+                        int pcode  = v - NUM_LITERAL_CODES;
+                        int extra  = prefix_extra_bits[pcode];
+                        int length = (int)prefix_offset[pcode] + (int)(bb & ((1u << extra) - 1u));
+                        int dcode, dextra, distance, prev_y;
+
+                        bb    >>= extra;
+                        nbits  -= extra;
+                        WEBP_REFILL_32(bb, nbits, ptr);
+                        WEBP_HUFF_READ(dcode, d_tab, d_msk, d_bts, bb, nbits);
+                        if ((unsigned)dcode > 39U) {
+                            av_log(s->avctx, AV_LOG_ERROR,
+                                   "distance prefix code too large: %d\n", dcode);
+                            return AVERROR_INVALIDDATA;
+                        }
+                        dextra   = prefix_extra_bits[dcode];
+                        distance = (int)prefix_offset[dcode] + (int)(bb & ((1u << dextra) - 1u));
+                        bb     >>= dextra;
+                        nbits   -= dextra;
+
+                        prev_y = y;
+                        ret = lz77_copy_pixels(frame_data, stride, width, height,
+                                               color_cache, cache_shift, use_cache,
+                                               length, distance, &x, &y, &row);
+                        if (ret < 0)
+                            return ret;
+                        if (y != prev_y)
+                            break;
+                    } else {
+                        int cache_idx = v - (NUM_LITERAL_CODES + NUM_LENGTH_CODES);
+                        if (!use_cache) {
+                            av_log(s->avctx, AV_LOG_ERROR, "color cache not found\n");
+                            return AVERROR_INVALIDDATA;
+                        }
+                        if (cache_idx >= cache_size) {
+                            av_log(s->avctx, AV_LOG_ERROR,
+                                   "color cache index out-of-bounds\n");
+                            return AVERROR_INVALIDDATA;
+                        }
+                        AV_WN32(row + 4 * x, color_cache[cache_idx]);
+                        x++;
+                    }
+                }
+
                 if (x == width) {
                     x = 0;
                     y++;
+                    row += stride;
                 }
-                if (ref_x == width) {
-                    ref_x = 0;
-                    ref_y++;
-                }
-                if (y == img->frame->height || ref_y == img->frame->height)
-                    break;
             }
-        } else {
-            /* read from color cache */
-            uint8_t *p = GET_PIXEL(img->frame, x, y);
-            int cache_idx = v - (NUM_LITERAL_CODES + NUM_LENGTH_CODES);
 
-            if (!img->color_cache_bits) {
-                av_log(s->avctx, AV_LOG_ERROR, "color cache not found\n");
-                return AVERROR_INVALIDDATA;
+            {
+                size_t end_bitpos = (size_t)(ptr - buf) * 8 - (size_t)nbits;
+                if (end_bitpos > start_bitpos)
+                    skip_bits_long(&s->gb, (int)(end_bitpos - start_bitpos));
             }
-            if (cache_idx >= 1 << img->color_cache_bits) {
-                av_log(s->avctx, AV_LOG_ERROR,
-                       "color cache index out-of-bounds\n");
+        }
+
+        /* Bounds-checked tail loop for the final <= 16 bytes of the bitstream */
+        while (y < height) {
+            int v;
+
+            if (get_bits_left(&s->gb) < 0)
                 return AVERROR_INVALIDDATA;
+
+            if (use_meta) {
+                const uint8_t *grow = g_data + (ptrdiff_t)(y >> tile_bits) * g_stride;
+                int gx = x >> tile_bits;
+                int group = ((int)grow[4 * gx + 1] << 8) | grow[4 * gx + 2];
+                hg = &img->huffman_groups[group * HUFFMAN_CODES_PER_META_CODE];
             }
-            AV_WB32(p, img->color_cache[cache_idx]);
-            x++;
-            if (x == width) {
-                x = 0;
-                y++;
+
+            v = huff_reader_get_symbol(&hg[HUFF_IDX_GREEN], &s->gb);
+            if (v < NUM_LITERAL_CODES) {
+                int r = huff_reader_get_symbol(&hg[HUFF_IDX_RED],   &s->gb);
+                int b = huff_reader_get_symbol(&hg[HUFF_IDX_BLUE],  &s->gb);
+                int a = huff_reader_get_symbol(&hg[HUFF_IDX_ALPHA], &s->gb);
+                uint32_t px = pack_argb_native(a, r, v, b);
+                AV_WN32(row + 4 * x, px);
+                if (use_cache)
+                    color_cache_put_native(color_cache, cache_shift, px);
+                x++;
+                if (x == width) {
+                    x = 0;
+                    y++;
+                    row += stride;
+                }
+            } else if (v < NUM_LITERAL_CODES + NUM_LENGTH_CODES) {
+                int pcode = v - NUM_LITERAL_CODES;
+                int extra = prefix_extra_bits[pcode];
+                int length = (int)prefix_offset[pcode] + (extra ? (int)get_bits(&s->gb, extra) : 0);
+                int dcode = huff_reader_get_symbol(&hg[HUFF_IDX_DIST], &s->gb);
+                int dextra, distance;
+
+                if ((unsigned)dcode > 39U) {
+                    av_log(s->avctx, AV_LOG_ERROR,
+                           "distance prefix code too large: %d\n", dcode);
+                    return AVERROR_INVALIDDATA;
+                }
+                dextra   = prefix_extra_bits[dcode];
+                distance = (int)prefix_offset[dcode] + (dextra ? (int)get_bits(&s->gb, dextra) : 0);
+
+                ret = lz77_copy_pixels(frame_data, stride, width, height,
+                                       color_cache, cache_shift, use_cache,
+                                       length, distance, &x, &y, &row);
+                if (ret < 0)
+                    return ret;
+            } else {
+                int cache_idx = v - (NUM_LITERAL_CODES + NUM_LENGTH_CODES);
+                if (!use_cache) {
+                    av_log(s->avctx, AV_LOG_ERROR, "color cache not found\n");
+                    return AVERROR_INVALIDDATA;
+                }
+                if (cache_idx >= cache_size) {
+                    av_log(s->avctx, AV_LOG_ERROR,
+                           "color cache index out-of-bounds\n");
+                    return AVERROR_INVALIDDATA;
+                }
+                AV_WN32(row + 4 * x, color_cache[cache_idx]);
+                x++;
+                if (x == width) {
+                    x = 0;
+                    y++;
+                    row += stride;
+                }
             }
         }
     }
@@ -907,84 +1154,97 @@ static const inv_predict_func inverse_predict[14] = {
     inv_predict_12, inv_predict_13,
 };
 
-static void inverse_prediction(AVFrame *frame, enum PredictionMode m, int x, int y)
-{
-    uint8_t *dec, *p_l, *p_tl, *p_t, *p_tr;
-    uint8_t p[4];
-
-    dec  = GET_PIXEL(frame, x,     y);
-    p_l  = GET_PIXEL(frame, x - 1, y);
-    p_tl = GET_PIXEL(frame, x - 1, y - 1);
-    p_t  = GET_PIXEL(frame, x,     y - 1);
-    if (x == frame->width - 1)
-        p_tr = GET_PIXEL(frame, 0, y);
-    else
-        p_tr = GET_PIXEL(frame, x + 1, y - 1);
-
-    inverse_predict[m](p, p_l, p_tl, p_t, p_tr);
-
-    dec[0] += p[0];
-    dec[1] += p[1];
-    dec[2] += p[2];
-    dec[3] += p[3];
-}
-
 static int apply_predictor_transform(WebPContext *s)
 {
     ImageContext *img  = &s->image[IMAGE_ROLE_ARGB];
     ImageContext *pimg = &s->image[IMAGE_ROLE_PREDICTOR];
-    int x, y;
+    AVFrame *frame     = img->frame;
+    AVFrame *pframe    = pimg->frame;
+    const int height   = frame->height;
+    const int rwidth   = s->reduced_width;
+    const int fwidth   = frame->width;
+    const int stride   = frame->linesize[0];
+    const int pstride  = pframe->linesize[0];
+    const int shift    = pimg->size_reduction;
+    uint8_t *row       = frame->data[0];
 
-    for (y = 0; y < img->frame->height; y++) {
-        for (x = 0; x < s->reduced_width; x++) {
-            int tx = x >> pimg->size_reduction;
-            int ty = y >> pimg->size_reduction;
-            enum PredictionMode m = GET_PIXEL_COMP(pimg->frame, tx, ty, 2);
+    if (height <= 0 || rwidth <= 0)
+        return 0;
 
-            if (x == 0) {
-                if (y == 0)
-                    m = PRED_MODE_BLACK;
-                else
-                    m = PRED_MODE_T;
-            } else if (y == 0)
-                m = PRED_MODE_L;
+    /* Row 0: x == 0 uses PRED_MODE_BLACK; x >= 1 uses PRED_MODE_L */
+    row[0] += 0xFF;
+    if (rwidth > 1)
+        s->dsp.predictor_span[PRED_MODE_L](row + 4, NULL, rwidth - 1);
+
+    for (int y = 1; y < height; y++) {
+        const uint8_t *prev = row;
+        const uint8_t *prow = pframe->data[0] + (ptrdiff_t)(y >> shift) * pstride;
+        row += stride;
+
+        /* x == 0 always uses PRED_MODE_T */
+        row[0] += prev[0];
+        row[1] += prev[1];
+        row[2] += prev[2];
+        row[3] += prev[3];
+
+        for (int x = 1; x < rwidth; ) {
+            int tx = x >> shift;
+            int x_end = FFMIN((tx + 1) << shift, rwidth);
+            unsigned m = prow[4 * tx + 2];
 
             if (m > 13) {
                 av_log(s->avctx, AV_LOG_ERROR,
-                       "invalid predictor mode: %d\n", m);
+                       "invalid predictor mode: %u\n", m);
                 return AVERROR_INVALIDDATA;
             }
-            inverse_prediction(img->frame, m, x, y);
+
+            if (x_end == fwidth &&
+                (m == PRED_MODE_TR || m == PRED_MODE_AVG_T_AVG_L_TR ||
+                 m == PRED_MODE_AVG_T_TR || m == PRED_MODE_AVG_AVG_L_TL_AVG_T_TR)) {
+                int span = x_end - 1 - x;
+                if (span > 0)
+                    s->dsp.predictor_span[m](row + 4 * x, prev + 4 * x, span);
+                /* Rightmost pixel wraps p_tr to GET_PIXEL(frame, 0, y) == row */
+                {
+                    int lx = fwidth - 1;
+                    uint8_t *dec = row + 4 * lx;
+                    uint8_t pred[4];
+                    inverse_predict[m](pred, dec - 4, prev + 4 * (lx - 1),
+                                       prev + 4 * lx, row);
+                    dec[0] += pred[0];
+                    dec[1] += pred[1];
+                    dec[2] += pred[2];
+                    dec[3] += pred[3];
+                }
+            } else {
+                s->dsp.predictor_span[m](row + 4 * x, prev + 4 * x, x_end - x);
+            }
+            x = x_end;
         }
     }
     return 0;
 }
 
-static av_always_inline uint8_t color_transform_delta(uint8_t color_pred,
-                                                      uint8_t color)
-{
-    return (int)ff_u8_to_s8(color_pred) * ff_u8_to_s8(color) >> 5;
-}
-
 static int apply_color_transform(WebPContext *s)
 {
-    ImageContext *img, *cimg;
-    int x, y, cx, cy;
-    uint8_t *p, *cp;
+    ImageContext *img  = &s->image[IMAGE_ROLE_ARGB];
+    ImageContext *cimg = &s->image[IMAGE_ROLE_COLOR_TRANSFORM];
+    const int height   = img->frame->height;
+    const int rwidth   = s->reduced_width;
+    const int stride   = img->frame->linesize[0];
+    const int cstride  = cimg->frame->linesize[0];
+    const int shift    = cimg->size_reduction;
+    uint8_t *row       = img->frame->data[0];
 
-    img  = &s->image[IMAGE_ROLE_ARGB];
-    cimg = &s->image[IMAGE_ROLE_COLOR_TRANSFORM];
-
-    for (y = 0; y < img->frame->height; y++) {
-        for (x = 0; x < s->reduced_width; x++) {
-            cx = x >> cimg->size_reduction;
-            cy = y >> cimg->size_reduction;
-            cp = GET_PIXEL(cimg->frame, cx, cy);
-            p  = GET_PIXEL(img->frame,   x,  y);
-
-            p[1] += color_transform_delta(cp[3], p[2]);
-            p[3] += color_transform_delta(cp[2], p[2]) +
-                    color_transform_delta(cp[1], p[1]);
+    for (int y = 0; y < height; y++, row += stride) {
+        const uint8_t *crow = cimg->frame->data[0] + (ptrdiff_t)(y >> shift) * cstride;
+        for (int x = 0; x < rwidth; ) {
+            int cx = x >> shift;
+            int x_end = FFMIN((cx + 1) << shift, rwidth);
+            const uint8_t *cp = crow + 4 * cx;
+            s->dsp.color_transform_span(row + 4 * x, x_end - x,
+                                        cp[3], cp[2], cp[1]);
+            x = x_end;
         }
     }
     return 0;
@@ -992,86 +1252,93 @@ static int apply_color_transform(WebPContext *s)
 
 static int apply_subtract_green_transform(WebPContext *s)
 {
-    int x, y;
     ImageContext *img = &s->image[IMAGE_ROLE_ARGB];
+    const int height  = img->frame->height;
+    const int rwidth  = s->reduced_width;
+    const int stride  = img->frame->linesize[0];
+    uint8_t *row      = img->frame->data[0];
 
-    for (y = 0; y < img->frame->height; y++) {
-        for (x = 0; x < s->reduced_width; x++) {
-            uint8_t *p = GET_PIXEL(img->frame, x, y);
-            p[1] += p[2];
-            p[3] += p[2];
-        }
-    }
+    for (int y = 0; y < height; y++, row += stride)
+        s->dsp.add_green(row, rwidth);
     return 0;
 }
 
 static int apply_color_indexing_transform(WebPContext *s)
 {
-    ImageContext *img;
-    ImageContext *pal;
-    int i, x, y;
-    uint8_t *p;
+    ImageContext *img    = &s->image[IMAGE_ROLE_ARGB];
+    ImageContext *pal    = &s->image[IMAGE_ROLE_COLOR_INDEXING];
+    const int width      = img->frame->width;
+    const int height     = img->frame->height;
+    const int stride     = img->frame->linesize[0];
+    const int width_bits = pal->size_reduction;
+    const int pal_size   = pal->frame->width;
+    uint32_t palette[256];
+    uint8_t *row = img->frame->data[0];
 
-    img = &s->image[IMAGE_ROLE_ARGB];
-    pal = &s->image[IMAGE_ROLE_COLOR_INDEXING];
+    av_assert0((unsigned)pal_size <= 256U);
+    memcpy(palette, pal->frame->data[0], (size_t)pal_size * 4);
+    if (pal_size < 256)
+        memset(palette + pal_size, 0, (size_t)(256 - pal_size) * 4);
 
-    if (pal->size_reduction > 0) { // undo pixel packing
-        GetBitContext gb_g;
-        uint8_t *line;
-        int pixel_bits = 8 >> pal->size_reduction;
-
-        line = av_malloc(img->frame->linesize[0] + AV_INPUT_BUFFER_PADDING_SIZE);
-        if (!line)
-            return AVERROR(ENOMEM);
-
-        for (y = 0; y < img->frame->height; y++) {
-            p = GET_PIXEL(img->frame, 0, y);
-            memcpy(line, p, img->frame->linesize[0]);
-            init_get_bits(&gb_g, line, img->frame->linesize[0] * 8);
-            skip_bits(&gb_g, 16);
-            i = 0;
-            for (x = 0; x < img->frame->width; x++) {
-                p    = GET_PIXEL(img->frame, x, y);
-                p[2] = get_bits(&gb_g, pixel_bits);
-                i++;
-                if (i == 1 << pal->size_reduction) {
-                    skip_bits(&gb_g, 24);
-                    i = 0;
-                }
+    if (width_bits == 0) {
+        for (int y = 0; y < height; y++, row += stride)
+            s->dsp.expand_pal8(row, palette, width);
+    } else if (width_bits == 1) {
+        uint8_t pal_planar[64];
+        const uint8_t *pb = (const uint8_t *)palette;
+        for (int i = 0; i < 16; i++) {
+            pal_planar[ 0 + i] = pb[4 * i + 0];
+            pal_planar[16 + i] = pb[4 * i + 1];
+            pal_planar[32 + i] = pb[4 * i + 2];
+            pal_planar[48 + i] = pb[4 * i + 3];
+        }
+        for (int y = 0; y < height; y++, row += stride)
+            s->dsp.unpack_pal4_rev(row, palette, pal_planar, width);
+        s->reduced_width = s->width;
+    } else if (width_bits == 2) {
+        const int full = width >> 2;
+        const int rem  = width & 3;
+        for (int y = 0; y < height; y++, row += stride) {
+            if (rem) {
+                uint8_t g = row[4 * full + 2];
+                uint8_t *d = row + 16 * full;
+                for (int k = 0; k < rem; k++)
+                    AV_WN32(d + 4 * k, palette[(g >> (2 * k)) & 3]);
+            }
+            for (int rx = full - 1; rx >= 0; rx--) {
+                uint8_t g = row[4 * rx + 2];
+                uint8_t *d = row + 16 * rx;
+                AV_WN32(d +  0, palette[g & 3]);
+                AV_WN32(d +  4, palette[(g >> 2) & 3]);
+                AV_WN32(d +  8, palette[(g >> 4) & 3]);
+                AV_WN32(d + 12, palette[g >> 6]);
             }
         }
-        av_free(line);
-        s->reduced_width = s->width; // we are back to full size
-    }
-
-    // switch to local palette if it's worth initializing it
-    if (img->frame->height * img->frame->width > 300) {
-        uint8_t palette[256 * 4];
-        const int size = pal->frame->width * 4;
-        av_assert0(size <= 1024U);
-        memcpy(palette, GET_PIXEL(pal->frame, 0, 0), size);   // copy palette
-        // set extra entries to transparent black
-        memset(palette + size, 0, 256 * 4 - size);
-        for (y = 0; y < img->frame->height; y++) {
-            for (x = 0; x < img->frame->width; x++) {
-                p = GET_PIXEL(img->frame, x, y);
-                i = p[2];
-                AV_COPY32(p, &palette[i * 4]);
-            }
-        }
+        s->reduced_width = s->width;
     } else {
-        for (y = 0; y < img->frame->height; y++) {
-            for (x = 0; x < img->frame->width; x++) {
-                p = GET_PIXEL(img->frame, x, y);
-                i = p[2];
-                if (i >= pal->frame->width) {
-                    AV_WB32(p, 0x00000000);
-                } else {
-                    const uint8_t *pi = GET_PIXEL(pal->frame, i, 0);
-                    AV_COPY32(p, pi);
-                }
+        const int full = width >> 3;
+        const int rem  = width & 7;
+        for (int y = 0; y < height; y++, row += stride) {
+            if (rem) {
+                uint8_t g = row[4 * full + 2];
+                uint8_t *d = row + 32 * full;
+                for (int k = 0; k < rem; k++)
+                    AV_WN32(d + 4 * k, palette[(g >> k) & 1]);
+            }
+            for (int rx = full - 1; rx >= 0; rx--) {
+                uint8_t g = row[4 * rx + 2];
+                uint8_t *d = row + 32 * rx;
+                AV_WN32(d +  0, palette[g & 1]);
+                AV_WN32(d +  4, palette[(g >> 1) & 1]);
+                AV_WN32(d +  8, palette[(g >> 2) & 1]);
+                AV_WN32(d + 12, palette[(g >> 3) & 1]);
+                AV_WN32(d + 16, palette[(g >> 4) & 1]);
+                AV_WN32(d + 20, palette[(g >> 5) & 1]);
+                AV_WN32(d + 24, palette[(g >> 6) & 1]);
+                AV_WN32(d + 28, palette[g >> 7]);
             }
         }
+        s->reduced_width = s->width;
     }
 
     return 0;
@@ -1105,6 +1372,8 @@ static int vp8_lossless_decode_frame(AVCodecContext *avctx, AVFrame *p,
     ret = init_get_bits8(&s->gb, data_start, data_size);
     if (ret < 0)
         return ret;
+    s->gb_buf        = data_start;
+    s->gb_size_bytes = data_size;
 
     if (!is_alpha_chunk) {
         if (get_bits(&s->gb, 8) != 0x2F) {
@@ -1204,7 +1473,7 @@ free_and_return:
     return ret;
 }
 
-static void alpha_inverse_prediction(AVFrame *frame, enum AlphaFilter m)
+static void alpha_inverse_prediction(WebPContext *s, AVFrame *frame, enum AlphaFilter m)
 {
     int x, y, ls;
     uint8_t *dec;
@@ -1212,29 +1481,27 @@ static void alpha_inverse_prediction(AVFrame *frame, enum AlphaFilter m)
     ls = frame->linesize[3];
 
     /* filter first row using horizontal filter */
-    dec = frame->data[3] + 1;
-    for (x = 1; x < frame->width; x++, dec++)
-        *dec += *(dec - 1);
+    if (frame->width > 1)
+        s->dsp.alpha_filter_horiz(frame->data[3] + 1, frame->width - 1);
 
     /* filter first column using vertical filter */
     dec = frame->data[3] + ls;
     for (y = 1; y < frame->height; y++, dec += ls)
         *dec += *(dec - ls);
 
+    if (frame->width <= 1)
+        return;
+
     /* filter the rest using the specified filter */
     switch (m) {
     case ALPHA_FILTER_HORIZONTAL:
-        for (y = 1; y < frame->height; y++) {
-            dec = frame->data[3] + y * ls + 1;
-            for (x = 1; x < frame->width; x++, dec++)
-                *dec += *(dec - 1);
-        }
+        for (y = 1; y < frame->height; y++)
+            s->dsp.alpha_filter_horiz(frame->data[3] + y * ls + 1, frame->width - 1);
         break;
     case ALPHA_FILTER_VERTICAL:
         for (y = 1; y < frame->height; y++) {
             dec = frame->data[3] + y * ls + 1;
-            for (x = 1; x < frame->width; x++, dec++)
-                *dec += *(dec - ls);
+            s->dsp.alpha_filter_vert(dec, dec - ls, frame->width - 1);
         }
         break;
     case ALPHA_FILTER_GRADIENT:
@@ -1252,7 +1519,7 @@ static int vp8_lossy_decode_alpha(AVCodecContext *avctx, AVFrame *p,
                                   unsigned int data_size)
 {
     WebPContext *s = avctx->priv_data;
-    int x, y, ret;
+    int y, ret;
 
     if (s->alpha_compression == ALPHA_COMPRESSION_NONE) {
         GetByteContext gb;
@@ -1264,7 +1531,6 @@ static int vp8_lossy_decode_alpha(AVCodecContext *avctx, AVFrame *p,
             bytestream2_get_buffer(&gb, p->data[3] + p->linesize[3] * y,
                                    s->width);
     } else if (s->alpha_compression == ALPHA_COMPRESSION_VP8L) {
-        uint8_t *ap, *pp;
         int alpha_got_frame = 0;
 
         s->alpha_frame = av_frame_alloc();
@@ -1283,21 +1549,15 @@ static int vp8_lossy_decode_alpha(AVCodecContext *avctx, AVFrame *p,
         }
 
         /* copy green component of alpha image to alpha plane of primary image */
-        for (y = 0; y < s->height; y++) {
-            ap = GET_PIXEL(s->alpha_frame, 0, y) + 2;
-            pp = p->data[3] + p->linesize[3] * y;
-            for (x = 0; x < s->width; x++) {
-                *pp = *ap;
-                pp++;
-                ap += 4;
-            }
-        }
+        for (y = 0; y < s->height; y++)
+            s->dsp.extract_green(p->data[3] + p->linesize[3] * y,
+                                 GET_PIXEL(s->alpha_frame, 0, y), s->width);
         av_frame_free(&s->alpha_frame);
     }
 
     /* apply alpha filtering */
     if (s->alpha_filter)
-        alpha_inverse_prediction(p, s->alpha_filter);
+        alpha_inverse_prediction(s, p, s->alpha_filter);
 
     return 0;
 }
@@ -1567,6 +1827,8 @@ static av_cold int webp_decode_init(AVCodecContext *avctx)
     s->pkt = av_packet_alloc();
     if (!s->pkt)
         return AVERROR(ENOMEM);
+
+    ff_webpdsp_init(&s->dsp);
 
     return 0;
 }

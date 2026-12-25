@@ -90,6 +90,8 @@ X86ASM-OBJS-$(CONFIG_VP9_DECODER)      += x86/vp9dsp_init.o            \
                                           x86/vp9dsp_init_10bpp.o      \
                                           x86/vp9dsp_init_12bpp.o      \
                                           x86/vp9dsp_init_16bpp.o
+X86ASM-OBJS-$(CONFIG_WEBP_DECODER)     += x86/webpdsp_init.o
+X86ASM-OBJS-$(CONFIG_WEBP_ANIM_DECODER) += x86/webpdsp_init.o
 
 
 # subsystems
@@ -202,3 +204,5 @@ X86ASM-OBJS-$(CONFIG_VP9_DECODER)      += x86/vp9intrapred.o            \
                                           x86/vp9lpf_16bpp.o            \
                                           x86/vp9mc.o                   \
                                           x86/vp9mc_16bpp.o
+X86ASM-OBJS-$(CONFIG_WEBP_DECODER)     += x86/webpdsp.o
+X86ASM-OBJS-$(CONFIG_WEBP_ANIM_DECODER) += x86/webpdsp.o

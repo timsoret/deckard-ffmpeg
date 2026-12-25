@@ -95,6 +95,39 @@ void ff_put_vp8_pixels16_sse(uint8_t *dst, ptrdiff_t dststride,
                              const uint8_t *src, ptrdiff_t srcstride,
                              int height, int mx, int my);
 
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+void ff_put_vp8_epel8_h4_avx2   (uint8_t *dst, ptrdiff_t dststride,
+                                 const uint8_t *src, ptrdiff_t srcstride,
+                                 int height, int mx, int my);
+void ff_put_vp8_epel8_h6_avx2   (uint8_t *dst, ptrdiff_t dststride,
+                                 const uint8_t *src, ptrdiff_t srcstride,
+                                 int height, int mx, int my);
+void ff_put_vp8_epel8_v4_avx2   (uint8_t *dst, ptrdiff_t dststride,
+                                 const uint8_t *src, ptrdiff_t srcstride,
+                                 int height, int mx, int my);
+void ff_put_vp8_epel8_v6_avx2   (uint8_t *dst, ptrdiff_t dststride,
+                                 const uint8_t *src, ptrdiff_t srcstride,
+                                 int height, int mx, int my);
+void ff_put_vp8_epel16_h6_avx2  (uint8_t *dst, ptrdiff_t dststride,
+                                 const uint8_t *src, ptrdiff_t srcstride,
+                                 int height, int mx, int my);
+void ff_put_vp8_epel16_v6_avx2  (uint8_t *dst, ptrdiff_t dststride,
+                                 const uint8_t *src, ptrdiff_t srcstride,
+                                 int height, int mx, int my);
+void ff_put_vp8_bilinear4_h_avx2(uint8_t *dst, ptrdiff_t dststride,
+                                 const uint8_t *src, ptrdiff_t srcstride,
+                                 int height, int mx, int my);
+void ff_put_vp8_bilinear4_v_avx2(uint8_t *dst, ptrdiff_t dststride,
+                                 const uint8_t *src, ptrdiff_t srcstride,
+                                 int height, int mx, int my);
+void ff_put_vp8_bilinear16_h_avx2(uint8_t *dst, ptrdiff_t dststride,
+                                  const uint8_t *src, ptrdiff_t srcstride,
+                                  int height, int mx, int my);
+void ff_put_vp8_bilinear16_v_avx2(uint8_t *dst, ptrdiff_t dststride,
+                                  const uint8_t *src, ptrdiff_t srcstride,
+                                  int height, int mx, int my);
+#endif
+
 #define TAP_W16(OPT, FILTERTYPE, TAPTYPE) \
 static void ff_put_vp8_ ## FILTERTYPE ## 16_ ## TAPTYPE ## _ ## OPT( \
     uint8_t *dst,  ptrdiff_t dststride, const uint8_t *src, \
@@ -163,6 +196,17 @@ HVBILIN(ssse3, 8,  4,  8)
 HVBILIN(ssse3, 8,  8, 16)
 HVBILIN(ssse3, 8, 16, 16)
 
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+HVTAP(avx2, 32, 6, 6, 16, 16)
+HVTAP(avx2, 32, 4, 4,  8, 16)
+HVTAP(avx2, 32, 4, 6,  8, 16)
+HVTAP(avx2, 32, 6, 4,  8, 16)
+HVTAP(avx2, 32, 6, 6,  8, 16)
+
+HVBILIN(avx2, 32, 16, 16)
+HVBILIN(avx2, 16,  4,  8)
+#endif
+
 void ff_vp8_idct_dc_add_sse2(uint8_t *dst, int16_t block[16],
                              ptrdiff_t stride);
 void ff_vp8_idct_dc_add_sse4(uint8_t *dst, int16_t block[16],
@@ -173,6 +217,13 @@ void ff_vp8_idct_dc_add4uv_sse2(uint8_t *dst, int16_t block[4][16],
                                ptrdiff_t stride);
 void ff_vp8_luma_dc_wht_sse2(int16_t block[4][4][16], int16_t dc[16]);
 void ff_vp8_idct_add_sse(uint8_t *dst, int16_t block[16], ptrdiff_t stride);
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+void ff_vp8_idct_dc_add4y_avx2(uint8_t *dst, int16_t block[4][16],
+                               ptrdiff_t stride);
+void ff_vp8_idct_dc_add4uv_avx2(uint8_t *dst, int16_t block[4][16],
+                                ptrdiff_t stride);
+void ff_vp8_idct_add_avx2(uint8_t *dst, int16_t block[16], ptrdiff_t stride);
+#endif
 
 #define DECLARE_LOOP_FILTER(NAME)                                       \
 void ff_vp8_v_loop_filter_simple_ ## NAME(uint8_t *dst,                 \
@@ -213,6 +264,9 @@ void ff_vp8_h_loop_filter8uv_mbedge_ ## NAME(uint8_t *dstU,             \
 DECLARE_LOOP_FILTER(sse2)
 DECLARE_LOOP_FILTER(ssse3)
 DECLARE_LOOP_FILTER(sse4)
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+DECLARE_LOOP_FILTER(avx2)
+#endif
 
 #define VP8_LUMA_MC_FUNC(IDX, SIZE, OPT) \
     c->put_vp8_epel_pixels_tab[IDX][0][2] = ff_put_vp8_epel ## SIZE ## _h6_ ## OPT; \
@@ -266,6 +320,15 @@ av_cold void ff_vp78dsp_init_x86(VP8DSPContext *c)
         VP8_BILINEAR_MC_FUNC(1, 8, ssse3);
         VP8_BILINEAR_MC_FUNC(2, 4, ssse3);
     }
+
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+    if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+        VP8_LUMA_MC_FUNC(0, 16, avx2);
+        VP8_MC_FUNC(1, 8, avx2);
+        VP8_BILINEAR_MC_FUNC(0, 16, avx2);
+        VP8_BILINEAR_MC_FUNC(2, 4, avx2);
+    }
+#endif
 }
 
 av_cold void ff_vp8dsp_init_x86(VP8DSPContext *c)
@@ -324,4 +387,23 @@ av_cold void ff_vp8dsp_init_x86(VP8DSPContext *c)
         c->vp8_h_loop_filter16y       = ff_vp8_h_loop_filter16y_mbedge_sse4;
         c->vp8_h_loop_filter8uv       = ff_vp8_h_loop_filter8uv_mbedge_sse4;
     }
+
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+    if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+        c->vp8_idct_add               = ff_vp8_idct_add_avx2;
+        c->vp8_idct_dc_add4y          = ff_vp8_idct_dc_add4y_avx2;
+        c->vp8_idct_dc_add4uv         = ff_vp8_idct_dc_add4uv_avx2;
+
+        c->vp8_v_loop_filter_simple   = ff_vp8_v_loop_filter_simple_avx2;
+        c->vp8_h_loop_filter_simple   = ff_vp8_h_loop_filter_simple_avx2;
+
+        c->vp8_v_loop_filter16y_inner = ff_vp8_v_loop_filter16y_inner_avx2;
+        c->vp8_v_loop_filter8uv_inner = ff_vp8_v_loop_filter8uv_inner_avx2;
+
+        c->vp8_v_loop_filter16y       = ff_vp8_v_loop_filter16y_mbedge_avx2;
+        c->vp8_h_loop_filter16y       = ff_vp8_h_loop_filter16y_mbedge_avx2;
+        c->vp8_v_loop_filter8uv       = ff_vp8_v_loop_filter8uv_mbedge_avx2;
+        c->vp8_h_loop_filter8uv       = ff_vp8_h_loop_filter8uv_mbedge_avx2;
+    }
+#endif
 }

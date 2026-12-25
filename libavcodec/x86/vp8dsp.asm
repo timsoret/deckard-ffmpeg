@@ -22,7 +22,7 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA
+SECTION_RODATA 32
 
 fourtap_filter4_b_m: times 4 db  -6, 123
                      times 4 db  12,  -1
@@ -151,6 +151,16 @@ filter_h2_shuf:  db 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,  6, 6,  7, 7,  8
 pw_20091: times 4 dw 20091
 pw_17734: times 4 dw 17734
 pw_3_3_0_0: times 2 dw 3, 3, 0, 0
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+ALIGN 32
+pw_20091_x:  times 8  dw 20091
+pw_m30068_x: times 8  dw -30068
+pw_4_0_x:    dw 4, 4, 4, 4, 0, 0, 0, 0
+pb_dc4_splat: db 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3
+pw_4096_y:   times 16 dw 4096
+pw_256_y:    times 16 dw 256
+%endif
 
 cextern pw_4
 cextern pw_64
@@ -1134,3 +1144,693 @@ cglobal vp8_luma_dc_wht, 2, 3+2*ARCH_X86_64, 5, block, dc1, dc2, dc3, dc4
     %endrep
 %endif
     RET
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+
+;-----------------------------------------------------------------------------
+; AVX2 IDCT / WHT functions (clean XMM, zero MMX/emms, zero Win64 XMM spills!)
+;-----------------------------------------------------------------------------
+
+INIT_XMM avx2
+cglobal vp8_idct_add, 3, 5, 6, dst, block, stride, stride3, t0
+    movu          m0, [blockq +  0]      ; [r0 | r1]
+    movu          m1, [blockq + 16]      ; [r2 | r3]
+    pxor          m5, m5, m5
+    movu          [blockq +  0], m5
+    movu          [blockq + 16], m5
+
+    ; Pass 1 (vertical 4-column 1D IDCT)
+    punpckhqdq    m3, m0, m1             ; [r1 | r3]
+    paddw         m2, m0, m1             ; lo = r0 + r2 = t0
+    psubw         m4, m0, m1             ; lo = r0 - r2 = t1
+    pmulhw        m0, m3, [pw_20091_x]
+    pmulhw        m5, m3, [pw_m30068_x]
+    punpcklqdq    m2, m2, m4             ; [t0 | t1]
+    paddw         m0, m0, m3             ; [M20(r1) | M20(r3)]
+    paddw         m5, m5, m3             ; [M35(r1) | M35(r3)]
+    pshufd        m0, m0, q1032          ; [M20(r3) | M20(r1)]
+    psubw         m3, m5, m0             ; lo = t2
+    paddw         m5, m5, m0             ; hi = t3
+    palignr       m5, m3, m5, 8          ; [t3 | t2]
+    paddw         m0, m2, m5             ; [out0 | out1]
+    psubw         m1, m2, m5             ; [out3 | out2]
+
+    ; Transpose 1 + rounding (+4 on col0 only)
+    pshufd        m1, m1, q1032          ; [out2 | out3]
+    punpcklwd     m2, m0, m1
+    punpckhwd     m3, m0, m1
+    punpcklwd     m0, m2, m3             ; [col0 | col1]
+    punpckhwd     m1, m2, m3             ; [col2 | col3]
+    paddw         m0, m0, [pw_4_0_x]
+
+    ; Pass 2 (horizontal 4-row 1D IDCT)
+    punpckhqdq    m3, m0, m1
+    paddw         m2, m0, m1
+    psubw         m4, m0, m1
+    pmulhw        m0, m3, [pw_20091_x]
+    pmulhw        m5, m3, [pw_m30068_x]
+    punpcklqdq    m2, m2, m4
+    paddw         m0, m0, m3
+    paddw         m5, m5, m3
+    pshufd        m0, m0, q1032
+    psubw         m3, m5, m0
+    paddw         m5, m5, m0
+    palignr       m5, m3, m5, 8
+    paddw         m0, m2, m5
+    psubw         m1, m2, m5
+
+    ; Transpose 2 + shift + add to dst + clip + store
+    pshufd        m1, m1, q1032
+    punpcklwd     m2, m0, m1
+    punpckhwd     m3, m0, m1
+    punpcklwd     m0, m2, m3             ; [row0 | row1]
+    punpckhwd     m1, m2, m3             ; [row2 | row3]
+    psraw         m0, m0, 3
+    psraw         m1, m1, 3
+
+    lea           stride3q, [strideq + strideq*2]
+    movd          m2, [dstq]
+    movd          m3, [dstq + strideq]
+    movd          m4, [dstq + strideq*2]
+    movd          m5, [dstq + stride3q]
+    punpckldq     m2, m2, m3
+    punpckldq     m4, m4, m5
+    pmovzxbw      m2, m2
+    pmovzxbw      m4, m4
+    paddw         m0, m0, m2
+    paddw         m1, m1, m4
+    packuswb      m0, m0, m1
+
+    movq          t0q, m0
+    pextrq        blockq, m0, 1
+    mov           [dstq], t0d
+    shr           t0q, 32
+    mov           [dstq + strideq], t0d
+    mov           [dstq + strideq*2], blockd
+    shr           blockq, 32
+    mov           [dstq + stride3q], blockd
+    RET
+
+INIT_XMM avx2
+cglobal vp8_idct_dc_add4y, 3, 4, 6, dst, block, stride, stride3
+    movd          m0, [blockq + 32*0]
+    movd          m1, [blockq + 32*2]
+    punpcklwd     m0, m0, [blockq + 32*1]
+    punpcklwd     m1, m1, [blockq + 32*3]
+    punpckldq     m0, m0, m1
+    pxor          m1, m1, m1
+    movd          [blockq + 32*0], m1
+    movd          [blockq + 32*1], m1
+    movd          [blockq + 32*2], m1
+    movd          [blockq + 32*3], m1
+    paddw         m0, m0, [pw_4]
+    psraw         m0, m0, 3
+    psubw         m1, m1, m0
+    packuswb      m0, m0, m0
+    packuswb      m1, m1, m1
+    mova          m2, [pb_dc4_splat]
+    pshufb        m0, m0, m2
+    pshufb        m1, m1, m2
+    lea           stride3q, [strideq + strideq*2]
+    movu          m2, [dstq]
+    movu          m3, [dstq + strideq]
+    movu          m4, [dstq + strideq*2]
+    movu          m5, [dstq + stride3q]
+    paddusb       m2, m2, m0
+    paddusb       m3, m3, m0
+    paddusb       m4, m4, m0
+    paddusb       m5, m5, m0
+    psubusb       m2, m2, m1
+    psubusb       m3, m3, m1
+    psubusb       m4, m4, m1
+    psubusb       m5, m5, m1
+    movu          [dstq], m2
+    movu          [dstq + strideq], m3
+    movu          [dstq + strideq*2], m4
+    movu          [dstq + stride3q], m5
+    RET
+
+INIT_XMM avx2
+cglobal vp8_idct_dc_add4uv, 3, 4, 6, dst, block, stride, stride3
+    movd          m0, [blockq + 32*0]
+    movd          m1, [blockq + 32*2]
+    punpcklwd     m0, m0, [blockq + 32*1]
+    punpcklwd     m1, m1, [blockq + 32*3]
+    punpckldq     m0, m0, m1
+    pxor          m1, m1, m1
+    movd          [blockq + 32*0], m1
+    movd          [blockq + 32*1], m1
+    movd          [blockq + 32*2], m1
+    movd          [blockq + 32*3], m1
+    paddw         m0, m0, [pw_4]
+    psraw         m0, m0, 3
+    psubw         m1, m1, m0
+    packuswb      m0, m0, m0
+    packuswb      m1, m1, m1
+    mova          m2, [pb_dc4_splat]
+    pshufb        m0, m0, m2
+    pshufb        m1, m1, m2
+    lea           stride3q, [strideq + strideq*2]
+
+    lea           blockq, [dstq + strideq*4]
+    movq          m2, [dstq]
+    movq          m3, [dstq + strideq]
+    movq          m4, [dstq + strideq*2]
+    movq          m5, [dstq + stride3q]
+    movhps        m2, m2, [blockq]
+    movhps        m3, m3, [blockq + strideq]
+    movhps        m4, m4, [blockq + strideq*2]
+    movhps        m5, m5, [blockq + stride3q]
+    paddusb       m2, m2, m0
+    paddusb       m3, m3, m0
+    paddusb       m4, m4, m0
+    paddusb       m5, m5, m0
+    psubusb       m2, m2, m1
+    psubusb       m3, m3, m1
+    psubusb       m4, m4, m1
+    psubusb       m5, m5, m1
+    movq          [dstq], m2
+    movq          [dstq + strideq], m3
+    movq          [dstq + strideq*2], m4
+    movq          [dstq + stride3q], m5
+    movhps        [blockq], m2
+    movhps        [blockq + strideq], m3
+    movhps        [blockq + strideq*2], m4
+    movhps        [blockq + stride3q], m5
+    RET
+
+;-----------------------------------------------------------------------------
+; AVX2 Motion Compensation functions (epel16/8/4, bilinear16/4)
+;-----------------------------------------------------------------------------
+
+; Native 16-wide 6-tap horizontal epel (2 rows/iter + 1-row tail)
+INIT_YMM avx2
+cglobal put_vp8_epel16_h6, 6, 7, 13, dst, dststride, src, srcstride, height, mx, tbl
+    lea           mxd, [mxq*3]
+    lea           tblq, [sixtap_filter_b_m]
+    vbroadcasti128 m6,  [tblq + mxq*8 - 48]
+    vbroadcasti128 m7,  [tblq + mxq*8 - 32]
+    vbroadcasti128 m8,  [tblq + mxq*8 - 16]
+    vbroadcasti128 m9,  [filter_h6_shuf1]
+    vbroadcasti128 m10, [filter_h6_shuf2]
+    vbroadcasti128 m11, [filter_h6_shuf3]
+    mova          m12, [pw_256_y]
+
+    sub           heightd, 2
+    jl            .tail
+.loop2:
+    movu          xm0, [srcq - 2]
+    vinserti128   m0, m0, [srcq + 6], 1
+    movu          xm3, [srcq + srcstrideq - 2]
+    vinserti128   m3, m3, [srcq + srcstrideq + 6], 1
+    lea           srcq, [srcq + srcstrideq*2]
+
+    pshufb        m1, m0, m10
+    pshufb        m2, m0, m11
+    pshufb        m0, m0, m9
+    pshufb        m4, m3, m10
+    pshufb        m5, m3, m11
+    pshufb        m3, m3, m9
+
+    pmaddubsw     m0, m0, m6
+    pmaddubsw     m1, m1, m7
+    pmaddubsw     m2, m2, m8
+    pmaddubsw     m3, m3, m6
+    pmaddubsw     m4, m4, m7
+    pmaddubsw     m5, m5, m8
+
+    paddw         m0, m0, m1
+    paddw         m3, m3, m4
+    paddsw        m0, m0, m2
+    paddsw        m3, m3, m5
+    pmulhrsw      m0, m0, m12
+    pmulhrsw      m3, m3, m12
+
+    packuswb      m0, m0, m3              ; lo=[r0_lo, r1_lo], hi=[r0_hi, r1_hi]
+    vpermq        m0, m0, q3120           ; lo=r0[0..15], hi=r1[0..15]
+    movu          [dstq], xm0
+    vextracti128  [dstq + dststrideq], m0, 1
+    lea           dstq, [dstq + dststrideq*2]
+    sub           heightd, 2
+    jge           .loop2
+.tail:
+    add           heightd, 2
+    jz            .done
+    movu          xm0, [srcq - 2]
+    vinserti128   m0, m0, [srcq + 6], 1
+    pshufb        m1, m0, m10
+    pshufb        m2, m0, m11
+    pshufb        m0, m0, m9
+    pmaddubsw     m0, m0, m6
+    pmaddubsw     m1, m1, m7
+    pmaddubsw     m2, m2, m8
+    paddw         m0, m0, m1
+    paddsw        m0, m0, m2
+    pmulhrsw      m0, m0, m12
+    vextracti128  xm1, m0, 1
+    packuswb      xm0, xm0, xm1
+    movu          [dstq], xm0
+.done:
+    RET
+
+; Native 16-wide 6-tap vertical epel (single pass all 16 px via vpermq q1100!)
+INIT_YMM avx2
+cglobal put_vp8_epel16_v6, 7, 7, 13, dst, dststride, src, srcstride, height, t0, my
+    lea           myd, [myq*3]
+    lea           t0q, [sixtap_filter_b_m]
+    vbroadcasti128 m8,  [t0q + myq*8 - 48]
+    vbroadcasti128 m9,  [t0q + myq*8 - 32]
+    vbroadcasti128 m10, [t0q + myq*8 - 16]
+    mova          m11, [pw_256_y]
+
+    mov           t0q, srcstrideq
+    neg           t0q
+    movu          xm0, [srcq + 2*t0q]
+    movu          xm1, [srcq + t0q]
+    movu          xm2, [srcq]
+    movu          xm3, [srcq + srcstrideq]
+    movu          xm4, [srcq + 2*srcstrideq]
+    lea           srcq, [srcq + 2*srcstrideq]
+
+    vpermq        m0, m0, q1100
+    vpermq        m1, m1, q1100
+    vpermq        m2, m2, q1100
+    vpermq        m3, m3, q1100
+    vpermq        m4, m4, q1100
+    punpcklbw     m0, m0, m3              ; pair(-2, +1) all 16 px
+    punpcklbw     m1, m1, m4              ; pair(-1, +2) all 16 px
+
+.loop:
+    movu          xm5, [srcq + srcstrideq]
+    add           srcq, srcstrideq
+    vpermq        m5, m5, q1100
+    pmaddubsw     m6, m0, m8
+    punpcklbw     m2, m2, m5              ; pair(0, +3) all 16 px
+    pmaddubsw     m7, m1, m9
+    pmaddubsw     m12, m2, m10
+    paddw         m6, m6, m7
+    mova          m0, m1
+    paddsw        m6, m6, m12
+    mova          m1, m2
+    mova          m2, m3
+    pmulhrsw      m6, m6, m11
+    mova          m3, m4
+    mova          m4, m5
+    vextracti128  xm7, m6, 1
+    packuswb      xm6, xm6, xm7
+    movu          [dstq], xm6
+    add           dstq, dststrideq
+    dec           heightd
+    jg            .loop
+    RET
+
+; Native 16-wide bilinear horizontal (2 rows/iter + 1-row tail, zero vpshufb, zero Win64 spills!)
+INIT_YMM avx2
+cglobal put_vp8_bilinear16_h, 6, 7, 5, dst, dststride, src, srcstride, height, mx, tbl
+    shl           mxd, 4
+    lea           tblq, [bilinear_filter_vb_m]
+    vbroadcasti128 m3, [tblq + mxq - 16]
+    mova          m4, [pw_4096_y]
+
+    sub           heightd, 2
+    jl            .tail
+.loop2:
+    movu          xm0, [srcq]
+    vinserti128   m0, m0, [srcq + srcstrideq], 1
+    movu          xm1, [srcq + 1]
+    vinserti128   m1, m1, [srcq + srcstrideq + 1], 1
+    lea           srcq, [srcq + srcstrideq*2]
+
+    punpcklbw     m2, m0, m1
+    punpckhbw     m0, m0, m1
+    pmaddubsw     m2, m2, m3
+    pmaddubsw     m0, m0, m3
+    pmulhrsw      m2, m2, m4
+    pmulhrsw      m0, m0, m4
+    packuswb      m2, m2, m0
+    movu          [dstq], xm2
+    vextracti128  [dstq + dststrideq], m2, 1
+    lea           dstq, [dstq + dststrideq*2]
+    sub           heightd, 2
+    jge           .loop2
+.tail:
+    add           heightd, 2
+    jz            .done
+    movu          xm0, [srcq]
+    movu          xm1, [srcq + 1]
+    punpcklbw     xm2, xm0, xm1
+    punpckhbw     xm0, xm0, xm1
+    pmaddubsw     xm2, xm2, xm3
+    pmaddubsw     xm0, xm0, xm3
+    pmulhrsw      xm2, xm2, xm4
+    pmulhrsw      xm0, xm0, xm4
+    packuswb      xm2, xm2, xm0
+    movu          [dstq], xm2
+.done:
+    RET
+
+; Native 16-wide bilinear vertical (2 rows/iter + 1-row tail, zero Win64 spills!)
+INIT_YMM avx2
+cglobal put_vp8_bilinear16_v, 7, 7, 6, dst, dststride, src, srcstride, height, tbl, my
+    shl           myd, 4
+    lea           tblq, [bilinear_filter_vb_m]
+    vbroadcasti128 m5, [tblq + myq - 16]
+    movu          xm0, [srcq]
+
+    sub           heightd, 2
+    jl            .tail
+.loop2:
+    movu          xm1, [srcq + srcstrideq]
+    movu          xm2, [srcq + srcstrideq*2]
+    lea           srcq, [srcq + srcstrideq*2]
+    vinserti128   m3, m0, xm1, 1
+    vinserti128   m4, m1, xm2, 1
+    punpcklbw     m0, m3, m4
+    punpckhbw     m3, m3, m4
+    pmaddubsw     m0, m0, m5
+    pmaddubsw     m3, m3, m5
+    pmulhrsw      m0, m0, [pw_4096_y]
+    pmulhrsw      m3, m3, [pw_4096_y]
+    packuswb      m0, m0, m3
+    movu          [dstq], xm0
+    vextracti128  [dstq + dststrideq], m0, 1
+    mova          xm0, xm2
+    lea           dstq, [dstq + dststrideq*2]
+    sub           heightd, 2
+    jge           .loop2
+.tail:
+    add           heightd, 2
+    jz            .done
+    movu          xm1, [srcq + srcstrideq]
+    punpcklbw     xm3, xm0, xm1
+    punpckhbw     xm0, xm0, xm1
+    pmaddubsw     xm3, xm3, xm5
+    pmaddubsw     xm0, xm0, xm5
+    pmulhrsw      xm3, xm3, [pw_4096_y]
+    pmulhrsw      xm0, xm0, [pw_4096_y]
+    packuswb      xm3, xm3, xm0
+    movu          [dstq], xm3
+.done:
+    RET
+
+; 8-wide 6-tap horizontal epel (2 rows/iter YMM + 1-row tail)
+INIT_YMM avx2
+cglobal put_vp8_epel8_h6, 6, 7, 10, dst, dststride, src, srcstride, height, mx, tbl
+    lea           mxd, [mxq*3]
+    lea           tblq, [sixtap_filter_b_m]
+    vbroadcasti128 m3, [filter_h6_shuf1]
+    vbroadcasti128 m4, [filter_h6_shuf2]
+    vbroadcasti128 m5, [filter_h6_shuf3]
+    vbroadcasti128 m6, [tblq + mxq*8 - 48]
+    vbroadcasti128 m7, [tblq + mxq*8 - 32]
+    vbroadcasti128 m8, [tblq + mxq*8 - 16]
+    mova          m9, [pw_256_y]
+
+    sub           heightd, 2
+    jl            .tail
+.loop2:
+    movu          xm0, [srcq - 2]
+    vinserti128   m0, m0, [srcq + srcstrideq - 2], 1
+    lea           srcq, [srcq + srcstrideq*2]
+    pshufb        m1, m0, m4
+    pshufb        m2, m0, m5
+    pshufb        m0, m0, m3
+    pmaddubsw     m0, m0, m6
+    pmaddubsw     m1, m1, m7
+    pmaddubsw     m2, m2, m8
+    paddw         m0, m0, m1
+    paddsw        m0, m0, m2
+    pmulhrsw      m0, m0, m9
+    packuswb      m0, m0, m0
+    movq          [dstq], xm0
+    vextracti128  xm1, m0, 1
+    movq          [dstq + dststrideq], xm1
+    lea           dstq, [dstq + dststrideq*2]
+    sub           heightd, 2
+    jge           .loop2
+.tail:
+    add           heightd, 2
+    jz            .done
+    movu          xm0, [srcq - 2]
+    pshufb        xm1, xm0, xm4
+    pshufb        xm2, xm0, xm5
+    pshufb        xm0, xm0, xm3
+    pmaddubsw     xm0, xm0, xm6
+    pmaddubsw     xm1, xm1, xm7
+    pmaddubsw     xm2, xm2, xm8
+    paddw         xm0, xm0, xm1
+    paddsw        xm0, xm0, xm2
+    pmulhrsw      xm0, xm0, xm9
+    packuswb      xm0, xm0, xm0
+    movq          [dstq], xm0
+.done:
+    RET
+
+; 8-wide 4-tap horizontal epel (2 rows/iter YMM + 1-row tail)
+INIT_YMM avx2
+cglobal put_vp8_epel8_h4, 6, 7, 7, dst, dststride, src, srcstride, height, mx, tbl
+    shl           mxd, 4
+    lea           tblq, [fourtap_filter_b_m]
+    vbroadcasti128 m2, [filter_h4_shuf1]
+    vbroadcasti128 m3, [filter_h4_shuf2]
+    vbroadcasti128 m4, [tblq + mxq - 16]
+    vbroadcasti128 m5, [tblq + mxq]
+    mova          m6, [pw_256_y]
+
+    sub           heightd, 2
+    jl            .tail
+.loop2:
+    movu          xm0, [srcq - 1]
+    vinserti128   m0, m0, [srcq + srcstrideq - 1], 1
+    lea           srcq, [srcq + srcstrideq*2]
+    pshufb        m1, m0, m3
+    pshufb        m0, m0, m2
+    pmaddubsw     m0, m0, m4
+    pmaddubsw     m1, m1, m5
+    paddsw        m0, m0, m1
+    pmulhrsw      m0, m0, m6
+    packuswb      m0, m0, m0
+    movq          [dstq], xm0
+    vextracti128  xm1, m0, 1
+    movq          [dstq + dststrideq], xm1
+    lea           dstq, [dstq + dststrideq*2]
+    sub           heightd, 2
+    jge           .loop2
+.tail:
+    add           heightd, 2
+    jz            .done
+    movu          xm0, [srcq - 1]
+    pshufb        xm1, xm0, xm3
+    pshufb        xm0, xm0, xm2
+    pmaddubsw     xm0, xm0, xm4
+    pmaddubsw     xm1, xm1, xm5
+    paddsw        xm0, xm0, xm1
+    pmulhrsw      xm0, xm0, xm6
+    packuswb      xm0, xm0, xm0
+    movq          [dstq], xm0
+.done:
+    RET
+
+; 8-wide 6-tap vertical epel (2 rows/iter YMM!)
+INIT_YMM avx2
+cglobal put_vp8_epel8_v6, 7, 7, 11, dst, dststride, src, srcstride, height, t0, my
+    lea           myd, [myq*3]
+    lea           t0q, [sixtap_filter_b_m]
+    vbroadcasti128 m7,  [t0q + myq*8 - 48]
+    vbroadcasti128 m8,  [t0q + myq*8 - 32]
+    vbroadcasti128 m9,  [t0q + myq*8 - 16]
+    mova          m10, [pw_256_y]
+
+    mov           t0q, srcstrideq
+    neg           t0q
+    movq          xm0, [srcq + 2*t0q]     ; r[-2]
+    movq          xm1, [srcq + t0q]       ; r[-1]
+    movq          xm2, [srcq]             ; r[0]
+    movq          xm3, [srcq + srcstrideq] ; r[1]
+    movq          xm4, [srcq + 2*srcstrideq] ; r[2]
+    lea           srcq, [srcq + 2*srcstrideq]
+    punpcklbw     xm0, xm0, xm3           ; pair(-2, +1)
+    punpcklbw     xm1, xm1, xm4           ; pair(-1, +2)
+    vinserti128   m0, m0, xm1, 1          ; m0 = [pair(-2,+1) | pair(-1,+2)]
+
+    sub           heightd, 2
+    jl            .tail
+.loop2:
+    movq          xm5, [srcq + srcstrideq]     ; r[+3]
+    movq          xm6, [srcq + 2*srcstrideq]   ; r[+4]
+    lea           srcq, [srcq + 2*srcstrideq]
+    punpcklbw     xm2, xm2, xm5           ; pair(0, +3)
+    punpcklbw     xm3, xm3, xm6           ; pair(1, +4)
+    vinserti128   m2, m2, xm3, 1          ; m2 = [pair(0,+3) | pair(1,+4)]
+    vperm2i128    m1, m0, m2, 0x21        ; m1 = [pair(-1,+2) | pair(0,+3)]
+
+    pmaddubsw     m0, m0, m7
+    pmaddubsw     m1, m1, m8
+    pmaddubsw     m3, m2, m9
+    paddw         m0, m0, m1
+    paddsw        m0, m0, m3
+    pmulhrsw      m0, m0, m10
+    packuswb      m0, m0, m0
+    movq          [dstq], xm0
+    vextracti128  xm1, m0, 1
+    movq          [dstq + dststrideq], xm1
+    lea           dstq, [dstq + dststrideq*2]
+
+    mova          m0, m2                  ; next [pair(-2,+1) | pair(-1,+2)]
+    mova          xm2, xm4                ; next r[0] = old r[2]
+    mova          xm3, xm5                ; next r[1] = old r[3]
+    mova          xm4, xm6                ; next r[2] = old r[4]
+    sub           heightd, 2
+    jge           .loop2
+.tail:
+    add           heightd, 2
+    jz            .done
+    movq          xm5, [srcq + srcstrideq]
+    vextracti128  xm1, m0, 1
+    punpcklbw     xm2, xm2, xm5
+    pmaddubsw     xm0, xm0, xm7
+    pmaddubsw     xm1, xm1, xm8
+    pmaddubsw     xm2, xm2, xm9
+    paddw         xm0, xm0, xm1
+    paddsw        xm0, xm0, xm2
+    pmulhrsw      xm0, xm0, xm10
+    packuswb      xm0, xm0, xm0
+    movq          [dstq], xm0
+.done:
+    RET
+
+; 8-wide 4-tap vertical epel (2 rows/iter YMM!)
+INIT_YMM avx2
+cglobal put_vp8_epel8_v4, 7, 7, 8, dst, dststride, src, srcstride, height, t0, my
+    shl           myd, 4
+    lea           t0q, [fourtap_filter_b_m]
+    vbroadcasti128 m5, [t0q + myq - 16]
+    vbroadcasti128 m6, [t0q + myq]
+    mova          m7, [pw_256_y]
+
+    mov           t0q, srcstrideq
+    neg           t0q
+    movq          xm0, [srcq + t0q]       ; r[-1]
+    movq          xm1, [srcq]             ; r[0]
+    movq          xm2, [srcq + srcstrideq] ; r[1]
+    lea           srcq, [srcq + 2*srcstrideq]
+    punpcklbw     xm0, xm0, xm2           ; pair(-1, +1)
+
+    sub           heightd, 2
+    jl            .tail
+.loop2:
+    movq          xm3, [srcq]             ; r[+2]
+    movq          xm4, [srcq + srcstrideq] ; r[+3]
+    lea           srcq, [srcq + 2*srcstrideq]
+    punpcklbw     xm1, xm1, xm3           ; pair(0, +2)
+    punpcklbw     xm2, xm2, xm4           ; pair(1, +3)
+    vinserti128   m0, m0, xm1, 1          ; [pair(-1,+1) | pair(0,+2)]
+    vinserti128   m1, m1, xm2, 1          ; [pair(0,+2)  | pair(1,+3)]
+
+    pmaddubsw     m0, m0, m5
+    pmaddubsw     m1, m1, m6
+    paddsw        m0, m0, m1
+    pmulhrsw      m0, m0, m7
+    packuswb      m0, m0, m0
+    movq          [dstq], xm0
+    vextracti128  xm1, m0, 1
+    movq          [dstq + dststrideq], xm1
+    lea           dstq, [dstq + dststrideq*2]
+
+    mova          xm0, xm2
+    mova          xm1, xm3
+    mova          xm2, xm4
+    sub           heightd, 2
+    jge           .loop2
+.tail:
+    add           heightd, 2
+    jz            .done
+    movq          xm3, [srcq]
+    punpcklbw     xm1, xm1, xm3
+    pmaddubsw     xm0, xm0, xm5
+    pmaddubsw     xm1, xm1, xm6
+    paddsw        xm0, xm0, xm1
+    pmulhrsw      xm0, xm0, xm7
+    packuswb      xm0, xm0, xm0
+    movq          [dstq], xm0
+.done:
+    RET
+
+; 4-wide bilinear horizontal (clean XMM replacing MMX ssse3, 2 rows/iter + 1-row tail, zero spills!)
+INIT_XMM avx2
+cglobal put_vp8_bilinear4_h, 6, 7, 5, dst, dststride, src, srcstride, height, mx, tbl
+    shl           mxd, 4
+    lea           tblq, [bilinear_filter_vb_m]
+    mova          m3, [tblq + mxq - 16]
+    mova          m4, [pw_4096_y]
+
+    sub           heightd, 2
+    jl            .tail
+.loop2:
+    movd          m0, [srcq]
+    movd          m1, [srcq + 1]
+    pinsrd        m0, [srcq + srcstrideq], 1
+    pinsrd        m1, [srcq + srcstrideq + 1], 1
+    lea           srcq, [srcq + srcstrideq*2]
+    punpcklbw     m0, m0, m1
+    pmaddubsw     m0, m0, m3
+    pmulhrsw      m0, m0, m4
+    packuswb      m0, m0, m0
+    movd          [dstq], m0
+    pextrd        [dstq + dststrideq], m0, 1
+    lea           dstq, [dstq + dststrideq*2]
+    sub           heightd, 2
+    jge           .loop2
+.tail:
+    add           heightd, 2
+    jz            .done
+    movd          m0, [srcq]
+    movd          m1, [srcq + 1]
+    punpcklbw     m0, m0, m1
+    pmaddubsw     m0, m0, m3
+    pmulhrsw      m0, m0, m4
+    packuswb      m0, m0, m0
+    movd          [dstq], m0
+.done:
+    RET
+
+; 4-wide bilinear vertical (clean XMM replacing MMX ssse3, 2 rows/iter + 1-row tail, zero spills!)
+INIT_XMM avx2
+cglobal put_vp8_bilinear4_v, 7, 7, 5, dst, dststride, src, srcstride, height, tbl, my
+    shl           myd, 4
+    lea           tblq, [bilinear_filter_vb_m]
+    mova          m3, [tblq + myq - 16]
+    mova          m4, [pw_4096_y]
+    movd          m0, [srcq]
+
+    sub           heightd, 2
+    jl            .tail
+.loop2:
+    movd          m1, [srcq + srcstrideq]
+    movd          m2, [srcq + srcstrideq*2]
+    lea           srcq, [srcq + srcstrideq*2]
+    punpckldq     m0, m0, m1              ; [r0, r1]
+    punpckldq     m1, m1, m2              ; [r1, r2]
+    punpcklbw     m0, m0, m1              ; 8 pairs: r0/r1 (0..3) and r1/r2 (4..7)
+    pmaddubsw     m0, m0, m3
+    pmulhrsw      m0, m0, m4
+    packuswb      m0, m0, m0
+    movd          [dstq], m0
+    pextrd        [dstq + dststrideq], m0, 1
+    mova          m0, m2
+    lea           dstq, [dstq + dststrideq*2]
+    sub           heightd, 2
+    jge           .loop2
+.tail:
+    add           heightd, 2
+    jz            .done
+    movd          m1, [srcq + srcstrideq]
+    punpcklbw     m0, m0, m1
+    pmaddubsw     m0, m0, m3
+    pmulhrsw      m0, m0, m4
+    packuswb      m0, m0, m0
+    movd          [dstq], m0
+.done:
+    RET
+
+%endif ; ARCH_X86_64 && HAVE_AVX2_EXTERNAL
