@@ -1,0 +1,1986 @@
+diff --git a/src/arm/64/looprestoration.S b/src/arm/64/looprestoration.S
+index f8dc0df..d006017 100644
+--- a/src/arm/64/looprestoration.S
++++ b/src/arm/64/looprestoration.S
+@@ -1007,14 +1007,60 @@ function sgr_box3_row_h_8bpc_neon, export=1
+         umull           v1.8h,   v0.8b,   v0.8b
+         umull2          v2.8h,   v0.16b,  v0.16b
+ 
++        mov             w14, #18
+         tst             w5,  #2 // LR_HAVE_RIGHT
+-        b.ne            4f
++        b.ne            5f
+         // If we'll need to pad the right edge, load that byte to pad with
+         // here since we can find it pretty easily from here.
+         sub             w13, w4, #(2 + 16 - 2 + 1)
+         ldr             b30, [x3,  w13, sxtw]
+         // Fill v30 with the right padding pixel
+         dup             v30.16b, v30.b[0]
++        cmp             w4,  #18
++        b.lt            3f
++        b               6f
++5:
++        mov             w14, #16
++        cmp             w4,  #16
++        b.lt            4f
++6:      // 16px-wide bulk loop (no per-8px right-edge branch!)
++        ldr             q4,  [x3], #16
++        umull           v5.8h,   v4.8b,   v4.8b
++        umull2          v6.8h,   v4.16b,  v4.16b
++
++        ext             v16.16b, v0.16b,  v4.16b, #1
++        ext             v17.16b, v0.16b,  v4.16b, #2
++        uaddl           v18.8h,  v0.8b,   v16.8b
++        uaddl2          v19.8h,  v0.16b,  v16.16b
++        uaddw           v18.8h,  v18.8h,  v17.8b
++        uaddw2          v19.8h,  v19.8h,  v17.16b
++        stp             q18, q19, [x1], #32
++
++        ext             v20.16b, v1.16b,  v2.16b, #2
++        ext             v21.16b, v1.16b,  v2.16b, #4
++        ext             v22.16b, v2.16b,  v5.16b, #2
++        ext             v23.16b, v2.16b,  v5.16b, #4
++        uaddl           v24.4s,  v1.4h,   v20.4h
++        uaddl2          v25.4s,  v1.8h,   v20.8h
++        uaddl           v26.4s,  v2.4h,   v22.4h
++        uaddl2          v27.4s,  v2.8h,   v22.8h
++        uaddw           v24.4s,  v24.4s,  v21.4h
++        uaddw2          v25.4s,  v25.4s,  v21.8h
++        uaddw           v26.4s,  v26.4s,  v23.4h
++        uaddw2          v27.4s,  v27.4s,  v23.8h
++        stp             q24, q25, [x0]
++        stp             q26, q27, [x0, #32]
++        add             x0,  x0,  #64
++
++        mov             v0.16b,  v4.16b
++        mov             v1.16b,  v5.16b
++        mov             v2.16b,  v6.16b
++        subs            w4,  w4,  #16
++        b.le            9f
++        cmp             w4,  w14
++        b.ge            6b
++        tst             w5,  #2
++        b.ne            4f
+ 3:      // !LR_HAVE_RIGHT
+ 
+         // Check whether we need to pad the right edge
+@@ -1109,14 +1155,79 @@ function sgr_box5_row_h_8bpc_neon, export=1
+         umull           v1.8h,   v0.8b,   v0.8b
+         umull2          v2.8h,   v0.16b,  v0.16b
+ 
++        mov             w14, #19
+         tst             w5,  #2 // LR_HAVE_RIGHT
+-        b.ne            4f
++        b.ne            5f
+         // If we'll need to pad the right edge, load that byte to pad with
+         // here since we can find it pretty easily from here.
+         sub             w13, w4, #(2 + 16 - 3 + 1)
+         ldr             b30, [x3,  w13, sxtw]
+         // Fill v30 with the right padding pixel
+         dup             v30.16b, v30.b[0]
++        cmp             w4,  #19
++        b.lt            3f
++        b               6f
++5:
++        mov             w14, #16
++        cmp             w4,  #16
++        b.lt            4f
++6:      // 16px-wide bulk loop (no per-8px right-edge branch!)
++        ldr             q4,  [x3], #16
++        umull           v5.8h,   v4.8b,   v4.8b
++        umull2          v6.8h,   v4.16b,  v4.16b
++
++        ext             v16.16b, v0.16b,  v4.16b, #1
++        ext             v17.16b, v0.16b,  v4.16b, #2
++        ext             v18.16b, v0.16b,  v4.16b, #3
++        ext             v19.16b, v0.16b,  v4.16b, #4
++        uaddl           v20.8h,  v0.8b,   v16.8b
++        uaddl2          v21.8h,  v0.16b,  v16.16b
++        uaddl           v22.8h,  v17.8b,  v18.8b
++        uaddl2          v23.8h,  v17.16b, v18.16b
++        uaddw           v20.8h,  v20.8h,  v19.8b
++        uaddw2          v21.8h,  v21.8h,  v19.16b
++        add             v20.8h,  v20.8h,  v22.8h
++        add             v21.8h,  v21.8h,  v23.8h
++        stp             q20, q21, [x1], #32
++
++        ext             v16.16b, v1.16b,  v2.16b, #2
++        ext             v17.16b, v1.16b,  v2.16b, #4
++        ext             v18.16b, v1.16b,  v2.16b, #6
++        ext             v19.16b, v1.16b,  v2.16b, #8
++        uaddl           v24.4s,  v1.4h,   v16.4h
++        uaddl2          v25.4s,  v1.8h,   v16.8h
++        uaddl           v20.4s,  v17.4h,  v18.4h
++        uaddl2          v21.4s,  v17.8h,  v18.8h
++        uaddw           v24.4s,  v24.4s,  v19.4h
++        uaddw2          v25.4s,  v25.4s,  v19.8h
++        add             v24.4s,  v24.4s,  v20.4s
++        add             v25.4s,  v25.4s,  v21.4s
++        stp             q24, q25, [x0]
++
++        ext             v16.16b, v2.16b,  v5.16b, #2
++        ext             v17.16b, v2.16b,  v5.16b, #4
++        ext             v18.16b, v2.16b,  v5.16b, #6
++        ext             v19.16b, v2.16b,  v5.16b, #8
++        uaddl           v26.4s,  v2.4h,   v16.4h
++        uaddl2          v27.4s,  v2.8h,   v16.8h
++        uaddl           v20.4s,  v17.4h,  v18.4h
++        uaddl2          v21.4s,  v17.8h,  v18.8h
++        uaddw           v26.4s,  v26.4s,  v19.4h
++        uaddw2          v27.4s,  v27.4s,  v19.8h
++        add             v26.4s,  v26.4s,  v20.4s
++        add             v27.4s,  v27.4s,  v21.4s
++        stp             q26, q27, [x0, #32]
++        add             x0,  x0,  #64
++
++        mov             v0.16b,  v4.16b
++        mov             v1.16b,  v5.16b
++        mov             v2.16b,  v6.16b
++        subs            w4,  w4,  #16
++        b.le            9f
++        cmp             w4,  w14
++        b.ge            6b
++        tst             w5,  #2
++        b.ne            4f
+ 3:      // !LR_HAVE_RIGHT
+ 
+         // Check whether we need to pad the right edge
+@@ -1223,14 +1334,83 @@ function sgr_box35_row_h_8bpc_neon, export=1
+         umull           v1.8h,   v0.8b,   v0.8b
+         umull2          v2.8h,   v0.16b,  v0.16b
+ 
++        mov             w14, #19
+         tst             w7,  #2 // LR_HAVE_RIGHT
+-        b.ne            4f
++        b.ne            5f
+         // If we'll need to pad the right edge, load that byte to pad with
+         // here since we can find it pretty easily from here.
+         sub             w13, w6, #(2 + 16 - 3 + 1)
+         ldr             b30, [x5,  w13, sxtw]
+         // Fill v30 with the right padding pixel
+         dup             v30.16b, v30.b[0]
++        cmp             w6,  #19
++        b.lt            3f
++        b               6f
++5:
++        mov             w14, #16
++        cmp             w6,  #16
++        b.lt            4f
++6:      // 16px-wide bulk loop (no per-8px right-edge branch!)
++        ldr             q4,  [x5], #16
++        umull           v5.8h,   v4.8b,   v4.8b
++        umull2          v6.8h,   v4.16b,  v4.16b
++
++        ext             v16.16b, v0.16b,  v4.16b, #1
++        ext             v17.16b, v0.16b,  v4.16b, #2
++        ext             v18.16b, v0.16b,  v4.16b, #3
++        ext             v19.16b, v0.16b,  v4.16b, #4
++        uaddl           v20.8h,  v16.8b,  v17.8b
++        uaddl2          v21.8h,  v16.16b, v17.16b
++        uaddl           v22.8h,  v0.8b,   v19.8b
++        uaddl2          v23.8h,  v0.16b,  v19.16b
++        uaddw           v20.8h,  v20.8h,  v18.8b
++        uaddw2          v21.8h,  v21.8h,  v18.16b
++        stp             q20, q21, [x1], #32
++        add             v20.8h,  v20.8h,  v22.8h
++        add             v21.8h,  v21.8h,  v23.8h
++        stp             q20, q21, [x3], #32
++
++        ext             v16.16b, v1.16b,  v2.16b, #2
++        ext             v17.16b, v1.16b,  v2.16b, #4
++        ext             v18.16b, v1.16b,  v2.16b, #6
++        ext             v19.16b, v1.16b,  v2.16b, #8
++        uaddl           v24.4s,  v16.4h,  v17.4h
++        uaddl2          v25.4s,  v16.8h,  v17.8h
++        uaddl           v20.4s,  v1.4h,   v19.4h
++        uaddl2          v21.4s,  v1.8h,   v19.8h
++        uaddw           v24.4s,  v24.4s,  v18.4h
++        uaddw2          v25.4s,  v25.4s,  v18.8h
++        stp             q24, q25, [x0]
++        add             v24.4s,  v24.4s,  v20.4s
++        add             v25.4s,  v25.4s,  v21.4s
++        stp             q24, q25, [x2]
++
++        ext             v16.16b, v2.16b,  v5.16b, #2
++        ext             v17.16b, v2.16b,  v5.16b, #4
++        ext             v18.16b, v2.16b,  v5.16b, #6
++        ext             v19.16b, v2.16b,  v5.16b, #8
++        uaddl           v26.4s,  v16.4h,  v17.4h
++        uaddl2          v27.4s,  v16.8h,  v17.8h
++        uaddl           v20.4s,  v2.4h,   v19.4h
++        uaddl2          v21.4s,  v2.8h,   v19.8h
++        uaddw           v26.4s,  v26.4s,  v18.4h
++        uaddw2          v27.4s,  v27.4s,  v18.8h
++        stp             q26, q27, [x0, #32]
++        add             x0,  x0,  #64
++        add             v26.4s,  v26.4s,  v20.4s
++        add             v27.4s,  v27.4s,  v21.4s
++        stp             q26, q27, [x2, #32]
++        add             x2,  x2,  #64
++
++        mov             v0.16b,  v4.16b
++        mov             v1.16b,  v5.16b
++        mov             v2.16b,  v6.16b
++        subs            w6,  w6,  #16
++        b.le            9f
++        cmp             w6,  w14
++        b.ge            6b
++        tst             w7,  #2
++        b.ne            4f
+ 3:      // !LR_HAVE_RIGHT
+ 
+         // Check whether we need to pad the right edge
+diff --git a/src/arm/64/looprestoration_common.S b/src/arm/64/looprestoration_common.S
+index 13c2fd5..517d768 100644
+--- a/src/arm/64/looprestoration_common.S
++++ b/src/arm/64/looprestoration_common.S
+@@ -90,18 +90,20 @@ const x_by_x_tables
+ // return ref
+ endconst
+ 
+-// void dav1d_sgr_box3_vert_neon(int32_t **sumsq, int16_t **sum,
+-//                               int32_t *AA, int16_t *BB,
+-//                               const int w, const int s,
+-//                               const int bitdepth_max);
+-function sgr_box3_vert_neon, export=1
++// Macro for sgr_box3_vert: bpc=8 outputs uint16_t AA with zero srshl;
++// bpc=16 outputs int32_t AA with 10-bit immediate srshr fast path.
++.macro sgr_box3_vert_impl bpc, suffix
++function sgr_box3_vert\suffix\()_neon, export=1
+         stp             d8,  d9,  [sp, #-0x40]!
+         stp             d10, d11, [sp, #0x10]
+         stp             d12, d13, [sp, #0x20]
+         stp             d14, d15, [sp, #0x30]
+ 
+         add             w4,  w4,  #2
+-        clz             w9,  w6        // bitdepth_max
++.if \bpc == 16
++        clz             w9,  w6        // bitdepth_max (read BEFORE ldp clobbers x6!)
++        mov             w10, w6        // save bitdepth_max for 10-bit fast path check
++.endif
+         dup             v28.4s,   w5   // strength
+ 
+         ldp             x5,  x6,  [x0]
+@@ -110,24 +112,35 @@ function sgr_box3_vert_neon, export=1
+         ldr             x1,       [x1, #16]
+ 
+         movi            v31.4s,   #9   // n
+-
+-        sub             w9,  w9,  #24  // -bitdepth_min_8
+         movrel          x12, x_by_x_tables
+         mov             w13, #455      // one_by_x
+         ld1             {v24.16b, v25.16b, v26.16b, v27.16b}, [x12] // RangeMins, DiffMasks
+         movi            v22.16b, #0x7
+-        ldr             q23, [x12, #64] //RefLo
++        ldr             q23, [x12, #64] // RefLo
++        dup             v30.4s,   w13  // one_by_x
++.if \bpc == 16
++        sub             w9,  w9,  #24  // -bitdepth_min_8
+         dup             v6.8h,    w9   // -bitdepth_min_8
+         saddl           v7.4s,    v6.4h,   v6.4h  // -2*bitdepth_min_8
+-        dup             v30.4s,   w13  // one_by_x
+-
+-        ld1             {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x5], #64
+-        ld1             {v12.4s, v13.4s, v14.4s, v15.4s}, [x6], #64
+-        ld1             {v16.4s, v17.4s, v18.4s, v19.4s}, [x0], #64
+-        ld1             {v20.8h, v21.8h}, [x8], #32
+-        ld1             {v0.8h,  v1.8h},  [x7], #32
++.endif
++
++        ldp             q8,  q9,  [x5]
++        ldp             q10, q11, [x5, #32]
++        add             x5,  x5,  #64
++        ldp             q12, q13, [x6]
++        ldp             q14, q15, [x6, #32]
++        add             x6,  x6,  #64
++        ldp             q16, q17, [x0]
++        ldp             q18, q19, [x0, #32]
++        add             x0,  x0,  #64
++        ldp             q20, q21, [x8], #32
++        ldp             q0,  q1,  [x7], #32
++.if \bpc == 16
++        cmp             w10, #0x3ff
++        b.ne            2f
++.endif
+ 1:
+-        ld1             {v2.8h,  v3.8h},   [x1], #32
++        ldp             q2,  q3,  [x1], #32
+         add             v8.4s,   v8.4s,   v12.4s
+         add             v9.4s,   v9.4s,   v13.4s
+         add             v10.4s,  v10.4s,  v14.4s
+@@ -142,20 +155,29 @@ function sgr_box3_vert_neon, export=1
+         add             v4.8h,   v2.8h,   v0.8h
+         add             v5.8h,   v3.8h,   v1.8h
+ 
+-        srshl           v16.4s,  v16.4s,  v7.4s
+-        srshl           v17.4s,  v17.4s,  v7.4s
+-        srshl           v18.4s,  v18.4s,  v7.4s
+-        srshl           v19.4s,  v19.4s,  v7.4s
+-        srshl           v9.8h,   v4.8h,   v6.8h
+-        srshl           v13.8h,  v5.8h,   v6.8h
++.if \bpc == 16
++        srshr           v16.4s,  v16.4s,  #4
++        srshr           v17.4s,  v17.4s,  #4
++        srshr           v18.4s,  v18.4s,  #4
++        srshr           v19.4s,  v19.4s,  #4
++        srshr           v9.8h,   v4.8h,   #2
++        srshr           v13.8h,  v5.8h,   #2
++.endif
+         mul             v16.4s,  v16.4s,  v31.4s // a * n
+         mul             v17.4s,  v17.4s,  v31.4s // a * n
+         mul             v18.4s,  v18.4s,  v31.4s // a * n
+         mul             v19.4s,  v19.4s,  v31.4s // a * n
++.if \bpc == 8
++        umull           v8.4s,   v4.4h,   v4.4h  // b * b
++        umull2          v9.4s,   v4.8h,   v4.8h  // b * b
++        umull           v12.4s,  v5.4h,   v5.4h  // b * b
++        umull2          v13.4s,  v5.8h,   v5.8h  // b * b
++.else
+         umull           v8.4s,   v9.4h,   v9.4h  // b * b
+         umull2          v9.4s,   v9.8h,   v9.8h  // b * b
+         umull           v12.4s,  v13.4h,  v13.4h // b * b
+         umull2          v13.4s,  v13.8h,  v13.8h // b * b
++.endif
+         uqsub           v16.4s,  v16.4s,  v8.4s  // imax(a * n - b * b, 0)
+         uqsub           v17.4s,  v17.4s,  v9.4s  // imax(a * n - b * b, 0)
+         uqsub           v18.4s,  v18.4s,  v12.4s // imax(a * n - b * b, 0)
+@@ -171,27 +193,30 @@ function sgr_box3_vert_neon, export=1
+         uqrshrn         v1.8b,   v16.8h,  #4     // imin(z, 255)
+         uqrshrn2        v1.16b,  v18.8h,  #4     // imin(z, 255)
+ 
+-        ld1             {v16.4s, v17.4s}, [x0], #32
++        ldp             q16, q17, [x0]
+         subs            w4,  w4,  #16
+ 
+         ushr            v0.16b,  v1.16b,  #3
+-        ld1             {v8.4s,  v9.4s}, [x5], #32
+-        tbl             v2.16b,  {v26.16b, v27.16b}, v0.16b // RangeMins
+-        tbl             v0.16b,  {v24.16b, v25.16b}, v0.16b // DiffMasks
++        ldp             q8,  q9,  [x5]
++        tbl             v2.16b,  {v26.16b, v27.16b}, v0.16b // DiffMasks
++        tbl             v0.16b,  {v24.16b, v25.16b}, v0.16b // RangeMins
+         tbl             v3.16b,  {v23.16b}, v1.16b          // RefLo
+         and             v1.16b,  v1.16b,   v22.16b
+-        ld1             {v12.4s, v13.4s}, [x6], #32
++        ldp             q12, q13, [x6]
+         ushl            v1.16b,  v2.16b,  v1.16b
+-        ld1             {v20.8h, v21.8h}, [x8], #32
++        ldp             q20, q21, [x8], #32
+         add             v3.16b,  v3.16b,  v0.16b
+         cnt             v1.16b,  v1.16b
+-        ld1             {v18.4s, v19.4s}, [x0], #32
++        ldp             q18, q19, [x0, #32]
++        add             x0,  x0,  #64
+         add             v3.16b,  v3.16b,  v1.16b
+-        ld1             {v10.4s, v11.4s}, [x5], #32
++        ldp             q10, q11, [x5, #32]
++        add             x5,  x5,  #64
+         uxtl            v0.8h,   v3.8b           // x
+         uxtl2           v1.8h,   v3.16b          // x
+ 
+-        ld1             {v14.4s, v15.4s}, [x6], #32
++        ldp             q14, q15, [x6, #32]
++        add             x6,  x6,  #64
+ 
+         umull           v2.4s,   v0.4h,   v4.4h // x * BB[i]
+         umull2          v3.4s,   v0.8h,   v4.8h // x * BB[i]
+@@ -201,34 +226,315 @@ function sgr_box3_vert_neon, export=1
+         mul             v3.4s,   v3.4s,  v30.4s // x * BB[i] * sgr_one_by_x
+         mul             v4.4s,   v4.4s,  v30.4s // x * BB[i] * sgr_one_by_x
+         mul             v5.4s,   v5.4s,  v30.4s // x * BB[i] * sgr_one_by_x
+-        st1             {v0.8h, v1.8h}, [x3], #32
+-        ld1             {v0.8h, v1.8h}, [x7], #32
++        stp             q0,  q1,  [x3], #32
++        ldp             q0,  q1,  [x7], #32
++.if \bpc == 8
++        rshrn           v2.4h,   v2.4s,  #12    // uint16_t AA[i] <= 65009
++        rshrn2          v2.8h,   v3.4s,  #12
++        rshrn           v3.4h,   v4.4s,  #12
++        rshrn2          v3.8h,   v5.4s,  #12
++        stp             q2,  q3,  [x2], #32
++.else
+         srshr           v2.4s,   v2.4s,  #12    // AA[i]
+-        srshr           v3.4s,   v3.4s,  #12    // AA[i]
+-        srshr           v4.4s,   v4.4s,  #12    // AA[i]
+-        srshr           v5.4s,   v5.4s,  #12    // AA[i]
+-
+-        st1             {v2.4s, v3.4s, v4.4s, v5.4s}, [x2], #64
++        srshr           v3.4s,   v3.4s,  #12
++        srshr           v4.4s,   v4.4s,  #12
++        srshr           v5.4s,   v5.4s,  #12
++        stp             q2,  q3,  [x2]
++        stp             q4,  q5,  [x2, #32]
++        add             x2,  x2,  #64
++.endif
+         b.gt            1b
++        b               9f
+ 
++.if \bpc == 16
++2:
++        ld1             {v2.8h,  v3.8h},   [x1], #32
++        add             v8.4s,   v8.4s,   v12.4s
++        add             v9.4s,   v9.4s,   v13.4s
++        add             v10.4s,  v10.4s,  v14.4s
++        add             v11.4s,  v11.4s,  v15.4s
++        add             v0.8h,   v0.8h,   v20.8h
++        add             v1.8h,   v1.8h,   v21.8h
++        add             v16.4s,  v16.4s,  v8.4s
++        add             v17.4s,  v17.4s,  v9.4s
++        add             v18.4s,  v18.4s,  v10.4s
++        add             v19.4s,  v19.4s,  v11.4s
++        add             v4.8h,   v2.8h,   v0.8h
++        add             v5.8h,   v3.8h,   v1.8h
++        srshl           v16.4s,  v16.4s,  v7.4s
++        srshl           v17.4s,  v17.4s,  v7.4s
++        srshl           v18.4s,  v18.4s,  v7.4s
++        srshl           v19.4s,  v19.4s,  v7.4s
++        srshl           v9.8h,   v4.8h,   v6.8h
++        srshl           v13.8h,  v5.8h,   v6.8h
++        mul             v16.4s,  v16.4s,  v31.4s
++        mul             v17.4s,  v17.4s,  v31.4s
++        mul             v18.4s,  v18.4s,  v31.4s
++        mul             v19.4s,  v19.4s,  v31.4s
++        umull           v8.4s,   v9.4h,   v9.4h
++        umull2          v9.4s,   v9.8h,   v9.8h
++        umull           v12.4s,  v13.4h,  v13.4h
++        umull2          v13.4s,  v13.8h,  v13.8h
++        uqsub           v16.4s,  v16.4s,  v8.4s
++        uqsub           v17.4s,  v17.4s,  v9.4s
++        uqsub           v18.4s,  v18.4s,  v12.4s
++        uqsub           v19.4s,  v19.4s,  v13.4s
++        mul             v16.4s,  v16.4s,  v28.4s
++        mul             v17.4s,  v17.4s,  v28.4s
++        mul             v18.4s,  v18.4s,  v28.4s
++        mul             v19.4s,  v19.4s,  v28.4s
++        uqshrn          v16.4h,  v16.4s,  #16
++        uqshrn2         v16.8h,  v17.4s,  #16
++        uqshrn          v18.4h,  v18.4s,  #16
++        uqshrn2         v18.8h,  v19.4s,  #16
++        uqrshrn         v1.8b,   v16.8h,  #4
++        uqrshrn2        v1.16b,  v18.8h,  #4
++        ld1             {v16.4s, v17.4s}, [x0], #32
++        subs            w4,  w4,  #16
++        ushr            v0.16b,  v1.16b,  #3
++        ld1             {v8.4s,  v9.4s}, [x5], #32
++        tbl             v2.16b,  {v26.16b, v27.16b}, v0.16b
++        tbl             v0.16b,  {v24.16b, v25.16b}, v0.16b
++        tbl             v3.16b,  {v23.16b}, v1.16b
++        and             v1.16b,  v1.16b,   v22.16b
++        ld1             {v12.4s, v13.4s}, [x6], #32
++        ushl            v1.16b,  v2.16b,  v1.16b
++        ld1             {v20.8h, v21.8h}, [x8], #32
++        add             v3.16b,  v3.16b,  v0.16b
++        cnt             v1.16b,  v1.16b
++        ld1             {v18.4s, v19.4s}, [x0], #32
++        add             v3.16b,  v3.16b,  v1.16b
++        ld1             {v10.4s, v11.4s}, [x5], #32
++        uxtl            v0.8h,   v3.8b
++        uxtl2           v1.8h,   v3.16b
++        ld1             {v14.4s, v15.4s}, [x6], #32
++        umull           v2.4s,   v0.4h,   v4.4h
++        umull2          v3.4s,   v0.8h,   v4.8h
++        umull           v4.4s,   v1.4h,   v5.4h
++        umull2          v5.4s,   v1.8h,   v5.8h
++        mul             v2.4s,   v2.4s,  v30.4s
++        mul             v3.4s,   v3.4s,  v30.4s
++        mul             v4.4s,   v4.4s,  v30.4s
++        mul             v5.4s,   v5.4s,  v30.4s
++        st1             {v0.8h, v1.8h}, [x3], #32
++        ld1             {v0.8h, v1.8h}, [x7], #32
++        srshr           v2.4s,   v2.4s,  #12
++        srshr           v3.4s,   v3.4s,  #12
++        srshr           v4.4s,   v4.4s,  #12
++        srshr           v5.4s,   v5.4s,  #12
++        st1             {v2.4s, v3.4s, v4.4s, v5.4s}, [x2], #64
++        b.gt            2b
++.endif
++9:
+         ldp             d14, d15, [sp, #0x30]
+         ldp             d12, d13, [sp, #0x20]
+         ldp             d10, d11, [sp, #0x10]
+         ldp             d8,  d9,  [sp], 0x40
+         ret
+ endfunc
++.endm
++
++sgr_box3_vert_impl 16,
++sgr_box3_vert_impl 8, _8bpc
++
++// Helper macro: compute 16 raw (AA, BB) outputs for sgr_box5_vert.
++// Preserves v6, v7, v10, v11, v14, v15, v20..v31.
++// Outputs: BB in (v0.8h, v1.8h); AA in (v2.8h, v3.8h) for bpc=8, (v2..v5 .4s) for bpc=16.
++.macro sgr_box5_compute_raw bpc
++        // Sum 5 rows of sumsq (16px = 4x 4s) using aligned ldp pairs
++        ldp             q16, q17, [x5]
++        ldp             q18, q19, [x5, #32]
++        add             x5,  x5,  #64
++        ldp             q8,  q9,  [x6]
++        ldp             q12, q13, [x6, #32]
++        add             x6,  x6,  #64
++        add             v16.4s,  v16.4s,  v8.4s
++        add             v17.4s,  v17.4s,  v9.4s
++        add             v18.4s,  v18.4s,  v12.4s
++        add             v19.4s,  v19.4s,  v13.4s
++        ldp             q8,  q9,  [x7]
++        ldp             q12, q13, [x7, #32]
++        add             x7,  x7,  #64
++        add             v16.4s,  v16.4s,  v8.4s
++        add             v17.4s,  v17.4s,  v9.4s
++        add             v18.4s,  v18.4s,  v12.4s
++        add             v19.4s,  v19.4s,  v13.4s
++        ldp             q8,  q9,  [x8]
++        ldp             q12, q13, [x8, #32]
++        add             x8,  x8,  #64
++        add             v16.4s,  v16.4s,  v8.4s
++        add             v17.4s,  v17.4s,  v9.4s
++        add             v18.4s,  v18.4s,  v12.4s
++        add             v19.4s,  v19.4s,  v13.4s
++        ldp             q8,  q9,  [x0]
++        ldp             q12, q13, [x0, #32]
++        add             x0,  x0,  #64
++        add             v16.4s,  v16.4s,  v8.4s
++        add             v17.4s,  v17.4s,  v9.4s
++        add             v18.4s,  v18.4s,  v12.4s
++        add             v19.4s,  v19.4s,  v13.4s
++
++        // Sum 5 rows of sum (16px = 2x 8h)
++        ldp             q4,  q5,  [x9],  #32
++        ldp             q0,  q1,  [x10], #32
++        ldp             q2,  q3,  [x11], #32
++        add             v4.8h,   v4.8h,   v0.8h
++        add             v5.8h,   v5.8h,   v1.8h
++        ldp             q0,  q1,  [x12], #32
++        add             v2.8h,   v2.8h,   v0.8h
++        add             v3.8h,   v3.8h,   v1.8h
++        ldp             q0,  q1,  [x1],  #32
++        add             v4.8h,   v4.8h,   v2.8h
++        add             v5.8h,   v5.8h,   v3.8h
++        add             v4.8h,   v4.8h,   v0.8h
++        add             v5.8h,   v5.8h,   v1.8h
++
++.if \bpc == 16
++        srshr           v16.4s,  v16.4s,  #4
++        srshr           v17.4s,  v17.4s,  #4
++        srshr           v18.4s,  v18.4s,  #4
++        srshr           v19.4s,  v19.4s,  #4
++        srshr           v8.8h,   v4.8h,   #2
++        srshr           v12.8h,  v5.8h,   #2
++.endif
++        mul             v16.4s,  v16.4s,  v31.4s // a * 25
++        mul             v17.4s,  v17.4s,  v31.4s
++        mul             v18.4s,  v18.4s,  v31.4s
++        mul             v19.4s,  v19.4s,  v31.4s
++.if \bpc == 8
++        umull           v9.4s,   v4.4h,   v4.4h  // b * b
++        umull2          v8.4s,   v4.8h,   v4.8h
++        umull           v13.4s,  v5.4h,   v5.4h
++        umull2          v12.4s,  v5.8h,   v5.8h
++.else
++        umull           v9.4s,   v8.4h,   v8.4h
++        umull2          v8.4s,   v8.8h,   v8.8h
++        umull           v13.4s,  v12.4h,  v12.4h
++        umull2          v12.4s,  v12.8h,  v12.8h
++.endif
++        uqsub           v16.4s,  v16.4s,  v9.4s
++        uqsub           v17.4s,  v17.4s,  v8.4s
++        uqsub           v18.4s,  v18.4s,  v13.4s
++        uqsub           v19.4s,  v19.4s,  v12.4s
++        mul             v16.4s,  v16.4s,  v28.4s // p * s
++        mul             v17.4s,  v17.4s,  v28.4s
++        mul             v18.4s,  v18.4s,  v28.4s
++        mul             v19.4s,  v19.4s,  v28.4s
++        uqshrn          v16.4h,  v16.4s,  #16
++        uqshrn2         v16.8h,  v17.4s,  #16
++        uqshrn          v18.4h,  v18.4s,  #16
++        uqshrn2         v18.8h,  v19.4s,  #16
++        uqrshrn         v1.8b,   v16.8h,  #4     // imin(z, 255)
++        uqrshrn2        v1.16b,  v18.8h,  #4
+ 
+-// void dav1d_sgr_box5_vert_neon(int32_t **sumsq, int16_t **sum,
+-//                               int32_t *AA, int16_t *BB,
+-//                               const int w, const int s,
+-//                               const int bitdepth_max);
+-function sgr_box5_vert_neon, export=1
+-        stp             d8,  d9,  [sp, #-0x30]!
++        ushr            v0.16b,  v1.16b,  #3
++        tbl             v2.16b,  {v26.16b, v27.16b}, v0.16b // DiffMasks
++        tbl             v0.16b,  {v24.16b, v25.16b}, v0.16b // RangeMins
++        tbl             v3.16b,  {v23.16b}, v1.16b          // RefLo
++        and             v1.16b,  v1.16b,   v22.16b
++        ushl            v1.16b,  v2.16b,  v1.16b
++        add             v3.16b,  v3.16b,  v0.16b
++        cnt             v1.16b,  v1.16b
++        add             v3.16b,  v3.16b,  v1.16b
++        uxtl            v0.8h,   v3.8b           // BB[0..7] = x[0..7]
++        uxtl2           v1.8h,   v3.16b          // BB[8..15] = x[8..15]
++
++        mul             v8.8h,   v0.8h,   v30.8h // x * 164 <= 41820
++        mul             v9.8h,   v1.8h,   v30.8h
++        umull           v2.4s,   v8.4h,   v4.4h  // (x * 164) * sum
++        umull2          v3.4s,   v8.8h,   v4.8h
++        umull           v4.4s,   v9.4h,   v5.4h
++        umull2          v5.4s,   v9.8h,   v5.8h
++.if \bpc == 8
++        rshrn           v2.4h,   v2.4s,  #12     // uint16_t AA[0..7]
++        rshrn2          v2.8h,   v3.4s,  #12
++        rshrn           v3.4h,   v4.4s,  #12     // uint16_t AA[8..15]
++        rshrn2          v3.8h,   v5.4s,  #12
++.else
++        srshr           v2.4s,   v2.4s,  #12     // int32_t AA[0..15]
++        srshr           v3.4s,   v3.4s,  #12
++        srshr           v4.4s,   v4.4s,  #12
++        srshr           v5.4s,   v5.4s,  #12
++.endif
++.endm
++
++// Helper macro: apply horizontal [5, 6, 5] filter to (AA_prev, BB_prev) using
++// 2 lookahead elements from (AA_cur, BB_cur) and store 16 outputs to [x2], [x3].
++// Preserves v0..v5 (AA_cur, BB_cur).
++.macro sgr_box5_emit_h5 bpc
++        // H_B5 = 5*(BB[i] + BB[i+2]) + 6*BB[i+1]
++        ext             v8.16b,  v20.16b, v21.16b, #2
++        ext             v9.16b,  v20.16b, v21.16b, #4
++        ext             v12.16b, v21.16b, v0.16b,  #2
++        ext             v13.16b, v21.16b, v0.16b,  #4
++        add             v9.8h,   v20.8h,  v9.8h
++        add             v13.8h,  v21.8h,  v13.8h
++        mul             v9.8h,   v9.8h,   v14.8h // * 5
++        mul             v13.8h,  v13.8h,  v14.8h
++        mla             v9.8h,   v8.8h,   v15.8h // + 6 * mid
++        mla             v13.8h,  v12.8h,  v15.8h
++        stp             q9,  q13, [x3], #32
++
++.if \bpc == 8
++        // H_A5 (from uint16_t AA_prev in v6, v7 + lookahead v2) -> int32_t
++        ext             v8.16b,  v6.16b,  v7.16b,  #2
++        ext             v9.16b,  v6.16b,  v7.16b,  #4
++        ext             v12.16b, v7.16b,  v2.16b,  #2
++        ext             v13.16b, v7.16b,  v2.16b,  #4
++        uaddl           v16.4s,  v6.4h,   v9.4h
++        uaddl2          v17.4s,  v6.8h,   v9.8h
++        uaddl           v18.4s,  v7.4h,   v13.4h
++        uaddl2          v19.4s,  v7.8h,   v13.8h
++        umull           v9.4s,   v8.4h,   v15.4h // 6 * mid
++        umull2          v8.4s,   v8.8h,   v15.8h
++        umull           v13.4s,  v12.4h,  v15.4h
++        umull2          v12.4s,  v12.8h,  v15.8h
++        mla             v9.4s,   v16.4s,  v29.4s // + 5 * corners
++        mla             v8.4s,   v17.4s,  v29.4s
++        mla             v13.4s,  v18.4s,  v29.4s
++        mla             v12.4s,  v19.4s,  v29.4s
++        stp             q9,  q8,  [x2]
++        stp             q13, q12, [x2, #32]
++        add             x2,  x2,  #64
++.else
++        // H_A5 (from int32_t AA_prev in v6, v7, v10, v11 + lookahead v2) -> int32_t
++        movi            v16.4s,  #6
++        ext             v8.16b,  v6.16b,  v7.16b,  #4
++        ext             v9.16b,  v6.16b,  v7.16b,  #8
++        ext             v12.16b, v7.16b,  v10.16b, #4
++        ext             v13.16b, v7.16b,  v10.16b, #8
++        add             v9.4s,   v6.4s,   v9.4s
++        add             v13.4s,  v7.4s,   v13.4s
++        mul             v9.4s,   v9.4s,   v29.4s // * 5
++        mul             v13.4s,  v13.4s,  v29.4s
++        mla             v9.4s,   v8.4s,   v16.4s // + 6 * mid
++        mla             v13.4s,  v12.4s,  v16.4s
++        stp             q9,  q13, [x2]
++
++        ext             v8.16b,  v10.16b, v11.16b, #4
++        ext             v9.16b,  v10.16b, v11.16b, #8
++        ext             v12.16b, v11.16b, v2.16b,  #4
++        ext             v13.16b, v11.16b, v2.16b,  #8
++        add             v9.4s,   v10.4s,  v9.4s
++        add             v13.4s,  v11.4s,  v13.4s
++        mul             v9.4s,   v9.4s,   v29.4s
++        mul             v13.4s,  v13.4s,  v29.4s
++        mla             v9.4s,   v8.4s,   v16.4s
++        mla             v13.4s,  v12.4s,  v16.4s
++        stp             q9,  q13, [x2, #32]
++        add             x2,  x2,  #64
++.endif
++.endm
++
++// 16px-wide sgr_box5_vert fused with horizontal [5, 6, 5] filter (H_A5, H_B5).
++// Eliminates redundant 2x horizontal filtering in sgr_finish_weighted2 & mix!
++.macro sgr_box5_vert_impl bpc, suffix
++function sgr_box5_vert\suffix\()_neon, export=1
++        stp             d8,  d9,  [sp, #-0x40]!
+         stp             d10, d11, [sp, #0x10]
+         stp             d12, d13, [sp, #0x20]
++        stp             d14, d15, [sp, #0x30]
+ 
+-        add             w4,  w4,  #2
+-        clz             w15, w6        // bitdepth_max
+         dup             v28.4s,   w5   // strength
+ 
+         ldp             x5,  x6,  [x0]
+@@ -238,97 +544,57 @@ function sgr_box5_vert_neon, export=1
+         ldp             x11, x12, [x1, #16]
+         ldr             x1,       [x1, #32]
+ 
+-        movi            v31.4s,   #25   // n
+-
+-        sub             w15, w15, #24  // -bitdepth_min_8
++        movi            v31.4s,   #25  // n
+         movrel          x13, x_by_x_tables
+-        movi            v30.4s,  #164
+-        ld1             {v24.16b, v25.16b, v26.16b, v27.16b}, [x13] // RangeMins, DiffMasks
+-        dup             v6.8h,   w15  // -bitdepth_min_8
+-        movi            v19.8b,  #0x7
+-        ldr             q18, [x13, #64] // RefLo
+-        saddl           v7.4s,   v6.4h,   v6.4h  // -2*bitdepth_min_8
+-
+-        ld1             {v8.4s,  v9.4s},  [x5], #32
+-        ld1             {v10.4s, v11.4s}, [x6], #32
+-        ld1             {v12.4s, v13.4s}, [x7], #32
+-        ld1             {v16.4s, v17.4s}, [x8], #32
+-        ld1             {v20.8h},         [x9], #16
+-        ld1             {v21.8h},         [x10], #16
+-        ld1             {v22.8h},         [x11], #16
+-        ld1             {v23.8h},         [x12], #16
+-        ld1             {v0.4s,  v1.4s},  [x0], #32
+-        ld1             {v2.8h},          [x1], #16
++        mov             w14, #164
++        dup             v30.8h,   w14  // one_by_x = 164
++        ld1             {v24.16b, v25.16b, v26.16b, v27.16b}, [x13]
++        movi            v22.16b, #0x7
++        ldr             q23, [x13, #64] // RefLo
++        movi            v14.8h,  #5
++        movi            v15.8h,  #6
++        movi            v29.4s,  #5
++
++        // Prologue: compute raw [0..15] into prev
++        sgr_box5_compute_raw \bpc
++        mov             v20.16b, v0.16b
++        mov             v21.16b, v1.16b
++        mov             v6.16b,  v2.16b
++        mov             v7.16b,  v3.16b
++.if \bpc == 16
++        mov             v10.16b, v4.16b
++        mov             v11.16b, v5.16b
++.endif
++        cmp             w4,  #14
++        b.le            5f
+ 
+ 1:
+-        add             v8.4s,   v8.4s,   v10.4s
+-        add             v9.4s,   v9.4s,   v11.4s
+-        add             v12.4s,  v12.4s,  v16.4s
+-        add             v13.4s,  v13.4s,  v17.4s
+-
+-        add             v20.8h,  v20.8h,  v21.8h
+-        add             v22.8h,  v22.8h,  v23.8h
+-
+-        add             v0.4s,   v0.4s,   v8.4s
+-        add             v1.4s,   v1.4s,   v9.4s
+-        add             v2.8h,   v2.8h,   v20.8h
+-
+-        add             v0.4s,   v0.4s,   v12.4s
+-        add             v1.4s,   v1.4s,   v13.4s
+-        add             v2.8h,   v2.8h,   v22.8h
+-
+-        subs            w4,  w4,  #8
+-
+-        srshl           v0.4s,   v0.4s,   v7.4s
+-        srshl           v1.4s,   v1.4s,   v7.4s
+-        srshl           v4.8h,   v2.8h,   v6.8h
+-        mul             v0.4s,   v0.4s,   v31.4s // a * n
+-        mul             v1.4s,   v1.4s,   v31.4s // a * n
+-        umull           v3.4s,   v4.4h,   v4.4h  // b * b
+-        umull2          v4.4s,   v4.8h,   v4.8h  // b * b
+-        uqsub           v0.4s,   v0.4s,   v3.4s  // imax(a * n - b * b, 0)
+-        uqsub           v1.4s,   v1.4s,   v4.4s  // imax(a * n - b * b, 0)
+-        mul             v0.4s,   v0.4s,   v28.4s // p * s
+-        mul             v1.4s,   v1.4s,   v28.4s // p * s
+-        ld1             {v8.4s,  v9.4s},  [x5], #32
+-        uqshrn          v0.4h,   v0.4s,   #16
+-        uqshrn2         v0.8h,   v1.4s,   #16
+-        ld1             {v10.4s, v11.4s}, [x6], #32
+-        uqrshrn         v0.8b,   v0.8h,   #4     // imin(z, 255)
+-
+-        ld1             {v12.4s, v13.4s}, [x7], #32
+-
+-        ushr            v1.8b,   v0.8b,  #3
+-        ld1             {v16.4s, v17.4s}, [x8], #32
+-        tbl             v5.8b,   {v26.16b, v27.16b}, v1.8b // RangeMins
+-        tbl             v1.8b,   {v24.16b, v25.16b}, v1.8b // DiffMasks
+-        tbl             v4.8b,   {v18.16b}, v0.8b          // RefLo
+-        and             v0.8b,   v0.8b,  v19.8b
+-        ld1             {v20.8h},         [x9], #16
+-        ushl            v5.8b,   v5.8b,  v0.8b
+-        add             v4.8b,   v4.8b,  v1.8b
+-        ld1             {v21.8h},         [x10], #16
+-        cnt             v5.8b,   v5.8b
+-        ld1             {v22.8h},         [x11], #16
+-        add             v5.8b,   v4.8b,  v5.8b
+-        ld1             {v23.8h},         [x12], #16
+-        uxtl            v5.8h,   v5.8b           // x
+-
+-        ld1             {v0.4s,  v1.4s},  [x0], #32
+-        umull           v3.4s,   v5.4h,   v2.4h  // x * BB[i]
+-        umull2          v4.4s,   v5.8h,   v2.8h  // x * BB[i]
+-        mul             v3.4s,   v3.4s,   v30.4s // x * BB[i] * sgr_one_by_x
+-        mul             v4.4s,   v4.4s,   v30.4s // x * BB[i] * sgr_one_by_x
+-        srshr           v3.4s,   v3.4s,   #12    // AA[i]
+-        srshr           v4.4s,   v4.4s,   #12    // AA[i]
+-        ld1             {v2.8h},          [x1], #16
+-
+-        st1             {v3.4s, v4.4s}, [x2], #32
+-        st1             {v5.8h}, [x3], #16
++        sgr_box5_compute_raw \bpc
++        sgr_box5_emit_h5 \bpc
++        mov             v20.16b, v0.16b
++        mov             v21.16b, v1.16b
++        mov             v6.16b,  v2.16b
++        mov             v7.16b,  v3.16b
++.if \bpc == 16
++        mov             v10.16b, v4.16b
++        mov             v11.16b, v5.16b
++.endif
++        subs            w4,  w4,  #16
++        b.le            9f
++        cmp             w4,  #14
+         b.gt            1b
+ 
++5:
++        sgr_box5_emit_h5 \bpc
++
++9:
++        ldp             d14, d15, [sp, #0x30]
+         ldp             d12, d13, [sp, #0x20]
+         ldp             d10, d11, [sp, #0x10]
+-        ldp             d8,  d9,  [sp], 0x30
++        ldp             d8,  d9,  [sp], 0x40
+         ret
+ endfunc
++.endm
++
++sgr_box5_vert_impl 16,
++sgr_box5_vert_impl 8, _8bpc
+diff --git a/src/arm/64/looprestoration_tmpl.S b/src/arm/64/looprestoration_tmpl.S
+index 96c60f7..f0d16f6 100644
+--- a/src/arm/64/looprestoration_tmpl.S
++++ b/src/arm/64/looprestoration_tmpl.S
+@@ -214,9 +214,9 @@ function sgr_finish_filter1_2rows_\bpc\()bpc_neon, export=1
+ endfunc
+ 
+ // void dav1d_sgr_finish_weighted1_Xbpc_neon(pixel *dst,
+-//                                           const int32_t **a, const int16_t **b,
+-//                                           const int w, const int w1,
+-//                                           const int bitdepth_max);
++//                                           const sgr_a_t **a, const int16_t **b,
++//                                           const int w, const int w1
++//                                           [, const int bitdepth_max]);
+ function sgr_finish_weighted1_\bpc\()bpc_neon, export=1
+         ldp             x7,  x8,  [x1]
+         ldr             x1,       [x1, #16]
+@@ -224,114 +224,135 @@ function sgr_finish_weighted1_\bpc\()bpc_neon, export=1
+         ldr             x2,       [x2, #16]
+ 
+         dup             v31.8h, w4
++.if \bpc == 16
+         dup             v30.8h, w5
+-
++.endif
+         movi            v6.8h,  #3
+         movi            v7.4s,  #3
++
+ 1:
+-        ld1             {v0.8h, v1.8h}, [x9],  #32
+-        ld1             {v2.8h, v3.8h}, [x10], #32
+-        ld1             {v4.8h, v5.8h}, [x2],  #32
+-        ld1             {v16.4s, v17.4s, v18.4s}, [x7], #48
+-        ld1             {v19.4s, v20.4s, v21.4s}, [x8], #48
+-        ld1             {v22.4s, v23.4s, v24.4s}, [x1], #48
++        // Load B (3 rows x 3 offsets, zero ext via unaligned ldur q)
++        ldr             q0,  [x9]
++        ldur            q1,  [x9,  #2]
++        ldur            q2,  [x9,  #4]
++        ldr             q3,  [x10]
++        ldur            q4,  [x10, #2]
++        ldur            q5,  [x10, #4]
++        ldr             q16, [x2]
++        ldur            q17, [x2,  #2]
++        ldur            q18, [x2,  #4]
++        add             x9,  x9,  #16
++        add             x10, x10, #16
++        add             x2,  x2,  #16
++
++        add             v0.8h,   v0.8h,   v2.8h       // B[0][0] + B[0][2]
++        add             v16.8h,  v16.8h,  v18.8h      // B[2][0] + B[2][2]
++        add             v1.8h,   v1.8h,   v3.8h       // B[0][1] + B[1][0]
++        add             v4.8h,   v4.8h,   v5.8h       // B[1][1] + B[1][2]
++        add             v0.8h,   v0.8h,   v16.8h      // corners
++        add             v1.8h,   v1.8h,   v17.8h      // + B[2][1]
++        add             v1.8h,   v1.8h,   v4.8h       // mid
++        shl             v2.8h,   v1.8h,   #2
++        mla             v2.8h,   v0.8h,   v6.8h       // a = 4*mid + 3*corners
+ 
+-2:
+-        ext             v25.16b, v0.16b,  v1.16b, #2  // -stride
+-        ext             v26.16b, v2.16b,  v3.16b, #2  // 0
+-        ext             v27.16b, v4.16b,  v5.16b, #2  // +stride
+-        ext             v28.16b, v0.16b,  v1.16b, #4  // +1-stride
+-        ext             v29.16b, v2.16b,  v3.16b, #4  // +1
+-        add             v2.8h,   v2.8h,   v25.8h      // -1, -stride
+-        ext             v25.16b, v4.16b,  v5.16b, #4  // +1+stride
+-        add             v26.8h,  v26.8h,  v27.8h      // 0, +stride
+-        add             v0.8h,   v0.8h,   v28.8h      // -1-stride, +1-stride
+-        add             v2.8h,   v2.8h,   v26.8h
+-        add             v4.8h,   v4.8h,   v25.8h      // -1+stride, +1+stride
+-        add             v2.8h,   v2.8h,   v29.8h      // +1
+-        add             v0.8h,   v0.8h,   v4.8h
+-
+-        ext             v25.16b, v16.16b, v17.16b, #4 // -stride
+-        ext             v26.16b, v17.16b, v18.16b, #4
+-        shl             v2.8h,   v2.8h,   #2
+-        ext             v27.16b, v16.16b, v17.16b, #8 // +1-stride
+-        ext             v28.16b, v17.16b, v18.16b, #8
+-        ext             v29.16b, v19.16b, v20.16b, #4 // 0
+-        ext             v4.16b,  v20.16b, v21.16b, #4
+-        mla             v2.8h,   v0.8h,   v6.8h       // * 3 -> a
+-        add             v25.4s,  v25.4s,  v19.4s      // -stride, -1
+-        add             v26.4s,  v26.4s,  v20.4s
+-        add             v16.4s,  v16.4s,  v27.4s      // -1-stride, +1-stride
+-        add             v17.4s,  v17.4s,  v28.4s
+-        ext             v27.16b, v19.16b, v20.16b, #8 // +1
+-        ext             v28.16b, v20.16b, v21.16b, #8
+-        add             v16.4s,  v16.4s,  v22.4s      // -1+stride
+-        add             v17.4s,  v17.4s,  v23.4s
+-        add             v29.4s,  v29.4s,  v27.4s      // 0, +1
+-        add             v4.4s,   v4.4s,   v28.4s
+-        add             v25.4s,  v25.4s,  v29.4s
+-        add             v26.4s,  v26.4s,  v4.4s
+-        ext             v27.16b, v22.16b, v23.16b, #4 // +stride
+-        ext             v28.16b, v23.16b, v24.16b, #4
+-        ext             v29.16b, v22.16b, v23.16b, #8 // +1+stride
+-        ext             v4.16b,  v23.16b, v24.16b, #8
+ .if \bpc == 8
+-        ld1             {v19.8b}, [x0]                // src
++        // Load uint16_t A (3 rows x 3 offsets, direct widening uaddl/uaddw)
++        ldr             q0,  [x7]
++        ldur            q1,  [x7,  #2]
++        ldur            q3,  [x7,  #4]
++        ldr             q4,  [x8]
++        ldur            q5,  [x8,  #2]
++        ldur            q16, [x8,  #4]
++        ldr             q17, [x1]
++        ldur            q18, [x1,  #2]
++        ldur            q20, [x1,  #4]
++        ldr             d19, [x0]                     // src
++        add             x7,  x7,  #16
++        add             x8,  x8,  #16
++        add             x1,  x1,  #16
++
++        uaddl           v21.4s,  v0.4h,   v3.4h       // A[0][0] + A[0][2]
++        uaddl2          v22.4s,  v0.8h,   v3.8h
++        uaddl           v25.4s,  v1.4h,   v4.4h       // A[0][1] + A[1][0]
++        uaddl2          v26.4s,  v1.8h,   v4.8h
++        uaddw           v21.4s,  v21.4s,  v17.4h      // + A[2][0]
++        uaddw2          v22.4s,  v22.4s,  v17.8h
++        uaddw           v25.4s,  v25.4s,  v5.4h       // + A[1][1]
++        uaddw2          v26.4s,  v26.4s,  v5.8h
++        uaddw           v21.4s,  v21.4s,  v20.4h      // + A[2][2] = corners
++        uaddw2          v22.4s,  v22.4s,  v20.8h
++        uaddw           v25.4s,  v25.4s,  v16.4h      // + A[1][2]
++        uaddw2          v26.4s,  v26.4s,  v16.8h
++        uaddw           v25.4s,  v25.4s,  v18.4h      // + A[2][1] = mid
++        uaddw2          v26.4s,  v26.4s,  v18.8h
++        uxtl            v19.8h,  v19.8b               // src
++        shl             v25.4s,  v25.4s,  #2
++        shl             v26.4s,  v26.4s,  #2
++        mla             v25.4s,  v21.4s,  v7.4s       // b
++        mla             v26.4s,  v22.4s,  v7.4s
+ .else
+-        ld1             {v19.8h}, [x0]                // src
+-.endif
+-        add             v25.4s,  v25.4s,  v27.4s      // +stride
+-        add             v26.4s,  v26.4s,  v28.4s
+-        add             v16.4s,  v16.4s,  v29.4s      // +1+stride
+-        add             v17.4s,  v17.4s,  v4.4s
++        // Load int32_t A (3 rows x 3 offsets, zero ext)
++        ldp             q0,  q1,  [x7]
++        ldur            q3,  [x7,  #4]
++        ldur            q4,  [x7,  #20]
++        ldur            q5,  [x7,  #8]
++        ldur            q16, [x7,  #24]
++        ldp             q17, q18, [x8]
++        ldur            q20, [x8,  #4]
++        ldur            q21, [x8,  #20]
++        ldur            q22, [x8,  #8]
++        ldur            q23, [x8,  #24]
++        add             x7,  x7,  #32
++        add             x8,  x8,  #32
++
++        add             v0.4s,   v0.4s,   v5.4s       // A[0][0] + A[0][2]
++        add             v1.4s,   v1.4s,   v16.4s
++        add             v25.4s,  v3.4s,   v17.4s      // A[0][1] + A[1][0]
++        add             v26.4s,  v4.4s,   v18.4s
++        add             v20.4s,  v20.4s,  v22.4s      // A[1][1] + A[1][2]
++        add             v21.4s,  v21.4s,  v23.4s
++        ldp             q17, q18, [x1]
++        ldur            q22, [x1,  #4]
++        ldur            q23, [x1,  #20]
++        ldur            q24, [x1,  #8]
++        ldur            q27, [x1,  #24]
++        ldr             q19, [x0]                     // src
++        add             x1,  x1,  #32
++
++        add             v0.4s,   v0.4s,   v17.4s      // + A[2][0]
++        add             v1.4s,   v1.4s,   v18.4s
++        add             v25.4s,  v25.4s,  v20.4s
++        add             v26.4s,  v26.4s,  v21.4s
++        add             v0.4s,   v0.4s,   v24.4s      // + A[2][2] = corners
++        add             v1.4s,   v1.4s,   v27.4s
++        add             v25.4s,  v25.4s,  v22.4s      // + A[2][1] = mid
++        add             v26.4s,  v26.4s,  v23.4s
+         shl             v25.4s,  v25.4s,  #2
+         shl             v26.4s,  v26.4s,  #2
+-        mla             v25.4s,  v16.4s,  v7.4s       // * 3 -> b
+-        mla             v26.4s,  v17.4s,  v7.4s
+-.if \bpc == 8
+-        uxtl            v19.8h,  v19.8b               // src
++        mla             v25.4s,  v0.4s,   v7.4s       // b
++        mla             v26.4s,  v1.4s,   v7.4s
+ .endif
+-        mov             v0.16b,  v1.16b
++
+         umlsl           v25.4s,  v2.4h,   v19.4h      // b - a * src
+         umlsl2          v26.4s,  v2.8h,   v19.8h
+-        mov             v2.16b,  v3.16b
+         rshrn           v25.4h,  v25.4s,  #9
+         rshrn2          v25.8h,  v26.4s,  #9
+ 
+         subs            w3,  w3,  #8
+ 
+-        // weighted1
+-        mov             v4.16b,  v5.16b
+-
+-        ld1             {v1.8h}, [x9],  #16
+-        ld1             {v3.8h}, [x10], #16
+-        smull           v26.4s,  v25.4h,  v31.4h // v = t1 * w1
++        smull           v26.4s,  v25.4h,  v31.4h      // v = t1 * w1
+         smull2          v27.4s,  v25.8h,  v31.8h
+-        ld1             {v5.8h}, [x2],  #16
+         rshrn           v26.4h,  v26.4s,  #11
+         rshrn2          v26.8h,  v27.4s,  #11
+         usqadd          v19.8h,  v26.8h
+ .if \bpc == 8
+-        mov             v16.16b, v18.16b
+         sqxtun          v26.8b,  v19.8h
+-        mov             v19.16b, v21.16b
+-        mov             v22.16b, v24.16b
+-        st1             {v26.8b}, [x0], #8
++        str             d26, [x0], #8
+ .else
+-        mov             v16.16b, v18.16b
+         umin            v26.8h,  v19.8h,  v30.8h
+-        mov             v19.16b, v21.16b
+-        mov             v22.16b, v24.16b
+-        st1             {v26.8h}, [x0], #16
++        str             q26, [x0], #16
+ .endif
+-
+-        b.le            3f
+-        ld1             {v17.4s, v18.4s}, [x7], #32
+-        ld1             {v20.4s, v21.4s}, [x8], #32
+-        ld1             {v23.4s, v24.4s}, [x1], #32
+-        b               2b
+-
+-3:
++        b.gt            1b
+         ret
+ endfunc
+ 
+@@ -451,141 +472,451 @@ function sgr_finish_filter2_2rows_\bpc\()bpc_neon, export=1
+ endfunc
+ 
+ // void dav1d_sgr_finish_weighted2_Xbpc_neon(pixel *dst, const ptrdiff_t stride,
+-//                                           const int32_t **a,
+-//                                           const int16_t **b,
++//                                           const int32_t **ha,
++//                                           const int16_t **hb,
+ //                                           const int w, const int h,
+-//                                           const int w1,
+-//                                           const int bitdepth_max);
++//                                           const int w1
++//                                           [, const int bitdepth_max]);
++// Consumes pre-filtered H_A5/H_B5 from sgr_box5_vert: zero ext, zero mul*5/mla*6, 16px-wide!
+ function sgr_finish_weighted2_\bpc\()bpc_neon, export=1
+-        stp             d8,  d9,  [sp, #-0x30]!
+-        str             d10,      [sp, #0x10]
+-        stp             d14, d15, [sp, #0x20]
++        sub             sp,  sp,  #32
++        stp             xzr, xzr, [sp]
++        stp             xzr, xzr, [sp, #16]
+ 
+-        dup             v14.8h, w6
+-        dup             v15.8h, w7
++        dup             v31.8h, w6
++.if \bpc == 16
++        dup             v30.8h, w7
++.endif
+ 
+-        ldp             x2,  x7,  [x2]
+-        ldp             x3,  x8,  [x3]
++        ldp             x2,  x7,  [x2]                // H_A5[0], H_A5[1]
++        ldp             x3,  x8,  [x3]                // H_B5[0], H_B5[1]
++        add             x1,  x0,  x1                  // dst + stride
+         cmp             w5,  #1
+-        add             x1,  x0,  x1 // src + stride
+-        // if (h <= 1), set the pointer to the second row to any dummy buffer
+-        // we can clobber (x2 in this case)
+-        csel            x1,  x2,  x1,  le
+-        movi            v4.8h,  #5
+-        movi            v5.4s,  #5
+-        movi            v6.8h,  #6
+-        movi            v7.4s,  #6
+-1:
+-        ld1             {v0.8h, v1.8h}, [x3], #32
+-        ld1             {v2.8h, v3.8h}, [x8], #32
+-        ld1             {v16.4s, v17.4s, v18.4s}, [x2], #48
+-        ld1             {v19.4s, v20.4s, v21.4s}, [x7], #48
+-
+-2:
+-        ext             v24.16b, v0.16b,  v1.16b, #4  // +1-stride
+-        ext             v25.16b, v2.16b,  v3.16b, #4  // +1+stride
+-        ext             v22.16b, v0.16b,  v1.16b, #2  // -stride
+-        ext             v23.16b, v2.16b,  v3.16b, #2  // +stride
+-        add             v0.8h,   v0.8h,   v24.8h      // -1-stride, +1-stride
+-        add             v25.8h,  v2.8h,   v25.8h      // -1+stride, +1+stride
+-        add             v2.8h,   v22.8h,  v23.8h      // -stride, +stride
+-        add             v0.8h,   v0.8h,   v25.8h
++        mov             x9,  sp
++.if \bpc == 8
++        mov             x10, #16
++        mov             x11, #8
++.else
++        mov             x10, #32
++        mov             x11, #16
++.endif
++        csel            x1,  x9,  x1,  le             // if (h <= 1) dst1 = dummy stack slot
++        csel            x10, xzr, x10, le
++        csel            x11, xzr, x11, le
+ 
+-        mul             v8.8h,   v25.8h,  v4.8h       // * 5
+-        mla             v8.8h,   v23.8h,  v6.8h       // * 6
++        cmp             w4,  #16
++        b.lt            2f
+ 
+-        ext             v22.16b, v16.16b, v17.16b, #4 // -stride
+-        ext             v23.16b, v17.16b, v18.16b, #4
+-        ext             v24.16b, v19.16b, v20.16b, #4 // +stride
+-        ext             v25.16b, v20.16b, v21.16b, #4
+-        ext             v26.16b, v16.16b, v17.16b, #8 // +1-stride
+-        ext             v27.16b, v17.16b, v18.16b, #8
+-        ext             v28.16b, v19.16b, v20.16b, #8 // +1+stride
+-        ext             v29.16b, v20.16b, v21.16b, #8
+-        mul             v0.8h,   v0.8h,   v4.8h       // * 5
+-        mla             v0.8h,   v2.8h,   v6.8h       // * 6
++1:      // 16px x 2 rows = 32 pixels per iteration!
++        ldp             q0,  q1,  [x3], #32           // H_B5[0][0..15]
++        ldp             q2,  q3,  [x8], #32           // H_B5[1][0..15] = a1
++        ldp             q16, q17, [x2], #32           // H_A5[0][0..7]
++        ldp             q18, q19, [x2], #32           // H_A5[0][8..15]
++        ldp             q20, q21, [x7], #32           // H_A5[1][0..7] = b1[0..7]
++        ldp             q22, q23, [x7], #32           // H_A5[1][8..15] = b1[8..15]
+ .if \bpc == 8
+-        ld1             {v31.8b}, [x0]
+-        ld1             {v30.8b}, [x1]
++        ldr             q5,  [x0]
++        ldr             q7,  [x1]
++        uxtl            v4.8h,   v5.8b
++        uxtl2           v5.8h,   v5.16b
++        uxtl            v6.8h,   v7.8b
++        uxtl2           v7.8h,   v7.16b
+ .else
+-        ld1             {v31.8h}, [x0]
+-        ld1             {v30.8h}, [x1]
++        ldp             q4,  q5,  [x0]
++        ldp             q6,  q7,  [x1]
+ .endif
+-        add             v16.4s,  v16.4s,  v26.4s      // -1-stride, +1-stride
+-        add             v17.4s,  v17.4s,  v27.4s
+-        add             v19.4s,  v19.4s,  v28.4s      // -1+stride, +1+stride
+-        add             v20.4s,  v20.4s,  v29.4s
+-        add             v16.4s,  v16.4s,  v19.4s
+-        add             v17.4s,  v17.4s,  v20.4s
++        add             v0.8h,   v0.8h,   v2.8h       // a0[0..7]
++        add             v1.8h,   v1.8h,   v3.8h       // a0[8..15]
++        add             v16.4s,  v16.4s,  v20.4s      // b0[0..3]
++        add             v17.4s,  v17.4s,  v21.4s      // b0[4..7]
++        add             v18.4s,  v18.4s,  v22.4s      // b0[8..11]
++        add             v19.4s,  v19.4s,  v23.4s      // b0[12..15]
++
++        umlsl           v16.4s,  v0.4h,   v4.4h
++        umlsl2          v17.4s,  v0.8h,   v4.8h
++        umlsl           v18.4s,  v1.4h,   v5.4h
++        umlsl2          v19.4s,  v1.8h,   v5.8h
++        umlsl           v20.4s,  v2.4h,   v6.4h
++        umlsl2          v21.4s,  v2.8h,   v6.8h
++        umlsl           v22.4s,  v3.4h,   v7.4h
++        umlsl2          v23.4s,  v3.8h,   v7.8h
+ 
+-        mul             v9.4s,   v19.4s,  v5.4s       // * 5
+-        mla             v9.4s,   v24.4s,  v7.4s       // * 6
+-        mul             v10.4s,  v20.4s,  v5.4s       // * 5
+-        mla             v10.4s,  v25.4s,  v7.4s       // * 6
++        rshrn           v16.4h,  v16.4s,  #9
++        rshrn2          v16.8h,  v17.4s,  #9
++        rshrn           v18.4h,  v18.4s,  #9
++        rshrn2          v18.8h,  v19.4s,  #9
++        rshrn           v20.4h,  v20.4s,  #8
++        rshrn2          v20.8h,  v21.4s,  #8
++        rshrn           v22.4h,  v22.4s,  #8
++        rshrn2          v22.8h,  v23.4s,  #8
++
++        smull           v24.4s,  v16.4h,  v31.4h
++        smull2          v25.4s,  v16.8h,  v31.8h
++        smull           v26.4s,  v18.4h,  v31.4h
++        smull2          v27.4s,  v18.8h,  v31.8h
++        rshrn           v24.4h,  v24.4s,  #11
++        rshrn2          v24.8h,  v25.4s,  #11
++        rshrn           v26.4h,  v26.4s,  #11
++        rshrn2          v26.8h,  v27.4s,  #11
+ 
+-        add             v22.4s,  v22.4s,  v24.4s      // -stride, +stride
+-        add             v23.4s,  v23.4s,  v25.4s
+-        // This is, surprisingly, faster than other variants where the
+-        // mul+mla pairs are further apart, on Cortex A53.
+-        mul             v16.4s,  v16.4s,  v5.4s       // * 5
+-        mla             v16.4s,  v22.4s,  v7.4s       // * 6
+-        mul             v17.4s,  v17.4s,  v5.4s       // * 5
+-        mla             v17.4s,  v23.4s,  v7.4s       // * 6
++        smull           v25.4s,  v20.4h,  v31.4h
++        smull2          v27.4s,  v20.8h,  v31.8h
++        smull           v28.4s,  v22.4h,  v31.4h
++        smull2          v29.4s,  v22.8h,  v31.8h
++        rshrn           v25.4h,  v25.4s,  #11
++        rshrn2          v25.8h,  v27.4s,  #11
++        rshrn           v28.4h,  v28.4s,  #11
++        rshrn2          v28.8h,  v29.4s,  #11
++
++        usqadd          v4.8h,   v24.8h
++        usqadd          v5.8h,   v26.8h
++        usqadd          v6.8h,   v25.8h
++        usqadd          v7.8h,   v28.8h
++        sub             w4,  w4,  #16
++.if \bpc == 8
++        sqxtun          v4.8b,   v4.8h
++        sqxtun2         v4.16b,  v5.8h
++        sqxtun          v6.8b,   v6.8h
++        sqxtun2         v6.16b,  v7.8h
++        str             q4,  [x0], #16
++        str             q6,  [x1]
++        add             x1,  x1,  x10
++.else
++        umin            v4.8h,   v4.8h,   v30.8h
++        umin            v5.8h,   v5.8h,   v30.8h
++        umin            v6.8h,   v6.8h,   v30.8h
++        umin            v7.8h,   v7.8h,   v30.8h
++        stp             q4,  q5,  [x0], #32
++        stp             q6,  q7,  [x1]
++        add             x1,  x1,  x10
++.endif
++        cmp             w4,  #16
++        b.ge            1b
+ 
++2:      // Tail (0 < w < 16): 8px per iter
++        cmp             w4,  #0
++        b.le            3f
++4:
++        ldr             q0,  [x3], #16
++        ldr             q2,  [x8], #16
++        ldp             q16, q17, [x2], #32
++        ldp             q20, q21, [x7], #32
+ .if \bpc == 8
+-        uxtl            v31.8h,  v31.8b
+-        uxtl            v30.8h,  v30.8b
++        ldr             d4,  [x0]
++        ldr             d6,  [x1]
++        uxtl            v4.8h,   v4.8b
++        uxtl            v6.8h,   v6.8b
++.else
++        ldr             q4,  [x0]
++        ldr             q6,  [x1]
+ .endif
+-        umlsl           v16.4s,  v0.4h,   v31.4h      // b - a * src
+-        umlsl2          v17.4s,  v0.8h,   v31.8h
+-        umlsl           v9.4s,   v8.4h,   v30.4h      // b - a * src
+-        umlsl2          v10.4s,  v8.8h,   v30.8h
+-        mov             v0.16b,  v1.16b
++        add             v0.8h,   v0.8h,   v2.8h
++        add             v16.4s,  v16.4s,  v20.4s
++        add             v17.4s,  v17.4s,  v21.4s
++        umlsl           v16.4s,  v0.4h,   v4.4h
++        umlsl2          v17.4s,  v0.8h,   v4.8h
++        umlsl           v20.4s,  v2.4h,   v6.4h
++        umlsl2          v21.4s,  v2.8h,   v6.8h
+         rshrn           v16.4h,  v16.4s,  #9
+         rshrn2          v16.8h,  v17.4s,  #9
+-        rshrn           v9.4h,   v9.4s,   #8
+-        rshrn2          v9.8h,   v10.4s,  #8
+-
++        rshrn           v20.4h,  v20.4s,  #8
++        rshrn2          v20.8h,  v21.4s,  #8
++        smull           v24.4s,  v16.4h,  v31.4h
++        smull2          v25.4s,  v16.8h,  v31.8h
++        smull           v26.4s,  v20.4h,  v31.4h
++        smull2          v27.4s,  v20.8h,  v31.8h
++        rshrn           v24.4h,  v24.4s,  #11
++        rshrn2          v24.8h,  v25.4s,  #11
++        rshrn           v26.4h,  v26.4s,  #11
++        rshrn2          v26.8h,  v27.4s,  #11
++        usqadd          v4.8h,   v24.8h
++        usqadd          v6.8h,   v26.8h
+         subs            w4,  w4,  #8
++.if \bpc == 8
++        sqxtun          v4.8b,   v4.8h
++        sqxtun          v6.8b,   v6.8h
++        str             d4,  [x0], #8
++        str             d6,  [x1]
++        add             x1,  x1,  x11
++.else
++        umin            v4.8h,   v4.8h,   v30.8h
++        umin            v6.8h,   v6.8h,   v30.8h
++        str             q4,  [x0], #16
++        str             q6,  [x1]
++        add             x1,  x1,  x11
++.endif
++        b.gt            4b
+ 
+-        // weighted1
+-        mov             v2.16b,  v3.16b
++3:
++        add             sp,  sp,  #32
++        ret
++endfunc
+ 
+-        ld1             {v1.8h}, [x3], #16
+-        ld1             {v3.8h}, [x8], #16
+-        smull           v22.4s,  v16.4h,  v14.4h // v
+-        smull2          v23.4s,  v16.8h,  v14.8h
+-        mov             v16.16b, v18.16b
+-        smull           v24.4s,  v9.4h,   v14.4h
+-        smull2          v25.4s,  v9.8h,   v14.8h
+-        mov             v19.16b, v21.16b
+-        rshrn           v22.4h,  v22.4s,  #11
+-        rshrn2          v22.8h,  v23.4s,  #11
+-        rshrn           v23.4h,  v24.4s,  #11
+-        rshrn2          v23.8h,  v25.4s,  #11
+-        usqadd          v31.8h,  v22.8h
+-        usqadd          v30.8h,  v23.8h
++// Single-pass fused SGR mix finish: consumes pre-filtered H_A5/H_B5 (zero ext!)
++// + aligned 3x3 A3/B3 (zero unaligned 128-bit cacheline-splitting ldur!) +
++// fused weighted mix in registers, eliminating 3KB tmp5/tmp3 stack & 2 dst passes.
++// void dav1d_sgr_finish_weighted_mix_Xbpc_neon(pixel *dst, const ptrdiff_t stride,
++//                                              const int32_t **HA5, const int16_t **HB5,
++//                                              const sgr_a_t **A3, const int16_t **B3,
++//                                              const int w, const int h,
++//                                              const int16_t wt[2]
++//                                              [, const int bitdepth_max]);
++function sgr_finish_weighted_mix_\bpc\()bpc_neon, export=1
++        sub             sp,  sp,  #80
++        stp             d8,  d9,  [sp, #16]
++        stp             d10, d11, [sp, #32]
++        stp             d12, d13, [sp, #48]
++        stp             d14, d15, [sp, #64]
++        stp             xzr, xzr, [sp]                // 16-byte dummy slot for h <= 1
++
++        ldr             x16, [sp, #80]                // wt[2]
++        ld2r            {v28.8h, v29.8h}, [x16]       // v28 = w0, v29 = w1
++.if \bpc == 16
++        ldr             w16, [sp, #88]                // bitdepth_max
++        dup             v27.8h, w16
++.endif
++
++        add             x1,  x0,  x1                  // dst + stride
++        cmp             w7,  #1
++        mov             x16, sp
+ .if \bpc == 8
+-        sqxtun          v22.8b,  v31.8h
+-        sqxtun          v23.8b,  v30.8h
+-        st1             {v22.8b}, [x0], #8
+-        st1             {v23.8b}, [x1], #8
++        mov             x14, #8
+ .else
+-        umin            v22.8h,  v31.8h,  v15.8h
+-        umin            v23.8h,  v30.8h,  v15.8h
+-        st1             {v22.8h}, [x0], #16
+-        st1             {v23.8h}, [x1], #16
++        mov             x14, #16
+ .endif
++        csel            x1,  x16, x1,  le             // if (h <= 1) dst1 = dummy stack slot
++        csel            x14, xzr, x14, le             // if (h <= 1) dst1_inc = 0
+ 
+-        b.le            3f
+-        ld1             {v17.4s, v18.4s}, [x2], #32
+-        ld1             {v20.4s, v21.4s}, [x7], #32
+-        b               2b
++        ldp             x2,  x7,  [x2]                // H_A5[0], H_A5[1]
++        ldp             x3,  x8,  [x3]                // H_B5[0], H_B5[1]
++        ldp             x10, x11, [x4, #16]           // A3[2], A3[3]
++        ldp             x4,  x9,  [x4]                // A3[0], A3[1]
++        ldp             x13, x15, [x5, #16]           // B3[2], B3[3]
++        ldp             x5,  x12, [x5]                // B3[0], B3[1]
+ 
+-3:
+-        ldp             d14, d15, [sp, #0x20]
+-        ldr             d10,      [sp, #0x10]
+-        ldp             d8,  d9,  [sp], 0x30
++        movi            v24.8h, #3
++        movi            v21.4s, #3
++
++1:
++        // Load src0/src1 ONCE
++.if \bpc == 8
++        ldr             d30, [x0]
++        ldr             d31, [x1]
++        uxtl            v30.8h, v30.8b
++        uxtl            v31.8h, v31.8b
++.else
++        ldr             q30, [x0]
++        ldr             q31, [x1]
++.endif
++
++        // === Part 1: 5x5 filter (pre-filtered H_B5, H_A5 -> only 4 aligned loads + 3 adds!) ===
++        ldr             q0,  [x3], #16                // H_B5[0]
++        ldr             q1,  [x8], #16                // H_B5[1] = a5_1
++        ldp             q12, q13, [x2], #32           // H_A5[0]
++        ldp             q16, q17, [x7], #32           // H_A5[1] = b5_1
++        add             v0.8h,   v0.8h,   v1.8h       // a5_0
++        add             v12.4s,  v12.4s,  v16.4s      // b5_0 lo
++        add             v13.4s,  v13.4s,  v17.4s      // b5_0 hi
++
++        umlsl           v12.4s,  v0.4h,   v30.4h      // b5_0 - a5_0 * src0
++        umlsl2          v13.4s,  v0.8h,   v30.8h
++        umlsl           v16.4s,  v1.4h,   v31.4h      // b5_1 - a5_1 * src1
++        umlsl2          v17.4s,  v1.8h,   v31.8h
++        rshrn           v0.4h,   v12.4s,  #9          // t5_0
++        rshrn2          v0.8h,   v13.4s,  #9
++        rshrn           v1.4h,   v16.4s,  #8          // t5_1
++        rshrn2          v1.8h,   v17.4s,  #8
++        smull           v8.4s,   v0.4h,   v28.4h      // w0 * t5_0 lo
++        smull2          v9.4s,   v0.8h,   v28.8h      // w0 * t5_0 hi
++        smull           v10.4s,  v1.4h,   v28.4h      // w0 * t5_1 lo
++        smull2          v11.4s,  v1.8h,   v28.8h      // w0 * t5_1 hi
++
++        // === Part 2: 3x3 filter (zero-ext ldur + symmetric mid_shared algebra) ===
++        ldr             q0,  [x5]
++        ldur            q1,  [x5,  #2]                // m0
++        ldur            q2,  [x5,  #4]
++        ldr             q3,  [x12]
++        ldur            q4,  [x12, #2]                // m1
++        ldur            q5,  [x12, #4]
++        ldr             q6,  [x13]
++        ldur            q7,  [x13, #2]                // m2
++        ldur            q12, [x13, #4]
++        ldr             q13, [x15]
++        ldur            q14, [x15, #2]                // m3
++        ldur            q15, [x15, #4]
++        add             x5,  x5,  #16
++        add             x12, x12, #16
++        add             x13, x13, #16
++        add             x15, x15, #16
++
++        add             v0.8h,   v0.8h,   v2.8h       // c0
++        add             v2.8h,   v3.8h,   v5.8h       // c1
++        add             v6.8h,   v6.8h,   v12.8h      // c2
++        add             v13.8h,  v13.8h,  v15.8h      // c3
++        add             v4.8h,   v4.8h,   v7.8h       // mid_shared = m1 + m2
++        add             v0.8h,   v0.8h,   v6.8h       // out0_corners = c0 + c2
++        add             v1.8h,   v1.8h,   v2.8h       // m0 + c1
++        add             v2.8h,   v2.8h,   v13.8h      // out1_corners = c1 + c3
++        add             v3.8h,   v14.8h,  v6.8h       // m3 + c2
++        add             v1.8h,   v1.8h,   v4.8h       // out0_mid
++        add             v3.8h,   v3.8h,   v4.8h       // out1_mid
++        shl             v1.8h,   v1.8h,   #2
++        shl             v3.8h,   v3.8h,   #2
++        mla             v1.8h,   v0.8h,   v24.8h      // a3_0
++        mla             v3.8h,   v2.8h,   v24.8h      // a3_1
++
++.if \bpc == 8
++        ldr             q0,  [x4]
++        ldur            q2,  [x4,  #2]                // m0
++        ldur            q4,  [x4,  #4]
++        ldr             q5,  [x9]
++        ldur            q6,  [x9,  #2]                // m1
++        ldur            q7,  [x9,  #4]
++        add             x4,  x4,  #16
++        add             x9,  x9,  #16
++        uaddl           v12.4s,  v0.4h,   v4.4h       // c0
++        uaddl2          v13.4s,  v0.8h,   v4.8h
++        uaddl           v14.4s,  v5.4h,   v7.4h       // c1
++        uaddl2          v15.4s,  v5.8h,   v7.8h
++
++        ldr             q0,  [x10]
++        ldur            q5,  [x10, #2]                // m2
++        ldur            q7,  [x10, #4]
++        add             x10, x10, #16
++        uaddl           v16.4s,  v0.4h,   v7.4h       // c2
++        uaddl2          v17.4s,  v0.8h,   v7.8h
++        uaddl           v18.4s,  v6.4h,   v5.4h       // mid_shared = m1 + m2
++        uaddl2          v19.4s,  v6.8h,   v5.8h
++
++        add             v12.4s,  v12.4s,  v16.4s      // out0_corners = c0 + c2
++        add             v13.4s,  v13.4s,  v17.4s
++        uaddw           v4.4s,   v18.4s,  v2.4h       // mid_shared + m0
++        uaddw2          v5.4s,   v19.4s,  v2.8h
++        add             v4.4s,   v4.4s,   v14.4s      // out0_mid
++        add             v5.4s,   v5.4s,   v15.4s
++        shl             v4.4s,   v4.4s,   #2
++        shl             v5.4s,   v5.4s,   #2
++        mla             v4.4s,   v12.4s,  v21.4s      // b3_0 lo
++        mla             v5.4s,   v13.4s,  v21.4s      // b3_0 hi
++
++        ldr             q0,  [x11]
++        ldur            q2,  [x11, #2]                // m3
++        ldur            q6,  [x11, #4]
++        add             x11, x11, #16
++        uaddw           v14.4s,  v14.4s,  v0.4h       // c1 + A3[3][0]
++        uaddw2          v15.4s,  v15.4s,  v0.8h
++        uaddw           v14.4s,  v14.4s,  v6.4h       // out1_corners = c1 + c3
++        uaddw2          v15.4s,  v15.4s,  v6.8h
++        uaddw           v18.4s,  v18.4s,  v2.4h       // mid_shared + m3
++        uaddw2          v19.4s,  v19.4s,  v2.8h
++        add             v18.4s,  v18.4s,  v16.4s      // out1_mid
++        add             v19.4s,  v19.4s,  v17.4s
++        shl             v18.4s,  v18.4s,  #2
++        shl             v19.4s,  v19.4s,  #2
++        mla             v18.4s,  v14.4s,  v21.4s      // b3_1 lo
++        mla             v19.4s,  v15.4s,  v21.4s      // b3_1 hi
++.else
++        ldp             q0,  q2,  [x4]
++        ldur            q4,  [x4,  #4]                // m0
++        ldur            q5,  [x4,  #20]
++        ldur            q6,  [x4,  #8]
++        ldur            q7,  [x4,  #24]
++        add             x4,  x4,  #32
++        add             v12.4s,  v0.4s,   v6.4s       // c0
++        add             v13.4s,  v2.4s,   v7.4s
++
++        ldp             q0,  q2,  [x9]
++        ldur            q6,  [x9,  #4]                // m1
++        ldur            q7,  [x9,  #20]
++        ldur            q14, [x9,  #8]
++        ldur            q15, [x9,  #24]
++        add             x9,  x9,  #32
++        add             v14.4s,  v0.4s,   v14.4s      // c1
++        add             v15.4s,  v2.4s,   v15.4s
++        add             v4.4s,   v4.4s,   v14.4s      // m0 + c1
++        add             v5.4s,   v5.4s,   v15.4s
++
++        ldp             q0,  q2,  [x10]
++        ldur            q16, [x10, #4]                // m2
++        ldur            q17, [x10, #20]
++        ldur            q18, [x10, #8]
++        ldur            q19, [x10, #24]
++        add             x10, x10, #32
++        add             v18.4s,  v0.4s,   v18.4s      // c2
++        add             v19.4s,  v2.4s,   v19.4s
++        add             v16.4s,  v6.4s,   v16.4s      // mid_shared = m1 + m2
++        add             v17.4s,  v7.4s,   v17.4s
++
++        add             v12.4s,  v12.4s,  v18.4s      // out0_corners = c0 + c2
++        add             v13.4s,  v13.4s,  v19.4s
++        add             v4.4s,   v4.4s,   v16.4s      // out0_mid
++        add             v5.4s,   v5.4s,   v17.4s
++        shl             v4.4s,   v4.4s,   #2
++        shl             v5.4s,   v5.4s,   #2
++        mla             v4.4s,   v12.4s,  v21.4s      // b3_0 lo
++        mla             v5.4s,   v13.4s,  v21.4s      // b3_0 hi
++
++        ldp             q0,  q2,  [x11]
++        ldur            q6,  [x11, #4]                // m3
++        ldur            q7,  [x11, #20]
++        ldur            q12, [x11, #8]
++        ldur            q13, [x11, #24]
++        add             x11, x11, #32
++        add             v0.4s,   v0.4s,   v12.4s      // c3
++        add             v2.4s,   v2.4s,   v13.4s
++        add             v14.4s,  v14.4s,  v0.4s       // out1_corners = c1 + c3
++        add             v15.4s,  v15.4s,  v2.4s
++        add             v18.4s,  v18.4s,  v16.4s      // c2 + mid_shared
++        add             v19.4s,  v19.4s,  v17.4s
++        add             v18.4s,  v18.4s,  v6.4s       // out1_mid
++        add             v19.4s,  v19.4s,  v7.4s
++        shl             v18.4s,  v18.4s,  #2
++        shl             v19.4s,  v19.4s,  #2
++        mla             v18.4s,  v14.4s,  v21.4s      // b3_1 lo
++        mla             v19.4s,  v15.4s,  v21.4s      // b3_1 hi
++.endif
++
++        umlsl           v4.4s,   v1.4h,   v30.4h      // b3_0 - a3_0 * src0
++        umlsl2          v5.4s,   v1.8h,   v30.8h
++        umlsl           v18.4s,  v3.4h,   v31.4h      // b3_1 - a3_1 * src1
++        umlsl2          v19.4s,  v3.8h,   v31.8h
++        rshrn           v0.4h,   v4.4s,   #9          // t3_0
++        rshrn2          v0.8h,   v5.4s,   #9
++        rshrn           v2.4h,   v18.4s,  #9          // t3_1
++        rshrn2          v2.8h,   v19.4s,  #9
++
++        subs            w6,  w6,  #8
++
++        smlal           v8.4s,   v0.4h,   v29.4h      // w0*t5_0 + w1*t3_0
++        smlal2          v9.4s,   v0.8h,   v29.8h
++        smlal           v10.4s,  v2.4h,   v29.4h      // w0*t5_1 + w1*t3_1
++        smlal2          v11.4s,  v2.8h,   v29.8h
++        rshrn           v8.4h,   v8.4s,   #11
++        rshrn2          v8.8h,   v9.4s,   #11
++        rshrn           v10.4h,  v10.4s,  #11
++        rshrn2          v10.8h,  v11.4s,  #11
++        usqadd          v30.8h,  v8.8h
++        usqadd          v31.8h,  v10.8h
++.if \bpc == 8
++        sqxtun          v8.8b,   v30.8h
++        sqxtun          v10.8b,  v31.8h
++        str             d8,  [x0], #8
++        str             d10, [x1]
++        add             x1,  x1,  x14
++.else
++        umin            v8.8h,   v30.8h,  v27.8h
++        umin            v10.8h,  v31.8h,  v27.8h
++        str             q8,  [x0], #16
++        str             q10, [x1]
++        add             x1,  x1,  x14
++.endif
++        b.gt            1b
++
++        ldp             d14, d15, [sp, #64]
++        ldp             d12, d13, [sp, #48]
++        ldp             d10, d11, [sp, #32]
++        ldp             d8,  d9,  [sp, #16]
++        add             sp,  sp,  #80
+         ret
+ endfunc
+ 
+diff --git a/src/arm/looprestoration.h b/src/arm/looprestoration.h
+index 896c174..2348b5a 100644
+--- a/src/arm/looprestoration.h
++++ b/src/arm/looprestoration.h
+@@ -224,6 +224,12 @@ v2:
+ }
+ #endif
+ 
++#if ARCH_AARCH64 && BITDEPTH == 8
++typedef uint16_t sgr_a_t;
++#else
++typedef int32_t sgr_a_t;
++#endif
++
+ static void rotate_neon(int32_t **sumsq_ptrs, int16_t **sum_ptrs, int n) {
+     int32_t *tmp32 = sumsq_ptrs[0];
+     int16_t *tmp16 = sum_ptrs[0];
+@@ -234,6 +240,16 @@ static void rotate_neon(int32_t **sumsq_ptrs, int16_t **sum_ptrs, int n) {
+     sumsq_ptrs[n - 1] = tmp32;
+     sum_ptrs[n - 1] = tmp16;
+ }
++static void rotate_a_neon(sgr_a_t **a_ptrs, int16_t **b_ptrs, int n) {
++    sgr_a_t *tmpa = a_ptrs[0];
++    int16_t *tmpb = b_ptrs[0];
++    for (int i = 0; i < n - 1; i++) {
++        a_ptrs[i] = a_ptrs[i + 1];
++        b_ptrs[i] = b_ptrs[i + 1];
++    }
++    a_ptrs[n - 1] = tmpa;
++    b_ptrs[n - 1] = tmpb;
++}
+ static void rotate5_x2_neon(int32_t **sumsq_ptrs, int16_t **sum_ptrs) {
+     int32_t *tmp32[2];
+     int16_t *tmp16[2];
+@@ -283,6 +299,16 @@ void BF(dav1d_sgr_weighted_row1, neon)(pixel *dst, const int16_t *t1,
+                                        const int w, const int wt
+                                        HIGHBD_DECL_SUFFIX);
+ #else
++#if BITDEPTH == 8
++void dav1d_sgr_box3_vert_8bpc_neon(int32_t **sumsq, int16_t **sum,
++                                   uint16_t *AA, int16_t *BB,
++                                   const int w, const int s,
++                                   const int bitdepth_max);
++void dav1d_sgr_box5_vert_8bpc_neon(int32_t **sumsq, int16_t **sum,
++                                   int32_t *AA, int16_t *BB,
++                                   const int w, const int s,
++                                   const int bitdepth_max);
++#else
+ void dav1d_sgr_box3_vert_neon(int32_t **sumsq, int16_t **sum,
+                               int32_t *AA, int16_t *BB,
+                               const int w, const int s,
+@@ -291,15 +317,22 @@ void dav1d_sgr_box5_vert_neon(int32_t **sumsq, int16_t **sum,
+                               int32_t *AA, int16_t *BB,
+                               const int w, const int s,
+                               const int bitdepth_max);
++#endif
+ 
+ void BF(dav1d_sgr_finish_weighted1, neon)(pixel *dst,
+-                                          int32_t **A_ptrs, int16_t **B_ptrs,
++                                          sgr_a_t **A_ptrs, int16_t **B_ptrs,
+                                           const int w, const int w1
+                                           HIGHBD_DECL_SUFFIX);
+ void BF(dav1d_sgr_finish_weighted2, neon)(pixel *dst, const ptrdiff_t stride,
+                                           int32_t **A_ptrs, int16_t **B_ptrs,
+                                           const int w, const int h,
+                                           const int w1 HIGHBD_DECL_SUFFIX);
++void BF(dav1d_sgr_finish_weighted_mix, neon)(pixel *dst, const ptrdiff_t stride,
++                                             int32_t **A5_ptrs, int16_t **B5_ptrs,
++                                             sgr_a_t **A3_ptrs, int16_t **B3_ptrs,
++                                             const int w, const int h,
++                                             const int16_t wt[2]
++                                             HIGHBD_DECL_SUFFIX);
+ 
+ void BF(dav1d_sgr_finish_filter1_2rows, neon)(int16_t *tmp, const pixel *src,
+                                               const ptrdiff_t src_stride,
+@@ -317,11 +350,14 @@ void BF(dav1d_sgr_weighted2, neon)(pixel *dst, const ptrdiff_t dst_stride,
+                                    const int16_t wt[2] HIGHBD_DECL_SUFFIX);
+ 
+ static void sgr_box3_vert_neon(int32_t **sumsq, int16_t **sum,
+-                               int32_t *sumsq_out, int16_t *sum_out,
++                               sgr_a_t *sumsq_out, int16_t *sum_out,
+                                const int w, const int s, const int bitdepth_max) {
+ #if ARCH_ARM
+     dav1d_sgr_box3_row_v_neon(sumsq, sum, sumsq_out, sum_out, w);
+     dav1d_sgr_calc_row_ab1_neon(sumsq_out, sum_out, w, s, bitdepth_max);
++#elif BITDEPTH == 8
++    // box3_v + calc_ab1 (8bpc uint16_t AA, zero srshl)
++    dav1d_sgr_box3_vert_8bpc_neon(sumsq, sum, sumsq_out, sum_out, w, s, bitdepth_max);
+ #else
+     // box3_v + calc_ab1
+     dav1d_sgr_box3_vert_neon(sumsq, sum, sumsq_out, sum_out, w, s, bitdepth_max);
+@@ -335,15 +371,18 @@ static void sgr_box5_vert_neon(int32_t **sumsq, int16_t **sum,
+ #if ARCH_ARM
+     dav1d_sgr_box5_row_v_neon(sumsq, sum, sumsq_out, sum_out, w);
+     dav1d_sgr_calc_row_ab2_neon(sumsq_out, sum_out, w, s, bitdepth_max);
++#elif BITDEPTH == 8
++    // box5_v + calc_ab2 + horizontal [5,6,5] filter
++    dav1d_sgr_box5_vert_8bpc_neon(sumsq, sum, sumsq_out, sum_out, w, s, bitdepth_max);
+ #else
+-    // box5_v + calc_ab2
++    // box5_v + calc_ab2 + horizontal [5,6,5] filter
+     dav1d_sgr_box5_vert_neon(sumsq, sum, sumsq_out, sum_out, w, s, bitdepth_max);
+ #endif
+     rotate5_x2_neon(sumsq, sum);
+ }
+ 
+ static void sgr_box3_hv_neon(int32_t **sumsq, int16_t **sum,
+-                             int32_t *AA, int16_t *BB,
++                             sgr_a_t *AA, int16_t *BB,
+                              const pixel (*left)[4],
+                              const pixel *src, const int w,
+                              const int s,
+@@ -355,7 +394,7 @@ static void sgr_box3_hv_neon(int32_t **sumsq, int16_t **sum,
+ 
+ 
+ static void sgr_finish1_neon(pixel **dst, const ptrdiff_t stride,
+-                             int32_t **A_ptrs, int16_t **B_ptrs, const int w,
++                             sgr_a_t **A_ptrs, int16_t **B_ptrs, const int w,
+                              const int w1 HIGHBD_DECL_SUFFIX) {
+ #if ARCH_ARM
+     ALIGN_STK_16(int16_t, tmp, 384,);
+@@ -367,7 +406,7 @@ static void sgr_finish1_neon(pixel **dst, const ptrdiff_t stride,
+                                          w, w1 HIGHBD_TAIL_SUFFIX);
+ #endif
+     *dst += PXSTRIDE(stride);
+-    rotate_neon(A_ptrs, B_ptrs, 3);
++    rotate_a_neon(A_ptrs, B_ptrs, 3);
+ }
+ 
+ #define ARM_FILTER_OUT_STRIDE 384
+@@ -396,29 +435,31 @@ static void sgr_finish2_neon(pixel **dst, const ptrdiff_t stride,
+ 
+ static void sgr_finish_mix_neon(pixel **dst, const ptrdiff_t stride,
+                                 int32_t **A5_ptrs, int16_t **B5_ptrs,
+-                                int32_t **A3_ptrs, int16_t **B3_ptrs,
++                                sgr_a_t **A3_ptrs, int16_t **B3_ptrs,
+                                 const int w, const int h,
+                                 const int w0, const int w1 HIGHBD_DECL_SUFFIX) {
++    const int16_t wt[2] = { w0, w1 };
++#if ARCH_AARCH64
++    BF(dav1d_sgr_finish_weighted_mix, neon)(*dst, stride,
++                                            A5_ptrs, B5_ptrs,
++                                            A3_ptrs, B3_ptrs,
++                                            w, h, wt HIGHBD_TAIL_SUFFIX);
++#else
+     ALIGN_STK_16(int16_t, tmp5, 2*ARM_FILTER_OUT_STRIDE,);
+     ALIGN_STK_16(int16_t, tmp3, 2*ARM_FILTER_OUT_STRIDE,);
+ 
+     BF(dav1d_sgr_finish_filter2_2rows, neon)(tmp5, *dst, stride,
+                                              A5_ptrs, B5_ptrs, w, h);
+-#if ARCH_ARM
+     BF(dav1d_sgr_finish_filter_row1, neon)(tmp3, *dst, A3_ptrs, B3_ptrs, w);
+     BF(dav1d_sgr_finish_filter_row1, neon)(tmp3 + FILTER_OUT_STRIDE,
+                                            *dst + PXSTRIDE(stride),
+                                            &A3_ptrs[1], &B3_ptrs[1], w);
+-#else
+-    BF(dav1d_sgr_finish_filter1_2rows, neon)(tmp3, *dst, stride,
+-                                             A3_ptrs, B3_ptrs, w, h);
+-#endif
+-    const int16_t wt[2] = { w0, w1 };
+     BF(dav1d_sgr_weighted2, neon)(*dst, stride,
+                                   tmp5, tmp3, w, h, wt HIGHBD_TAIL_SUFFIX);
++#endif
+     *dst += h*PXSTRIDE(stride);
+     rotate_neon(A5_ptrs, B5_ptrs, 2);
+-    rotate_neon(A3_ptrs, B3_ptrs, 4);
++    rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ }
+ 
+ 
+@@ -438,9 +479,9 @@ static void sgr_filter_3x3_neon(pixel *dst, const ptrdiff_t stride,
+         sum_rows[i] = &sum_buf[i * ARM_BUF_STRIDE];
+     }
+ 
+-    ALIGN_STK_16(int32_t, A_buf, ARM_BUF_STRIDE * 3 + 16,);
++    ALIGN_STK_16(sgr_a_t, A_buf, ARM_BUF_STRIDE * 3 + 16,);
+     ALIGN_STK_16(int16_t, B_buf, ARM_BUF_STRIDE * 3 + 16,);
+-    int32_t *A_ptrs[3];
++    sgr_a_t *A_ptrs[3];
+     int16_t *B_ptrs[3];
+     for (int i = 0; i < 3; i++) {
+         A_ptrs[i] = &A_buf[i * ARM_BUF_STRIDE];
+@@ -467,7 +508,7 @@ static void sgr_filter_3x3_neon(pixel *dst, const ptrdiff_t stride,
+                          left, src, w, params->sgr.s1, edges, BITDEPTH_MAX);
+         left++;
+         src += PXSTRIDE(stride);
+-        rotate_neon(A_ptrs, B_ptrs, 3);
++        rotate_a_neon(A_ptrs, B_ptrs, 3);
+ 
+         if (--h <= 0)
+             goto vert_1;
+@@ -476,7 +517,7 @@ static void sgr_filter_3x3_neon(pixel *dst, const ptrdiff_t stride,
+                          left, src, w, params->sgr.s1, edges, BITDEPTH_MAX);
+         left++;
+         src += PXSTRIDE(stride);
+-        rotate_neon(A_ptrs, B_ptrs, 3);
++        rotate_a_neon(A_ptrs, B_ptrs, 3);
+ 
+         if (--h <= 0)
+             goto vert_2;
+@@ -495,7 +536,7 @@ static void sgr_filter_3x3_neon(pixel *dst, const ptrdiff_t stride,
+ 
+         sgr_box3_vert_neon(sumsq_ptrs, sum_ptrs, A_ptrs[2], B_ptrs[2],
+                            w, params->sgr.s1, BITDEPTH_MAX);
+-        rotate_neon(A_ptrs, B_ptrs, 3);
++        rotate_a_neon(A_ptrs, B_ptrs, 3);
+ 
+         if (--h <= 0)
+             goto vert_1;
+@@ -507,7 +548,7 @@ static void sgr_filter_3x3_neon(pixel *dst, const ptrdiff_t stride,
+                          left, src, w, params->sgr.s1, edges, BITDEPTH_MAX);
+         left++;
+         src += PXSTRIDE(stride);
+-        rotate_neon(A_ptrs, B_ptrs, 3);
++        rotate_a_neon(A_ptrs, B_ptrs, 3);
+ 
+         if (--h <= 0)
+             goto vert_2;
+@@ -567,7 +608,7 @@ vert_1:
+     sum_ptrs[2] = sum_ptrs[1];
+     sgr_box3_vert_neon(sumsq_ptrs, sum_ptrs, A_ptrs[2], B_ptrs[2],
+                        w, params->sgr.s1, BITDEPTH_MAX);
+-    rotate_neon(A_ptrs, B_ptrs, 3);
++    rotate_a_neon(A_ptrs, B_ptrs, 3);
+     goto output_1;
+ }
+ 
+@@ -816,9 +857,9 @@ static void sgr_filter_mix_neon(pixel *dst, const ptrdiff_t stride,
+         A5_ptrs[i] = &A5_buf[i * ARM_BUF_STRIDE];
+         B5_ptrs[i] = &B5_buf[i * ARM_BUF_STRIDE];
+     }
+-    ALIGN_STK_16(int32_t, A3_buf, ARM_BUF_STRIDE * 4 + 16,);
++    ALIGN_STK_16(sgr_a_t, A3_buf, ARM_BUF_STRIDE * 4 + 16,);
+     ALIGN_STK_16(int16_t, B3_buf, ARM_BUF_STRIDE * 4 + 16,);
+-    int32_t *A3_ptrs[4];
++    sgr_a_t *A3_ptrs[4];
+     int16_t *B3_ptrs[4];
+     for (int i = 0; i < 4; i++) {
+         A3_ptrs[i] = &A3_buf[i * ARM_BUF_STRIDE];
+@@ -862,7 +903,7 @@ static void sgr_filter_mix_neon(pixel *dst, const ptrdiff_t stride,
+ 
+         sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                            w, params->sgr.s1, BITDEPTH_MAX);
+-        rotate_neon(A3_ptrs, B3_ptrs, 4);
++        rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ 
+         if (--h <= 0)
+             goto vert_1;
+@@ -877,7 +918,7 @@ static void sgr_filter_mix_neon(pixel *dst, const ptrdiff_t stride,
+         rotate_neon(A5_ptrs, B5_ptrs, 2);
+         sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                            w, params->sgr.s1, BITDEPTH_MAX);
+-        rotate_neon(A3_ptrs, B3_ptrs, 4);
++        rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ 
+         if (--h <= 0)
+             goto vert_2;
+@@ -913,7 +954,7 @@ static void sgr_filter_mix_neon(pixel *dst, const ptrdiff_t stride,
+ 
+         sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                            w, params->sgr.s1, BITDEPTH_MAX);
+-        rotate_neon(A3_ptrs, B3_ptrs, 4);
++        rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ 
+         if (--h <= 0)
+             goto vert_1;
+@@ -935,7 +976,7 @@ static void sgr_filter_mix_neon(pixel *dst, const ptrdiff_t stride,
+         rotate_neon(A5_ptrs, B5_ptrs, 2);
+         sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                            w, params->sgr.s1, BITDEPTH_MAX);
+-        rotate_neon(A3_ptrs, B3_ptrs, 4);
++        rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ 
+         if (--h <= 0)
+             goto vert_2;
+@@ -956,7 +997,7 @@ static void sgr_filter_mix_neon(pixel *dst, const ptrdiff_t stride,
+ 
+         sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                            w, params->sgr.s1, BITDEPTH_MAX);
+-        rotate_neon(A3_ptrs, B3_ptrs, 4);
++        rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ 
+         if (--h <= 0)
+             goto odd;
+@@ -993,7 +1034,7 @@ static void sgr_filter_mix_neon(pixel *dst, const ptrdiff_t stride,
+ 
+         sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                            w, params->sgr.s1, BITDEPTH_MAX);
+-        rotate_neon(A3_ptrs, B3_ptrs, 4);
++        rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ 
+         if (--h <= 0)
+             goto odd;
+@@ -1022,7 +1063,7 @@ static void sgr_filter_mix_neon(pixel *dst, const ptrdiff_t stride,
+     lpf_bottom += PXSTRIDE(stride);
+     sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                        w, params->sgr.s1, BITDEPTH_MAX);
+-    rotate_neon(A3_ptrs, B3_ptrs, 4);
++    rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ 
+     BF(dav1d_sgr_box35_row_h, neon)(sumsq3_ptrs[2], sum3_ptrs[2],
+                                     sumsq5_ptrs[4], sum5_ptrs[4],
+@@ -1049,7 +1090,7 @@ vert_2:
+     sum3_ptrs[2] = sum3_ptrs[1];
+     sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                        w, params->sgr.s1, BITDEPTH_MAX);
+-    rotate_neon(A3_ptrs, B3_ptrs, 4);
++    rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ 
+     sumsq3_ptrs[2] = sumsq3_ptrs[1];
+     sum3_ptrs[2] = sum3_ptrs[1];
+@@ -1086,7 +1127,7 @@ output_1:
+                        w, params->sgr.s0, BITDEPTH_MAX);
+     sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                        w, params->sgr.s1, BITDEPTH_MAX);
+-    rotate_neon(A3_ptrs, B3_ptrs, 4);
++    rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+     // Output only one row
+     sgr_finish_mix_neon(&dst, stride, A5_ptrs, B5_ptrs, A3_ptrs, B3_ptrs,
+                         w, 1, params->sgr.w0, params->sgr.w1
+@@ -1106,7 +1147,7 @@ vert_1:
+     rotate_neon(A5_ptrs, B5_ptrs, 2);
+     sgr_box3_vert_neon(sumsq3_ptrs, sum3_ptrs, A3_ptrs[3], B3_ptrs[3],
+                        w, params->sgr.s1, BITDEPTH_MAX);
+-    rotate_neon(A3_ptrs, B3_ptrs, 4);
++    rotate_a_neon(A3_ptrs, B3_ptrs, 4);
+ 
+     goto output_1;
+ }

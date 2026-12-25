@@ -1,0 +1,2116 @@
+From 6c199226a747e74aad38d72605dc039ee7624096 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Fri, 25 Dec 2026 05:45:43 +0000
+Subject: [PATCH] x86: implement AVX2 16bpc large inverse transforms (32/64)
+
+---
+ src/x86/itx.h          |    8 -
+ src/x86/itx16_avx2.asm | 2052 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 2052 insertions(+), 8 deletions(-)
+
+diff --git a/src/x86/itx.h b/src/x86/itx.h
+index ece7650..34b6455 100644
+--- a/src/x86/itx.h
++++ b/src/x86/itx.h
+@@ -43,25 +43,18 @@ static ALWAYS_INLINE void itx_dsp_init_x86(Dav2dInvTxfmDSPContext *const c)
+     assign_itx_fn(R,  4,  8, avx2);
+     assign_itx_fn(R,  4, 16, avx2);
+     assign_itx_fn(R,  4, 32, avx2);
+-#if BITDEPTH == 8
+     assign_itx_fn(R,  4, 64, avx2);
+-#endif
+     assign_itx_fn(R,  8,  4, avx2);
+     assign_itx_fn( ,  8,  8, avx2);
+     assign_itx_fn(R,  8, 16, avx2);
+-#if BITDEPTH == 8
+     assign_itx_fn(R,  8, 32, avx2);
+     assign_itx_fn(R,  8, 64, avx2);
+-#endif
+     assign_itx_fn(R, 16,  4, avx2);
+     assign_itx_fn(R, 16,  8, avx2);
+     assign_itx_fn( , 16, 16, avx2);
+-#if BITDEPTH == 8
+     assign_itx_fn(R, 16, 32, avx2);
+     assign_itx_fn(R, 16, 64, avx2);
+-#endif
+     assign_itx_fn(R, 32,  4, avx2);
+-#if BITDEPTH == 8
+     assign_itx_fn(R, 32,  8, avx2);
+     assign_itx_fn(R, 32, 16, avx2);
+     assign_itx_fn( , 32, 32, avx2);
+@@ -71,5 +64,4 @@ static ALWAYS_INLINE void itx_dsp_init_x86(Dav2dInvTxfmDSPContext *const c)
+     assign_itx_fn(R, 64, 16, avx2);
+     assign_itx_fn(R, 64, 32, avx2);
+     assign_itx_fn( , 64, 64, avx2);
+-#endif
+ }
+diff --git a/src/x86/itx16_avx2.asm b/src/x86/itx16_avx2.asm
+index 9fe56db..61534ce 100644
+--- a/src/x86/itx16_avx2.asm
++++ b/src/x86/itx16_avx2.asm
+@@ -237,6 +237,58 @@ JMP_TABLE lossless_idtx_add_16bpc, w4,       w8,       w16,       w32, \
+                                    w4_hdpcm, w8_hdpcm, w16_hdpcm, w32_hdpcm, \
+                                    w4_vdpcm, w8_vdpcm, w16_vdpcm, w32_vdpcm
+ 
++; Tables for 16bpc large (32/64) inverse transforms
++ALIGN 32
++itx16_dct16_k:
++dd  90,  87,  80,  70,  57,  43,  26,   9
++dd  87,  57,   9, -43, -80, -90, -70, -26
++dd  80,   9, -70, -87, -26,  57,  90,  43
++dd  70, -43, -87,   9,  90,  26, -80, -57
++dd  57, -80, -26,  90,  -9, -87,  43,  70
++dd  43, -90,  57,  26, -87,  70,   9, -80
++dd  26, -70,  90, -80,  43,   9, -57,  87
++dd   9, -26,  43, -57,  70, -80,  87, -90
++
++itx16_dct32_k:
++dd  90,  90,  88,  85,  82,  78,  73,  67,  61,  54,  47,  39,  30,  22,  13,   4
++dd  90,  82,  67,  47,  22,  -4, -30, -54, -73, -85, -90, -88, -78, -61, -39, -13
++dd  88,  67,  30, -13, -54, -82, -90, -78, -47,  -4,  39,  73,  90,  85,  61,  22
++dd  85,  47, -13, -67, -90, -73, -22,  39,  82,  88,  54,  -4, -61, -90, -78, -30
++dd  82,  22, -54, -90, -61,  13,  78,  85,  30, -47, -90, -67,   4,  73,  88,  39
++dd  78,  -4, -82, -73,  13,  85,  67, -22, -88, -61,  30,  90,  54, -39, -90, -47
++dd  73, -30, -90, -22,  78,  67, -39, -90, -13,  82,  61, -47, -88,  -4,  85,  54
++dd  67, -54, -78,  39,  85, -22, -90,   4,  90,  13, -88, -30,  82,  47, -73, -61
++dd  61, -73, -47,  82,  30, -88, -13,  90,  -4, -90,  22,  85, -39, -78,  54,  67
++dd  54, -85,  -4,  88, -47, -61,  82,  13, -90,  39,  67, -78, -22,  90, -30, -73
++dd  47, -90,  39,  54, -90,  30,  61, -88,  22,  67, -85,  13,  73, -82,   4,  78
++dd  39, -88,  73,  -4, -67,  90, -47, -30,  85, -78,  13,  61, -90,  54,  22, -82
++dd  30, -78,  90, -61,   4,  54, -88,  82, -39, -22,  73, -90,  67, -13, -47,  85
++dd  22, -61,  85, -90,  73, -39,  -4,  47, -78,  90, -82,  54, -13, -30,  67, -88
++dd  13, -39,  61, -78,  88, -90,  85, -73,  54, -30,   4,  22, -47,  67, -82,  90
++dd   4, -13,  22, -30,  39, -47,  54, -61,  67, -73,  78, -82,  85, -88,  90, -90
++
++itx16_adst4_k:
++dd  18,  50,  75,  89
++dd  50,  89,  18, -75
++dd  75,  18, -89,  50
++dd  89, -75,  50, -18
++
++itx16_flipadst4_k:
++dd  89,  75,  50,  18
++dd  75, -18, -89, -50
++dd  50, -89,  18,  75
++dd  18, -50,  75, -89
++
++itx16_id_scales:    dd 128, 181, 256, 362
++itx16_eob_rows_32:  dw 25, 57,  89, 0   ; sw = 4
++                    dw 35, 99, 163, 0   ; sw = 8
++                    dw 35, 135, 263, 0  ; sw = 16
++                    dw 35, 135, 299, 0  ; sw = 32
++itx16_dst8_mats:    dd 0, 0, adst8_mat - o_base, flipadst8_mat - o_base, \
++                       ddt8_mat - o_base, flipddt8_mat - o_base
++itx16_dst16_mats:   dd 0, 0, adst16_mat - o_base, flipadst16_mat - o_base, \
++                       ddt16_mat - o_base, flipddt16_mat - o_base
++
+ SECTION .text
+ 
+ INIT_YMM avx2
+@@ -4279,3 +4331,2003 @@ ALIGN function_align
+     mova                xm7, [cfq-16*1]
+     vinserti128          m7, [cfq+16*7], 1
+     jmp m(inv_txfm_add_4x16_16bpc).pass1_end
++
++; ============================================================================
++; 16bpc Large Inverse Transforms (32 / 64):
++;   4x64, 64x4, 8x32, 32x8, 8x64, 64x8, 16x32, 32x16,
++;   16x64, 64x16, 32x32, 32x64, 64x32, 64x64
++; ============================================================================
++
++; In-place 8x8 int32_t transpose on m0..m7; clobbers m8..m11.
++ALIGN function_align
++itx16_transpose_8x8d:
++    punpckldq            m8, m0, m1
++    punpckhdq            m0, m1
++    punpckldq            m9, m2, m3
++    punpckhdq            m2, m3
++    punpckldq           m10, m4, m5
++    punpckhdq            m4, m5
++    punpckldq           m11, m6, m7
++    punpckhdq            m6, m7
++
++    punpcklqdq           m1, m8, m9
++    punpckhqdq           m3, m8, m9
++    punpcklqdq           m5, m0, m2
++    punpckhqdq           m7, m0, m2
++    punpcklqdq           m8, m10, m11
++    punpckhqdq           m9, m10, m11
++    punpcklqdq          m10, m4, m6
++    punpckhqdq          m11, m4, m6
++
++    vperm2i128           m0, m1, m8,  0x20
++    vperm2i128           m4, m1, m8,  0x31
++    vperm2i128           m1, m3, m9,  0x20
++    vperm2i128           m2, m5, m10, 0x20
++    vperm2i128           m6, m5, m10, 0x31
++    vperm2i128           m5, m3, m9,  0x31
++    vperm2i128           m3, m7, m11, 0x20
++    vperm2i128           m7, m7, m11, 0x31
++    ret
++
++; In-place 8-wide 1D DCT4 on m0..m3; clobbers m4..m7.
++ALIGN function_align
++itx16_large_idct4:
++    pslld                m0, 6
++    pslld                m2, 6
++    vpbroadcastd         m4, [o(pd_83)]
++    vpbroadcastd         m5, [o(pd_35)]
++    pmulld               m6, m1, m4
++    pmulld               m7, m3, m5
++    paddd                m6, m7             ; b0 = 83*c1 + 35*c3
++    pmulld               m5, m1             ; 35*c1
++    pmulld               m4, m3             ; 83*c3
++    psubd                m5, m4             ; b1 = 35*c1 - 83*c3
++    psubd                m1, m0, m2         ; a1
++    paddd                m0, m2             ; a0
++    psubd                m3, m0, m6         ; out3
++    paddd                m0, m6             ; out0
++    psubd                m2, m1, m5         ; out2
++    paddd                m1, m5             ; out1
++    ret
++
++; In-place 8-wide 1D ADST4 / FLIPADST4 on m0..m3; r3 = 4x4 dd matrix; clobbers m4..m11.
++ALIGN function_align
++itx16_large_idst4:
++    mova                 m8, m0
++    mova                 m9, m1
++    mova                m10, m2
++    mova                m11, m3
++%assign _row 0
++%rep 4
++    vpbroadcastd         m4, [r3+_row*16+ 0]
++    vpbroadcastd         m5, [r3+_row*16+ 4]
++    vpbroadcastd         m6, [r3+_row*16+ 8]
++    vpbroadcastd         m7, [r3+_row*16+12]
++    pmulld               m4, m8
++    pmulld               m5, m9
++    pmulld               m6, m10
++    pmulld               m7, m11
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd          m %+ _row, m4, m6
++%assign _row _row+1
++%endrep
++    ret
++
++; In-place 8-wide 1D DCT8 on m0..m7; clobbers m8..m15.
++ALIGN function_align
++itx16_large_idct8:
++    mova                 m8, m1             ; c1
++    mova                 m9, m3             ; c3
++    mova                m10, m5             ; c5
++    mova                m11, m7             ; c7
++    mova                 m1, m2             ; c2
++    mova                 m2, m4             ; c4
++    mova                 m3, m6             ; c6
++    call itx16_large_idct4                  ; m0..m3 = a0..a3
++
++    vpbroadcastd        m12, [o(pd_89)]
++    vpbroadcastd        m13, [o(pd_75)]
++    vpbroadcastd        m14, [o(pd_50)]
++    vpbroadcastd        m15, [o(pd_18)]
++
++    ; b0 = 89*c1 + 75*c3 + 50*c5 + 18*c7
++    pmulld               m4, m8,  m12
++    pmulld               m5, m9,  m13
++    pmulld               m6, m10, m14
++    pmulld               m7, m11, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6             ; b0
++
++    ; b1 = 75*c1 - 18*c3 - 89*c5 - 50*c7
++    pmulld               m5, m8,  m13
++    pmulld               m6, m9,  m15
++    psubd                m5, m6
++    pmulld               m6, m10, m12
++    pmulld               m7, m11, m14
++    paddd                m6, m7
++    psubd                m5, m6             ; b1
++
++    ; b2 = 50*c1 - 89*c3 + 18*c5 + 75*c7
++    pmulld               m6, m8,  m14
++    pmulld               m7, m9,  m12
++    psubd                m6, m7
++    pmulld               m7, m10, m15
++    paddd                m6, m7
++    pmulld               m7, m11, m13
++    paddd                m6, m7             ; b2
++
++    ; b3 = 18*c1 - 50*c3 + 75*c5 - 89*c7
++    pmulld               m7, m8,  m15
++    pmulld               m8, m9,  m14
++    psubd                m7, m8
++    pmulld               m8, m10, m13
++    paddd                m7, m8
++    pmulld               m8, m11, m12
++    psubd                m7, m8             ; b3
++
++    ; Butterfly: out[0..3] = a[0..3] + b[0..3], out[7..4] = a[0..3] - b[0..3]
++    psubd                m8, m0, m4         ; out7
++    paddd                m0, m4             ; out0
++    psubd                m9, m1, m5         ; out6
++    paddd                m1, m5             ; out1
++    psubd               m10, m2, m6         ; out5
++    paddd                m2, m6             ; out2
++    psubd                m4, m3, m7         ; out4
++    paddd                m3, m7             ; out3
++    mova                 m5, m10            ; out5
++    mova                 m6, m9             ; out6
++    mova                 m7, m8             ; out7
++    ret
++
++; In-place 8-wide 1D ADST8 / FLIPADST8 / DDT8 / FLIPDDT8 on [r7 + 32*0..32*7].
++; Input: r7 = buf, r3 = 8x8 dd matrix. Clobbers r3, r4, m0..m15.
++ALIGN function_align
++itx16_large_idst8:
++    mova                 m8, [r7+32*0]
++    mova                 m9, [r7+32*1]
++    mova                m10, [r7+32*2]
++    mova                m11, [r7+32*3]
++    mova                m12, [r7+32*4]
++    mova                m13, [r7+32*5]
++    mova                m14, [r7+32*6]
++    mova                m15, [r7+32*7]
++    xor                 r4d, r4d
++.loop:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    vpbroadcastd         m4, [r3+16]
++    vpbroadcastd         m5, [r3+20]
++    vpbroadcastd         m6, [r3+24]
++    vpbroadcastd         m7, [r3+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4
++    mova            [r7+r4], m0
++    add                  r3, 32
++    add                 r4d, 32
++    cmp                 r4d, 32*8
++    jl .loop
++    ret
++
++; In-place 8-wide 1D DCT16 on [r7 + 32*0..32*15]; scratch at [r7 + 1024..1024+255].
++; Input: r7 = buf, r8d = n_freq (8 or 16). Clobbers r3, r4, r5, m0..m15.
++ALIGN function_align
++itx16_large_idct16:
++    mova                 m0, [r7+32* 0]
++    mova                 m1, [r7+32* 2]
++    mova                 m2, [r7+32* 4]
++    mova                 m3, [r7+32* 6]
++    cmp                 r8d, 8
++    jle .even_sparse
++    mova                 m4, [r7+32* 8]
++    mova                 m5, [r7+32*10]
++    mova                 m6, [r7+32*12]
++    mova                 m7, [r7+32*14]
++    jmp .even_run
++.even_sparse:
++    pxor                 m4, m4
++    pxor                 m5, m5
++    pxor                 m6, m6
++    pxor                 m7, m7
++.even_run:
++    call itx16_large_idct8
++    mova     [r7+1024+32*0], m0
++    mova     [r7+1024+32*1], m1
++    mova     [r7+1024+32*2], m2
++    mova     [r7+1024+32*3], m3
++    mova     [r7+1024+32*4], m4
++    mova     [r7+1024+32*5], m5
++    mova     [r7+1024+32*6], m6
++    mova     [r7+1024+32*7], m7
++
++    lea                  r3, [o(itx16_dct16_k)]
++    mova                 m8, [r7+32* 1]
++    mova                 m9, [r7+32* 3]
++    mova                m10, [r7+32* 5]
++    mova                m11, [r7+32* 7]
++    xor                 r4d, r4d
++    mov                 r5d, 32*15
++    cmp                 r8d, 8
++    jle .odd_loop8
++    mova                m12, [r7+32* 9]
++    mova                m13, [r7+32*11]
++    mova                m14, [r7+32*13]
++    mova                m15, [r7+32*15]
++.odd_loop16:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    vpbroadcastd         m4, [r3+16]
++    vpbroadcastd         m5, [r3+20]
++    vpbroadcastd         m6, [r3+24]
++    vpbroadcastd         m7, [r3+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4             ; b[i]
++    mova                 m1, [r7+1024+r4]   ; a[i]
++    paddd                m2, m1, m0
++    psubd                m1, m0
++    mova            [r7+r4], m2
++    mova            [r7+r5], m1
++    add                  r3, 32
++    add                 r4d, 32
++    sub                 r5d, 32
++    cmp                 r4d, 32*8
++    jl .odd_loop16
++    ret
++.odd_loop8:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2             ; b[i]
++    mova                 m1, [r7+1024+r4]   ; a[i]
++    paddd                m2, m1, m0
++    psubd                m1, m0
++    mova            [r7+r4], m2
++    mova            [r7+r5], m1
++    add                  r3, 32
++    add                 r4d, 32
++    sub                 r5d, 32
++    cmp                 r4d, 32*8
++    jl .odd_loop8
++    ret
++
++; In-place 8-wide 1D ADST16 / FLIPADST16 / DDT16 / FLIPDDT16 on [r7 + 32*0..32*15].
++; Input: r7 = buf, r3 = 16x16 dd matrix, r8d = n_freq (8 or 16). Clobbers r3, r4, r5, m0..m15.
++ALIGN function_align
++itx16_large_idst16:
++    mova                 m8, [r7+32*0]
++    mova                 m9, [r7+32*1]
++    mova                m10, [r7+32*2]
++    mova                m11, [r7+32*3]
++    mova                m12, [r7+32*4]
++    mova                m13, [r7+32*5]
++    mova                m14, [r7+32*6]
++    mova                m15, [r7+32*7]
++    xor                 r4d, r4d
++    cmp                 r8d, 8
++    jle .loop_sparse
++    mov                  r5, r3             ; save matrix ptr for pass 2
++.loop_lo:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    vpbroadcastd         m4, [r3+16]
++    vpbroadcastd         m5, [r3+20]
++    vpbroadcastd         m6, [r3+24]
++    vpbroadcastd         m7, [r3+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4
++    mova       [r7+1024+r4], m0
++    add                  r3, 64
++    add                 r4d, 32
++    cmp                 r4d, 32*16
++    jl .loop_lo
++
++    lea                  r3, [r5+32]        ; columns 8..15 of matrix
++    mova                 m8, [r7+32* 8]
++    mova                 m9, [r7+32* 9]
++    mova                m10, [r7+32*10]
++    mova                m11, [r7+32*11]
++    mova                m12, [r7+32*12]
++    mova                m13, [r7+32*13]
++    mova                m14, [r7+32*14]
++    mova                m15, [r7+32*15]
++    xor                 r4d, r4d
++.loop_hi:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    vpbroadcastd         m4, [r3+16]
++    vpbroadcastd         m5, [r3+20]
++    vpbroadcastd         m6, [r3+24]
++    vpbroadcastd         m7, [r3+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4
++    paddd                m0, [r7+1024+r4]
++    mova            [r7+r4], m0
++    add                  r3, 64
++    add                 r4d, 32
++    cmp                 r4d, 32*16
++    jl .loop_hi
++    ret
++.loop_sparse:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    vpbroadcastd         m4, [r3+16]
++    vpbroadcastd         m5, [r3+20]
++    vpbroadcastd         m6, [r3+24]
++    vpbroadcastd         m7, [r3+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4
++    mova            [r7+r4], m0
++    add                  r3, 64
++    add                 r4d, 32
++    cmp                 r4d, 32*16
++    jl .loop_sparse
++    ret
++
++; In-place 8-wide 1D DCT32 on [r7 + 32*0..32*31]; scratch a[0..15] at [r7 + 1024..1535].
++; Input: r7 = buf, r8d = n_freq (8, 16, or 32). Clobbers r3, r4, r5, r9, m0..m15.
++ALIGN function_align
++itx16_large_idct32:
++    ; --- Step A1: Sub-even DCT8 on c[0, 4, 8, 12, 16, 20, 24, 28] ---
++    mova                 m0, [r7+32* 0]
++    mova                 m1, [r7+32* 4]
++    cmp                 r8d, 8
++    jle .se8
++    mova                 m2, [r7+32* 8]
++    mova                 m3, [r7+32*12]
++    cmp                 r8d, 16
++    jle .se16
++    mova                 m4, [r7+32*16]
++    mova                 m5, [r7+32*20]
++    mova                 m6, [r7+32*24]
++    mova                 m7, [r7+32*28]
++    jmp .se_run
++.se8:
++    pxor                 m2, m2
++    pxor                 m3, m3
++.se16:
++    pxor                 m4, m4
++    pxor                 m5, m5
++    pxor                 m6, m6
++    pxor                 m7, m7
++.se_run:
++    call itx16_large_idct8
++    mova     [r7+1024+32*0], m0
++    mova     [r7+1024+32*1], m1
++    mova     [r7+1024+32*2], m2
++    mova     [r7+1024+32*3], m3
++    mova     [r7+1024+32*4], m4
++    mova     [r7+1024+32*5], m5
++    mova     [r7+1024+32*6], m6
++    mova     [r7+1024+32*7], m7
++
++    ; --- Step A2: Sub-odd DCT16_kernel on c[2, 6, 10, 14, 18, 22, 26, 30] -> a[0..15] ---
++    lea                  r3, [o(itx16_dct16_k)]
++    mova                 m8, [r7+32* 2]
++    mova                 m9, [r7+32* 6]
++    xor                 r4d, r4d
++    mov                 r5d, 32*15
++    cmp                 r8d, 8
++    jle .so_loop8
++    mova                m10, [r7+32*10]
++    mova                m11, [r7+32*14]
++    cmp                 r8d, 16
++    jle .so_loop16
++    mova                m12, [r7+32*18]
++    mova                m13, [r7+32*22]
++    mova                m14, [r7+32*26]
++    mova                m15, [r7+32*30]
++.so_loop32:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    vpbroadcastd         m4, [r3+16]
++    vpbroadcastd         m5, [r3+20]
++    vpbroadcastd         m6, [r3+24]
++    vpbroadcastd         m7, [r3+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4
++    mova                 m1, [r7+1024+r4]
++    paddd                m2, m1, m0
++    psubd                m1, m0
++    mova       [r7+1024+r4], m2
++    mova       [r7+1024+r5], m1
++    add                  r3, 32
++    add                 r4d, 32
++    sub                 r5d, 32
++    cmp                 r4d, 32*8
++    jl .so_loop32
++    jmp .step_b
++.so_loop16:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    mova                 m1, [r7+1024+r4]
++    paddd                m2, m1, m0
++    psubd                m1, m0
++    mova       [r7+1024+r4], m2
++    mova       [r7+1024+r5], m1
++    add                  r3, 32
++    add                 r4d, 32
++    sub                 r5d, 32
++    cmp                 r4d, 32*8
++    jl .so_loop16
++    jmp .step_b
++.so_loop8:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    paddd                m0, m1
++    mova                 m1, [r7+1024+r4]
++    paddd                m2, m1, m0
++    psubd                m1, m0
++    mova       [r7+1024+r4], m2
++    mova       [r7+1024+r5], m1
++    add                  r3, 32
++    add                 r4d, 32
++    sub                 r5d, 32
++    cmp                 r4d, 32*8
++    jl .so_loop8
++
++.step_b:
++    ; --- Step B: Odd half DCT32_kernel on c[1, 3, ..., 31] ---
++    lea                  r3, [o(itx16_dct32_k)]
++    cmp                 r8d, 16
++    jg .odd32
++    mova                 m8, [r7+32* 1]
++    mova                 m9, [r7+32* 3]
++    mova                m10, [r7+32* 5]
++    mova                m11, [r7+32* 7]
++    xor                 r4d, r4d
++    mov                 r5d, 32*31
++    cmp                 r8d, 8
++    jle .odd_loop8
++    mova                m12, [r7+32* 9]
++    mova                m13, [r7+32*11]
++    mova                m14, [r7+32*13]
++    mova                m15, [r7+32*15]
++.odd_loop16:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    vpbroadcastd         m4, [r3+16]
++    vpbroadcastd         m5, [r3+20]
++    vpbroadcastd         m6, [r3+24]
++    vpbroadcastd         m7, [r3+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4
++    mova                 m1, [r7+1024+r4]
++    paddd                m2, m1, m0
++    psubd                m1, m0
++    mova            [r7+r4], m2
++    mova            [r7+r5], m1
++    add                  r3, 64
++    add                 r4d, 32
++    sub                 r5d, 32
++    cmp                 r4d, 32*16
++    jl .odd_loop16
++    ret
++.odd_loop8:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    mova                 m1, [r7+1024+r4]
++    paddd                m2, m1, m0
++    psubd                m1, m0
++    mova            [r7+r4], m2
++    mova            [r7+r5], m1
++    add                  r3, 64
++    add                 r4d, 32
++    sub                 r5d, 32
++    cmp                 r4d, 32*16
++    jl .odd_loop8
++    ret
++
++.odd32:
++    ; Full 16 odd inputs: Pass 1 computes b_hi[0..15] from c[17..31] into [r7 + 32*(16+i)]
++    mova                 m8, [r7+32*17]
++    mova                 m9, [r7+32*19]
++    mova                m10, [r7+32*21]
++    mova                m11, [r7+32*23]
++    mova                m12, [r7+32*25]
++    mova                m13, [r7+32*27]
++    mova                m14, [r7+32*29]
++    mova                m15, [r7+32*31]
++    add                  r3, 32             ; columns 8..15 of dct32_k
++    xor                 r4d, r4d
++.odd32_hi:
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    vpbroadcastd         m4, [r3+16]
++    vpbroadcastd         m5, [r3+20]
++    vpbroadcastd         m6, [r3+24]
++    vpbroadcastd         m7, [r3+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4
++    mova     [r7+32*16+r4], m0              ; b_hi[i]
++    add                  r3, 64
++    add                 r4d, 32
++    cmp                 r4d, 32*16
++    jl .odd32_hi
++
++    ; Pass 2: load c[1..15] into m8..m15, process pairs (i, 15-i) for i = 0..7 so
++    ; b_hi[i] at slot 16+i and b_hi[15-i] at slot 31-i are read BEFORE overwriting!
++    lea                  r3, [o(itx16_dct32_k)]
++    lea                  r9, [o(itx16_dct32_k + 64*15)]
++    mova                 m8, [r7+32* 1]
++    mova                 m9, [r7+32* 3]
++    mova                m10, [r7+32* 5]
++    mova                m11, [r7+32* 7]
++    mova                m12, [r7+32* 9]
++    mova                m13, [r7+32*11]
++    mova                m14, [r7+32*13]
++    mova                m15, [r7+32*15]
++    xor                 r4d, r4d            ; 32*i (0 .. 32*7)
++    mov                 r5d, 32*15          ; 32*(15-i) (32*15 .. 32*8)
++.odd32_lo:
++    ; Compute b[i] = b_lo[i] + b_hi[i]
++    vpbroadcastd         m0, [r3+ 0]
++    vpbroadcastd         m1, [r3+ 4]
++    vpbroadcastd         m2, [r3+ 8]
++    vpbroadcastd         m3, [r3+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m3, m11
++    paddd                m0, m1
++    paddd                m2, m3
++    paddd                m0, m2
++    vpbroadcastd         m4, [r3+16]
++    vpbroadcastd         m5, [r3+20]
++    vpbroadcastd         m6, [r3+24]
++    vpbroadcastd         m7, [r3+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4
++    paddd                m0, [r7+32*16+r4]  ; b[i]
++    ; Save b_hi[15-i] before slot 31-i is overwritten by a[i] - b[i]!
++    mova                 m3, [r7+32*16+r5]  ; b_hi[15-i]
++    mova                 m1, [r7+1024+r4]   ; a[i]
++    paddd                m2, m1, m0         ; out[i]
++    psubd                m1, m0             ; out[31-i]
++    mova            [r7+r4], m2
++    mova     [r7+32*16+r5], m1
++
++    ; Compute b[15-i] = b_lo[15-i] + b_hi[15-i] (in m3)
++    vpbroadcastd         m0, [r9+ 0]
++    vpbroadcastd         m1, [r9+ 4]
++    vpbroadcastd         m2, [r9+ 8]
++    vpbroadcastd         m4, [r9+12]
++    pmulld               m0, m8
++    pmulld               m1, m9
++    pmulld               m2, m10
++    pmulld               m4, m11
++    paddd                m0, m1
++    paddd                m2, m4
++    paddd                m0, m2
++    paddd                m0, m3             ; + b_hi[15-i]
++    vpbroadcastd         m4, [r9+16]
++    vpbroadcastd         m5, [r9+20]
++    vpbroadcastd         m6, [r9+24]
++    vpbroadcastd         m7, [r9+28]
++    pmulld               m4, m12
++    pmulld               m5, m13
++    pmulld               m6, m14
++    pmulld               m7, m15
++    paddd                m4, m5
++    paddd                m6, m7
++    paddd                m4, m6
++    paddd                m0, m4             ; b[15-i]
++    mova                 m1, [r7+1024+r5]   ; a[15-i]
++    paddd                m2, m1, m0         ; out[15-i]
++    psubd                m1, m0             ; out[16+i]
++    mova            [r7+r5], m2
++    mova     [r7+32*16+r4], m1
++
++    add                  r3, 64
++    sub                  r9, 64
++    add                 r4d, 32
++    sub                 r5d, 32
++    cmp                 r4d, 32*8
++    jl .odd32_lo
++    ret
++
++; In-place 32x32 int32_t transpose in cfq (r2), using [rsp+0..255] as scratch.
++; r11d = n_rows (8, 16, 24, or 32). Only transposes active blocks and zeroes moved blocks!
++ALIGN function_align
++itx16_transpose_32x32_inplace:
++    ; n_strips = r11d >> 3 (1..4) in r8d
++    mov                 r8d, r11d
++    shr                 r8d, 3
++    ; 1. Diagonal 8x8 blocks (b, b) for b = 0 .. n_strips-1
++    xor                 r4d, r4d
++.diag_loop:
++    ; ptr = cfq + b * (8*128 + 32) = cfq + b * 1056
++    imul                r3d, r4d, 1056
++    lea                  r3, [r2+r3]
++    mova                 m0, [r3+128*0]
++    mova                 m1, [r3+128*1]
++    mova                 m2, [r3+128*2]
++    mova                 m3, [r3+128*3]
++    mova                 m4, [r3+128*4]
++    mova                 m5, [r3+128*5]
++    mova                 m6, [r3+128*6]
++    mova                 m7, [r3+128*7]
++    call itx16_transpose_8x8d
++    mova         [r3+128*0], m0
++    mova         [r3+128*1], m1
++    mova         [r3+128*2], m2
++    mova         [r3+128*3], m3
++    mova         [r3+128*4], m4
++    mova         [r3+128*5], m5
++    mova         [r3+128*6], m6
++    mova         [r3+128*7], m7
++    inc                 r4d
++    cmp                 r4d, r8d
++    jl .diag_loop
++
++    ; 2. Off-diagonal pairs (bx, by) with 0 <= by < bx < 4, only for by < n_strips
++    xor                 r4d, r4d            ; by = 0
++.by_loop:
++    lea                 r5d, [r4+1]         ; bx = by + 1
++    cmp                 r5d, 4
++    jge .done
++.bx_loop:
++    ; A = block(bx, by) at cfq + bx*1024 + by*32  (always has active data!)
++    ; B = block(by, bx) at cfq + by*1024 + bx*32  (only active if bx < n_strips!)
++    mov                 r3d, r5d
++    shl                 r3d, 10
++    mov                 r9d, r4d
++    shl                 r9d, 5
++    add                 r3d, r9d
++    lea                  r3, [r2+r3]        ; A ptr
++
++    mov                 r9d, r4d
++    shl                 r9d, 10
++    mov                  r7, r5
++    shl                  r7, 5
++    add                  r9, r7
++    lea                  r9, [r2+r9]        ; B ptr
++
++    mova                 m0, [r3+128*0]
++    mova                 m1, [r3+128*1]
++    mova                 m2, [r3+128*2]
++    mova                 m3, [r3+128*3]
++    mova                 m4, [r3+128*4]
++    mova                 m5, [r3+128*5]
++    mova                 m6, [r3+128*6]
++    mova                 m7, [r3+128*7]
++    call itx16_transpose_8x8d
++    cmp                 r5d, r8d
++    jge .half_swap
++    ; Full swap: save A^T into [rsp+8+0..7*32] (note return addr is at [rsp]!)
++    mova       [rsp+8+32*0], m0
++    mova       [rsp+8+32*1], m1
++    mova       [rsp+8+32*2], m2
++    mova       [rsp+8+32*3], m3
++    mova       [rsp+8+32*4], m4
++    mova       [rsp+8+32*5], m5
++    mova       [rsp+8+32*6], m6
++    mova       [rsp+8+32*7], m7
++    mova                 m0, [r9+128*0]
++    mova                 m1, [r9+128*1]
++    mova                 m2, [r9+128*2]
++    mova                 m3, [r9+128*3]
++    mova                 m4, [r9+128*4]
++    mova                 m5, [r9+128*5]
++    mova                 m6, [r9+128*6]
++    mova                 m7, [r9+128*7]
++    call itx16_transpose_8x8d
++    mova         [r3+128*0], m0
++    mova         [r3+128*1], m1
++    mova         [r3+128*2], m2
++    mova         [r3+128*3], m3
++    mova         [r3+128*4], m4
++    mova         [r3+128*5], m5
++    mova         [r3+128*6], m6
++    mova         [r3+128*7], m7
++    mova                 m0, [rsp+8+32*0]
++    mova                 m1, [rsp+8+32*1]
++    mova                 m2, [rsp+8+32*2]
++    mova                 m3, [rsp+8+32*3]
++    mova                 m4, [rsp+8+32*4]
++    mova                 m5, [rsp+8+32*5]
++    mova                 m6, [rsp+8+32*6]
++    mova                 m7, [rsp+8+32*7]
++    mova         [r9+128*0], m0
++    mova         [r9+128*1], m1
++    mova         [r9+128*2], m2
++    mova         [r9+128*3], m3
++    mova         [r9+128*4], m4
++    mova         [r9+128*5], m5
++    mova         [r9+128*6], m6
++    mova         [r9+128*7], m7
++    jmp .next_bx
++.half_swap:
++    ; B is all zeros: write A^T into B and zero A!
++    pxor                m12, m12
++    mova         [r9+128*0], m0
++    mova         [r9+128*1], m1
++    mova         [r9+128*2], m2
++    mova         [r9+128*3], m3
++    mova         [r9+128*4], m4
++    mova         [r9+128*5], m5
++    mova         [r9+128*6], m6
++    mova         [r9+128*7], m7
++    mova         [r3+128*0], m12
++    mova         [r3+128*1], m12
++    mova         [r3+128*2], m12
++    mova         [r3+128*3], m12
++    mova         [r3+128*4], m12
++    mova         [r3+128*5], m12
++    mova         [r3+128*6], m12
++    mova         [r3+128*7], m12
++.next_bx:
++    inc                 r5d
++    cmp                 r5d, 4
++    jl .bx_loop
++    inc                 r4d
++    cmp                 r4d, r8d
++    jl .by_loop
++.done:
++    ret
++
++; Shared DC-only 64-wide writeout (r0=dst, r1=ds, r4d=h, r5q=bdmax_idx, r6=o_base, xm4=dc).
++ALIGN function_align
++itx16_dconly_w64:
++    vpbroadcastd         m5, [o(dconly_add)+r5*4]
++    paddsw              xm4, xm5
++    vpbroadcastw         m4, xm4
++.loop:
++    paddsw               m0, m4, [r0+32*0]
++    paddsw               m1, m4, [r0+32*1]
++    paddsw               m2, m4, [r0+32*2]
++    paddsw               m3, m4, [r0+32*3]
++    REPX    {psubusw x, m5}, m0, m1, m2, m3
++    movu          [r0+32*0], m0
++    movu          [r0+32*1], m1
++    movu          [r0+32*2], m2
++    movu          [r0+32*3], m3
++    add                  r0, r1
++    dec                 r4d
++    jg .loop
++    vzeroupper
++    ret
++
++; ============================================================================
++; Unified 16bpc Large Transform Engine (100% Win64 + ELF64 ABI-safe)
++; Entry registers: r0=dst, r1=ds, r2=cf, r3=txtp, r4d=eob, r5d=bdmax_idx, r6d=desc
++; desc bits: [1:0]=lsw (0..3 -> 4..32), [3:2]=lsh (0..3 -> 4..32),
++;            [4]=is_rect2 (shift2 = 13 - is_rect2), [5]=up_w, [6]=up_h.
++; Stack (3584 bytes < 4096 Win64 guard page):
++;   [rsp +    0..1023]: buf[32] (1D working buffer)
++;   [rsp + 1024..1535]: a_scratch[16] (1D scratch)
++;   [rsp + 1536..3583]: tmp (row-major intermediate for non-32x32)
++; ============================================================================
++INIT_YMM avx2
++cglobal inv_txfm_add_large_16bpc_internal, 0, 15, 16, -3584
++    mov                 r14d, r6d           ; r14d = desc
++    lea                  r6, [o_base]       ; r6 = o_base
++    mov                 r12d, r5d           ; r12d = bdmax_idx (0 or 1)
++    shl                 r4d, 16
++    or                  r4d, r3d
++    mov                 r13d, r4d           ; r13d = (eob << 16) | txtp
++
++    ; tmp_ptr (r10): cfq in-place for 32x32, else rsp+1536
++    lea                 r10, [rsp+1536]
++    mov                 r3d, r14d
++    and                 r3d, 0xf
++    cmp                 r3d, 0xf
++    cmove               r10, r2
++
++    ; --- Compute active row count r11d (4, 8, 16, 24, or 32) ---
++    mov                 r3d, r14d
++    shr                 r3d, 2
++    and                 r3d, 3              ; lsh
++    mov                 r8d, 4
++    mov                 r4d, r3d
++    ; sh = 4 << lsh (avoid cl dependency by simple branch/shifts)
++    cmp                 r3d, 1
++    jle .sh_small
++    mov                 r8d, 16
++    cmp                 r3d, 2
++    je .sh_ready
++    mov                 r8d, 32
++    jmp .sh_ready
++.sh_small:
++    jl .sh_ready                            ; lsh == 0 -> sh = 4
++    mov                 r8d, 8              ; lsh == 1 -> sh = 8
++.sh_ready:
++    mov                r11d, r8d            ; default n_rows = sh
++    cmp                 r8d, 8
++    jle .nrows_done
++
++    mov                 r3d, r13d
++    shr                 r3d, 3
++    and                 r3d, 3              ; tx_class (0=2D, 1=2D_INV, 2=H, 3=V)
++    mov                 r4d, r13d
++    shr                 r4d, 16             ; eob
++    cmp                 r3d, 1
++    je .nrows_done                          ; TX_CLASS_2D_INV -> all rows
++    cmp                 r3d, 2
++    je .nrows_h
++    cmp                 r3d, 3
++    je .nrows_v
++    ; TX_CLASS_2D
++    cmp                 r8d, 16
++    je .nrows_2d_16
++    ; sh == 32
++    mov                 r5d, r14d
++    and                 r5d, 3              ; lsw
++    lea                  r7, [o(itx16_eob_rows_32)+r5*8]
++    mov                r11d, 8
++    movzx               r9d, word [r7+0]
++    cmp                 r4d, r9d
++    jle .nrows_done
++    mov                r11d, 16
++    movzx               r9d, word [r7+2]
++    cmp                 r4d, r9d
++    jle .nrows_done
++    mov                r11d, 24
++    movzx               r9d, word [r7+4]
++    cmp                 r4d, r9d
++    jle .nrows_done
++    mov                r11d, 32
++    jmp .nrows_done
++.nrows_2d_16:
++    mov                r11d, 8
++    cmp                 r4d, 35
++    jle .nrows_done
++    mov                r11d, 16
++    jmp .nrows_done
++.nrows_h:
++    ; last_nz_row = min(sh - 1, eob), round up to multiple of 8
++    lea                 r9d, [r8-1]
++    cmp                 r4d, r9d
++    cmovg               r4d, r9d
++    add                 r4d, 8
++    and                 r4d, ~7
++    mov                r11d, r4d
++    jmp .nrows_done
++.nrows_v:
++    ; last_nz_row = eob >> (lsw + 2), round up to multiple of 8
++    mov                 r5d, r14d
++    and                 r5d, 3              ; lsw
++    shr                 r4d, 2
++    test                r5d, r5d
++    jz .nv_done
++    shr                 r4d, 1
++    cmp                 r5d, 1
++    je .nv_done
++    shr                 r4d, 1
++    cmp                 r5d, 2
++    je .nv_done
++    shr                 r4d, 1
++.nv_done:
++    add                 r4d, 8
++    and                 r4d, ~7
++    cmp                 r4d, r8d
++    cmovg               r4d, r8d
++    mov                r11d, r4d
++.nrows_done:
++
++    ; ========================================================================
++    ; PASS 1 (Horizontal 1D transform)
++    ; ========================================================================
++    mov                 r3d, r13d
++    and                 r3d, 7              ; hor1d
++    cmp                 r3d, 1              ; IDENTITY?
++    je .pass1_identity
++
++    ; --- Pass 1 non-IDENTITY (coeff is transposed: [x * sh + y]) ---
++    ; Compute n_freq in r9d (sw for sw < 32, or sparse {8, 16, 32} for sw == 32)
++    mov                 r5d, r14d
++    and                 r5d, 3              ; lsw
++    mov                 r9d, 4
++    cmp                 r5d, 0
++    je .p1_nfreq_done
++    mov                 r9d, 8
++    cmp                 r5d, 1
++    je .p1_nfreq_done
++    mov                 r9d, 16
++    cmp                 r5d, 2
++    je .p1_nfreq_done
++    ; sw == 32: sparse n_freq
++    mov                 r3d, r13d
++    shr                 r3d, 3
++    and                 r3d, 3              ; tx_class
++    mov                 r4d, r13d
++    shr                 r4d, 16             ; eob
++    mov                 r9d, 32
++    cmp                 r3d, 0
++    je .p1_nf_2d
++    cmp                 r3d, 2
++    jne .p1_nfreq_done
++    ; TX_CLASS_H: x_max = eob / sh
++    mov                 r3d, r8d            ; sh
++    shl                 r3d, 3              ; 8 * sh
++    cmp                 r4d, r3d
++    jl .p1_nf_8
++    shl                 r3d, 1              ; 16 * sh
++    cmp                 r4d, r3d
++    jl .p1_nf_16
++    jmp .p1_nfreq_done
++.p1_nf_2d:
++    cmp                 r8d, 4
++    je .p1_nf_2d_h4
++    cmp                 r8d, 8
++    je .p1_nf_2d_h8
++    cmp                 r4d, 36
++    jl .p1_nf_8
++    cmp                 r4d, 136
++    jl .p1_nf_16
++    jmp .p1_nfreq_done
++.p1_nf_2d_h4:
++    cmp                 r4d, 26
++    jl .p1_nf_8
++    cmp                 r4d, 58
++    jl .p1_nf_16
++    jmp .p1_nfreq_done
++.p1_nf_2d_h8:
++    cmp                 r4d, 36
++    jl .p1_nf_8
++    cmp                 r4d, 100
++    jl .p1_nf_16
++    jmp .p1_nfreq_done
++.p1_nf_8:
++    mov                 r9d, 8
++    jmp .p1_nfreq_done
++.p1_nf_16:
++    mov                 r9d, 16
++.p1_nfreq_done:
++    ; Save n_freq (r9d) and sh (r8d) in unused high bits of r14d? No, stack [rsp+1536] is tmp!
++    ; Pack n_freq into r14d bits [15:8]! (desc only uses bits [6:0]!)
++    mov                 r3d, r9d
++    shl                 r3d, 8
++    and                r14d, 0xff
++    or                 r14d, r3d
++
++    ; Strip loop over row_base = 0, 8, 16, ... < r11d
++    ; Pack row_base into r14d bits [23:16]
++.p1_strip_loop:
++    mov                 r4d, r14d
++    shr                 r4d, 16
++    and                 r4d, 0xff           ; row_base
++    ; Load n_freq frequencies into [rsp + x*32] and zero coeff
++    mov                 r5d, r14d
++    shr                 r5d, 8
++    and                 r5d, 0xff           ; n_freq
++    ; sh_bytes = sh * 4 = 16 << lsh
++    mov                 r3d, r14d
++    shr                 r3d, 2
++    and                 r3d, 3              ; lsh
++    mov                 r8d, 16
++    cmp                 r3d, 0
++    je .p1_shb_ok
++    mov                 r8d, 32
++    cmp                 r3d, 1
++    je .p1_shb_ok
++    mov                 r8d, 64
++    cmp                 r3d, 2
++    je .p1_shb_ok
++    mov                 r8d, 128
++.p1_shb_ok:
++    lea                  r3, [r2+r4*4]      ; &cf[0*sh + row_base]
++    mov                  r7, rsp            ; dst buf
++    pxor                m15, m15
++    test               r14d, 16             ; is_rect2?
++    jnz .p1_load_rect2
++    cmp                 r8d, 16             ; sh == 4 (64x4)?
++    je .p1_load_h4
++.p1_load_loop:
++    mova                 m0, [r3]
++    mova               [r3], m15
++    mova               [r7], m0
++    add                  r3, r8
++    add                  r7, 32
++    dec                 r5d
++    jg .p1_load_loop
++    jmp .p1_run_1d
++.p1_load_h4:
++    mova                xm0, [r3]
++    mova               [r3], xm15
++    mova               [r7], xm0
++    add                  r3, 16
++    add                  r7, 32
++    dec                 r5d
++    jg .p1_load_h4
++    jmp .p1_run_1d
++.p1_load_rect2:
++    vpbroadcastd        m10, [o(pd_181)]
++    vpbroadcastd        m11, [o(pd_128)]
++    cmp                 r8d, 16
++    je .p1_load_rect2_h4
++.p1_load_rect2_loop:
++    pmulld               m0, m10, [r3]
++    mova               [r3], m15
++    paddd                m0, m11
++    psrad                m0, 8
++    mova               [r7], m0
++    add                  r3, r8
++    add                  r7, 32
++    dec                 r5d
++    jg .p1_load_rect2_loop
++    jmp .p1_run_1d
++.p1_load_rect2_h4:
++    pmulld              xm0, xm10, [r3]
++    mova               [r3], xm15
++    paddd               xm0, xm11
++    psrad               xm0, 8
++    mova               [r7], xm0
++    add                  r3, 16
++    add                  r7, 32
++    dec                 r5d
++    jg .p1_load_rect2_h4
++
++.p1_run_1d:
++    mov                  r7, rsp
++    mov                 r3d, r13d
++    and                 r3d, 7              ; hor1d (0=DCT, 2..5=ADST/FLIPADST/DDT/FLIPDDT)
++    mov                 r4d, r14d
++    and                 r4d, 3              ; lsw
++    cmp                 r4d, 3
++    je .p1_1d_32
++    cmp                 r4d, 2
++    je .p1_1d_16
++    cmp                 r4d, 1
++    je .p1_1d_8
++    ; sw == 4: DCT4 or ADST4/FLIPADST4
++    mova                 m0, [r7+32*0]
++    mova                 m1, [r7+32*1]
++    mova                 m2, [r7+32*2]
++    mova                 m3, [r7+32*3]
++    test                r3d, r3d
++    jnz .p1_1d_4_dst
++    call itx16_large_idct4
++    jmp .p1_store_w4
++.p1_1d_4_dst:
++    lea                  r5, [o(itx16_adst4_k)]
++    lea                  r9, [o(itx16_flipadst4_k)]
++    cmp                 r3d, 3
++    cmove                r5, r9
++    mov                  r3, r5
++    call itx16_large_idst4
++    jmp .p1_store_w4
++
++.p1_1d_8:
++    test                r3d, r3d
++    jnz .p1_1d_8_dst
++    mova                 m0, [r7+32*0]
++    mova                 m1, [r7+32*1]
++    mova                 m2, [r7+32*2]
++    mova                 m3, [r7+32*3]
++    mova                 m4, [r7+32*4]
++    mova                 m5, [r7+32*5]
++    mova                 m6, [r7+32*6]
++    mova                 m7, [r7+32*7]
++    call itx16_large_idct8
++    jmp .p1_store_w8_regs
++.p1_1d_8_dst:
++    movsxd               r3, [o(itx16_dst8_mats)+r3*4]
++    add                  r3, r6
++    call itx16_large_idst8
++    jmp .p1_store_general
++
++.p1_1d_16:
++    mov                 r8d, 16
++    test                r3d, r3d
++    jnz .p1_1d_16_dst
++    call itx16_large_idct16
++    jmp .p1_store_general
++.p1_1d_16_dst:
++    movsxd               r3, [o(itx16_dst16_mats)+r3*4]
++    add                  r3, r6
++    call itx16_large_idst16
++    jmp .p1_store_general
++
++.p1_1d_32:
++    mov                 r8d, r14d
++    shr                 r8d, 8
++    and                 r8d, 0xff           ; n_freq (8, 16, or 32)
++    call itx16_large_idct32
++    ; Fall through to store!
++
++.p1_store_general:
++    ; Shift 6 (+32 >> 6), clip [coef_min, coef_max], and store to tmp!
++    vpbroadcastd        m12, [o(pd_32)]
++    vpbroadcastd        m13, [o(coef_min)+r12*4]
++    vpbroadcastd        m14, [o(coef_max)+r12*4]
++
++    mov                 r4d, r14d
++    shr                 r4d, 16
++    and                 r4d, 0xff           ; row_base
++    mov                 r3d, r14d
++    and                 r3d, 0xf
++    cmp                 r3d, 0xf            ; 32x32 in-place in cfq?
++    je .p1_store_32x32
++    mov                 r3d, r14d
++    shr                 r3d, 2
++    and                 r3d, 3              ; lsh
++    test                r3d, r3d            ; sh == 4 (64x4)?
++    jz .p1_store_h4
++
++    ; General non-32x32 with sw in {8, 16, 32}, sh in {8, 16, 32}
++    mov                 r5d, r14d
++    and                 r5d, 3              ; lsw (1=8, 2=16, 3=32)
++    mov                 r8d, 32             ; tmp_stride = sw * 4
++    cmp                 r5d, 1
++    je .p1_ts_ok
++    mov                 r8d, 64
++    cmp                 r5d, 2
++    je .p1_ts_ok
++    mov                 r8d, 128
++.p1_ts_ok:
++    imul                r3d, r4d, 1
++    imul                 r3, r8             ; row_base * tmp_stride
++    lea                  r3, [r10+r3]       ; &tmp[row_base][0]
++    mov                  r7, rsp            ; src buf
++    mov                 r9d, r8d            ; sw * 4 bytes to process in blocks of 32B (8 cols)
++.p1_store_blk_loop:
++    mova                 m0, [r7+32*0]
++    mova                 m1, [r7+32*1]
++    mova                 m2, [r7+32*2]
++    mova                 m3, [r7+32*3]
++    mova                 m4, [r7+32*4]
++    mova                 m5, [r7+32*5]
++    mova                 m6, [r7+32*6]
++    mova                 m7, [r7+32*7]
++    REPX    {paddd  x, m12}, m0, m1, m2, m3, m4, m5, m6, m7
++    REPX    {psrad  x, 6  }, m0, m1, m2, m3, m4, m5, m6, m7
++    REPX    {pmaxsd x, m13}, m0, m1, m2, m3, m4, m5, m6, m7
++    REPX    {pminsd x, m14}, m0, m1, m2, m3, m4, m5, m6, m7
++    call itx16_transpose_8x8d
++    lea                  r5, [r3+r8*4]
++    mova          [r3+r8*0], m0
++    mova          [r3+r8*1], m1
++    mova          [r3+r8*2], m2
++    lea                  r4, [r8+r8*2]
++    mova            [r3+r4], m3
++    mova          [r5+r8*0], m4
++    mova          [r5+r8*1], m5
++    mova          [r5+r8*2], m6
++    mova            [r5+r4], m7
++    add                  r7, 32*8
++    add                  r3, 32
++    sub                 r9d, 32
++    jg .p1_store_blk_loop
++    jmp .p1_next_strip
++
++.p1_store_w8_regs:
++    ; Fast path for sw == 8 DCT8 (outputs already in m0..m7!)
++    vpbroadcastd        m12, [o(pd_32)]
++    vpbroadcastd        m13, [o(coef_min)+r12*4]
++    vpbroadcastd        m14, [o(coef_max)+r12*4]
++    REPX    {paddd  x, m12}, m0, m1, m2, m3, m4, m5, m6, m7
++    REPX    {psrad  x, 6  }, m0, m1, m2, m3, m4, m5, m6, m7
++    REPX    {pmaxsd x, m13}, m0, m1, m2, m3, m4, m5, m6, m7
++    REPX    {pminsd x, m14}, m0, m1, m2, m3, m4, m5, m6, m7
++    call itx16_transpose_8x8d
++    mov                 r4d, r14d
++    shr                 r4d, 16
++    and                 r4d, 0xff           ; row_base
++    shl                 r4d, 5              ; row_base * 32
++    lea                  r3, [r10+r4]
++    mova          [r3+32*0], m0
++    mova          [r3+32*1], m1
++    mova          [r3+32*2], m2
++    mova          [r3+32*3], m3
++    mova          [r3+32*4], m4
++    mova          [r3+32*5], m5
++    mova          [r3+32*6], m6
++    mova          [r3+32*7], m7
++    jmp .p1_next_strip
++
++.p1_store_w4:
++    ; sw == 4 (4x64): outputs in m0..m3, transpose 4x8 -> 8 XMMs in tmp (stride 32B)
++    vpbroadcastd        m12, [o(pd_32)]
++    vpbroadcastd        m13, [o(coef_min)+r12*4]
++    vpbroadcastd        m14, [o(coef_max)+r12*4]
++    REPX    {paddd  x, m12}, m0, m1, m2, m3
++    REPX    {psrad  x, 6  }, m0, m1, m2, m3
++    REPX    {pmaxsd x, m13}, m0, m1, m2, m3
++    REPX    {pminsd x, m14}, m0, m1, m2, m3
++    punpckldq            m4, m0, m1
++    punpckhdq            m0, m1
++    punpckldq            m5, m2, m3
++    punpckhdq            m2, m3
++    punpcklqdq           m1, m4, m5         ; r0 | r4
++    punpckhqdq           m4, m5             ; r1 | r5
++    punpcklqdq           m3, m0, m2         ; r2 | r6
++    punpckhqdq           m0, m2             ; r3 | r7
++    mov                 r4d, r14d
++    shr                 r4d, 16
++    and                 r4d, 0xff
++    shl                 r4d, 5
++    lea                  r3, [r10+r4]
++    mova          [r3+32*0], xm1
++    mova          [r3+32*1], xm4
++    mova          [r3+32*2], xm3
++    mova          [r3+32*3], xm0
++    vextracti128  [r3+32*4], m1, 1
++    vextracti128  [r3+32*5], m4, 1
++    vextracti128  [r3+32*6], m3, 1
++    vextracti128  [r3+32*7], m0, 1
++    jmp .p1_next_strip
++
++.p1_store_h4:
++    ; sh == 4 (64x4, sw == 32): 4 blocks of 4x8 transpose -> tmp[0..3][0..31] (stride 128B)
++    mov                  r7, rsp
++    mov                  r3, r10
++    mov                 r9d, 4
++.p1_store_h4_loop:
++    mova                xm0, [r7+32*0]
++    vinserti128          m0, [r7+32*4], 1
++    mova                xm1, [r7+32*1]
++    vinserti128          m1, [r7+32*5], 1
++    mova                xm2, [r7+32*2]
++    vinserti128          m2, [r7+32*6], 1
++    mova                xm3, [r7+32*3]
++    vinserti128          m3, [r7+32*7], 1
++    REPX    {paddd  x, m12}, m0, m1, m2, m3
++    REPX    {psrad  x, 6  }, m0, m1, m2, m3
++    REPX    {pmaxsd x, m13}, m0, m1, m2, m3
++    REPX    {pminsd x, m14}, m0, m1, m2, m3
++    punpckldq            m4, m0, m1
++    punpckhdq            m0, m1
++    punpckldq            m5, m2, m3
++    punpckhdq            m2, m3
++    punpcklqdq           m1, m4, m5         ; row 0
++    punpckhqdq           m4, m5             ; row 1
++    punpcklqdq           m3, m0, m2         ; row 2
++    punpckhqdq           m0, m2             ; row 3
++    mova         [r3+128*0], m1
++    mova         [r3+128*1], m4
++    mova         [r3+128*2], m3
++    mova         [r3+128*3], m0
++    add                  r7, 32*8
++    add                  r3, 32
++    dec                 r9d
++    jg .p1_store_h4_loop
++    jmp .p1_done
++
++.p1_store_32x32:
++    ; Write 32 shifted+clipped YMMs back in-place into [cfq + x*128 + row_base*4]
++    lea                  r3, [r2+r4*4]
++    mov                  r7, rsp
++    mov                 r9d, 8              ; 8 iters x 4 YMMs = 32 YMMs
++.p1_store_32_loop:
++    mova                 m0, [r7+32*0]
++    mova                 m1, [r7+32*1]
++    mova                 m2, [r7+32*2]
++    mova                 m3, [r7+32*3]
++    REPX    {paddd  x, m12}, m0, m1, m2, m3
++    REPX    {psrad  x, 6  }, m0, m1, m2, m3
++    REPX    {pmaxsd x, m13}, m0, m1, m2, m3
++    REPX    {pminsd x, m14}, m0, m1, m2, m3
++    mova         [r3+128*0], m0
++    mova         [r3+128*1], m1
++    mova         [r3+128*2], m2
++    mova         [r3+128*3], m3
++    add                  r7, 32*4
++    add                  r3, 128*4
++    dec                 r9d
++    jg .p1_store_32_loop
++
++.p1_next_strip:
++    mov                 r4d, r14d
++    shr                 r4d, 16
++    and                 r4d, 0xff
++    add                 r4d, 8
++    cmp                 r4d, r11d
++    jge .p1_after_strips
++    shl                 r4d, 16
++    and                r14d, 0xffff
++    or                 r14d, r4d
++    jmp .p1_strip_loop
++
++.p1_after_strips:
++    mov                 r3d, r14d
++    and                 r3d, 0xf
++    cmp                 r3d, 0xf            ; 32x32?
++    jne .p1_check_zero24
++    call itx16_transpose_32x32_inplace
++    jmp .p1_done
++
++.p1_check_zero24:
++    ; If r11d == 24 (on sh == 32), zero rows 24..31 of tmp so full dct32 reads 0s!
++    cmp                r11d, 24
++    jne .p1_done
++    mov                 r5d, r14d
++    and                 r5d, 3              ; lsw (0=4->stride 32, 1=8->32, 2=16->64)
++    mov                 r8d, 32
++    cmp                 r5d, 2
++    jne .p1_z24_s
++    mov                 r8d, 64
++.p1_z24_s:
++    imul                r3d, r8d, 24
++    lea                  r3, [r10+r3]
++    shl                 r8d, 3              ; 8 * tmp_stride bytes
++    pxor                 m0, m0
++.p1_z24_loop:
++    mova               [r3], m0
++    add                  r3, 32
++    sub                 r8d, 32
++    jg .p1_z24_loop
++    jmp .p1_done
++
++    ; --- Pass 1 IDENTITY (coeff is ALREADY row-major!) ---
++.pass1_identity:
++    vpbroadcastd        m10, [o(pd_181)]
++    vpbroadcastd        m11, [o(pd_128)]
++    vpbroadcastd        m12, [o(pd_32)]
++    vpbroadcastd        m13, [o(coef_min)+r12*4]
++    vpbroadcastd        m14, [o(coef_max)+r12*4]
++    pxor                m15, m15
++    mov                 r5d, r14d
++    and                 r5d, 3              ; lsw
++    vpbroadcastd         m9, [o(itx16_id_scales)+r5*4]
++    test                r5d, r5d            ; sw == 4 (4x64)?
++    jz .p1_id_w4
++
++    ; sw in {8, 16, 32}: total active bytes = r11d * sw * 4
++    mov                 r8d, 32
++    cmp                 r5d, 1
++    je .p1_id_sw_ok
++    mov                 r8d, 64
++    cmp                 r5d, 2
++    je .p1_id_sw_ok
++    mov                 r8d, 128
++.p1_id_sw_ok:
++    imul                r4d, r11d, 1
++    imul                r4d, r8d            ; active byte count
++    xor                 r3d, r3d
++    cmp                 r10, r2             ; 32x32 in-place (r10 == cfq)?
++    je .p1_id_inplace
++    test               r14d, 16             ; is_rect2?
++    jnz .p1_id_rect2_loop
++.p1_id_loop:
++    mova                 m0, [r2+r3]
++    mova            [r2+r3], m15
++    pmulld               m0, m9
++    paddd                m0, m12
++    psrad                m0, 6
++    pmaxsd               m0, m13
++    pminsd               m0, m14
++    mova           [r10+r3], m0
++    add                 r3d, 32
++    cmp                 r3d, r4d
++    jl .p1_id_loop
++    jmp .p1_check_zero24
++.p1_id_rect2_loop:
++    pmulld               m0, m10, [r2+r3]
++    mova            [r2+r3], m15
++    paddd                m0, m11
++    psrad                m0, 8
++    pmulld               m0, m9
++    paddd                m0, m12
++    psrad                m0, 6
++    pmaxsd               m0, m13
++    pminsd               m0, m14
++    mova           [r10+r3], m0
++    add                 r3d, 32
++    cmp                 r3d, r4d
++    jl .p1_id_rect2_loop
++    jmp .p1_check_zero24
++.p1_id_inplace:
++    ; 32x32 IDTX / IDTX_INV (always is_rect2 == 0!)
++    mova                 m0, [r2+r3]
++    pmulld               m0, m9
++    paddd                m0, m12
++    psrad                m0, 6
++    pmaxsd               m0, m13
++    pminsd               m0, m14
++    mova            [r2+r3], m0
++    add                 r3d, 32
++    cmp                 r3d, r4d
++    jl .p1_id_inplace
++    jmp .p1_done
++
++.p1_id_w4:
++    ; 4x64 hor=IDENTITY (is_rect2 == 0, scale = 128, shift = 6 -> *2)
++    mov                 r3d, r11d
++    mov                  r4, r2
++    mov                  r5, r10
++.p1_id_w4_loop:
++    mova                xm0, [r4]
++    mova               [r4], xm15
++    paddd               xm0, xm0
++    pmaxsd              xm0, xm13
++    pminsd              xm0, xm14
++    mova               [r5], xm0
++    add                  r4, 16
++    add                  r5, 32
++    dec                 r3d
++    jg .p1_id_w4_loop
++    jmp .p1_check_zero24
++
++.p1_done:
++    ; ========================================================================
++    ; PASS 2 (Vertical 1D transform + upsampling residual_add writeout)
++    ; ========================================================================
++    ; Compute tmp_stride (bytes per row in tmp): 32 (sw=4,8), 64 (sw=16), 128 (sw=32)
++    ; Compute n_col_strips = max(1, sw / 8): 1 (sw=4,8), 2 (sw=16), 4 (sw=32)
++    ; Pack col_idx (0..n_col_strips-1) into r14d bits [31:24]
++    and                r14d, 0xff           ; clear old high fields, keep desc[7:0]!
++
++.p2_col_loop:
++    mov                 r3d, r14d
++    and                 r3d, 3              ; lsw
++    mov                 r8d, 32             ; tmp_stride
++    cmp                 r3d, 2
++    jl .p2_ts_ok
++    mov                 r8d, 64
++    je .p2_ts_ok
++    mov                 r8d, 128
++.p2_ts_ok:
++    mov                 r4d, r14d
++    shr                 r4d, 24             ; col_strip (0..3)
++    shl                 r4d, 5              ; col_byte_off = col_strip * 32
++    lea                  r3, [r10+r4]       ; &tmp[0][col_strip*8]
++
++    ; Determine sh (4, 8, 16, 32) in r5d and v_n_freq in r9d
++    mov                 r5d, r14d
++    shr                 r5d, 2
++    and                 r5d, 3              ; lsh
++    mov                 r9d, 4
++    cmp                 r5d, 0
++    je .p2_sh_ok
++    mov                 r9d, 8
++    cmp                 r5d, 1
++    je .p2_sh_ok
++    mov                 r9d, 16
++    cmp                 r5d, 2
++    je .p2_sh_ok
++    mov                 r9d, 32
++.p2_sh_ok:
++    mov                 r5d, r9d            ; r5d = sh
++    ; For sh >= 16: v_n_freq = (r11d == 24) ? 32 : r11d
++    mov                 r9d, r11d
++    cmp                 r9d, 24
++    jne .p2_vnf_ok
++    mov                 r9d, 32
++.p2_vnf_ok:
++    ; Check ver1d == IDENTITY -> only load/process r11d rows!
++    mov                 r4d, r13d
++    shr                 r4d, 5
++    and                 r4d, 7              ; ver1d
++    cmp                 r4d, 1
++    je .p2_ver_identity
++
++    ; Load v_n_freq rows from [r3 + y*tmp_stride] into [rsp + y*32] (zero cfq if in-place!)
++    mov                  r7, rsp
++    mov                 r4d, r9d            ; count = v_n_freq
++    cmp                 r10, r2
++    je .p2_load_and_zero
++.p2_load_loop:
++    mova                 m0, [r3]
++    mova               [r7], m0
++    add                  r3, r8
++    add                  r7, 32
++    dec                 r4d
++    jg .p2_load_loop
++    jmp .p2_run_1d
++.p2_load_and_zero:
++    pxor                m15, m15
++.p2_lz_loop:
++    mova                 m0, [r3]
++    mova               [r3], m15
++    mova               [r7], m0
++    add                  r3, r8
++    add                  r7, 32
++    dec                 r4d
++    jg .p2_lz_loop
++
++.p2_run_1d:
++    mov                  r7, rsp
++    mov                 r3d, r13d
++    shr                 r3d, 5
++    and                 r3d, 7              ; ver1d (0=DCT, 2..5=DST/DDT)
++    cmp                 r5d, 32
++    je .p2_1d_32
++    cmp                 r5d, 16
++    je .p2_1d_16
++    cmp                 r5d, 8
++    je .p2_1d_8
++    ; sh == 4
++    mova                 m0, [r7+32*0]
++    mova                 m1, [r7+32*1]
++    mova                 m2, [r7+32*2]
++    mova                 m3, [r7+32*3]
++    test                r3d, r3d
++    jnz .p2_1d_4_dst
++    call itx16_large_idct4
++    jmp .p2_1d_4_store
++.p2_1d_4_dst:
++    lea                  r4, [o(itx16_adst4_k)]
++    lea                  r8, [o(itx16_flipadst4_k)]
++    cmp                 r3d, 3
++    cmove                r4, r8
++    mov                  r3, r4
++    call itx16_large_idst4
++.p2_1d_4_store:
++    mova          [r7+32*0], m0
++    mova          [r7+32*1], m1
++    mova          [r7+32*2], m2
++    mova          [r7+32*3], m3
++    jmp .p2_writeout
++
++.p2_1d_8:
++    test                r3d, r3d
++    jnz .p2_1d_8_dst
++    mova                 m0, [r7+32*0]
++    mova                 m1, [r7+32*1]
++    mova                 m2, [r7+32*2]
++    mova                 m3, [r7+32*3]
++    mova                 m4, [r7+32*4]
++    mova                 m5, [r7+32*5]
++    mova                 m6, [r7+32*6]
++    mova                 m7, [r7+32*7]
++    call itx16_large_idct8
++    mova          [r7+32*0], m0
++    mova          [r7+32*1], m1
++    mova          [r7+32*2], m2
++    mova          [r7+32*3], m3
++    mova          [r7+32*4], m4
++    mova          [r7+32*5], m5
++    mova          [r7+32*6], m6
++    mova          [r7+32*7], m7
++    jmp .p2_writeout
++.p2_1d_8_dst:
++    movsxd               r3, [o(itx16_dst8_mats)+r3*4]
++    add                  r3, r6
++    call itx16_large_idst8
++    jmp .p2_writeout
++
++.p2_1d_16:
++    mov                 r8d, r9d            ; v_n_freq (8 or 16)
++    test                r3d, r3d
++    jnz .p2_1d_16_dst
++    call itx16_large_idct16
++    jmp .p2_writeout
++.p2_1d_16_dst:
++    movsxd               r3, [o(itx16_dst16_mats)+r3*4]
++    add                  r3, r6
++    call itx16_large_idst16
++    jmp .p2_writeout
++
++.p2_1d_32:
++    mov                 r8d, r9d            ; v_n_freq (8, 16, or 32)
++    call itx16_large_idct32
++    jmp .p2_writeout
++
++.p2_ver_identity:
++    ; Vertical IDENTITY: only r11d rows are non-zero; scale by id_scales[lsh]!
++    mov                 r4d, r14d
++    shr                 r4d, 2
++    and                 r4d, 3              ; lsh
++    vpbroadcastd         m9, [o(itx16_id_scales)+r4*4]
++    mov                  r7, rsp
++    mov                 r4d, r11d
++    mov                 r5d, r11d           ; writeout ONLY r11d rows!
++    cmp                 r10, r2
++    je .p2_vid_lz
++.p2_vid_loop:
++    pmulld               m0, m9, [r3]
++    mova               [r7], m0
++    add                  r3, r8
++    add                  r7, 32
++    dec                 r4d
++    jg .p2_vid_loop
++    jmp .p2_writeout_rows
++.p2_vid_lz:
++    pxor                m15, m15
++.p2_vid_lz_loop:
++    pmulld               m0, m9, [r3]
++    mova               [r3], m15
++    mova               [r7], m0
++    add                  r3, r8
++    add                  r7, 32
++    dec                 r4d
++    jg .p2_vid_lz_loop
++    jmp .p2_writeout_rows
++
++.p2_writeout:
++    ; Recompute sh (4, 8, 16, 32) into r5d (1D kernels clobber r5!)
++    mov                 r4d, r14d
++    shr                 r4d, 2
++    and                 r4d, 3
++    mov                 r5d, 4
++    cmp                 r4d, 0
++    je .p2_writeout_rows
++    mov                 r5d, 8
++    cmp                 r4d, 1
++    je .p2_writeout_rows
++    mov                 r5d, 16
++    cmp                 r4d, 2
++    je .p2_writeout_rows
++    mov                 r5d, 32
++.p2_writeout_rows:
++    ; Write r5d rows from [rsp + 0..32*(r5d-1)] to dst strip!
++    ; shift2 = 13 - is_rect2; rnd2 = 4096 (shift2=13) or 2048 (shift2=12)
++    mov                 r4d, r14d
++    shr                 r4d, 4
++    and                 r4d, 1              ; is_rect2
++    mov                 r8d, 13
++    sub                 r8d, r4d
++    movd               xm13, r8d            ; shift2 count for vpsrad
++    vpbroadcastd        m14, [o(pd_4096)]
++    test                r4d, r4d
++    jz .p2_rnd_ok
++    vpbroadcastd        m14, [o(pd_2048)]
++.p2_rnd_ok:
++    pxor                m12, m12
++    vpbroadcastd        m11, [o(pixel_max)+r12*4]
++
++    ; Compute dst strip ptr in r3: dstq + col_strip * (up_w ? 32 : 16)
++    mov                 r4d, r14d
++    shr                 r4d, 24             ; col_strip
++    shl                 r4d, 4              ; * 16 bytes (8 pixels)
++    test               r14d, 32             ; up_w?
++    jz .p2_dst_ok
++    shl                 r4d, 1              ; * 32 bytes (16 upsampled pixels)
++.p2_dst_ok:
++    lea                  r3, [r0+r4]        ; dst_strip
++    mov                  r7, rsp            ; src buf
++
++    ; Dispatch writeout mode:
++    ;   sw == 4 (4x64): w4_1x2
++    ;   else up_mode = (r14d >> 5) & 3: 0=1x1, 1=2x1, 2=1x2, 3=2x2
++    test               r14d, 3              ; lsw == 0 -> sw == 4 (4x64)?
++    jz .p2_wr_w4_1x2
++    mov                 r4d, r14d
++    shr                 r4d, 5
++    and                 r4d, 3
++    cmp                 r4d, 1
++    je .p2_wr_2x1
++    cmp                 r4d, 2
++    je .p2_wr_1x2
++    cmp                 r4d, 3
++    je .p2_wr_2x2
++
++    ; Mode 0 (1x1): 8 pixels wide, 2 rows per iter (r5d is multiple of 4)
++.p2_wr_1x1_loop:
++    mova                 m0, [r7+32*0]
++    mova                 m1, [r7+32*1]
++    paddd                m0, m14
++    paddd                m1, m14
++    vpsrad               m0, m0, xm13
++    vpsrad               m1, m1, xm13
++    packssdw             m0, m1
++    vpermq               m0, m0, q3120      ; xm0 = row 0, hi = row 1
++    movu                xm2, [r3]
++    vinserti128          m2, [r3+r1], 1
++    paddsw               m0, m2
++    pmaxsw               m0, m12
++    pminsw               m0, m11
++    movu               [r3], xm0
++    vextracti128    [r3+r1], m0, 1
++    lea                  r3, [r3+r1*2]
++    add                  r7, 64
++    sub                 r5d, 2
++    jg .p2_wr_1x1_loop
++    jmp .p2_next_col
++
++    ; Mode w4_1x2 (4x64): 4 pixels wide, 2x vertical upsample (2 src rows -> 4 dst rows/iter)
++.p2_wr_w4_1x2:
++    lea                  r9, [r1+r1*2]      ; 3 * ds
++.p2_wr_w4_1x2_loop:
++    mova                xm0, [r7+32*0]
++    mova                xm1, [r7+32*1]
++    paddd               xm0, xm14
++    paddd               xm1, xm14
++    vpsrad              xm0, xm0, xm13
++    vpsrad              xm1, xm1, xm13
++    packssdw            xm0, xm1            ; [r0(4w) | r1(4w)]
++    punpcklqdq          xm1, xm0, xm0       ; [r0 | r0]
++    punpckhqdq          xm0, xm0            ; [r1 | r1]
++    movq                xm2, [r3+r1*0]
++    movhps              xm2, [r3+r1*1]
++    movq                xm3, [r3+r1*2]
++    movhps              xm3, [r3+r9  ]
++    paddsw              xm1, xm2
++    paddsw              xm0, xm3
++    pmaxsw              xm1, xm12
++    pmaxsw              xm0, xm12
++    pminsw              xm1, xm11
++    pminsw              xm0, xm11
++    movq          [r3+r1*0], xm1
++    movhps        [r3+r1*1], xm1
++    movq          [r3+r1*2], xm0
++    movhps        [r3+r9  ], xm0
++    lea                  r3, [r3+r1*4]
++    add                  r7, 64
++    sub                 r5d, 2
++    jg .p2_wr_w4_1x2_loop
++    jmp .p2_next_col
++
++    ; Mode 1 (2x1): 8 src cols -> 16 upsampled pixels, 1 row/iter
++.p2_wr_2x1:
++.p2_wr_2x1_loop:
++    mova                 m0, [r7]
++    paddd                m0, m14
++    vpsrad               m0, m0, xm13
++    vextracti128        xm1, m0, 1
++    packssdw            xm0, xm1
++    punpckhwd           xm1, xm0, xm0
++    punpcklwd           xm0, xm0
++    vinserti128          m0, m0, xm1, 1
++    paddsw               m0, [r3]
++    pmaxsw               m0, m12
++    pminsw               m0, m11
++    movu               [r3], m0
++    add                  r3, r1
++    add                  r7, 32
++    dec                 r5d
++    jg .p2_wr_2x1_loop
++    jmp .p2_next_col
++
++    ; Mode 2 (1x2): 8 pixels wide, 2x vertical upsample (1 src row -> 2 dst rows/iter)
++.p2_wr_1x2:
++.p2_wr_1x2_loop:
++    mova                 m0, [r7]
++    paddd                m0, m14
++    vpsrad               m0, m0, xm13
++    vextracti128        xm1, m0, 1
++    packssdw            xm0, xm1
++    vinserti128          m0, m0, xm0, 1
++    movu                xm2, [r3]
++    vinserti128          m2, [r3+r1], 1
++    paddsw               m0, m2
++    pmaxsw               m0, m12
++    pminsw               m0, m11
++    movu               [r3], xm0
++    vextracti128    [r3+r1], m0, 1
++    lea                  r3, [r3+r1*2]
++    add                  r7, 32
++    dec                 r5d
++    jg .p2_wr_1x2_loop
++    jmp .p2_next_col
++
++    ; Mode 3 (2x2): 8 src cols -> 16 upsampled pixels x 2 rows/iter (64x64)
++.p2_wr_2x2:
++.p2_wr_2x2_loop:
++    mova                 m0, [r7]
++    paddd                m0, m14
++    vpsrad               m0, m0, xm13
++    vextracti128        xm1, m0, 1
++    packssdw            xm0, xm1
++    punpckhwd           xm1, xm0, xm0
++    punpcklwd           xm0, xm0
++    vinserti128          m0, m0, xm1, 1
++    paddsw               m1, m0, [r3]
++    paddsw               m2, m0, [r3+r1]
++    pmaxsw               m1, m12
++    pmaxsw               m2, m12
++    pminsw               m1, m11
++    pminsw               m2, m11
++    movu               [r3], m1
++    movu            [r3+r1], m2
++    lea                  r3, [r3+r1*2]
++    add                  r7, 32
++    dec                 r5d
++    jg .p2_wr_2x2_loop
++
++.p2_next_col:
++    ; n_col_strips = 1 (lsw <= 1), 2 (lsw == 2), 4 (lsw == 3)
++    mov                 r3d, r14d
++    and                 r3d, 3
++    mov                 r4d, 1
++    cmp                 r3d, 2
++    jl .p2_nc_ok
++    mov                 r4d, 2
++    je .p2_nc_ok
++    mov                 r4d, 4
++.p2_nc_ok:
++    mov                 r5d, r14d
++    shr                 r5d, 24
++    inc                 r5d
++    cmp                 r5d, r4d
++    jge .all_done
++    shl                 r5d, 24
++    and                r14d, 0x00ffffff
++    or                 r14d, r5d
++    jmp .p2_col_loop
++
++.all_done:
++    RET
++
++; ============================================================================
++; 14 Exported 16bpc Large Transform Entry Points (Zero-Push DC-Only Fast Path!)
++; ============================================================================
++; %1=w, %2=h, %3=lsw, %4=lsh, %5=rect2, %6=up_w, %7=up_h,
++; %8=dc_target, %9=dc_reg (xm2 or xm4), %10=dc_cnt
++%macro INV_TXFM_LARGE_16 10
++INIT_YMM avx2
++cglobal inv_txfm_add_%1x%2_16bpc, 4, 7, 0, dst, ds, cf, txtp, eob, bdmax
++    movifnidn          eobd, eobm
++    movifnidn        bdmaxd, bdmaxm
++    shr              bdmaxd, 11
++    mov                 r6d, eobd
++    or                  r6d, txtpd
++    jz .dconly
++    mov                 r6d, (%3) | ((%4)<<2) | ((%5)<<4) | ((%6)<<5) | ((%7)<<6)
++    jmp m(inv_txfm_add_large_16bpc_internal)
++.dconly:
++    lea                  r6, [o_base]
++%if %5 == 0
++    mov                 r3d, [cfq]
++    mov               [cfq], r4d            ; r4d == 0!
++    add                 r3d, 64
++    sar                 r3d, 7
++%else
++    imul                r3d, [cfq], 181
++    mov               [cfq], r4d            ; r4d == 0!
++    add                 r3d, 128 + 32*256
++    sar                 r3d, 14
++%endif
++    mov                 r4d, %10
++    movd                 %9, r3d
++    jmp %8
++%endmacro
++
++INV_TXFM_LARGE_16  4, 64, 0, 3, 0, 0, 1, m(inv_txfm_add_4x4_16bpc).dconly2,  xm2, 16
++INV_TXFM_LARGE_16 64,  4, 3, 0, 0, 1, 0, itx16_dconly_w64,                   xm4,  4
++INV_TXFM_LARGE_16  8, 32, 1, 3, 0, 0, 0, m(inv_txfm_add_8x4_16bpc).dconly2,  xm2,  8
++INV_TXFM_LARGE_16 32,  8, 3, 1, 0, 0, 0, m(inv_txfm_add_32x4_16bpc).dconly2, xm4,  4
++INV_TXFM_LARGE_16  8, 64, 1, 3, 1, 0, 1, m(inv_txfm_add_8x4_16bpc).dconly2,  xm2, 16
++INV_TXFM_LARGE_16 64,  8, 3, 1, 1, 1, 0, itx16_dconly_w64,                   xm4,  8
++INV_TXFM_LARGE_16 16, 32, 2, 3, 1, 0, 0, m(inv_txfm_add_16x4_16bpc).dconly2, xm4,  8
++INV_TXFM_LARGE_16 32, 16, 3, 2, 1, 0, 0, m(inv_txfm_add_32x4_16bpc).dconly2, xm4,  8
++INV_TXFM_LARGE_16 16, 64, 2, 3, 0, 0, 1, m(inv_txfm_add_16x4_16bpc).dconly2, xm4, 16
++INV_TXFM_LARGE_16 64, 16, 3, 2, 0, 1, 0, itx16_dconly_w64,                   xm4, 16
++INV_TXFM_LARGE_16 32, 32, 3, 3, 0, 0, 0, m(inv_txfm_add_32x4_16bpc).dconly2, xm4, 16
++INV_TXFM_LARGE_16 32, 64, 3, 3, 1, 0, 1, m(inv_txfm_add_32x4_16bpc).dconly2, xm4, 32
++INV_TXFM_LARGE_16 64, 32, 3, 3, 1, 1, 0, itx16_dconly_w64,                   xm4, 32
++INV_TXFM_LARGE_16 64, 64, 3, 3, 0, 1, 1, itx16_dconly_w64,                   xm4, 64
+-- 
+2.49.0.windows.1
+
