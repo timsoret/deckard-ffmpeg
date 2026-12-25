@@ -59,6 +59,7 @@
 
 .macro rgbToY_neon fmt_bgr, fmt_rgb, element, alpha_first=0
 function ff_\fmt_bgr\()ToY_neon, export=1
+L_\fmt_bgr\()ToY_neon:
         cmp             w4, #0                  // check width > 0
         ldp             w12, w11, [x5]          // w12: ry, w11: gy
         ldr             w10, [x5, #8]           // w10: by
@@ -67,6 +68,7 @@ function ff_\fmt_bgr\()ToY_neon, export=1
 endfunc
 
 function ff_\fmt_rgb\()ToY_neon, export=1
+L_\fmt_rgb\()ToY_neon:
         cmp             w4, #0                  // check width > 0
         ldp             w10, w11, [x5]          // w10: ry, w11: gy
         ldr             w12, [x5, #8]           // w12: by
@@ -80,7 +82,8 @@ function ff_\fmt_rgb\()ToY_neon, export=1
         dup             v0.8h, w10
         dup             v1.8h, w11
         dup             v2.8h, w12
-        b.lt            2f
+        b.lt            15f
+        .p2align 4
 1:
     .if \alpha_first
         argb_to_yuv_load_rgb x1
@@ -94,7 +97,28 @@ function ff_\fmt_rgb\()ToY_neon, export=1
         cmp             w4, #16                 // width >= 16 ?
         stp             q16, q17, [x0], #32     // store to dst
         b.ge            1b
-        cbz             x4, 3f
+15:
+        cmp             w4, #8
+        b.lt            16f
+    .if \element == 3
+        ld3             { v16.8b, v17.8b, v18.8b }, [x1], #24
+    .else
+        ld4             { v16.8b, v17.8b, v18.8b, v19.8b }, [x1], #32
+    .endif
+    .if \alpha_first
+        uxtl            v21.8h, v19.8b
+        uxtl            v19.8h, v17.8b
+        uxtl            v20.8h, v18.8b
+    .else
+        uxtl            v19.8h, v16.8b
+        uxtl            v20.8h, v17.8b
+        uxtl            v21.8h, v18.8b
+    .endif
+        rgb_to_yuv_product v19, v20, v21, v25, v26, v16, v0, v1, v2, #9
+        sub             w4, w4, #8
+        str             q16, [x0], #16
+16:
+        cbz             w4, 3f
 2:
     .if \alpha_first
         ldrb            w13, [x1, #1]           // w13: r
@@ -177,7 +201,7 @@ function ff_\fmt_rgb\()ToUV_half_neon, export=1
 4:
         mov             w9, #512
         movk            w9, #128, lsl #16       // w9: const_offset
-        cmp             w5, #8
+        cmp             w5, #4
         b.lt            2f
 
         ins             v0.h[0], w10            // ru
@@ -190,28 +214,52 @@ function ff_\fmt_rgb\()ToUV_half_neon, export=1
 
         cmp             w5, #16
         b.lt            15f
+        .p2align 4
 1:
     .if \element == 3
         ld3             { v16.16b, v17.16b, v18.16b }, [x3], #48
         ld3             { v20.16b, v21.16b, v22.16b }, [x3], #48
-    .else
-        ld4             { v16.16b, v17.16b, v18.16b, v19.16b }, [x3], #64
-        ld4             { v20.16b, v21.16b, v22.16b, v23.16b }, [x3], #64
-    .endif
-    .if \alpha_first
-        uaddlp          v1.8h,  v17.16b         // r0
-        uaddlp          v2.8h,  v18.16b         // g0
-        uaddlp          v3.8h,  v19.16b         // b0
-        uaddlp          v4.8h,  v21.16b         // r1
-        uaddlp          v5.8h,  v22.16b         // g1
-        uaddlp          v7.8h,  v23.16b         // b1
-    .else
         uaddlp          v1.8h,  v16.16b         // r0
         uaddlp          v2.8h,  v17.16b         // g0
         uaddlp          v3.8h,  v18.16b         // b0
         uaddlp          v4.8h,  v20.16b         // r1
         uaddlp          v5.8h,  v21.16b         // g1
         uaddlp          v7.8h,  v22.16b         // b1
+    .else
+        ldp             q16, q17, [x3]
+        ldp             q18, q19, [x3, #32]
+        ldp             q20, q21, [x3, #64]
+        ldp             q22, q23, [x3, #96]
+        add             x3, x3, #128
+        uzp1            v24.16b, v16.16b, v17.16b
+        uzp2            v25.16b, v16.16b, v17.16b
+        uzp1            v26.16b, v18.16b, v19.16b
+        uzp2            v27.16b, v18.16b, v19.16b
+        uzp1            v28.16b, v20.16b, v21.16b
+        uzp2            v29.16b, v20.16b, v21.16b
+        uzp1            v30.16b, v22.16b, v23.16b
+        uzp2            v31.16b, v22.16b, v23.16b
+      .if \alpha_first
+        uzp1            v16.16b, v25.16b, v27.16b
+        uzp2            v17.16b, v24.16b, v26.16b
+        uzp2            v18.16b, v25.16b, v27.16b
+        uzp1            v20.16b, v29.16b, v31.16b
+        uzp2            v21.16b, v28.16b, v30.16b
+        uzp2            v22.16b, v29.16b, v31.16b
+      .else
+        uzp1            v16.16b, v24.16b, v26.16b
+        uzp1            v17.16b, v25.16b, v27.16b
+        uzp2            v18.16b, v24.16b, v26.16b
+        uzp1            v20.16b, v28.16b, v30.16b
+        uzp1            v21.16b, v29.16b, v31.16b
+        uzp2            v22.16b, v28.16b, v30.16b
+      .endif
+        uaddlp          v1.8h,  v16.16b
+        uaddlp          v2.8h,  v17.16b
+        uaddlp          v3.8h,  v18.16b
+        uaddlp          v4.8h,  v20.16b
+        uaddlp          v5.8h,  v21.16b
+        uaddlp          v7.8h,  v22.16b
     .endif
         mov             v24.16b, v6.16b
         mov             v25.16b, v6.16b
@@ -301,6 +349,36 @@ function ff_\fmt_rgb\()ToUV_half_neon, export=1
         str             q28, [x0], #16
         str             q29, [x1], #16
 16:
+        cmp             w5, #4
+        b.lt            17f
+    .if \element == 3
+        ld3             { v16.8b, v17.8b, v18.8b }, [x3], #24
+    .else
+        ld4             { v16.8b, v17.8b, v18.8b, v19.8b }, [x3], #32
+    .endif
+    .if \alpha_first
+        uaddlp          v1.4h, v17.8b
+        uaddlp          v2.4h, v18.8b
+        uaddlp          v3.4h, v19.8b
+    .else
+        uaddlp          v1.4h, v16.8b
+        uaddlp          v2.4h, v17.8b
+        uaddlp          v3.4h, v18.8b
+    .endif
+        mov             v24.16b, v6.16b
+        mov             v26.16b, v6.16b
+        smlal           v24.4s, v1.4h, v0.h[0]
+        smlal           v26.4s, v1.4h, v0.h[3]
+        smlal           v24.4s, v2.4h, v0.h[1]
+        smlal           v26.4s, v2.4h, v0.h[4]
+        smlal           v24.4s, v3.4h, v0.h[2]
+        smlal           v26.4s, v3.4h, v0.h[5]
+        sqshrn          v28.4h, v24.4s, #10
+        sqshrn          v29.4h, v26.4s, #10
+        sub             w5, w5, #4
+        str             d28, [x0], #8
+        str             d29, [x1], #8
+17:
         cbz             w5, 3f
 2:
 .if \alpha_first
@@ -340,6 +418,7 @@ rgbToUV_half_neon abgr32, argb32, element=4, alpha_first=1
 
 .macro rgbToUV_neon fmt_bgr, fmt_rgb, element, alpha_first=0
 function ff_\fmt_bgr\()ToUV_neon, export=1
+L_\fmt_bgr\()ToUV_neon:
         cmp             w5, #0                  // check width > 0
         b.le            3f
 
@@ -350,6 +429,7 @@ function ff_\fmt_bgr\()ToUV_neon, export=1
 endfunc
 
 function ff_\fmt_rgb\()ToUV_neon, export=1
+L_\fmt_rgb\()ToUV_neon:
         cmp             w5, #0                  // check width > 0
         b.le            3f
 
@@ -359,7 +439,8 @@ function ff_\fmt_rgb\()ToUV_neon, export=1
 4:
         cmp             w5, #16
         rgb_set_uv_coeff half=0
-        b.lt            2f
+        b.lt            15f
+        .p2align 4
 1:
     .if \alpha_first
         argb_to_yuv_load_rgb x3
@@ -376,6 +457,29 @@ function ff_\fmt_rgb\()ToUV_neon, export=1
         stp             q16, q17, [x0], #32     // store to dst_u
         stp             q18, q19, [x1], #32     // store to dst_v
         b.ge            1b
+15:
+        cmp             w5, #8
+        b.lt            16f
+    .if \element == 3
+        ld3             { v16.8b, v17.8b, v18.8b }, [x3], #24
+    .else
+        ld4             { v16.8b, v17.8b, v18.8b, v19.8b }, [x3], #32
+    .endif
+    .if \alpha_first
+        uxtl            v21.8h, v19.8b
+        uxtl            v19.8h, v17.8b
+        uxtl            v20.8h, v18.8b
+    .else
+        uxtl            v19.8h, v16.8b
+        uxtl            v20.8h, v17.8b
+        uxtl            v21.8h, v18.8b
+    .endif
+        rgb_to_yuv_product v19, v20, v21, v25, v26, v16, v0, v1, v2, #9
+        rgb_to_yuv_product v19, v20, v21, v25, v26, v18, v3, v4, v5, #9
+        sub             w5, w5, #8
+        str             q16, [x0], #16
+        str             q18, [x1], #16
+16:
         cbz             w5, 3f
 2:
     .if \alpha_first
@@ -416,26 +520,33 @@ rgbToUV_neon abgr32, argb32, element=4, alpha_first=1
 #if HAVE_DOTPROD
 ENABLE_DOTPROD
 
+// Sliding-window 2-reg tbl masks to unpack 16 RGB24 pixels (48B in 3 q regs)
+// into 4 q regs of [c0, c1, c2, 0] (out-of-range index 128 yields 0).
+const rgb24_to_4b_tbl, align=4
+        .byte  0,  1,  2, 128,  3,  4,  5, 128,  6,  7,  8, 128,  9, 10, 11, 128
+        .byte 12, 13, 14, 128, 15, 16, 17, 128, 18, 19, 20, 128, 21, 22, 23, 128
+        .byte  8,  9, 10, 128, 11, 12, 13, 128, 14, 15, 16, 128, 17, 18, 19, 128
+        .byte  4,  5,  6, 128,  7,  8,  9, 128, 10, 11, 12, 128, 13, 14, 15, 128
+endconst
+
 .macro rgbToY_neon_dotprod fmt_bgr, fmt_rgb, alpha_first=0
 function ff_\fmt_bgr\()ToY_neon_dotprod, export=1
-        cmp             w4, #0                  // check width > 0
+        cmp             w4, #16
+        b.lt            L_\fmt_bgr\()ToY_neon
         ldp             w12, w11, [x5]          // w12: ry, w11: gy
         ldr             w10, [x5, #8]           // w10: by
-        b.gt            4f
-        ret
+        b               4f
 endfunc
 
 function ff_\fmt_rgb\()ToY_neon_dotprod, export=1
-        cmp             w4, #0                  // check width > 0
+        cmp             w4, #16
+        b.lt            L_\fmt_rgb\()ToY_neon
         ldp             w10, w11, [x5]          // w10: ry, w11: gy
         ldr             w12, [x5, #8]           // w12: by
-        b.le            3f
 4:
         mov             w9, #256                // w9 = 1 << (RGB2YUV_SHIFT - 7)
         movk            w9, #8, lsl #16         // w9 += 32 << (RGB2YUV_SHIFT - 1)
         dup             v6.4s, w9               // w9: const_offset
-
-        cmp             w4, #16
         lsr             w6, w10, #8
         lsr             w7, w11, #8
         lsr             w8, w12, #8
@@ -462,7 +573,7 @@ function ff_\fmt_rgb\()ToY_neon_dotprod, export=1
         bfi             w2, w8,  #16, #8
         dup             v1.4s, w2               // v1: [r_hi, g_hi, b_hi, 0]
     .endif
-        b.lt            2f
+        .p2align 4
 1:
         ld1             { v16.16b, v17.16b, v18.16b, v19.16b }, [x1], #64
         sub             w4, w4, #16             // width -= 16
@@ -495,6 +606,33 @@ function ff_\fmt_rgb\()ToY_neon_dotprod, export=1
 
         stp             q16, q17, [x0], #32     // store to dst
         b.ge            1b
+        cmp             w4, #8
+        b.lt            16f
+        ldp             q16, q17, [x1], #32
+        mov             v2.16b, v6.16b
+        mov             v3.16b, v6.16b
+        sub             w4, w4, #8
+        udot            v2.4s, v16.16b, v0.16b
+        udot            v3.4s, v17.16b, v0.16b
+        ushr            v2.4s, v2.4s, #8
+        ushr            v3.4s, v3.4s, #8
+        udot            v2.4s, v16.16b, v1.16b
+        udot            v3.4s, v17.16b, v1.16b
+        sqshrn          v16.4h, v2.4s, #1
+        sqshrn2         v16.8h, v3.4s, #1
+        str             q16, [x0], #16
+16:
+        cmp             w4, #4
+        b.lt            17f
+        ldr             q16, [x1], #16
+        mov             v2.16b, v6.16b
+        sub             w4, w4, #4
+        udot            v2.4s, v16.16b, v0.16b
+        ushr            v2.4s, v2.4s, #8
+        udot            v2.4s, v16.16b, v1.16b
+        sqshrn          v16.4h, v2.4s, #1
+        str             d16, [x0], #8
+17:
         cbz             w4, 3f
 2:
     .if \alpha_first
@@ -521,6 +659,121 @@ endfunc
 
 rgbToY_neon_dotprod bgra32, rgba32, alpha_first=0
 rgbToY_neon_dotprod abgr32, argb32, alpha_first=1
+
+.macro rgb24ToY_neon_dotprod fmt_bgr, fmt_rgb
+function ff_\fmt_bgr\()ToY_neon_dotprod, export=1
+        cmp             w4, #16
+        b.lt            L_\fmt_bgr\()ToY_neon
+        ldp             w12, w11, [x5]
+        ldr             w10, [x5, #8]
+        b               4f
+endfunc
+
+function ff_\fmt_rgb\()ToY_neon_dotprod, export=1
+        cmp             w4, #16
+        b.lt            L_\fmt_rgb\()ToY_neon
+        ldp             w10, w11, [x5]
+        ldr             w12, [x5, #8]
+4:
+        mov             w9, #256
+        movk            w9, #8, lsl #16
+        dup             v6.4s, w9
+        lsr             w6, w10, #8
+        lsr             w7, w11, #8
+        lsr             w8, w12, #8
+        mov             w2, #0
+        bfi             w2, w10, #0,  #8
+        bfi             w2, w11, #8,  #8
+        bfi             w2, w12, #16, #8
+        dup             v0.4s, w2               // [c0_lo, c1_lo, c2_lo, 0]
+        mov             w2, #0
+        bfi             w2, w6,  #0,  #8
+        bfi             w2, w7,  #8,  #8
+        bfi             w2, w8,  #16, #8
+        dup             v1.4s, w2               // [c0_hi, c1_hi, c2_hi, 0]
+
+        movrel          x5, rgb24_to_4b_tbl
+        ldp             q24, q25, [x5]
+        ldp             q26, q27, [x5, #32]
+        .p2align 4
+1:
+        ldp             q16, q17, [x1]
+        ldr             q18, [x1, #32]
+        add             x1, x1, #48
+        sub             w4, w4, #16
+
+        tbl             v20.16b, {v16.16b},           v24.16b
+        tbl             v21.16b, {v16.16b, v17.16b},  v25.16b
+        tbl             v22.16b, {v17.16b, v18.16b},  v26.16b
+        tbl             v23.16b, {v18.16b},           v27.16b
+
+        mov             v2.16b, v6.16b
+        mov             v3.16b, v6.16b
+        mov             v4.16b, v6.16b
+        mov             v5.16b, v6.16b
+        cmp             w4, #16
+
+        udot            v2.4s, v20.16b, v0.16b
+        udot            v3.4s, v21.16b, v0.16b
+        udot            v4.4s, v22.16b, v0.16b
+        udot            v5.4s, v23.16b, v0.16b
+
+        ushr            v2.4s, v2.4s, #8
+        ushr            v3.4s, v3.4s, #8
+        ushr            v4.4s, v4.4s, #8
+        ushr            v5.4s, v5.4s, #8
+
+        udot            v2.4s, v20.16b, v1.16b
+        udot            v3.4s, v21.16b, v1.16b
+        udot            v4.4s, v22.16b, v1.16b
+        udot            v5.4s, v23.16b, v1.16b
+
+        sqshrn          v16.4h, v2.4s, #1
+        sqshrn2         v16.8h, v3.4s, #1
+        sqshrn          v17.4h, v4.4s, #1
+        sqshrn2         v17.8h, v5.4s, #1
+
+        stp             q16, q17, [x0], #32
+        b.ge            1b
+        cmp             w4, #8
+        b.lt            16f
+        ldr             q16, [x1]
+        ldr             d17, [x1, #16]
+        add             x1, x1, #24
+        sub             w4, w4, #8
+        tbl             v20.16b, {v16.16b},          v24.16b
+        tbl             v21.16b, {v16.16b, v17.16b}, v25.16b
+        mov             v2.16b, v6.16b
+        mov             v3.16b, v6.16b
+        udot            v2.4s, v20.16b, v0.16b
+        udot            v3.4s, v21.16b, v0.16b
+        ushr            v2.4s, v2.4s, #8
+        ushr            v3.4s, v3.4s, #8
+        udot            v2.4s, v20.16b, v1.16b
+        udot            v3.4s, v21.16b, v1.16b
+        sqshrn          v16.4h, v2.4s, #1
+        sqshrn2         v16.8h, v3.4s, #1
+        str             q16, [x0], #16
+16:
+        cbz             w4, 3f
+2:
+        ldrb            w13, [x1]
+        ldrb            w14, [x1, #1]
+        ldrb            w15, [x1, #2]
+        smaddl          x13, w13, w10, x9
+        smaddl          x13, w14, w11, x13
+        smaddl          x13, w15, w12, x13
+        asr             w13, w13, #9
+        sub             w4, w4, #1
+        add             x1, x1, #3
+        strh            w13, [x0], #2
+        cbnz            w4, 2b
+3:
+        ret
+endfunc
+.endm
+
+rgb24ToY_neon_dotprod bgr24, rgb24
 
 // Exact signed-16-bit decomposition c = (c_hi_s8 << 8) + c_lo_s8 for sdot
 // on bias-flipped signed pixel bytes p' = p ^ 0x80 = p - 128.
@@ -561,8 +814,8 @@ rgbToY_neon_dotprod abgr32, argb32, alpha_first=1
 
 .macro rgbToUV_neon_dotprod fmt_bgr, fmt_rgb, alpha_first=0
 function ff_\fmt_bgr\()ToUV_neon_dotprod, export=1
-        cmp             w5, #0
-        b.le            3f
+        cmp             w5, #16
+        b.lt            L_\fmt_bgr\()ToUV_neon
         ldp             w12, w11, [x6, #12]
         ldp             w10, w15, [x6, #20]
         ldp             w14, w13, [x6, #28]
@@ -570,16 +823,14 @@ function ff_\fmt_bgr\()ToUV_neon_dotprod, export=1
 endfunc
 
 function ff_\fmt_rgb\()ToUV_neon_dotprod, export=1
-        cmp             w5, #0
-        b.le            3f
+        cmp             w5, #16
+        b.lt            L_\fmt_rgb\()ToUV_neon
         ldp             w10, w11, [x6, #12]     // ru, gu
         ldp             w12, w13, [x6, #20]     // bu, rv
         ldp             w14, w15, [x6, #28]     // gv, bv
 4:
         mov             w9, #256
         movk            w9, #64, lsl #16        // const_offset = (64 << 16) + 256
-        cmp             w5, #16
-        b.lt            2f
 
         pack_sdot_coeffs w10, w11, w12, v0, v1, \alpha_first
         pack_sdot_coeffs w13, w14, w15, v2, v3, \alpha_first
@@ -595,6 +846,7 @@ function ff_\fmt_rgb\()ToUV_neon_dotprod, export=1
         dup             v7.4s, w8
 
         movi            v4.16b, #0x80
+        .p2align 4
 1:
         ld1             { v16.16b, v17.16b, v18.16b, v19.16b }, [x3], #64
         sub             w5, w5, #16
@@ -652,6 +904,35 @@ function ff_\fmt_rgb\()ToUV_neon_dotprod, export=1
         stp             q28, q29, [x0], #32
         stp             q30, q31, [x1], #32
         b.ge            1b
+        cmp             w5, #8
+        b.lt            16f
+        ldp             q16, q17, [x3], #32
+        sub             w5, w5, #8
+        eor             v16.16b, v16.16b, v4.16b
+        eor             v17.16b, v17.16b, v4.16b
+        mov             v20.16b, v6.16b
+        mov             v21.16b, v6.16b
+        mov             v24.16b, v7.16b
+        mov             v25.16b, v7.16b
+        sdot            v20.4s, v16.16b, v0.16b
+        sdot            v21.4s, v17.16b, v0.16b
+        sdot            v24.4s, v16.16b, v2.16b
+        sdot            v25.4s, v17.16b, v2.16b
+        sshr            v20.4s, v20.4s, #8
+        sshr            v21.4s, v21.4s, #8
+        sshr            v24.4s, v24.4s, #8
+        sshr            v25.4s, v25.4s, #8
+        sdot            v20.4s, v16.16b, v1.16b
+        sdot            v21.4s, v17.16b, v1.16b
+        sdot            v24.4s, v16.16b, v3.16b
+        sdot            v25.4s, v17.16b, v3.16b
+        sqshrn          v28.4h, v20.4s, #1
+        sqshrn2         v28.8h, v21.4s, #1
+        sqshrn          v30.4h, v24.4s, #1
+        sqshrn2         v30.8h, v25.4s, #1
+        str             q28, [x0], #16
+        str             q30, [x1], #16
+16:
         cbz             w5, 3f
 2:
     .if \alpha_first

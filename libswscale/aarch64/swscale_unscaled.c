@@ -137,15 +137,19 @@ static int nv24_to_yuv420p_neon_wrapper(SwsInternal *c, const uint8_t *const src
     return srcSliceH;
 }
 
-/* We need a 16 pixel width alignment. This constraint can easily be removed
- * for input reading but for the output which is 4-bytes per pixel (RGBA) the
- * assembly might be writing as much as 4*15=60 extra bytes at the end of the
- * line, which won't fit the 32-bytes buffer alignment. */
+/* Width must be even and >= 16. The assembly uses an inline overlapping
+ * final 16-pixel pass for non-mod-16 widths (rewinding pointers by 16 - rem),
+ * so every read and write stays strictly inside [0, src_w) with zero overrun.
+ * Non-mod-16 widths also stay clear of SWS_BITEXACT to preserve reference output. */
+#define YUVX_TO_RGBX_WIDTH_OK(c)                                                            \
+    ((c)->opts.src_w >= 16 && !((c)->opts.src_w & 1) &&                                     \
+     (!((c)->opts.src_w & 15) || !((c)->opts.flags & SWS_BITEXACT)))
+
 #define SET_FF_YUVX_TO_RGBX_FUNC(ifmt, IFMT, ofmt, OFMT, accurate_rnd) do {                 \
     if (c->opts.src_format == AV_PIX_FMT_##IFMT                                             \
         && c->opts.dst_format == AV_PIX_FMT_##OFMT                                          \
         && !(c->opts.src_h & 1)                                                             \
-        && !(c->opts.src_w & 15)                                                            \
+        && YUVX_TO_RGBX_WIDTH_OK(c)                                                         \
         && !accurate_rnd) {                                                                 \
         c->convert_unscaled = ifmt##_to_##ofmt##_neon_wrapper;                              \
         c->dst_slice_align = FFMAX(c->dst_slice_align, 1 << c->chrSrcVSubSample);            \
@@ -218,7 +222,7 @@ av_cold SwsFunc ff_yuv2rgb_init_aarch64(SwsInternal *c)
 {
     int cpu_flags = av_get_cpu_flags();
     if (!have_neon(cpu_flags) ||
-        (c->opts.src_h & 1) || (c->opts.src_w & 15) ||
+        (c->opts.src_h & 1) || !YUVX_TO_RGBX_WIDTH_OK(c) ||
         (c->opts.flags & SWS_ACCURATE_RND))
         return NULL;
 

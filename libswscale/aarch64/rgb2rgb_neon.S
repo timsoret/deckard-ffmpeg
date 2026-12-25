@@ -62,13 +62,6 @@ const shuf_3012_tbl, align=4
         .byte  15, 12, 13, 14
 endconst
 
-const shuf_3210_tbl, align=4
-        .byte  3,  2,  1,  0
-        .byte  7,  6,  5,  4
-        .byte  11, 10, 9,  8
-        .byte  15, 14, 13, 12
-endconst
-
 const shuf_3102_tbl, align=4
         .byte  3,  1,  0,  2
         .byte  7,  5,  4,  6
@@ -429,56 +422,76 @@ endfunc
 //                               uint8_t *dest, int width, int height,
 //                               int src1Stride, int src2Stride, int dstStride);
 function ff_interleave_bytes_neon, export=1
-        sub             w5,  w5,  w3
-        sub             w6,  w6,  w3
-        sub             w7,  w7,  w3, lsl #1
+        cmp             w3,  #0
+        b.le            0f
+        cmp             w4,  #0
+        b.le            0f
+        uxtw            x3,  w3
+        sxtw            x5,  w5
+        sxtw            x6,  w6
+        sxtw            x7,  w7
+        sub             x5,  x5,  x3
+        sub             x6,  x6,  x3
+        sub             x7,  x7,  x3, lsl #1
 1:
-        ands            w8,  w3,  #0xfffffff0 // & ~15
+        ands            w8,  w3,  #0xffffffe0       // & ~31
         b.eq            3f
+        .p2align 4
 2:
-        ld1             {v0.16b}, [x0], #16
-        ld1             {v1.16b}, [x1], #16
-        subs            w8,  w8,  #16
+        ldp             q0,  q2,  [x0], #32
+        ldp             q1,  q3,  [x1], #32
+        subs            w8,  w8,  #32
         st2             {v0.16b, v1.16b}, [x2], #32
+        st2             {v2.16b, v3.16b}, [x2], #32
         b.gt            2b
 
-        tst             w3,  #15
+        tst             w3,  #31
         b.eq            9f
-
 3:
-        tst             w3,  #8
+        tst             w3,  #16
         b.eq            4f
-        ld1             {v0.8b}, [x0], #8
-        ld1             {v1.8b}, [x1], #8
-        st2             {v0.8b, v1.8b}, [x2], #16
+        ldr             q0,  [x0], #16
+        ldr             q1,  [x1], #16
+        st2             {v0.16b, v1.16b}, [x2], #32
 4:
-        tst             w3,  #4
+        tst             w3,  #8
         b.eq            5f
-
-        ld1             {v0.s}[0], [x0], #4
-        ld1             {v1.s}[0], [x1], #4
-        zip1            v0.8b,   v0.8b,   v1.8b
-        st1             {v0.8b}, [x2], #8
-
+        ldr             d0,  [x0], #8
+        ldr             d1,  [x1], #8
+        zip1            v2.16b, v0.16b, v1.16b
+        str             q2,  [x2], #16
 5:
-        ands            w8,  w3,  #3
-        b.eq            9f
+        tst             w3,  #4
+        b.eq            6f
+        ldr             s0,  [x0], #4
+        ldr             s1,  [x1], #4
+        zip1            v2.8b,  v0.8b,  v1.8b
+        str             d2,  [x2], #8
 6:
+        tst             w3,  #2
+        b.eq            7f
         ldrb            w9,  [x0], #1
         ldrb            w10, [x1], #1
-        subs            w8,  w8,  #1
-        bfi             w9,  w10, #8,  #8
-        strh            w9,  [x2], #2
-        b.gt            6b
-
+        strb            w9,  [x2], #1
+        strb            w10, [x2], #1
+        ldrb            w9,  [x0], #1
+        ldrb            w10, [x1], #1
+        strb            w9,  [x2], #1
+        strb            w10, [x2], #1
+7:
+        tst             w3,  #1
+        b.eq            9f
+        ldrb            w9,  [x0], #1
+        ldrb            w10, [x1], #1
+        strb            w9,  [x2], #1
+        strb            w10, [x2], #1
 9:
         subs            w4,  w4,  #1
         b.eq            0f
-        add             x0,  x0,  w5, sxtw
-        add             x1,  x1,  w6, sxtw
-        add             x2,  x2,  w7, sxtw
+        add             x0,  x0,  x5
+        add             x1,  x1,  x6
+        add             x2,  x2,  x7
         b               1b
-
 0:
         ret
 endfunc
@@ -537,32 +550,72 @@ function ff_deinterleave_bytes_neon, export=1
         add             x1,  x1,  w6, sxtw
         add             x2,  x2,  w7, sxtw
         b               1b
-
 0:
         ret
 endfunc
 
 .macro neon_shuf shuf
 function ff_shuffle_bytes_\shuf\()_neon, export=1
+.if \shuf != 3210
         movrel          x9, shuf_\shuf\()_tbl
-        ld1             {v1.16b}, [x9]
-        and             w5, w2, #~15
-        and             w3, w2, #8
-        and             w4, w2, #4
-        cbz             w5, 2f
+        ldr             q16, [x9]
+.endif
+        subs            w2, w2, #64
+        b.lt            2f
 1:
-        ld1             {v0.16b}, [x0], #16
-        subs            w5, w5, #16
-        tbl             v0.16b, {v0.16b}, v1.16b
-        st1             {v0.16b}, [x1], #16
-        b.gt            1b
+        ldp             q0, q1, [x0], #64
+        ldp             q2, q3, [x0, #-32]
+        subs            w2, w2, #64
+.if \shuf == 3210
+        rev32           v4.16b, v0.16b
+        rev32           v5.16b, v1.16b
+        rev32           v6.16b, v2.16b
+        rev32           v7.16b, v3.16b
+.else
+        tbl             v4.16b, {v0.16b}, v16.16b
+        tbl             v5.16b, {v1.16b}, v16.16b
+        tbl             v6.16b, {v2.16b}, v16.16b
+        tbl             v7.16b, {v3.16b}, v16.16b
+.endif
+        stp             q4, q5, [x1], #64
+        stp             q6, q7, [x1, #-32]
+        b.ge            1b
 2:
-        cbz             w3, 3f
-        ld1             {v0.8b}, [x0], #8
-        tbl             v0.8b, {v0.16b}, v1.8b
-        st1             {v0.8b}, [x1], #8
+        add             w2, w2, #64
+        tst             w2, #32
+        b.eq            3f
+        ldp             q0, q1, [x0], #32
+.if \shuf == 3210
+        rev32           v4.16b, v0.16b
+        rev32           v5.16b, v1.16b
+.else
+        tbl             v4.16b, {v0.16b}, v16.16b
+        tbl             v5.16b, {v1.16b}, v16.16b
+.endif
+        stp             q4, q5, [x1], #32
 3:
-        cbz             w4, 4f
+        tst             w2, #16
+        b.eq            4f
+        ldr             q0, [x0], #16
+.if \shuf == 3210
+        rev32           v0.16b, v0.16b
+.else
+        tbl             v0.16b, {v0.16b}, v16.16b
+.endif
+        str             q0, [x1], #16
+4:
+        tst             w2, #8
+        b.eq            5f
+        ldr             d0, [x0], #8
+.if \shuf == 3210
+        rev32           v0.8b, v0.8b
+.else
+        tbl             v0.8b, {v0.16b}, v16.8b
+.endif
+        str             d0, [x1], #8
+5:
+        tst             w2, #4
+        b.eq            6f
 .if \shuf == 0321
         ldr             w5, [x0]
         rev             w5, w5
@@ -591,11 +644,11 @@ function ff_shuffle_bytes_\shuf\()_neon, export=1
         str             w5, [x1]
 .endif
 .if \shuf == 3102 || \shuf == 2013 || \shuf == 1203 || \shuf == 2130
-        ld1             {v0.s}[0], [x0]
-        tbl             v0.8b, {v0.16b}, v1.8b
-        st1             {v0.s}[0], [x1]
+        ldr             s0, [x0]
+        tbl             v0.8b, {v0.16b}, v16.8b
+        str             s0, [x1]
 .endif
-4:
+6:
         ret
 endfunc
 .endm
