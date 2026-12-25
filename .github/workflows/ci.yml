@@ -952,11 +952,11 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,webp,exr,png,jpeg2000,rawvideo,aac,opus,flac,alac,pcm_s16le,pcm_s24le \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,libdav2d,prores,dnxhd,mjpeg,gif,webp,exr,png,jpeg2000,rawvideo,aac,opus,flac,alac,truehd,mlp,ac3,eac3,pcm_s16le,pcm_s24le \
             --enable-encoder=rawvideo,prores_ks,dnxhd,gif,flac,alac \
-            --enable-demuxer=mov,matroska,rawvideo,wav,av2,ivf,gif,webp_pipe,flac \
+            --enable-demuxer=mov,matroska,rawvideo,wav,av2,ivf,gif,webp_pipe,flac,truehd,mlp,ac3,eac3 \
             --enable-muxer=mp4,mov,ipod,matroska,rawvideo,null,ivf,gif,flac \
-            --enable-parser=h264,hevc,vvc,vp9,av1,gif,webp,jpeg2000,aac,flac \
+            --enable-parser=h264,hevc,vvc,vp9,av1,gif,webp,jpeg2000,aac,flac,mlp,ac3 \
             --enable-filter=scale,format,aformat,aresample,null,anull,nlmeans,fps,split,palettegen,paletteuse
       - name: Build FFmpeg & checkasm on ARM64
         run: |
@@ -1015,6 +1015,21 @@ jobs:
           W7_GBRP_ARM=$(./build/tests/checkasm/checkasm --test=sw_gbrp --function='yuv2gbrp10le_full_X_512' --bench 2>&1)
           echo "$W7_GBRP_ARM"
           echo "::notice title=Wave 7 Apple Silicon sw_gbrp Planar RGB NEON::$(echo "$W7_GBRP_ARM" | grep -E 'yuv2gbrp10le_' | tr '\n' ' ' || true)"
+          I1_AC3_ARM=$(./build/tests/checkasm/checkasm --test=ac3dsp --bench 2>&1)
+          echo "$I1_AC3_ARM"
+          echo "::notice title=Apple Silicon AC-3/E-AC-3 NEON Bench::$(echo "$I1_AC3_ARM" | grep -E '(bit_alloc_calc_bap|compute_mantissa_size|exponent_min_reuse5|extract_exponents_n1024|sum_square_butterfly_)' | tr '\n' ' ' || true)"
+          I1_SBR_ARM=$(./build/tests/checkasm/checkasm --test=sbrdsp --bench 2>&1)
+          echo "$I1_SBR_ARM"
+          echo "::notice title=Apple Silicon HE-AAC SBR QMF NEON Bench::$(echo "$I1_SBR_ARM" | grep -E '(sum_square|hf_g_filt|autocorrelate|hf_gen|qmf_window_us|qmf_window_ds|qmf_ana_window)_' | tr '\n' ' ' || true)"
+          I1_FLT_ARM=$(./build/tests/checkasm/checkasm --test=float_dsp --function='(scalarproduct_double|vector_fmul_window)' --bench 2>&1)
+          echo "$I1_FLT_ARM"
+          echo "::notice title=Apple Silicon float_dsp NEON Bench::$(echo "$I1_FLT_ARM" | grep -E '(scalarproduct_double|vector_fmul_window)_' | tr '\n' ' ' || true)"
+          I1_YUV_ARM=$(./build/tests/checkasm/checkasm --test=sw_yuv2rgb --function='nv12_(bgra|rgb24|gbrp|rgb565le|rgb565be)_(1080|1920)' --bench 2>&1)
+          echo "$I1_YUV_ARM"
+          echo "::notice title=Apple Silicon sw_yuv2rgb NV12 NEON Bench::$(echo "$I1_YUV_ARM" | grep -E 'nv12_' | tr '\n' ' ' || true)"
+          I1_RGB_ARM=$(./build/tests/checkasm/checkasm --test=sw_rgb --function='(rgb24_to_y_1920|bgr24_to_y_1920|shuffle_bytes_3210|interleave_bytes$)' --bench 2>&1)
+          echo "$I1_RGB_ARM"
+          echo "::notice title=Apple Silicon sw_rgb NEON+DOTPROD Bench::$(echo "$I1_RGB_ARM" | grep -E '(to_y_1920|shuffle_bytes|interleave_bytes)' | tr '\n' ' ' || true)"
           DYLD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
           python3 -c '
           import subprocess, hashlib
@@ -1058,10 +1073,10 @@ jobs:
               --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vvc,vp8,vp9,prores,dnxhd,gif,rawvideo,flac,alac,aac,pcm_s16le,pcm_s24le \
-              --enable-demuxer=mov,matroska,gif,flac,wav,rawvideo \
+              --enable-decoder=h264,hevc,vvc,vp8,vp9,prores,dnxhd,gif,rawvideo,flac,alac,aac,truehd,mlp,ac3,eac3,pcm_s16le,pcm_s24le \
+              --enable-demuxer=mov,matroska,gif,flac,wav,rawvideo,truehd,mlp,ac3,eac3 \
               --enable-muxer=mov,mp4,flac,rawvideo,null \
-              --enable-parser=gif,flac,aac \
+              --enable-parser=gif,flac,aac,mlp,ac3 \
               --enable-filter=scale,format,aformat,aresample,null,anull,nlmeans
             make -j$(sysctl -n hw.ncpu) ffmpeg tests/checkasm/checkasm
           )

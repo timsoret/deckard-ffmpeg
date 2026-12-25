@@ -88,6 +88,12 @@ FFMPEG_ARM64_SUITES = [
     # Wave 7 Same-ISA NEON-vs-NEON Flagships (HEVC 8-bit QPEL/EPEL H/HV + VVC DMVR)
     ("hevc_pel",   "put_hevc_*_8",           r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|hv)(16|32|64)_8_neon$"),
     ("vvc_mc",     "dmvr_*",                 r"dmvr_(8|12)_(12x20|20x12|20x20)_neon$"),
+    # ARM64 Audio & Unscaled NV12/RGB Same-ISA NEON-vs-NEON Flagships
+    ("ac3dsp",     None,                     r"(ac3_exponent_min_reuse[1-5]|ac3_extract_exponents_n(512|1024|2048|3072)|ac3_sum_square_butterfly_(int32|float))_neon$"),
+    ("sbrdsp",     None,                     r"(sum_square|hf_g_filt|autocorrelate|hf_gen|qmf_deint_neg|neg_odd_64|qmf_deint_bfly|hf_apply_noise_[0-3])_neon$"),
+    ("float_dsp",  "vector_fmul_window",     r"vector_fmul_window_neon$"),
+    ("sw_yuv2rgb", "nv12_*_1920",            r"nv12_(bgra|rgb24|gbrp|rgb565le|rgb565be|bgr565le|bgr565be)_1920_neon$"),
+    ("sw_rgb",     None,                     r"(shuffle_bytes_[0-3]{4}|interleave_bytes)_neon$"),
 ]
 
 DAV1D_ARM64_SUITES = [
