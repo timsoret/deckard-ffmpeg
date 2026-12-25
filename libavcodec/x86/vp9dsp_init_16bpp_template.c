@@ -79,6 +79,18 @@ decl_lpf_funcs(dir, 16, BPC)
 decl_lpf_funcs_wd(h);
 decl_lpf_funcs_wd(v);
 
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+#define decl_lpf_avx2_funcs(dir, bpp) \
+decl_lpf_func(dir, 16_16, bpp, avx2); \
+decl_lpf_func(dir, 44_16, bpp, avx2); \
+decl_lpf_func(dir, 48_16, bpp, avx2); \
+decl_lpf_func(dir, 84_16, bpp, avx2); \
+decl_lpf_func(dir, 88_16, bpp, avx2)
+
+decl_lpf_avx2_funcs(h, BPC);
+decl_lpf_avx2_funcs(v, BPC);
+#endif
+
 #define lpf_16_wrapper(dir, off, bpp, opt) \
 static void loop_filter_##dir##_16_##bpp##_##opt(uint8_t *dst, ptrdiff_t stride, \
                                                  int E, int I, int H) \
@@ -135,6 +147,13 @@ decl_itxfm_func(iadst, iadst, 4, BPC, sse2);
 decl_itxfm_funcs(8, BPC, sse2);
 decl_itxfm_funcs(16, BPC, sse2);
 decl_itxfm_func(idct,  idct, 32, BPC, sse2);
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+decl_itxfm_func(iwht, iwht, 4, BPC, avx2);
+decl_itxfm_funcs(4, BPC, avx2);
+decl_itxfm_funcs(8, BPC, avx2);
+decl_itxfm_funcs(16, BPC, avx2);
+decl_itxfm_func(idct, idct, 32, BPC, avx2);
+#endif
 
 av_cold void INIT_FUNC(VP9DSPContext *dsp, int bitexact)
 {
@@ -224,6 +243,29 @@ av_cold void INIT_FUNC(VP9DSPContext *dsp, int bitexact)
         init_subpel3_32_64(1,  avg, BPC, avx2);
         init_subpel2(2, 0, 16, put, BPC, avx2);
         init_subpel2(2, 1, 16, avg, BPC, avx2);
+#if ARCH_X86_64
+#define init_lpf_avx2_funcs(bpp) do { \
+        dsp->loop_filter_16[0] = ff_vp9_loop_filter_h_16_16_##bpp##_avx2; \
+        dsp->loop_filter_16[1] = ff_vp9_loop_filter_v_16_16_##bpp##_avx2; \
+        dsp->loop_filter_mix2[0][0][0] = ff_vp9_loop_filter_h_44_16_##bpp##_avx2; \
+        dsp->loop_filter_mix2[0][1][0] = ff_vp9_loop_filter_h_48_16_##bpp##_avx2; \
+        dsp->loop_filter_mix2[1][0][0] = ff_vp9_loop_filter_h_84_16_##bpp##_avx2; \
+        dsp->loop_filter_mix2[1][1][0] = ff_vp9_loop_filter_h_88_16_##bpp##_avx2; \
+        dsp->loop_filter_mix2[0][0][1] = ff_vp9_loop_filter_v_44_16_##bpp##_avx2; \
+        dsp->loop_filter_mix2[0][1][1] = ff_vp9_loop_filter_v_48_16_##bpp##_avx2; \
+        dsp->loop_filter_mix2[1][0][1] = ff_vp9_loop_filter_v_84_16_##bpp##_avx2; \
+        dsp->loop_filter_mix2[1][1][1] = ff_vp9_loop_filter_v_88_16_##bpp##_avx2; \
+} while (0)
+#define init_lpf_avx2(bpp) init_lpf_avx2_funcs(bpp)
+        init_lpf_avx2(BPC);
+#undef init_lpf_avx2
+#undef init_lpf_avx2_funcs
+        init_itx_func_one(4 /* lossless */, iwht, iwht, 4, BPC, avx2);
+        init_itx_funcs(TX_4X4, 4, BPC, avx2);
+        init_itx_funcs(TX_8X8, 8, BPC, avx2);
+        init_itx_funcs(TX_16X16, 16, BPC, avx2);
+        init_itx_func_one(TX_32X32, idct, idct, 32, BPC, avx2);
+#endif
 #endif
     }
 

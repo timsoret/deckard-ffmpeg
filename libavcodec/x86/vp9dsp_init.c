@@ -131,6 +131,24 @@ void ff_vp9_loop_filter_h_##size1##_##size2##_##opt(uint8_t *dst, ptrdiff_t stri
 
 lpf_funcs(4, 8, mmxext);
 lpf_funcs(8, 8, mmxext);
+#if ARCH_X86_64
+lpf_funcs(4, 8, sse2);
+lpf_funcs(8, 8, sse2);
+lpf_funcs(16, 8, sse2);
+lpf_funcs(4, 8, avx);
+lpf_funcs(8, 8, avx);
+lpf_funcs(16, 8, avx);
+#if HAVE_AVX2_EXTERNAL
+lpf_funcs(4, 8, avx2);
+lpf_funcs(8, 8, avx2);
+lpf_funcs(16, 8, avx2);
+lpf_funcs(16, 16, avx2);
+lpf_funcs(44, 16, avx2);
+lpf_funcs(84, 16, avx2);
+lpf_funcs(48, 16, avx2);
+lpf_funcs(88, 16, avx2);
+#endif
+#endif
 lpf_funcs(16, 16, sse2);
 lpf_funcs(16, 16, ssse3);
 lpf_funcs(16, 16, avx);
@@ -302,6 +320,14 @@ av_cold void ff_vp9dsp_init_x86(VP9DSPContext *dsp, int bpp, int bitexact)
         init_fpel_func(1, 1, 32, avg,  _8, sse2);
         init_fpel_func(0, 1, 64, avg,  _8, sse2);
         init_lpf(sse2);
+#if ARCH_X86_64
+        dsp->loop_filter_8[0][0] = ff_vp9_loop_filter_h_4_8_sse2;
+        dsp->loop_filter_8[0][1] = ff_vp9_loop_filter_v_4_8_sse2;
+        dsp->loop_filter_8[1][0] = ff_vp9_loop_filter_h_8_8_sse2;
+        dsp->loop_filter_8[1][1] = ff_vp9_loop_filter_v_8_8_sse2;
+        dsp->loop_filter_8[2][0] = ff_vp9_loop_filter_h_16_8_sse2;
+        dsp->loop_filter_8[2][1] = ff_vp9_loop_filter_v_16_8_sse2;
+#endif
         dsp->itxfm_add[TX_4X4][ADST_DCT]  = ff_vp9_idct_iadst_4x4_add_sse2;
         dsp->itxfm_add[TX_4X4][DCT_ADST]  = ff_vp9_iadst_idct_4x4_add_sse2;
         dsp->itxfm_add[TX_4X4][ADST_ADST] = ff_vp9_iadst_iadst_4x4_add_sse2;
@@ -353,6 +379,14 @@ av_cold void ff_vp9dsp_init_x86(VP9DSPContext *dsp, int bpp, int bitexact)
 
     if (EXTERNAL_AVX(cpu_flags)) {
         init_lpf(avx);
+#if ARCH_X86_64
+        dsp->loop_filter_8[0][0] = ff_vp9_loop_filter_h_4_8_avx;
+        dsp->loop_filter_8[0][1] = ff_vp9_loop_filter_v_4_8_avx;
+        dsp->loop_filter_8[1][0] = ff_vp9_loop_filter_h_8_8_avx;
+        dsp->loop_filter_8[1][1] = ff_vp9_loop_filter_v_8_8_avx;
+        dsp->loop_filter_8[2][0] = ff_vp9_loop_filter_h_16_8_avx;
+        dsp->loop_filter_8[2][1] = ff_vp9_loop_filter_v_16_8_avx;
+#endif
         init_dir_tm_h_ipred(8, avx);
         init_dir_tm_h_ipred(16, avx);
         init_dir_tm_h_ipred(32, avx);
@@ -389,6 +423,13 @@ av_cold void ff_vp9dsp_init_x86(VP9DSPContext *dsp, int bpp, int bitexact)
             dsp->itxfm_add[TX_32X32][DCT_DCT] = ff_vp9_idct_idct_32x32_add_avx2;
             init_subpel3_32_64(0, put, 8, avx2);
             init_subpel3_32_64(1, avg, 8, avx2);
+            init_lpf(avx2);
+            dsp->loop_filter_8[0][0] = ff_vp9_loop_filter_h_4_8_avx2;
+            dsp->loop_filter_8[0][1] = ff_vp9_loop_filter_v_4_8_avx2;
+            dsp->loop_filter_8[1][0] = ff_vp9_loop_filter_h_8_8_avx2;
+            dsp->loop_filter_8[1][1] = ff_vp9_loop_filter_v_8_8_avx2;
+            dsp->loop_filter_8[2][0] = ff_vp9_loop_filter_h_16_8_avx2;
+            dsp->loop_filter_8[2][1] = ff_vp9_loop_filter_v_16_8_avx2;
 #endif
         }
         init_all_ipred(32, avx2);

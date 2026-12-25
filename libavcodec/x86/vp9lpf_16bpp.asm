@@ -22,13 +22,22 @@
 
 %include "libavutil/x86/x86util.asm"
 
-SECTION_RODATA
+SECTION_RODATA 32
 
-pw_511: times 16 dw 511
-pw_2047: times 16 dw 2047
+pw_511:   times 16 dw 511
+pw_2047:  times 16 dw 2047
 pw_16384: times 16 dw 16384
-pw_m512: times 16 dw -512
+pw_m512:  times 16 dw -512
 pw_m2048: times 16 dw -2048
+pw_3_y:   times 16 dw 3
+pw_8_y:   times 16 dw 8
+pw_16_y:  times 16 dw 16
+mix2_shuf: times 8 db 0, 1
+           times 8 db 2, 3
+mask_mix48_w: times 8 dw -1
+              times 8 dw 0
+mask_mix84_w: times 8 dw 0
+              times 8 dw -1
 
 cextern pw_1
 cextern pw_3
@@ -821,3 +830,629 @@ LOOP_FILTER_WDSETS h, 10
 LOOP_FILTER_WDSETS v, 10
 LOOP_FILTER_WDSETS h, 12
 LOOP_FILTER_WDSETS v, 12
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+
+%macro FILTER_STEP_YMM 6-11 "", "", "", 0, movu ; tmp, reg, mask, shift, dst, \
+                                                ; src/sub1, sub2, add1, add2, dont_store, movop
+    psrlw               %1, %2, %4
+    psubw               %1, %6                      ; abs->delta
+%ifnidn %7, ""
+    psubw               %2, %6
+    psubw               %2, %7
+    paddw               %2, %8
+    paddw               %2, %9
+%endif
+    pand                %1, reg_%3                  ; apply mask
+%if %10 == 1
+    paddw               %6, %1                      ; delta->abs
+%else
+    paddw               %1, %6                      ; delta->abs
+    %11               [%5], %1
+%endif
+%endmacro
+
+%macro LOOP_FILTER_AVX2 4 ; dir[h/v], name[16_16/44_16/48_16/84_16/88_16], wd[4/8/16], bpp[10/12]
+
+%if %3 == 16
+%assign %%num_xmm_regs 16
+%assign %%wd_mem 6
+%elif %3 == 8
+%assign %%num_xmm_regs 15
+%assign %%wd_mem 0
+%else ; %3 == 4
+%assign %%num_xmm_regs 14
+%assign %%wd_mem 0
+%endif
+
+%ifidn %1, v
+%assign %%tsp_mem 0
+%define %%movpx movu
+%if %3 == 16
+%assign %%num_gpr_regs 6
+%else
+%assign %%num_gpr_regs 5
+%endif
+%else ; %1 == h
+%assign %%num_gpr_regs 6
+%define %%movpx mova
+%if %3 == 16
+%assign %%tsp_mem 16
+%else
+%assign %%tsp_mem 8
+%endif
+%endif
+
+%assign %%tspoff %%wd_mem
+%assign %%stack_mem ((%%wd_mem + %%tsp_mem) * mmsize)
+
+%if %4 == 10
+%define %%maxsgn 511
+%define %%minsgn m512
+%define %%maxusgn 1023
+%define %%maxf pw_4
+%else ; %4 == 12
+%define %%maxsgn 2047
+%define %%minsgn m2048
+%define %%maxusgn 4095
+%define %%maxf pw_16_y
+%endif
+
+cglobal vp9_loop_filter_%1_%2_%4, 5, %%num_gpr_regs, %%num_xmm_regs, %%stack_mem, dst, stride, E, I, H
+    ; prepare E, I, H, F masks in m8..m11
+%if %3 == 16
+    shl                 Ed, %4 - 8
+    shl                 Id, %4 - 8
+    shl                 Hd, %4 - 8
+    movd               xm1, Ed
+    movd               xm2, Id
+    movd               xm3, Hd
+    vpbroadcastw        m8, xm1
+    vpbroadcastw        m9, xm2
+    vpbroadcastw       m10, xm3
+    mova               m11, [%%maxf]
+%else
+    mova                m0, [mix2_shuf]
+    movd               xm1, Ed
+    movd               xm2, Id
+    movd               xm3, Hd
+    vpmovzxbw          xm1, xm1
+    vpmovzxbw          xm2, xm2
+    vpmovzxbw          xm3, xm3
+    vpermq              m1, m1, q0000
+    vpermq              m2, m2, q0000
+    vpermq              m3, m3, q0000
+    pshufb              m8, m1, m0
+    pshufb              m9, m2, m0
+    pshufb             m10, m3, m0
+    psllw               m8, %4 - 8
+    psllw               m9, %4 - 8
+    psllw              m10, %4 - 8
+%if %3 > 4
+    mova               m11, [%%maxf]
+%endif
+%endif
+%define reg_E m8
+%define reg_I m9
+%define reg_H m10
+%define reg_F m11
+
+%ifidn %1, v
+    DEFINE_ARGS dst8, stride, stride3, dst0, dst4, dst12
+    lea           stride3q, [strideq*3]
+    neg            strideq
+%if %3 == 16
+    lea              dst0q, [dst8q+strideq*8]
+%else
+    lea              dst4q, [dst8q+strideq*4]
+%endif
+    neg            strideq
+%if %3 == 16
+    lea             dst12q, [dst8q+strideq*4]
+    lea              dst4q, [dst0q+strideq*4]
+%endif
+
+%if %3 == 16
+%define %%p7 dst0q
+%define %%p6 dst0q+strideq
+%define %%p5 dst0q+strideq*2
+%define %%p4 dst0q+stride3q
+%endif
+%define %%p3 dst4q
+%define %%p2 dst4q+strideq
+%define %%p1 dst4q+strideq*2
+%define %%p0 dst4q+stride3q
+%define %%q0 dst8q
+%define %%q1 dst8q+strideq
+%define %%q2 dst8q+strideq*2
+%define %%q3 dst8q+stride3q
+%if %3 == 16
+%define %%q4 dst12q
+%define %%q5 dst12q+strideq
+%define %%q6 dst12q+strideq*2
+%define %%q7 dst12q+stride3q
+%endif
+
+    ; load q0|q4-7 data
+    movu                m0, [%%q0]
+%if %3 == 16
+    movu                m4, [%%q4]
+    movu                m5, [%%q5]
+    movu                m6, [%%q6]
+    movu                m7, [%%q7]
+
+    FLAT8OUT_HALF
+    SWAP                 7, 15
+%define reg_F8O m15
+%endif
+    movu                m1, [%%q1]
+    movu                m2, [%%q2]
+    movu                m3, [%%q3]
+
+%else ; %1 == h
+    DEFINE_ARGS dst0, stride, stride3, dst4, dst8, dst12
+    lea           stride3q, [strideq*3]
+    lea              dst4q, [dst0q+strideq*4]
+    lea              dst8q, [dst4q+strideq*4]
+    lea             dst12q, [dst8q+strideq*4]
+
+%define %%p3 rsp+(%%tspoff+0)*mmsize
+%define %%p2 rsp+(%%tspoff+1)*mmsize
+%define %%p1 rsp+(%%tspoff+2)*mmsize
+%define %%p0 rsp+(%%tspoff+3)*mmsize
+%define %%q0 rsp+(%%tspoff+4)*mmsize
+%define %%q1 rsp+(%%tspoff+5)*mmsize
+%define %%q2 rsp+(%%tspoff+6)*mmsize
+%define %%q3 rsp+(%%tspoff+7)*mmsize
+
+%if %3 < 16
+    movu               xm0, [dst0q +strideq*0-8]
+    movu               xm1, [dst0q +strideq*1-8]
+    movu               xm2, [dst0q +strideq*2-8]
+    movu               xm3, [dst0q +stride3q -8]
+    movu               xm4, [dst4q +strideq*0-8]
+    movu               xm5, [dst4q +strideq*1-8]
+    movu               xm6, [dst4q +strideq*2-8]
+    movu               xm7, [dst4q +stride3q -8]
+    vinserti128         m0, m0, [dst8q +strideq*0-8], 1
+    vinserti128         m1, m1, [dst8q +strideq*1-8], 1
+    vinserti128         m2, m2, [dst8q +strideq*2-8], 1
+    vinserti128         m3, m3, [dst8q +stride3q -8], 1
+    vinserti128         m4, m4, [dst12q+strideq*0-8], 1
+    vinserti128         m5, m5, [dst12q+strideq*1-8], 1
+    vinserti128         m6, m6, [dst12q+strideq*2-8], 1
+    vinserti128         m7, m7, [dst12q+stride3q -8], 1
+
+    TRANSPOSE8x8W        0, 1, 2, 3, 4, 5, 6, 7, 12
+
+    mova            [%%p3], m0
+    mova            [%%p2], m1
+    mova            [%%p1], m2
+    mova            [%%p0], m3
+    mova            [%%q0], m4
+    mova            [%%q1], m5
+    mova            [%%q2], m6
+    mova            [%%q3], m7
+
+    ; q0..q3 are already in m4..m7 -> swap to m0..m3 without reloading
+    SWAP                 0, 4
+    SWAP                 1, 5
+    SWAP                 2, 6
+    SWAP                 3, 7
+%else ; %3 == 16
+
+%define %%p7 rsp+(%%tspoff+ 8)*mmsize
+%define %%p6 rsp+(%%tspoff+ 9)*mmsize
+%define %%p5 rsp+(%%tspoff+10)*mmsize
+%define %%p4 rsp+(%%tspoff+11)*mmsize
+%define %%q4 rsp+(%%tspoff+12)*mmsize
+%define %%q5 rsp+(%%tspoff+13)*mmsize
+%define %%q6 rsp+(%%tspoff+14)*mmsize
+%define %%q7 rsp+(%%tspoff+15)*mmsize
+
+    movu               xm0, [dst0q +strideq*0-16]
+    movu               xm1, [dst0q +strideq*1-16]
+    movu               xm2, [dst0q +strideq*2-16]
+    movu               xm3, [dst0q +stride3q -16]
+    movu               xm4, [dst4q +strideq*0-16]
+    movu               xm5, [dst4q +strideq*1-16]
+    movu               xm6, [dst4q +strideq*2-16]
+    movu               xm7, [dst4q +stride3q -16]
+    vinserti128         m0, m0, [dst8q +strideq*0-16], 1
+    vinserti128         m1, m1, [dst8q +strideq*1-16], 1
+    vinserti128         m2, m2, [dst8q +strideq*2-16], 1
+    vinserti128         m3, m3, [dst8q +stride3q -16], 1
+    vinserti128         m4, m4, [dst12q+strideq*0-16], 1
+    vinserti128         m5, m5, [dst12q+strideq*1-16], 1
+    vinserti128         m6, m6, [dst12q+strideq*2-16], 1
+    vinserti128         m7, m7, [dst12q+stride3q -16], 1
+
+    TRANSPOSE8x8W        0, 1, 2, 3, 4, 5, 6, 7, 12
+
+    mova            [%%p7], m0
+    mova            [%%p6], m1
+    mova            [%%p5], m2
+    mova            [%%p4], m3
+    mova            [%%p3], m4
+    mova            [%%p2], m5
+    mova            [%%p1], m6
+    mova            [%%p0], m7
+
+    movu               xm0, [dst0q +strideq*0]
+    movu               xm1, [dst0q +strideq*1]
+    movu               xm2, [dst0q +strideq*2]
+    movu               xm3, [dst0q +stride3q ]
+    movu               xm4, [dst4q +strideq*0]
+    movu               xm5, [dst4q +strideq*1]
+    movu               xm6, [dst4q +strideq*2]
+    movu               xm7, [dst4q +stride3q ]
+    vinserti128         m0, m0, [dst8q +strideq*0], 1
+    vinserti128         m1, m1, [dst8q +strideq*1], 1
+    vinserti128         m2, m2, [dst8q +strideq*2], 1
+    vinserti128         m3, m3, [dst8q +stride3q ], 1
+    vinserti128         m4, m4, [dst12q+strideq*0], 1
+    vinserti128         m5, m5, [dst12q+strideq*1], 1
+    vinserti128         m6, m6, [dst12q+strideq*2], 1
+    vinserti128         m7, m7, [dst12q+stride3q ], 1
+
+    TRANSPOSE8x8W        0, 1, 2, 3, 4, 5, 6, 7, 12
+
+    mova            [%%q0], m0
+    mova            [%%q1], m1
+    mova            [%%q2], m2
+    mova            [%%q3], m3
+    mova            [%%q4], m4
+    mova            [%%q5], m5
+    mova            [%%q6], m6
+    mova            [%%q7], m7
+
+    ; q0..q7 are already in m0..m7; FLAT8OUT_HALF preserves m0..m3 on AVX2!
+    FLAT8OUT_HALF
+    SWAP                 7, 15
+%define reg_F8O m15
+%endif ; %3
+%endif ; %1
+
+    ; flat8in|fm|hev q portion
+    FLAT8IN_HALF        %3
+    SWAP                 7, 13
+%define reg_HEV m13
+%if %3 > 4
+    SWAP                 4, 14
+%define reg_F8I m14
+%endif
+
+    ; load p0-1
+    %%movpx             m3, [%%p0]
+    %%movpx             m4, [%%p1]
+
+    ; fm mb_edge portion
+    psubw               m5, m3, m0                  ; p0-q0
+    psubw               m6, m4, m1                  ; p1-q1
+    pabsw               m5, m5
+    pabsw               m6, m6
+    paddw               m5, m5
+    psraw               m6, 1
+    paddw               m6, m5                      ; abs(q0-p0)*2+(abs(q1-p1)>>1)
+    pcmpgtw             m6, reg_E
+    por                 m2, m6
+    SWAP                 2, 12
+%define reg_FM m12
+
+    ; load p4-7 data
+    SWAP                 3, 0                       ; p0
+    SWAP                 4, 1                       ; p1
+%if %3 == 16
+    %%movpx             m7, [%%p7]
+    %%movpx             m6, [%%p6]
+    %%movpx             m5, [%%p5]
+    %%movpx             m4, [%%p4]
+
+    FLAT8OUT_HALF
+    por                 m7, reg_F8O
+    SWAP                 7, 15
+%endif
+
+    ; load p2-3 data
+    %%movpx             m2, [%%p2]
+    %%movpx             m3, [%%p3]
+
+    ; flat8in|fm|hev p portion
+    FLAT8IN_HALF        %3
+    por                 m7, reg_HEV
+%if %3 > 4
+    por                 m4, reg_F8I
+%ifidn %2, 48_16
+    por                 m4, [mask_mix48_w]
+%elifidn %2, 84_16
+    por                 m4, [mask_mix84_w]
+%endif
+%endif
+    por                 m2, reg_FM
+%if %3 > 4
+    por                 m4, m2                      ; !flat8|!fm
+%if %3 == 16
+    por                 m5, m4, reg_F8O             ; !flat16|!fm
+    pandn               m2, m4                      ; filter4_mask
+    pandn               m4, m5                      ; filter8_mask
+    pxor                m5, [pw_m1]                 ; filter16_mask
+    SWAP                 5, 15
+%define reg_F16M m15
+%else
+    pandn               m2, m4                      ; filter4_mask
+    pxor                m4, [pw_m1]                 ; filter8_mask
+%endif
+    SWAP                 4, 14
+%define reg_F8M m14
+%else
+    pxor                m2, [pw_m1]                 ; filter4_mask
+%endif
+    SWAP                 7, 13
+    SWAP                 2, 12
+%define reg_F4M m12
+
+%if %3 > 4
+%if %3 == 16
+    ; filter_14
+    %%movpx             m2, [%%p7]
+    %%movpx             m3, [%%p6]
+    %%movpx             m6, [%%p5]
+    %%movpx             m7, [%%p4]
+    %%movpx             m8, [%%p3]
+    %%movpx             m9, [%%p2]
+%define reg_P3 m8
+%define reg_P2 m9
+%endif
+    %%movpx            m10, [%%q0]
+    %%movpx            m11, [%%q1]
+%define reg_Q0 m10
+%define reg_Q1 m11
+%if %3 == 16
+    psllw               m4, m2, 3
+    paddw               m5, m3, m3
+    paddw               m4, m6
+    paddw               m5, m7
+    paddw               m4, reg_P3
+    paddw               m5, reg_P2
+    paddw               m4, m1
+    paddw               m5, m0
+    paddw               m4, reg_Q0                  ; q0+p1+p3+p5+p7*8
+    psubw               m5, m2                      ; p0+p2+p4+p6*2-p7
+    paddw               m4, [pw_8_y]
+    paddw               m5, m4                      ; q0+p0+p1+p2+p3+p4+p5+p6*2+p7*7+8
+
+    mova    [rsp+0*mmsize], m3
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%p6, m3,     m2,             m6,     reg_Q1, 0, %%movpx
+%endif
+    %%movpx             m3, [%%q2]
+%if %3 == 16
+    mova    [rsp+1*mmsize], m6
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%p5, m6,     m2,             m7,     m3,     0, %%movpx
+%endif
+    %%movpx             m6, [%%q3]
+%if %3 == 16
+    mova    [rsp+2*mmsize], m7
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%p4, m7,     m2,             reg_P3, m6,     0, %%movpx
+    %%movpx             m7, [%%q4]
+    mova    [rsp+3*mmsize], reg_P3
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%p3, reg_P3, m2,             reg_P2, m7,     0, %%movpx
+    %%movpx             m8, [%%q5]
+%define reg_Q5 m8
+    mova    [rsp+4*mmsize], reg_P2
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%p2, reg_P2, m2,             m1,     reg_Q5, 0, %%movpx
+    %%movpx             m9, [%%q6]
+%define reg_Q6 m9
+    mova    [rsp+5*mmsize], m1
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%p1, m1,     m2,             m0,     reg_Q6, 0, %%movpx
+    %%movpx             m1, [%%q7]
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%p0, m0,     m2,             reg_Q0, m1,     1, %%movpx
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%q0, reg_Q0, [rsp+0*mmsize], reg_Q1, m1,     1, %%movpx
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%q1, reg_Q1, [rsp+1*mmsize], m3,     m1,     1, %%movpx
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%q2, m3,     [rsp+2*mmsize], m6,     m1,     1, %%movpx
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%q3, m6,     [rsp+3*mmsize], m7,     m1,     0, %%movpx
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%q4, m7,     [rsp+4*mmsize], reg_Q5, m1,     0, %%movpx
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%q5, reg_Q5, [rsp+5*mmsize], reg_Q6, m1,     0, %%movpx
+    FILTER_STEP_YMM     m4, m5, F16M, 4, %%q6, reg_Q6, "", "", "",                     0, %%movpx
+
+    %%movpx             m7, [%%p1]
+%else
+    SWAP                 1, 7
+%endif
+
+    %%movpx             m2, [%%p3]
+    %%movpx             m1, [%%p2]
+
+    ; filter_6
+    psllw               m4, m2, 2
+    paddw               m5, m1, m1
+    paddw               m4, m7
+    psubw               m5, m2
+    paddw               m4, m0
+    paddw               m5, reg_Q0
+    paddw               m4, [pw_4]
+    paddw               m5, m4
+
+    mova                m8, m1
+    mova                m9, m7
+%ifidn %1, v
+    FILTER_STEP_YMM     m4, m5, F8M, 3, %%p2, m1,     m2,             m7,     reg_Q1, 0, %%movpx
+%else
+    FILTER_STEP_YMM     m4, m5, F8M, 3, %%p2, m1,     m2,             m7,     reg_Q1, 1, %%movpx
+%endif
+    FILTER_STEP_YMM     m4, m5, F8M, 3, %%p1, m7,     m2,             m0,     m3,     1, %%movpx
+    FILTER_STEP_YMM     m4, m5, F8M, 3, %%p0, m0,     m2,             reg_Q0, m6,     1, %%movpx
+    FILTER_STEP_YMM     m4, m5, F8M, 3, %%q0, reg_Q0, m8,             reg_Q1, m6,     1, %%movpx
+    FILTER_STEP_YMM     m4, m5, F8M, 3, %%q1, reg_Q1, m9,             m3,     m6,     1, %%movpx
+    FILTER_STEP_YMM     m4, m5, F8M, 3, %%q2, m3,     "", "", "",                     0, %%movpx
+
+    SWAP                 2, 10
+    SWAP                 6, 11
+%else
+    SWAP                 1, 7
+    %%movpx             m2, [%%q0]
+    %%movpx             m6, [%%q1]
+%endif
+    SWAP                 3, 13
+
+    ; filter_4
+    psubw               m4, m7, m6              ; p1-q1
+    psubw               m5, m2, m0              ; q0-p0
+    pand                m4, m3
+    pminsw              m4, [pw_ %+ %%maxsgn]
+    pmaxsw              m4, [pw_ %+ %%minsgn]
+    paddw               m4, m5
+    paddw               m5, m5
+    paddw               m4, m5                  ; 3*(q0-p0)+f
+    pminsw              m4, [pw_ %+ %%maxsgn]
+    pmaxsw              m4, [pw_ %+ %%minsgn]
+    pand                m4, reg_F4M
+    paddw               m5, m4, [pw_4]
+    paddw               m4, [pw_3_y]
+    pminsw              m5, [pw_ %+ %%maxsgn]
+    pminsw              m4, [pw_ %+ %%maxsgn]
+    psraw               m5, 3
+    psraw               m4, 3
+    psubw               m2, m5                  ; q0-f1
+    paddw               m0, m4                  ; p0+f2
+    pandn               m3, m5                  ; f1 & !hev
+    pxor                m4, m4
+    mova                m5, [pw_ %+ %%maxusgn]
+    pmaxsw              m2, m4
+    pmaxsw              m0, m4
+    pminsw              m2, m5
+    pminsw              m0, m5
+    pmulhrsw            m3, [pw_16384]          ; (f1+1)>>1
+    paddw               m7, m3                  ; p1+f
+    psubw               m6, m3                  ; q1-f
+    pmaxsw              m7, m4
+    pmaxsw              m6, m4
+    pminsw              m7, m5
+    pminsw              m6, m5
+
+    ; store
+%ifidn %1, v
+    movu            [%%p1], m7
+    movu            [%%p0], m0
+    movu            [%%q0], m2
+    movu            [%%q1], m6
+%else ; %1 == h
+%if %3 == 4
+    TRANSPOSE4x4W        7, 0, 2, 6, 1
+    movq   [dst0q +strideq*0-4], xm7
+    movhps [dst0q +strideq*1-4], xm7
+    movq   [dst0q +strideq*2-4], xm0
+    movhps [dst0q +stride3q -4], xm0
+    movq   [dst4q +strideq*0-4], xm2
+    movhps [dst4q +strideq*1-4], xm2
+    movq   [dst4q +strideq*2-4], xm6
+    movhps [dst4q +stride3q -4], xm6
+    vextracti128           xm7, m7, 1
+    vextracti128           xm0, m0, 1
+    vextracti128           xm2, m2, 1
+    vextracti128           xm6, m6, 1
+    movq   [dst8q +strideq*0-4], xm7
+    movhps [dst8q +strideq*1-4], xm7
+    movq   [dst8q +strideq*2-4], xm0
+    movhps [dst8q +stride3q -4], xm0
+    movq   [dst12q+strideq*0-4], xm2
+    movhps [dst12q+strideq*1-4], xm2
+    movq   [dst12q+strideq*2-4], xm6
+    movhps [dst12q+stride3q -4], xm6
+%elif %3 == 8
+    mova                m3, [%%p3]
+    mova                m4, [%%q2]
+    mova                m5, [%%q3]
+
+    TRANSPOSE8x8W        3, 1, 7, 0, 2, 6, 4, 5, 8
+
+    movu         [dst0q +strideq*0-8], xm3
+    movu         [dst0q +strideq*1-8], xm1
+    movu         [dst0q +strideq*2-8], xm7
+    movu         [dst0q +stride3q -8], xm0
+    movu         [dst4q +strideq*0-8], xm2
+    movu         [dst4q +strideq*1-8], xm6
+    movu         [dst4q +strideq*2-8], xm4
+    movu         [dst4q +stride3q -8], xm5
+    vextracti128 [dst8q +strideq*0-8], m3, 1
+    vextracti128 [dst8q +strideq*1-8], m1, 1
+    vextracti128 [dst8q +strideq*2-8], m7, 1
+    vextracti128 [dst8q +stride3q -8], m0, 1
+    vextracti128 [dst12q+strideq*0-8], m2, 1
+    vextracti128 [dst12q+strideq*1-8], m6, 1
+    vextracti128 [dst12q+strideq*2-8], m4, 1
+    vextracti128 [dst12q+stride3q -8], m5, 1
+%else ; %3 == 16
+    SWAP                 2, 8
+    SWAP                 6, 9
+    mova                m2, [%%p7]
+    mova                m3, [%%p6]
+    mova                m4, [%%p5]
+    mova                m5, [%%p4]
+    mova                m6, [%%p3]
+
+    TRANSPOSE8x8W        2, 3, 4, 5, 6, 1, 7, 0, 10
+
+    movu         [dst0q +strideq*0-16], xm2
+    movu         [dst0q +strideq*1-16], xm3
+    movu         [dst0q +strideq*2-16], xm4
+    movu         [dst0q +stride3q -16], xm5
+    movu         [dst4q +strideq*0-16], xm6
+    movu         [dst4q +strideq*1-16], xm1
+    movu         [dst4q +strideq*2-16], xm7
+    movu         [dst4q +stride3q -16], xm0
+    vextracti128 [dst8q +strideq*0-16], m2, 1
+    vextracti128 [dst8q +strideq*1-16], m3, 1
+    vextracti128 [dst8q +strideq*2-16], m4, 1
+    vextracti128 [dst8q +stride3q -16], m5, 1
+    vextracti128 [dst12q+strideq*0-16], m6, 1
+    vextracti128 [dst12q+strideq*1-16], m1, 1
+    vextracti128 [dst12q+strideq*2-16], m7, 1
+    vextracti128 [dst12q+stride3q -16], m0, 1
+
+    SWAP                 2, 8
+    SWAP                 6, 9
+    mova                m0, [%%q2]
+    mova                m1, [%%q3]
+    mova                m3, [%%q4]
+    mova                m4, [%%q5]
+    mova                m5, [%%q6]
+    mova                m7, [%%q7]
+
+    TRANSPOSE8x8W        2, 6, 0, 1, 3, 4, 5, 7, 8
+
+    movu         [dst0q +strideq*0], xm2
+    movu         [dst0q +strideq*1], xm6
+    movu         [dst0q +strideq*2], xm0
+    movu         [dst0q +stride3q ], xm1
+    movu         [dst4q +strideq*0], xm3
+    movu         [dst4q +strideq*1], xm4
+    movu         [dst4q +strideq*2], xm5
+    movu         [dst4q +stride3q ], xm7
+    vextracti128 [dst8q +strideq*0], m2, 1
+    vextracti128 [dst8q +strideq*1], m6, 1
+    vextracti128 [dst8q +strideq*2], m0, 1
+    vextracti128 [dst8q +stride3q ], m1, 1
+    vextracti128 [dst12q+strideq*0], m3, 1
+    vextracti128 [dst12q+strideq*1], m4, 1
+    vextracti128 [dst12q+strideq*2], m5, 1
+    vextracti128 [dst12q+stride3q ], m7, 1
+%endif ; %3
+%endif ; %1
+    RET
+%endmacro
+
+%macro LOOP_FILTER_AVX2_SET 2 ; dir, bpp
+INIT_YMM avx2
+LOOP_FILTER_AVX2 %1, 16_16, 16, %2
+LOOP_FILTER_AVX2 %1, 44_16,  4, %2
+LOOP_FILTER_AVX2 %1, 48_16,  8, %2
+LOOP_FILTER_AVX2 %1, 84_16,  8, %2
+LOOP_FILTER_AVX2 %1, 88_16,  8, %2
+%endmacro
+
+LOOP_FILTER_AVX2_SET h, 10
+LOOP_FILTER_AVX2_SET v, 10
+LOOP_FILTER_AVX2_SET h, 12
+LOOP_FILTER_AVX2_SET v, 12
+
+%endif ; ARCH_X86_64 && HAVE_AVX2_EXTERNAL
