@@ -1070,274 +1070,2642 @@ endfunc
 .purgem strong_smooth
 
 // =============================================================================
-// Angular Prediction
+// Shared Angular & 10-bit Constant Tables
 // =============================================================================
 
-// -----------------------------------------------------------------------------
-// pred_angular_mode_10_8: Horizontal prediction (mode 10)
-// Caller must ensure top[-1] and left[-1] are valid (used for edge smoothing
-// when c_idx == 0 and size < 32).
-// Arguments:
-// x0: src
-// x1: top (only used for edge smoothing)
-// x2: left
-// x3: stride
-// w4: c_idx
-// w5: log2_size
-// -----------------------------------------------------------------------------
-function ff_hevc_pred_angular_mode_10_8_neon, export=1
-        cmp             w5, #3
-        b.lt            .Lmode10_4x4
-        b.eq            .Lmode10_8x8
-        cmp             w5, #4
-        b.eq            .Lmode10_16x16
+// intra_pred_angle[mode - 2] for mode = 2..34 (signed 8-bit)
+const hevc_intra_pred_angle, align=4
+        .byte    32,  26,  21,  17,  13,   9,   5,   2,   0,  -2,  -5,  -9, -13, -17, -21, -26
+        .byte   -32, -26, -21, -17, -13,  -9,  -5,  -2,   0,   2,   5,   9,  13,  17,  21,  26
+        .byte    32,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
+endconst
 
-        // --- size 32: 2 rows per iteration using ld2r ---
-        mov             w7, #32
-        add             x8, x0, x3              // x8 = row 1 pointer
-        lsl             x9, x3, #1              // x9 = stride * 2
-.Lmode10_32x32_row:
-        ld2r            {v0.16b, v1.16b}, [x2], #2
-        subs            w7, w7, #2
-        stp             q0, q0, [x0]
-        stp             q1, q1, [x8]
-        add             x0, x0, x9
-        add             x8, x8, x9
-        b.gt            .Lmode10_32x32_row
-        // size 32 never does edge smoothing
+// -inv_angle[mode - 11] for mode = 11..25 (positive uint16_t)
+const hevc_pos_inv_angle, align=4
+        .hword  4096, 1638,  910,  630,  482,  390,  315,  256
+        .hword   315,  390,  482,  630,  910, 1638, 4096,    0
+endconst
+
+// 16-bit planar weight tables (suffixes of dec and prefixes of inc serve all sizes)
+const planar_weights16_dec, align=4
+        .hword  31, 30, 29, 28, 27, 26, 25, 24
+        .hword  23, 22, 21, 20, 19, 18, 17, 16
+        .hword  15, 14, 13, 12, 11, 10,  9,  8
+        .hword   7,  6,  5,  4,  3,  2,  1,  0
+endconst
+
+const planar_weights16_inc, align=4
+        .hword   1,  2,  3,  4,  5,  6,  7,  8
+        .hword   9, 10, 11, 12, 13, 14, 15, 16
+        .hword  17, 18, 19, 20, 21, 22, 23, 24
+        .hword  25, 26, 27, 28, 29, 30, 31, 32
+endconst
+
+// =============================================================================
+// Transpose Helpers (scratch v0-v7 -> v16-v23, zero callee-saved regs)
+// =============================================================================
+
+// 8x8 byte transpose: v0.8b..v7.8b -> v16.8b..v23.8b
+.macro transpose_8x8_8b
+        trn1            v16.8b, v0.8b, v1.8b
+        trn2            v17.8b, v0.8b, v1.8b
+        trn1            v18.8b, v2.8b, v3.8b
+        trn2            v19.8b, v2.8b, v3.8b
+        trn1            v20.8b, v4.8b, v5.8b
+        trn2            v21.8b, v4.8b, v5.8b
+        trn1            v22.8b, v6.8b, v7.8b
+        trn2            v23.8b, v6.8b, v7.8b
+
+        trn1            v0.4h,  v16.4h, v18.4h
+        trn2            v4.4h,  v16.4h, v18.4h
+        trn1            v1.4h,  v17.4h, v19.4h
+        trn2            v5.4h,  v17.4h, v19.4h
+        trn1            v2.4h,  v20.4h, v22.4h
+        trn2            v6.4h,  v20.4h, v22.4h
+        trn1            v3.4h,  v21.4h, v23.4h
+        trn2            v7.4h,  v21.4h, v23.4h
+
+        trn1            v16.2s, v0.2s, v2.2s    // row 0
+        trn2            v20.2s, v0.2s, v2.2s    // row 4
+        trn1            v17.2s, v1.2s, v3.2s    // row 1
+        trn2            v21.2s, v1.2s, v3.2s    // row 5
+        trn1            v18.2s, v4.2s, v6.2s    // row 2
+        trn2            v22.2s, v4.2s, v6.2s    // row 6
+        trn1            v19.2s, v5.2s, v7.2s    // row 3
+        trn2            v23.2s, v5.2s, v7.2s    // row 7
+.endm
+
+// Double-pumped 8x16 byte transpose: v0.16b..v7.16b -> v16.16b..v23.16b
+// Low 64b of v16..v23 = rows 0..7, High 64b of v16..v23 = rows 8..15
+.macro transpose_8x16_8b
+        trn1            v16.16b, v0.16b, v1.16b
+        trn2            v17.16b, v0.16b, v1.16b
+        trn1            v18.16b, v2.16b, v3.16b
+        trn2            v19.16b, v2.16b, v3.16b
+        trn1            v20.16b, v4.16b, v5.16b
+        trn2            v21.16b, v4.16b, v5.16b
+        trn1            v22.16b, v6.16b, v7.16b
+        trn2            v23.16b, v6.16b, v7.16b
+
+        trn1            v0.8h,   v16.8h, v18.8h
+        trn2            v4.8h,   v16.8h, v18.8h
+        trn1            v1.8h,   v17.8h, v19.8h
+        trn2            v5.8h,   v17.8h, v19.8h
+        trn1            v2.8h,   v20.8h, v22.8h
+        trn2            v6.8h,   v20.8h, v22.8h
+        trn1            v3.8h,   v21.8h, v23.8h
+        trn2            v7.8h,   v21.8h, v23.8h
+
+        trn1            v16.4s,  v0.4s,  v2.4s  // rows 0 | 8
+        trn2            v20.4s,  v0.4s,  v2.4s  // rows 4 | 12
+        trn1            v17.4s,  v1.4s,  v3.4s  // rows 1 | 9
+        trn2            v21.4s,  v1.4s,  v3.4s  // rows 5 | 13
+        trn1            v18.4s,  v4.4s,  v6.4s  // rows 2 | 10
+        trn2            v22.4s,  v4.4s,  v6.4s  // rows 6 | 14
+        trn1            v19.4s,  v5.4s,  v7.4s  // rows 3 | 11
+        trn2            v23.4s,  v5.4s,  v7.4s  // rows 7 | 15
+.endm
+
+// 8x8 16-bit transpose: v0.8h..v7.8h -> v16.8h..v23.8h
+.macro transpose_8x8_16b
+        trn1            v16.8h, v0.8h, v1.8h
+        trn2            v17.8h, v0.8h, v1.8h
+        trn1            v18.8h, v2.8h, v3.8h
+        trn2            v19.8h, v2.8h, v3.8h
+        trn1            v20.8h, v4.8h, v5.8h
+        trn2            v21.8h, v4.8h, v5.8h
+        trn1            v22.8h, v6.8h, v7.8h
+        trn2            v23.8h, v6.8h, v7.8h
+
+        trn1            v0.4s,  v16.4s, v18.4s
+        trn2            v4.4s,  v16.4s, v18.4s
+        trn1            v1.4s,  v17.4s, v19.4s
+        trn2            v5.4s,  v17.4s, v19.4s
+        trn1            v2.4s,  v20.4s, v22.4s
+        trn2            v6.4s,  v20.4s, v22.4s
+        trn1            v3.4s,  v21.4s, v23.4s
+        trn2            v7.4s,  v21.4s, v23.4s
+
+        trn1            v16.2d, v0.2d, v2.2d    // row 0
+        trn2            v20.2d, v0.2d, v2.2d    // row 4
+        trn1            v17.2d, v1.2d, v3.2d    // row 1
+        trn2            v21.2d, v1.2d, v3.2d    // row 5
+        trn1            v18.2d, v4.2d, v6.2d    // row 2
+        trn2            v22.2d, v4.2d, v6.2d    // row 6
+        trn1            v19.2d, v5.2d, v7.2d    // row 3
+        trn2            v23.2d, v5.2d, v7.2d    // row 7
+.endm
+
+// =============================================================================
+// 8-bit Angular Prediction — All 33 Modes (2..34) x 4 Sizes (4x4..32x32)
+// =============================================================================
+
+.macro ang_ref_setup_8 size, shift
+        mov             x14, sp
+        tbz             w7, #31, 2f
+  .if \shift > 0
+        asr             w8, w7, #\shift
+  .else
+        mov             w8, w7
+  .endif
+        cmn             w8, #1
+        b.ge            2f
+        sub             sp, sp, #160
+        mov             x9, x6
+        add             x6, sp, #64
+  .if \size == 4
+        ldr             d0, [x9]
+        str             d0, [x6]
+  .elseif \size == 8
+        ldr             q0, [x9]
+        str             q0, [x6]
+  .elseif \size == 16
+        ldp             q0, q1, [x9]
+        stp             q0, q1, [x6]
+  .else
+        ldp             q0, q1, [x9]
+        ldr             q2, [x9, #32]
+        stp             q0, q1, [x6]
+        str             q2, [x6, #32]
+  .endif
+        sub             w10, w5, #11
+        movrel          x9, hevc_pos_inv_angle
+        ldrh            w10, [x9, x10, lsl #1]
+        add             w11, w10, #128
+        mov             x13, x6
+        neg             w8, w8
+1:
+        lsr             w15, w11, #8
+        ldrb            w15, [x12, x15]
+        strb            w15, [x13, #-1]!
+        add             w11, w11, w10
+        subs            w8, w8, #1
+        b.ne            1b
+2:
+        add             x6, x6, #1              // x6 = ref + 1
+.endm
+
+.macro ang8_col8 dst_v
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw
+        ldr             d24, [x13]
+        ldr             d25, [x13, #1]
+        dup             v26.8b, w12
+        dup             v27.8b, w11
+        umull           v24.8h, v24.8b, v26.8b
+        umlal           v24.8h, v25.8b, v27.8b
+        rshrn           \dst_v\().8b, v24.8h, #5
+.endm
+
+.macro ang8_col16 dst_v
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw
+        ldr             q24, [x13]
+        ldr             q25, [x13, #1]
+        dup             v26.16b, w12
+        dup             v27.16b, w11
+        umull           v28.8h, v24.8b, v26.8b
+        umull2          v29.8h, v24.16b, v26.16b
+        umlal           v28.8h, v25.8b, v27.8b
+        umlal2          v29.8h, v25.16b, v27.16b
+        rshrn           \dst_v\().8b, v28.8h, #5
+        rshrn2          \dst_v\().16b, v29.8h, #5
+.endm
+
+// -----------------------------------------------------------------------------
+// pred_angular_4x4_8_neon
+// -----------------------------------------------------------------------------
+function ff_hevc_pred_angular_4x4_8_neon, export=1
+        cmp             w5, #18
+        b.lt            .Lang4_8_h
+
+        cmp             w5, #26
+        b.eq            .Lang4_8_m26
+        cmp             w5, #34
+        b.eq            .Lang4_8_m34
+        cmp             w5, #18
+        b.eq            .Lang4_8_m18
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x1, #1
+        sub             x12, x2, #1
+        ang_ref_setup_8 4, 3
+
+        mov             w9, w7
+        mov             w15, #32
+        mov             w16, #4
+.Lang4_8_vloop:
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw
+        ldr             s0, [x13]
+        ldr             s1, [x13, #1]
+        dup             v2.8b, w12
+        dup             v3.8b, w11
+        umull           v0.8h, v0.8b, v2.8b
+        umlal           v0.8h, v1.8b, v3.8b
+        rshrn           v0.8b, v0.8h, #5
+        str             s0, [x0]
+        add             x0, x0, x3
+        subs            w16, w16, #1
+        b.ne            .Lang4_8_vloop
+        mov             sp, x14
         ret
 
-        // --- size 16: 2 rows per iteration using ld2r + dual pointer ---
-.Lmode10_16x16:
-        mov             x6, x0                  // save src base
-        mov             x7, x2                  // save left base for edge smooth
-        add             x8, x0, x3              // x8 = odd-row pointer
-        lsl             x9, x3, #1              // x9 = stride * 2
-        mov             w10, #16
-.Lmode10_16x16_row:
-        ld2r            {v0.16b, v1.16b}, [x2], #2
-        subs            w10, w10, #2
-        st1             {v0.16b}, [x0], x9
-        st1             {v1.16b}, [x8], x9
-        b.gt            .Lmode10_16x16_row
-        mov             x2, x7                  // restore left base
-        b               .Lmode10_edge_smooth
+.Lang4_8_m26:
+        ldr             s0, [x1]
+        add             x10, x0, x3, lsl #1
+        str             s0, [x0]
+        str             s0, [x0, x3]
+        str             s0, [x10]
+        str             s0, [x10, x3]
+        cbnz            w4, 9f
+        ld1r            {v5.8b}, [x1]
+        sub             x8, x2, #1
+        ld1r            {v1.8b}, [x8]
+        ldr             s2, [x2]
+        uhsub           v2.8b, v2.8b, v1.8b
+        usqadd          v5.8b, v2.8b
+        add             x9, x0, x3
+        add             x11, x10, x3
+        st1             {v5.b}[0], [x0]
+        st1             {v5.b}[1], [x9]
+        st1             {v5.b}[2], [x10]
+        st1             {v5.b}[3], [x11]
+9:      ret
 
-        // --- size 8: ld4r to load 4 rows at once ---
-.Lmode10_8x8:
-        mov             x6, x0                  // save src base
-        mov             x7, x2                  // save left base for edge smooth
-        add             x8, x0, x3              // x8 = odd-row pointer
-        lsl             x9, x3, #1              // x9 = stride * 2
+.Lang4_8_m34:
+        ldr             s0, [x1, #1]
+        ldr             s1, [x1, #2]
+        ldr             s2, [x1, #3]
+        ldr             s3, [x1, #4]
+        add             x10, x0, x3, lsl #1
+        str             s0, [x0]
+        str             s1, [x0, x3]
+        str             s2, [x10]
+        str             s3, [x10, x3]
+        ret
+
+.Lang4_8_m18:
+        ldr             s0, [x2]
+        rev32           v0.8b, v0.8b
+        ldr             s1, [x1, #-1]
+        ins             v0.s[1], v1.s[0]
+        ext             v2.8b, v0.8b, v0.8b, #3
+        ext             v3.8b, v0.8b, v0.8b, #2
+        ext             v4.8b, v0.8b, v0.8b, #1
+        add             x10, x0, x3, lsl #1
+        str             s1, [x0]
+        str             s2, [x0, x3]
+        str             s3, [x10]
+        str             s4, [x10, x3]
+        ret
+
+.Lang4_8_h:
+        cmp             w5, #10
+        b.eq            .Lang4_8_m10
+        cmp             w5, #2
+        b.eq            .Lang4_8_m2
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x2, #1
+        sub             x12, x1, #1
+        ang_ref_setup_8 4, 3
+
+        mov             w9, w7
+        mov             w15, #32
+.macro ang4_8_col dst_v
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw
+        ldr             s24, [x13]
+        ldr             s25, [x13, #1]
+        dup             v26.8b, w12
+        dup             v27.8b, w11
+        umull           v24.8h, v24.8b, v26.8b
+        umlal           v24.8h, v25.8b, v27.8b
+        rshrn           \dst_v\().8b, v24.8h, #5
+.endm
+        ang4_8_col      v0
+        ang4_8_col      v1
+        ang4_8_col      v2
+        ang4_8_col      v3
+.purgem ang4_8_col
+
+        zip1            v4.8b, v0.8b, v1.8b
+        zip1            v5.8b, v2.8b, v3.8b
+        zip1            v0.4h, v4.4h, v5.4h
+        zip2            v1.4h, v4.4h, v5.4h
+        st1             {v0.s}[0], [x0], x3
+        st1             {v0.s}[1], [x0], x3
+        st1             {v1.s}[0], [x0], x3
+        st1             {v1.s}[1], [x0]
+        mov             sp, x14
+        ret
+
+.Lang4_8_m10:
+        ld4r            {v0.8b, v1.8b, v2.8b, v3.8b}, [x2]
+        add             x10, x0, x3, lsl #1
+        str             s0, [x0]
+        str             s1, [x0, x3]
+        str             s2, [x10]
+        str             s3, [x10, x3]
+        cbnz            w4, 9f
+        sub             x7, x1, #1
+        ld1r            {v5.8b}, [x2]
+        ld1r            {v1.8b}, [x7]
+        ldr             s2, [x1]
+        uhsub           v2.8b, v2.8b, v1.8b
+        usqadd          v5.8b, v2.8b
+        str             s5, [x0]
+9:      ret
+
+.Lang4_8_m2:
+        ldr             s0, [x2, #1]
+        ldr             s1, [x2, #2]
+        ldr             s2, [x2, #3]
+        ldr             s3, [x2, #4]
+        add             x10, x0, x3, lsl #1
+        str             s0, [x0]
+        str             s1, [x0, x3]
+        str             s2, [x10]
+        str             s3, [x10, x3]
+        ret
+endfunc
+
+// -----------------------------------------------------------------------------
+// pred_angular_8x8_8_neon
+// -----------------------------------------------------------------------------
+function ff_hevc_pred_angular_8x8_8_neon, export=1
+        cmp             w5, #18
+        b.lt            .Lang8_8_h
+
+        cmp             w5, #26
+        b.eq            .Lang8_8_m26
+        cmp             w5, #34
+        b.eq            .Lang8_8_m34
+        cmp             w5, #18
+        b.eq            .Lang8_8_m18
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x1, #1
+        sub             x12, x2, #1
+        ang_ref_setup_8 8, 2
+
+        mov             w9, w7
+        mov             w15, #32
+        mov             w16, #8
+.Lang8_8_vloop:
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw
+        ldr             d0, [x13]
+        ldr             d1, [x13, #1]
+        dup             v2.8b, w12
+        dup             v3.8b, w11
+        umull           v0.8h, v0.8b, v2.8b
+        umlal           v0.8h, v1.8b, v3.8b
+        rshrn           v0.8b, v0.8h, #5
+        str             d0, [x0]
+        add             x0, x0, x3
+        subs            w16, w16, #1
+        b.ne            .Lang8_8_vloop
+        mov             sp, x14
+        ret
+
+.Lang8_8_m26:
+        ldr             d0, [x1]
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             d0, [x0]
+        str             d0, [x0, x3]
+        str             d0, [x10]
+        str             d0, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             d0, [x11]
+        str             d0, [x11, x3]
+        str             d0, [x12]
+        str             d0, [x12, x3]
+        cbnz            w4, 9f
+        ld1r            {v5.8b}, [x1]
+        sub             x8, x2, #1
+        ld1r            {v1.8b}, [x8]
+        ldr             d2, [x2]
+        uhsub           v2.8b, v2.8b, v1.8b
+        usqadd          v5.8b, v2.8b
+        add             x9, x0, x3
+        add             x13, x10, x3
+        st1             {v5.b}[0], [x0]
+        st1             {v5.b}[1], [x9]
+        st1             {v5.b}[2], [x10]
+        st1             {v5.b}[3], [x13]
+        add             x9, x11, x3
+        add             x13, x12, x3
+        st1             {v5.b}[4], [x11]
+        st1             {v5.b}[5], [x9]
+        st1             {v5.b}[6], [x12]
+        st1             {v5.b}[7], [x13]
+9:      ret
+
+.Lang8_8_m34:
+        ldr             d0, [x1, #1]
+        ldr             d1, [x1, #2]
+        ldr             d2, [x1, #3]
+        ldr             d3, [x1, #4]
+        ldr             d4, [x1, #5]
+        ldr             d5, [x1, #6]
+        ldr             d6, [x1, #7]
+        ldr             d7, [x1, #8]
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             d0, [x0]
+        str             d1, [x0, x3]
+        str             d2, [x10]
+        str             d3, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             d4, [x11]
+        str             d5, [x11, x3]
+        str             d6, [x12]
+        str             d7, [x12, x3]
+        ret
+
+.Lang8_8_m18:
+        ldr             d0, [x2]
+        rev64           v0.8b, v0.8b
+        ldr             d1, [x1, #-1]
+        ext             v2.8b, v0.8b, v1.8b, #7
+        ext             v3.8b, v0.8b, v1.8b, #6
+        ext             v4.8b, v0.8b, v1.8b, #5
+        ext             v5.8b, v0.8b, v1.8b, #4
+        ext             v6.8b, v0.8b, v1.8b, #3
+        ext             v7.8b, v0.8b, v1.8b, #2
+        ext             v16.8b, v0.8b, v1.8b, #1
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             d1, [x0]
+        str             d2, [x0, x3]
+        str             d3, [x10]
+        str             d4, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             d5, [x11]
+        str             d6, [x11, x3]
+        str             d7, [x12]
+        str             d16, [x12, x3]
+        ret
+
+.Lang8_8_h:
+        cmp             w5, #10
+        b.eq            .Lang8_8_m10
+        cmp             w5, #2
+        b.eq            .Lang8_8_m2
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x2, #1
+        sub             x12, x1, #1
+        ang_ref_setup_8 8, 2
+
+        mov             w9, w7
+        mov             w15, #32
+        ang8_col8       v0
+        ang8_col8       v1
+        ang8_col8       v2
+        ang8_col8       v3
+        ang8_col8       v4
+        ang8_col8       v5
+        ang8_col8       v6
+        ang8_col8       v7
+
+        transpose_8x8_8b
+
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             d16, [x0]
+        str             d17, [x0, x3]
+        str             d18, [x10]
+        str             d19, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             d20, [x11]
+        str             d21, [x11, x3]
+        str             d22, [x12]
+        str             d23, [x12, x3]
+        mov             sp, x14
+        ret
+
+.Lang8_8_m10:
+        add             x8, x0, x3
+        lsl             x9, x3, #1
+        mov             x6, x0
+        mov             x7, x2
         ld4r            {v0.8b, v1.8b, v2.8b, v3.8b}, [x2], #4
         st1             {v0.8b}, [x0], x9
         st1             {v1.8b}, [x8], x9
-        ld4r            {v4.8b, v5.8b, v6.8b, v7.8b}, [x2], #4
+        ld4r            {v4.8b, v5.8b, v6.8b, v7.8b}, [x2]
         st1             {v2.8b}, [x0], x9
         st1             {v3.8b}, [x8], x9
         st1             {v4.8b}, [x0], x9
         st1             {v5.8b}, [x8], x9
         st1             {v6.8b}, [x0]
         st1             {v7.8b}, [x8]
-        mov             x2, x7                  // restore left base
-        b               .Lmode10_edge_smooth
-
-        // --- size 4: ld4r to load all 4 rows at once ---
-.Lmode10_4x4:
-        mov             x6, x0                  // save src base
-        ld4r            {v0.8b, v1.8b, v2.8b, v3.8b}, [x2]
-        str             s0, [x0]
-        str             s1, [x0, x3]
-        add             x0, x0, x3, lsl #1
-        str             s2, [x0]
-        str             s3, [x0, x3]
-
-.Lmode10_edge_smooth:
-        cbnz            w4, .Lmode10_ret
-
-        sub             x7, x1, #1              // top - 1 (hoisted early)
-        mov             x0, x6                  // restore src base
-
-        ld1r            {v5.16b}, [x2]          // left[0] broadcast
-        ld1r            {v1.16b}, [x7]          // top[-1] broadcast
-
-        cmp             w5, #3
-        b.lt            .Lmode10_smooth_4
-        b.eq            .Lmode10_smooth_8
-
-        // size 16 edge smoothing: out[x] = clip8(left[0] + (top[x] - top[-1]) / 2)
-        ldr             q2, [x1]                // top[0..15]
-        uhsub           v2.16b, v2.16b, v1.16b  // signed half-difference
-        usqadd          v5.16b, v2.16b          // sat_u8(left[0] + signed_delta)
-        st1             {v5.16b}, [x0]
-        ret
-
-.Lmode10_smooth_4:
-        ldr             s2, [x1]                // top[0..3]
+        cbnz            w4, 9f
+        sub             x10, x1, #1
+        ld1r            {v5.8b}, [x7]
+        ld1r            {v1.8b}, [x10]
+        ldr             d2, [x1]
         uhsub           v2.8b, v2.8b, v1.8b
         usqadd          v5.8b, v2.8b
-        st1             {v5.s}[0], [x0]
-        ret
+        str             d5, [x6]
+9:      ret
 
-.Lmode10_smooth_8:
-        ldr             d2, [x1]                // top[0..7]
-        uhsub           v2.8b, v2.8b, v1.8b
-        usqadd          v5.8b, v2.8b
-        st1             {v5.8b}, [x0]
-
-.Lmode10_ret:
+.Lang8_8_m2:
+        ldr             d0, [x2, #1]
+        ldr             d1, [x2, #2]
+        ldr             d2, [x2, #3]
+        ldr             d3, [x2, #4]
+        ldr             d4, [x2, #5]
+        ldr             d5, [x2, #6]
+        ldr             d6, [x2, #7]
+        ldr             d7, [x2, #8]
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             d0, [x0]
+        str             d1, [x0, x3]
+        str             d2, [x10]
+        str             d3, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             d4, [x11]
+        str             d5, [x11, x3]
+        str             d6, [x12]
+        str             d7, [x12, x3]
         ret
 endfunc
 
 // -----------------------------------------------------------------------------
-// pred_angular_mode_26_8: Vertical prediction (mode 26)
-// Caller must ensure top[-1] and left[-1] are valid (used for edge smoothing
-// when c_idx == 0 and size < 32).
-// Arguments:
-// x0: src
-// x1: top
-// x2: left (only used for edge smoothing)
-// x3: stride
-// w4: c_idx
-// w5: log2_size
+// pred_angular_16x16_8_neon
 // -----------------------------------------------------------------------------
-function ff_hevc_pred_angular_mode_26_8_neon, export=1
-        mov             x7, x0                  // x7 = write pointer (preserve x0)
+function ff_hevc_pred_angular_16x16_8_neon, export=1
+        cmp             w5, #18
+        b.lt            .Lang16_8_h
 
-        cmp             w5, #3
-        b.lt            .Lmode26_4x4
-        b.eq            .Lmode26_8x8
-        cmp             w5, #4
-        b.eq            .Lmode26_16x16
-        // fall-through to 32x32
+        cmp             w5, #26
+        b.eq            .Lang16_8_m26
+        cmp             w5, #34
+        b.eq            .Lang16_8_m34
+        cmp             w5, #18
+        b.eq            .Lang16_8_m18
 
-        // --- size 32 ---
-        ldp             q0, q1, [x1]            // Load top[0..31] once
-        mov             w9, #32
-.Lmode26_32x32_row:
-        subs            w9, w9, #1
-        st1             {v0.16b, v1.16b}, [x7], x3
-        b.gt            .Lmode26_32x32_row
-        b               .Lmode26_edge_smooth
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x1, #1
+        sub             x12, x2, #1
+        ang_ref_setup_8 16, 1
 
-        // --- size 16 ---
-.Lmode26_16x16:
-        ldr             q0, [x1]                // Load top[0..15] once
-        mov             w9, #16
-.Lmode26_16x16_row:
-        subs            w9, w9, #1
-        st1             {v0.16b}, [x7], x3
-        b.gt            .Lmode26_16x16_row
-        b               .Lmode26_edge_smooth
+        mov             w9, w7
+        mov             w15, #32
+        mov             w16, #16
+.Lang16_8_vloop:
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw
+        ldr             q0, [x13]
+        ldr             q1, [x13, #1]
+        dup             v2.16b, w12
+        dup             v3.16b, w11
+        umull           v4.8h, v0.8b, v2.8b
+        umull2          v5.8h, v0.16b, v2.16b
+        umlal           v4.8h, v1.8b, v3.8b
+        umlal2          v5.8h, v1.16b, v3.16b
+        rshrn           v4.8b, v4.8h, #5
+        rshrn2          v4.16b, v5.8h, #5
+        str             q4, [x0]
+        add             x0, x0, x3
+        subs            w16, w16, #1
+        b.ne            .Lang16_8_vloop
+        mov             sp, x14
+        ret
 
-        // --- size 8 ---
-.Lmode26_8x8:
-        ldr             d0, [x1]                // Load top[0..7] once
-        mov             w9, #8
-.Lmode26_8x8_row:
-        subs            w9, w9, #1
-        st1             {v0.8b}, [x7], x3
-        b.gt            .Lmode26_8x8_row
-        b               .Lmode26_edge_smooth
-
-        // --- size 4 ---
-.Lmode26_4x4:
-        ldr             s0, [x1]                // Load top[0..3] once
-        mov             w9, #4
-.Lmode26_4x4_row:
-        subs            w9, w9, #1
-        str             s0, [x7]
-        add             x7, x7, x3
-        b.gt            .Lmode26_4x4_row
-
-.Lmode26_edge_smooth:
-        cbnz            w4, .Lmode26_ret
-        cmp             w5, #5
-        b.ge            .Lmode26_ret
-
-        // Edge smoothing: out[y] = clip8(top[0] + (left[y] - left[-1]) / 2)
-        ld1r            {v5.16b}, [x1]          // top[0] broadcast
+.Lang16_8_m26:
+        ldr             q0, [x1]
+        mov             x7, x0
+        add             x8, x0, x3
+        lsl             x9, x3, #1
+        mov             w10, #8
+1:
+        str             q0, [x7]
+        str             q0, [x8]
+        add             x7, x7, x9
+        add             x8, x8, x9
+        subs            w10, w10, #1
+        b.ne            1b
+        cbnz            w4, 9f
+        ld1r            {v5.16b}, [x1]
         sub             x8, x2, #1
-        ld1r            {v1.16b}, [x8]          // left[-1] broadcast
-
-        cmp             w5, #3
-        b.lt            .Lmode26_smooth_4
-        b.eq            .Lmode26_smooth_8
-
-        // size 16
-        ldr             q2, [x2]                // left[0..15]
-        uhsub           v2.16b, v2.16b, v1.16b  // signed half-difference
-        usqadd          v5.16b, v2.16b          // sat_u8(top[0] + signed_delta)
-
-        // Store smoothed column[0] for 16 rows using precomputed addresses
-        // Reordered to avoid direct dependency chains
-        add             x10, x0, x3, lsl #1     // x10 = row 2
-        add             x9, x0, x3              // x9 = row 1
-        add             x11, x10, x3            // x11 = row 3
+        ld1r            {v1.16b}, [x8]
+        ldr             q2, [x2]
+        uhsub           v2.16b, v2.16b, v1.16b
+        usqadd          v5.16b, v2.16b
+        add             x10, x0, x3, lsl #1
+        add             x9, x0, x3
+        add             x11, x10, x3
         st1             {v5.b}[0], [x0]
-        add             x0, x10, x3, lsl #1     // x0 = row 4 (after last use of old x0)
+        add             x0, x10, x3, lsl #1
         st1             {v5.b}[1], [x9]
         st1             {v5.b}[2], [x10]
         st1             {v5.b}[3], [x11]
-        add             x10, x0, x3, lsl #1     // x10 = row 6
-        add             x9, x0, x3              // x9 = row 5
-        add             x11, x10, x3            // x11 = row 7
+        add             x10, x0, x3, lsl #1
+        add             x9, x0, x3
+        add             x11, x10, x3
         st1             {v5.b}[4], [x0]
-        add             x0, x10, x3, lsl #1     // x0 = row 8
+        add             x0, x10, x3, lsl #1
         st1             {v5.b}[5], [x9]
         st1             {v5.b}[6], [x10]
         st1             {v5.b}[7], [x11]
-        add             x10, x0, x3, lsl #1     // x10 = row 10
-        add             x9, x0, x3              // x9 = row 9
-        add             x11, x10, x3            // x11 = row 11
+        add             x10, x0, x3, lsl #1
+        add             x9, x0, x3
+        add             x11, x10, x3
         st1             {v5.b}[8], [x0]
-        add             x0, x10, x3, lsl #1     // x0 = row 12
+        add             x0, x10, x3, lsl #1
         st1             {v5.b}[9], [x9]
         st1             {v5.b}[10], [x10]
         st1             {v5.b}[11], [x11]
-        add             x10, x0, x3, lsl #1     // x10 = row 14
-        add             x9, x0, x3              // x9 = row 13
-        add             x11, x10, x3            // x11 = row 15
+        add             x10, x0, x3, lsl #1
+        add             x9, x0, x3
+        add             x11, x10, x3
         st1             {v5.b}[12], [x0]
         st1             {v5.b}[13], [x9]
         st1             {v5.b}[14], [x10]
         st1             {v5.b}[15], [x11]
-        b               .Lmode26_ret
+9:      ret
 
-.Lmode26_smooth_4:
-        ldr             s2, [x2]                // left[0..3]
-        uhsub           v2.8b, v2.8b, v1.8b
-        usqadd          v5.8b, v2.8b
-        add             x10, x0, x3, lsl #1
-        add             x9, x0, x3
+.Lang16_8_m34:
+        add             x6, x1, #1
+        mov             w9, #8
+1:
+        ldr             q0, [x6]
+        ldr             q1, [x6, #1]
+        add             x6, x6, #2
+        str             q0, [x0]
+        add             x0, x0, x3
+        str             q1, [x0]
+        add             x0, x0, x3
+        subs            w9, w9, #1
+        b.ne            1b
+        ret
+
+.Lang16_8_m18:
+        ldr             q0, [x2]
+        rev64           v0.16b, v0.16b
+        ext             v0.16b, v0.16b, v0.16b, #8
+        ldr             q1, [x1, #-1]
+        str             q1, [x0]
+        add             x0, x0, x3
+.irp k, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1
+        ext             v2.16b, v0.16b, v1.16b, #\k
+        str             q2, [x0]
+  .if \k > 1
+        add             x0, x0, x3
+  .endif
+.endr
+        ret
+
+.Lang16_8_h:
+        cmp             w5, #10
+        b.eq            .Lang16_8_m10
+        cmp             w5, #2
+        b.eq            .Lang16_8_m2
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x2, #1
+        sub             x12, x1, #1
+        ang_ref_setup_8 16, 1
+
+        mov             w9, w7
+        mov             w15, #32
+        mov             w16, #2
+.Lang16_8_hloop:
+        ang8_col16      v0
+        ang8_col16      v1
+        ang8_col16      v2
+        ang8_col16      v3
+        ang8_col16      v4
+        ang8_col16      v5
+        ang8_col16      v6
+        ang8_col16      v7
+
+        transpose_8x16_8b
+
+        mov             x10, x0
+        add             x11, x0, x3, lsl #3
+        st1             {v16.d}[0], [x10], x3
+        st1             {v16.d}[1], [x11], x3
+        st1             {v17.d}[0], [x10], x3
+        st1             {v17.d}[1], [x11], x3
+        st1             {v18.d}[0], [x10], x3
+        st1             {v18.d}[1], [x11], x3
+        st1             {v19.d}[0], [x10], x3
+        st1             {v19.d}[1], [x11], x3
+        st1             {v20.d}[0], [x10], x3
+        st1             {v20.d}[1], [x11], x3
+        st1             {v21.d}[0], [x10], x3
+        st1             {v21.d}[1], [x11], x3
+        st1             {v22.d}[0], [x10], x3
+        st1             {v22.d}[1], [x11], x3
+        st1             {v23.d}[0], [x10]
+        st1             {v23.d}[1], [x11]
+
+        add             x0, x0, #8
+        subs            w16, w16, #1
+        b.ne            .Lang16_8_hloop
+        mov             sp, x14
+        ret
+
+.Lang16_8_m10:
+        mov             x6, x0
+        mov             x7, x2
+        add             x8, x0, x3
+        lsl             x9, x3, #1
+        add             x10, x0, x9
         add             x11, x10, x3
-        st1             {v5.b}[0], [x0]
-        st1             {v5.b}[1], [x9]
-        st1             {v5.b}[2], [x10]
-        st1             {v5.b}[3], [x11]
-        b               .Lmode26_ret
+        lsl             x12, x3, #2
+        ld4r            {v0.16b, v1.16b, v2.16b, v3.16b}, [x2], #4
+        str             q0, [x0]
+        str             q1, [x8]
+        str             q2, [x10]
+        str             q3, [x11]
+        add             x0, x0, x12
+        add             x8, x8, x12
+        add             x10, x10, x12
+        add             x11, x11, x12
+        ld4r            {v0.16b, v1.16b, v2.16b, v3.16b}, [x2], #4
+        str             q0, [x0]
+        str             q1, [x8]
+        str             q2, [x10]
+        str             q3, [x11]
+        add             x0, x0, x12
+        add             x8, x8, x12
+        add             x10, x10, x12
+        add             x11, x11, x12
+        ld4r            {v0.16b, v1.16b, v2.16b, v3.16b}, [x2], #4
+        str             q0, [x0]
+        str             q1, [x8]
+        str             q2, [x10]
+        str             q3, [x11]
+        add             x0, x0, x12
+        add             x8, x8, x12
+        add             x10, x10, x12
+        add             x11, x11, x12
+        ld4r            {v0.16b, v1.16b, v2.16b, v3.16b}, [x2]
+        str             q0, [x0]
+        str             q1, [x8]
+        str             q2, [x10]
+        str             q3, [x11]
+        cbnz            w4, 9f
+        sub             x10, x1, #1
+        ld1r            {v5.16b}, [x7]
+        ld1r            {v1.16b}, [x10]
+        ldr             q2, [x1]
+        uhsub           v2.16b, v2.16b, v1.16b
+        usqadd          v5.16b, v2.16b
+        str             q5, [x6]
+9:      ret
 
-.Lmode26_smooth_8:
-        ldr             d2, [x2]                // left[0..7]
-        uhsub           v2.8b, v2.8b, v1.8b
-        usqadd          v5.8b, v2.8b
-        add             x10, x0, x3, lsl #1     // x10 = row 2
-        add             x9, x0, x3              // x9 = row 1
-        add             x11, x10, x3            // x11 = row 3
-        st1             {v5.b}[0], [x0]
-        add             x0, x10, x3, lsl #1     // x0 = row 4
-        st1             {v5.b}[1], [x9]
-        st1             {v5.b}[2], [x10]
-        st1             {v5.b}[3], [x11]
-        add             x10, x0, x3, lsl #1
-        add             x9, x0, x3
-        add             x11, x10, x3
-        st1             {v5.b}[4], [x0]
-        st1             {v5.b}[5], [x9]
-        st1             {v5.b}[6], [x10]
-        st1             {v5.b}[7], [x11]
-        b               .Lmode26_ret
-
-.Lmode26_ret:
+.Lang16_8_m2:
+        add             x6, x2, #1
+        mov             w9, #8
+1:
+        ldr             q0, [x6]
+        ldr             q1, [x6, #1]
+        add             x6, x6, #2
+        str             q0, [x0]
+        add             x0, x0, x3
+        str             q1, [x0]
+        add             x0, x0, x3
+        subs            w9, w9, #1
+        b.ne            1b
         ret
 endfunc
+
+// -----------------------------------------------------------------------------
+// pred_angular_32x32_8_neon
+// -----------------------------------------------------------------------------
+function ff_hevc_pred_angular_32x32_8_neon, export=1
+        cmp             w5, #18
+        b.lt            .Lang32_8_h
+
+        cmp             w5, #26
+        b.eq            .Lang32_8_m26
+        cmp             w5, #34
+        b.eq            .Lang32_8_m34
+        cmp             w5, #18
+        b.eq            .Lang32_8_m18
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x1, #1
+        sub             x12, x2, #1
+        ang_ref_setup_8 32, 0
+
+        mov             w9, w7
+        mov             w15, #32
+        mov             w16, #32
+.Lang32_8_vloop:
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw
+        ldp             q0, q1, [x13]
+        add             x17, x13, #1
+        ldp             q2, q3, [x17]
+        dup             v4.16b, w12
+        dup             v5.16b, w11
+        umull           v6.8h,  v0.8b,  v4.8b
+        umull2          v7.8h,  v0.16b, v4.16b
+        umull           v16.8h, v1.8b,  v4.8b
+        umull2          v17.8h, v1.16b, v4.16b
+        umlal           v6.8h,  v2.8b,  v5.8b
+        umlal2          v7.8h,  v2.16b, v5.16b
+        umlal           v16.8h, v3.8b,  v5.8b
+        umlal2          v17.8h, v3.16b, v5.16b
+        rshrn           v6.8b,  v6.8h,  #5
+        rshrn2          v6.16b, v7.8h,  #5
+        rshrn           v16.8b, v16.8h, #5
+        rshrn2          v16.16b, v17.8h, #5
+        stp             q6, q16, [x0]
+        add             x0, x0, x3
+        subs            w16, w16, #1
+        b.ne            .Lang32_8_vloop
+        mov             sp, x14
+        ret
+
+.Lang32_8_m26:
+        ldp             q0, q1, [x1]
+        add             x8, x0, x3
+        lsl             x9, x3, #1
+        mov             w10, #16
+1:
+        stp             q0, q1, [x0]
+        stp             q0, q1, [x8]
+        add             x0, x0, x9
+        add             x8, x8, x9
+        subs            w10, w10, #1
+        b.ne            1b
+        ret
+
+.Lang32_8_m34:
+        add             x6, x1, #1
+        add             x7, x1, #2
+        add             x8, x0, x3
+        lsl             x10, x3, #1
+        mov             w9, #16
+1:
+        ldp             q0, q1, [x6]
+        ldp             q2, q3, [x7]
+        add             x6, x6, #2
+        add             x7, x7, #2
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x8]
+        add             x0, x0, x10
+        add             x8, x8, x10
+        subs            w9, w9, #1
+        b.ne            1b
+        ret
+
+.Lang32_8_m18:
+        sub             sp, sp, #64
+        ldp             q0, q1, [x2]
+        rev64           v0.16b, v0.16b
+        rev64           v1.16b, v1.16b
+        ext             v0.16b, v0.16b, v0.16b, #8
+        ext             v1.16b, v1.16b, v1.16b, #8
+        stp             q1, q0, [sp]
+        sub             x8, x1, #1
+        ldp             q2, q3, [x8]
+        stp             q2, q3, [sp, #32]
+        add             x9, sp, #32
+        mov             w10, #32
+1:
+        ldp             q0, q1, [x9]
+        sub             x9, x9, #1
+        stp             q0, q1, [x0]
+        add             x0, x0, x3
+        subs            w10, w10, #1
+        b.ne            1b
+        add             sp, sp, #64
+        ret
+
+.Lang32_8_h:
+        cmp             w5, #10
+        b.eq            .Lang32_8_m10
+        cmp             w5, #2
+        b.eq            .Lang32_8_m2
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x2, #1
+        sub             x12, x1, #1
+        ang_ref_setup_8 32, 0
+
+        mov             w15, #32
+        mov             w4, #2
+.Lang32_8_hy:
+        mov             x17, x0
+        mov             w9, w7
+        mov             w16, #4
+.Lang32_8_hx:
+        ang8_col16      v0
+        ang8_col16      v1
+        ang8_col16      v2
+        ang8_col16      v3
+        ang8_col16      v4
+        ang8_col16      v5
+        ang8_col16      v6
+        ang8_col16      v7
+
+        transpose_8x16_8b
+
+        mov             x10, x17
+        add             x11, x17, x3, lsl #3
+        st1             {v16.d}[0], [x10], x3
+        st1             {v16.d}[1], [x11], x3
+        st1             {v17.d}[0], [x10], x3
+        st1             {v17.d}[1], [x11], x3
+        st1             {v18.d}[0], [x10], x3
+        st1             {v18.d}[1], [x11], x3
+        st1             {v19.d}[0], [x10], x3
+        st1             {v19.d}[1], [x11], x3
+        st1             {v20.d}[0], [x10], x3
+        st1             {v20.d}[1], [x11], x3
+        st1             {v21.d}[0], [x10], x3
+        st1             {v21.d}[1], [x11], x3
+        st1             {v22.d}[0], [x10], x3
+        st1             {v22.d}[1], [x11], x3
+        st1             {v23.d}[0], [x10]
+        st1             {v23.d}[1], [x11]
+
+        add             x17, x17, #8
+        subs            w16, w16, #1
+        b.ne            .Lang32_8_hx
+
+        add             x6, x6, #16
+        add             x0, x0, x3, lsl #4
+        subs            w4, w4, #1
+        b.ne            .Lang32_8_hy
+        mov             sp, x14
+        ret
+
+.Lang32_8_m10:
+        mov             w7, #32
+        add             x8, x0, x3
+        lsl             x9, x3, #1
+1:
+        ld2r            {v0.16b, v1.16b}, [x2], #2
+        subs            w7, w7, #2
+        stp             q0, q0, [x0]
+        stp             q1, q1, [x8]
+        add             x0, x0, x9
+        add             x8, x8, x9
+        b.gt            1b
+        ret
+
+.Lang32_8_m2:
+        add             x6, x2, #1
+        add             x7, x2, #2
+        add             x8, x0, x3
+        lsl             x10, x3, #1
+        mov             w9, #16
+1:
+        ldp             q0, q1, [x6]
+        ldp             q2, q3, [x7]
+        add             x6, x6, #2
+        add             x7, x7, #2
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x8]
+        add             x0, x0, x10
+        add             x8, x8, x10
+        subs            w9, w9, #1
+        b.ne            1b
+        ret
+endfunc
+
+.purgem ang_ref_setup_8
+.purgem ang8_col8
+.purgem ang8_col16
+
+// =============================================================================
+// 10-bit (and 9/12-bit where valid) HEVC Intra Prediction NEON
+// NOTE: stride (x3) is passed in PIXELS -> shifted left by 1 for byte stride!
+// =============================================================================
+
+function ff_hevc_pred_dc_4x4_10_neon, export=1
+        lsl             x3, x3, #1
+        ldr             d0, [x1]
+        ldr             d1, [x2]
+        uaddlv          s2, v0.4h
+        uaddlv          s3, v1.4h
+        add             v2.2s, v2.2s, v3.2s
+        add             x5, x0, x3, lsl #1
+        urshr           v2.2s, v2.2s, #3
+        dup             v2.4h, v2.h[0]
+
+        str             d2, [x0]
+        str             d2, [x0, x3]
+        str             d2, [x5]
+        str             d2, [x5, x3]
+        cbnz            w4, 2f
+
+        add             v6.4h, v2.4h, v2.4h
+        add             v3.4h, v6.4h, v2.4h
+        add             v7.4h, v0.4h, v1.4h
+        add             v4.4h, v0.4h, v3.4h
+        add             v5.4h, v1.4h, v3.4h
+        add             v7.4h, v7.4h, v6.4h
+        urshr           v4.4h, v4.4h, #2
+        urshr           v5.4h, v5.4h, #2
+        urshr           v7.4h, v7.4h, #2
+        ins             v4.h[0], v7.h[0]
+        str             d4, [x0]
+
+        add             x6, x0, x3
+        add             x7, x5, x3
+        st1             {v5.h}[1], [x6]
+        st1             {v5.h}[2], [x5]
+        st1             {v5.h}[3], [x7]
+2:      ret
+endfunc
+
+function ff_hevc_pred_dc_8x8_10_neon, export=1
+        lsl             x3, x3, #1
+        ldr             q0, [x1]
+        ldr             q1, [x2]
+        uaddlv          s2, v0.8h
+        uaddlv          s3, v1.8h
+        add             v2.2s, v2.2s, v3.2s
+        urshr           v2.2s, v2.2s, #4
+        dup             v2.8h, v2.h[0]
+        cbnz            w4, 2f
+
+        add             v6.8h, v2.8h, v2.8h
+        add             v3.8h, v6.8h, v2.8h
+        add             v7.4h, v0.4h, v1.4h
+        add             v4.8h, v0.8h, v3.8h
+        add             v5.8h, v1.8h, v3.8h
+        add             v7.4h, v7.4h, v6.4h
+        urshr           v4.8h, v4.8h, #2
+        urshr           v5.8h, v5.8h, #2
+        urshr           v7.4h, v7.4h, #2
+        ins             v4.h[0], v7.h[0]
+
+        str             q4, [x0]
+        add             x15, x0, x3, lsl #1
+        str             q2, [x0, x3]
+        add             x5, x0, x3, lsl #2
+        str             q2, [x15]
+        str             q2, [x15, x3]
+        str             q2, [x5]
+        add             x15, x5, x3, lsl #1
+        str             q2, [x5, x3]
+        str             q2, [x15]
+        str             q2, [x15, x3]
+
+        add             x6, x0, x3
+        add             x7, x0, x3, lsl #1
+        add             x8, x7, x3
+        st1             {v5.h}[1], [x6]
+        st1             {v5.h}[2], [x7]
+        st1             {v5.h}[3], [x8]
+        st1             {v5.h}[4], [x5]
+        add             x6, x5, x3
+        add             x7, x5, x3, lsl #1
+        add             x8, x7, x3
+        st1             {v5.h}[5], [x6]
+        st1             {v5.h}[6], [x7]
+        st1             {v5.h}[7], [x8]
+        ret
+
+2:
+        str             q2, [x0]
+        add             x15, x0, x3, lsl #1
+        str             q2, [x0, x3]
+        add             x5, x0, x3, lsl #2
+        str             q2, [x15]
+        str             q2, [x15, x3]
+        str             q2, [x5]
+        add             x15, x5, x3, lsl #1
+        str             q2, [x5, x3]
+        str             q2, [x15]
+        str             q2, [x15, x3]
+        ret
+endfunc
+
+function ff_hevc_pred_dc_16x16_10_neon, export=1
+        lsl             x3, x3, #1
+        ldp             q0, q1, [x1]
+        ldp             q2, q3, [x2]
+        add             v4.8h, v0.8h, v1.8h
+        add             v5.8h, v2.8h, v3.8h
+        uaddlv          s4, v4.8h
+        uaddlv          s5, v5.8h
+        add             v4.2s, v4.2s, v5.2s
+        urshr           v4.2s, v4.2s, #5
+        dup             v4.8h, v4.h[0]
+        cbnz            w4, 2f
+
+        add             v6.8h, v4.8h, v4.8h
+        add             v7.8h, v6.8h, v4.8h
+        add             v18.4h, v0.4h, v2.4h
+        add             v0.8h, v0.8h, v7.8h
+        add             v1.8h, v1.8h, v7.8h
+        add             v2.8h, v2.8h, v7.8h
+        add             v3.8h, v3.8h, v7.8h
+        add             v18.4h, v18.4h, v6.4h
+        urshr           v0.8h, v0.8h, #2
+        urshr           v1.8h, v1.8h, #2
+        urshr           v2.8h, v2.8h, #2
+        urshr           v3.8h, v3.8h, #2
+        urshr           v18.4h, v18.4h, #2
+        ins             v0.h[0], v18.h[0]
+
+        stp             q0, q1, [x0]
+        add             x5, x0, x3
+        mov             w6, #15
+1:
+        stp             q4, q4, [x5]
+        add             x5, x5, x3
+        subs            w6, w6, #1
+        b.ne            1b
+
+        add             x5, x0, x3
+        add             x6, x0, x3, lsl #1
+        add             x7, x6, x3
+        add             x8, x0, x3, lsl #2
+        st1             {v2.h}[1], [x5]
+        st1             {v2.h}[2], [x6]
+        st1             {v2.h}[3], [x7]
+        st1             {v2.h}[4], [x8]
+        add             x5, x8, x3
+        add             x6, x8, x3, lsl #1
+        add             x7, x6, x3
+        add             x9, x8, x3, lsl #2
+        st1             {v2.h}[5], [x5]
+        st1             {v2.h}[6], [x6]
+        st1             {v2.h}[7], [x7]
+        st1             {v3.h}[0], [x9]
+        add             x5, x9, x3
+        add             x6, x9, x3, lsl #1
+        add             x7, x6, x3
+        add             x8, x9, x3, lsl #2
+        st1             {v3.h}[1], [x5]
+        st1             {v3.h}[2], [x6]
+        st1             {v3.h}[3], [x7]
+        st1             {v3.h}[4], [x8]
+        add             x5, x8, x3
+        add             x6, x8, x3, lsl #1
+        add             x7, x6, x3
+        st1             {v3.h}[5], [x5]
+        st1             {v3.h}[6], [x6]
+        st1             {v3.h}[7], [x7]
+        ret
+
+2:
+        add             x5, x0, x3
+        lsl             x6, x3, #1
+        mov             w7, #8
+3:
+        stp             q4, q4, [x0]
+        stp             q4, q4, [x5]
+        add             x0, x0, x6
+        add             x5, x5, x6
+        subs            w7, w7, #1
+        b.ne            3b
+        ret
+endfunc
+
+function ff_hevc_pred_dc_32x32_10_neon, export=1
+        lsl             x3, x3, #1
+        ldp             q0, q1, [x1]
+        ldp             q2, q3, [x1, #32]
+        ldp             q4, q5, [x2]
+        ldp             q6, q7, [x2, #32]
+        add             v0.8h, v0.8h, v1.8h
+        add             v2.8h, v2.8h, v3.8h
+        add             v4.8h, v4.8h, v5.8h
+        add             v6.8h, v6.8h, v7.8h
+        add             v0.8h, v0.8h, v2.8h
+        add             v4.8h, v4.8h, v6.8h
+        add             v0.8h, v0.8h, v4.8h
+        uaddlv          s0, v0.8h
+        urshr           v0.2s, v0.2s, #6
+        dup             v0.8h, v0.h[0]
+
+        add             x5, x0, x3
+        lsl             x7, x3, #1
+        mov             w6, #16
+1:
+        stp             q0, q0, [x0]
+        stp             q0, q0, [x0, #32]
+        stp             q0, q0, [x5]
+        stp             q0, q0, [x5, #32]
+        add             x0, x0, x7
+        add             x5, x5, x7
+        subs            w6, w6, #1
+        b.ne            1b
+        ret
+endfunc
+
+// -----------------------------------------------------------------------------
+// Planar Prediction (9/10-bit)
+// -----------------------------------------------------------------------------
+function ff_hevc_pred_planar_4x4_10_neon, export=1
+        lsl             x3, x3, #1
+        ldr             d0, [x1]
+        ldr             d1, [x2]
+        ldrh            w4, [x1, #8]
+        ldrh            w5, [x2, #8]
+
+        movrel          x6, planar_weights16_dec
+        ldr             d4, [x6, #56]
+        movrel          x7, planar_weights16_inc
+        ldr             d5, [x7]
+
+        dup             v6.4h, w4
+        dup             v7.4h, w5
+        mul             v2.4h, v5.4h, v6.4h
+        shl             v3.4h, v0.4h, #2
+        sub             v3.4h, v3.4h, v0.4h
+        add             v2.4h, v2.4h, v3.4h
+        add             v2.4h, v2.4h, v7.4h
+        sub             v5.4h, v0.4h, v7.4h
+
+        sub             v16.4h, v2.4h, v5.4h
+        sub             v17.4h, v16.4h, v5.4h
+        sub             v18.4h, v17.4h, v5.4h
+
+        mla             v2.4h,  v4.4h, v1.h[0]
+        mla             v16.4h, v4.4h, v1.h[1]
+        mla             v17.4h, v4.4h, v1.h[2]
+        mla             v18.4h, v4.4h, v1.h[3]
+        urshr           v2.4h,  v2.4h,  #3
+        urshr           v16.4h, v16.4h, #3
+        urshr           v17.4h, v17.4h, #3
+        urshr           v18.4h, v18.4h, #3
+
+        add             x8, x0, x3, lsl #1
+        str             d2,  [x0]
+        str             d16, [x0, x3]
+        str             d17, [x8]
+        str             d18, [x8, x3]
+        ret
+endfunc
+
+function ff_hevc_pred_planar_8x8_10_neon, export=1
+        lsl             x3, x3, #1
+        ldr             q0, [x1]
+        ldr             q1, [x2]
+        ldrh            w4, [x1, #16]
+        ldrh            w5, [x2, #16]
+
+        movrel          x6, planar_weights16_dec
+        ldr             q4, [x6, #48]
+        movrel          x7, planar_weights16_inc
+        ldr             q5, [x7]
+
+        dup             v6.8h, w4
+        dup             v7.8h, w5
+        mul             v16.8h, v5.8h, v6.8h
+        shl             v3.8h, v0.8h, #3
+        sub             v3.8h, v3.8h, v0.8h
+        add             v16.8h, v16.8h, v3.8h
+        add             v16.8h, v16.8h, v7.8h
+        sub             v5.8h, v0.8h, v7.8h
+
+        sub             v17.8h, v16.8h, v5.8h
+        sub             v18.8h, v17.8h, v5.8h
+        sub             v19.8h, v18.8h, v5.8h
+        sub             v20.8h, v19.8h, v5.8h
+        sub             v21.8h, v20.8h, v5.8h
+        sub             v22.8h, v21.8h, v5.8h
+        sub             v23.8h, v22.8h, v5.8h
+
+        mla             v16.8h, v4.8h, v1.h[0]
+        mla             v17.8h, v4.8h, v1.h[1]
+        mla             v18.8h, v4.8h, v1.h[2]
+        mla             v19.8h, v4.8h, v1.h[3]
+        urshr           v16.8h, v16.8h, #4
+        urshr           v17.8h, v17.8h, #4
+        urshr           v18.8h, v18.8h, #4
+        urshr           v19.8h, v19.8h, #4
+        add             x8, x0, x3, lsl #1
+        add             x9, x0, x3, lsl #2
+        str             q16, [x0]
+        str             q17, [x0, x3]
+        str             q18, [x8]
+        str             q19, [x8, x3]
+
+        mla             v20.8h, v4.8h, v1.h[4]
+        mla             v21.8h, v4.8h, v1.h[5]
+        mla             v22.8h, v4.8h, v1.h[6]
+        mla             v23.8h, v4.8h, v1.h[7]
+        urshr           v20.8h, v20.8h, #4
+        urshr           v21.8h, v21.8h, #4
+        urshr           v22.8h, v22.8h, #4
+        urshr           v23.8h, v23.8h, #4
+        add             x10, x9, x3, lsl #1
+        str             q20, [x9]
+        str             q21, [x9, x3]
+        str             q22, [x10]
+        str             q23, [x10, x3]
+        ret
+endfunc
+
+function ff_hevc_pred_planar_16x16_10_neon, export=1
+        lsl             x3, x3, #1
+        ldp             q0, q1, [x1]
+        ldp             q2, q3, [x2]
+        ldrh            w4, [x1, #32]
+        ldrh            w5, [x2, #32]
+
+        movrel          x6, planar_weights16_dec
+        ldp             q4, q5, [x6, #32]
+        movrel          x7, planar_weights16_inc
+        ldp             q6, q7, [x7]
+
+        dup             v16.8h, w4
+        dup             v17.8h, w5
+        mul             v18.8h, v6.8h, v16.8h
+        mul             v19.8h, v7.8h, v16.8h
+        shl             v20.8h, v0.8h, #4
+        shl             v21.8h, v1.8h, #4
+        sub             v20.8h, v20.8h, v0.8h
+        sub             v21.8h, v21.8h, v1.8h
+        add             v18.8h, v18.8h, v20.8h
+        add             v19.8h, v19.8h, v21.8h
+        add             v18.8h, v18.8h, v17.8h
+        add             v19.8h, v19.8h, v17.8h
+
+        sub             v20.8h, v0.8h, v17.8h
+        sub             v21.8h, v1.8h, v17.8h
+
+.macro planar16_10_row lreg, lane, last=0
+        mov             v22.16b, v18.16b
+        mov             v23.16b, v19.16b
+        mla             v22.8h, v4.8h, \lreg\().h[\lane]
+        mla             v23.8h, v5.8h, \lreg\().h[\lane]
+        urshr           v22.8h, v22.8h, #5
+        urshr           v23.8h, v23.8h, #5
+        stp             q22, q23, [x0]
+  .if \last == 0
+        add             x0, x0, x3
+        sub             v18.8h, v18.8h, v20.8h
+        sub             v19.8h, v19.8h, v21.8h
+  .endif
+.endm
+        planar16_10_row v2, 0
+        planar16_10_row v2, 1
+        planar16_10_row v2, 2
+        planar16_10_row v2, 3
+        planar16_10_row v2, 4
+        planar16_10_row v2, 5
+        planar16_10_row v2, 6
+        planar16_10_row v2, 7
+        planar16_10_row v3, 0
+        planar16_10_row v3, 1
+        planar16_10_row v3, 2
+        planar16_10_row v3, 3
+        planar16_10_row v3, 4
+        planar16_10_row v3, 5
+        planar16_10_row v3, 6
+        planar16_10_row v3, 7, last=1
+.purgem planar16_10_row
+        ret
+endfunc
+
+function ff_hevc_pred_planar_32x32_10_neon, export=1
+        lsl             x3, x3, #1
+        ldp             q0, q1, [x1]
+        ldp             q2, q3, [x1, #32]
+        ldrh            w4, [x1, #64]
+        ldrh            w5, [x2, #64]
+
+        movrel          x6, planar_weights16_inc
+        ldp             q16, q17, [x6]
+        ldp             q18, q19, [x6, #32]
+
+        dup             v6.8h, w4
+        dup             v7.8h, w5
+        mul             v20.8h, v16.8h, v6.8h
+        mul             v21.8h, v17.8h, v6.8h
+        mul             v22.8h, v18.8h, v6.8h
+        mul             v23.8h, v19.8h, v6.8h
+
+        shl             v16.8h, v0.8h, #5
+        shl             v17.8h, v1.8h, #5
+        shl             v18.8h, v2.8h, #5
+        shl             v19.8h, v3.8h, #5
+        sub             v16.8h, v16.8h, v0.8h
+        sub             v17.8h, v17.8h, v1.8h
+        sub             v18.8h, v18.8h, v2.8h
+        sub             v19.8h, v19.8h, v3.8h
+        add             v20.8h, v20.8h, v16.8h
+        add             v21.8h, v21.8h, v17.8h
+        add             v22.8h, v22.8h, v18.8h
+        add             v23.8h, v23.8h, v19.8h
+        add             v20.8h, v20.8h, v7.8h
+        add             v21.8h, v21.8h, v7.8h
+        add             v22.8h, v22.8h, v7.8h
+        add             v23.8h, v23.8h, v7.8h
+
+        sub             v24.8h, v0.8h, v7.8h
+        sub             v25.8h, v1.8h, v7.8h
+        sub             v26.8h, v2.8h, v7.8h
+        sub             v27.8h, v3.8h, v7.8h
+
+        movrel          x6, planar_weights16_dec
+        ldp             q4, q5, [x6]
+        ldp             q6, q7, [x6, #32]
+
+.macro planar32_10_row lane
+        mov             v28.16b, v20.16b
+        mov             v29.16b, v21.16b
+        mov             v30.16b, v22.16b
+        mov             v31.16b, v23.16b
+        mla             v28.8h, v4.8h, v0.h[\lane]
+        mla             v29.8h, v5.8h, v0.h[\lane]
+        mla             v30.8h, v6.8h, v0.h[\lane]
+        mla             v31.8h, v7.8h, v0.h[\lane]
+        urshr           v28.8h, v28.8h, #6
+        urshr           v29.8h, v29.8h, #6
+        urshr           v30.8h, v30.8h, #6
+        urshr           v31.8h, v31.8h, #6
+        stp             q28, q29, [x0]
+        stp             q30, q31, [x0, #32]
+        add             x0, x0, x3
+        sub             v20.8h, v20.8h, v24.8h
+        sub             v21.8h, v21.8h, v25.8h
+        sub             v22.8h, v22.8h, v26.8h
+        sub             v23.8h, v23.8h, v27.8h
+.endm
+
+        mov             w8, #4
+.Lplanar32_10_loop:
+        ldr             q0, [x2], #16
+        planar32_10_row 0
+        planar32_10_row 1
+        planar32_10_row 2
+        planar32_10_row 3
+        planar32_10_row 4
+        planar32_10_row 5
+        planar32_10_row 6
+        planar32_10_row 7
+        subs            w8, w8, #1
+        b.ne            .Lplanar32_10_loop
+.purgem planar32_10_row
+        ret
+endfunc
+
+// -----------------------------------------------------------------------------
+// Reference Sample Filtering — 3-tap [1,2,1]>>2 (9/10/12-bit, zero overread!)
+// -----------------------------------------------------------------------------
+.macro filter_3tap_10_vec dst, prev, next
+        ext             v24.16b, \prev\().16b, \next\().16b, #2
+        ext             v25.16b, \prev\().16b, \next\().16b, #4
+        uhadd           \dst\().8h, \prev\().8h, v25.8h
+        urhadd          \dst\().8h, \dst\().8h, v24.8h
+.endm
+
+.macro filter_3tap_corner_10
+        ldrh            w10, [x2]
+        ldrh            w11, [x2, #-2]
+        ldrh            w12, [x3]
+        add             w10, w10, w12
+        add             w10, w10, w11, lsl #1
+        add             w10, w10, #2
+        lsr             w10, w10, #2
+        strh            w10, [x0, #-2]
+        strh            w10, [x1, #-2]
+.endm
+
+function ff_hevc_ref_filter_3tap_8x8_10_neon, export=1
+        sub             x9, x2, #2
+        ldp             q0, q1, [x9]
+        ldr             h2, [x2, #30]
+        filter_3tap_10_vec v4, v0, v1
+        filter_3tap_10_vec v5, v1, v2
+        ins             v5.h[7], v2.h[0]
+        stp             q4, q5, [x0]
+
+        filter_3tap_corner_10
+
+        sub             x9, x3, #2
+        ldp             q0, q1, [x9]
+        ldr             h2, [x3, #30]
+        filter_3tap_10_vec v4, v0, v1
+        filter_3tap_10_vec v5, v1, v2
+        ins             v5.h[7], v2.h[0]
+        stp             q4, q5, [x1]
+        ret
+endfunc
+
+function ff_hevc_ref_filter_3tap_16x16_10_neon, export=1
+        sub             x9, x2, #2
+        ldp             q0, q1, [x9]
+        ldp             q2, q3, [x9, #32]
+        ldr             h4, [x2, #62]
+        filter_3tap_10_vec v16, v0, v1
+        filter_3tap_10_vec v17, v1, v2
+        filter_3tap_10_vec v18, v2, v3
+        filter_3tap_10_vec v19, v3, v4
+        ins             v19.h[7], v4.h[0]
+        stp             q16, q17, [x0]
+        stp             q18, q19, [x0, #32]
+
+        filter_3tap_corner_10
+
+        sub             x9, x3, #2
+        ldp             q0, q1, [x9]
+        ldp             q2, q3, [x9, #32]
+        ldr             h4, [x3, #62]
+        filter_3tap_10_vec v16, v0, v1
+        filter_3tap_10_vec v17, v1, v2
+        filter_3tap_10_vec v18, v2, v3
+        filter_3tap_10_vec v19, v3, v4
+        ins             v19.h[7], v4.h[0]
+        stp             q16, q17, [x1]
+        stp             q18, q19, [x1, #32]
+        ret
+endfunc
+
+.macro filter_3tap_32_10_arr dst_p, src_p
+        sub             x9, \src_p, #2
+        ldp             q0, q1, [x9]
+        ldp             q2, q3, [x9, #32]
+        ldp             q4, q5, [x9, #64]
+        ldp             q6, q7, [x9, #96]
+        ldr             h26, [\src_p, #126]
+        filter_3tap_10_vec v16, v0, v1
+        filter_3tap_10_vec v17, v1, v2
+        filter_3tap_10_vec v18, v2, v3
+        filter_3tap_10_vec v19, v3, v4
+        filter_3tap_10_vec v20, v4, v5
+        filter_3tap_10_vec v21, v5, v6
+        filter_3tap_10_vec v22, v6, v7
+        filter_3tap_10_vec v23, v7, v26
+        ins             v23.h[7], v26.h[0]
+        stp             q16, q17, [\dst_p]
+        stp             q18, q19, [\dst_p, #32]
+        stp             q20, q21, [\dst_p, #64]
+        stp             q22, q23, [\dst_p, #96]
+.endm
+
+function ff_hevc_ref_filter_3tap_32x32_10_neon, export=1
+        filter_3tap_32_10_arr x0, x2
+        filter_3tap_corner_10
+        filter_3tap_32_10_arr x1, x3
+        ret
+endfunc
+
+.purgem filter_3tap_10_vec
+.purgem filter_3tap_corner_10
+.purgem filter_3tap_32_10_arr
+
+// -----------------------------------------------------------------------------
+// Reference Sample Filtering — Strong Intra Smoothing (9/10-bit)
+// -----------------------------------------------------------------------------
+function ff_hevc_ref_filter_strong_10_neon, export=1
+        ldrh            w10, [x2, #-2]
+        strh            w10, [x0, #-2]
+        ldrh            w11, [x2, #126]
+        ldrh            w12, [x1, #-2]
+        ldrh            w13, [x1, #126]
+
+        dup             v0.8h, w10
+        dup             v1.8h, w11
+        dup             v2.8h, w12
+        dup             v3.8h, w13
+
+        movrel          x8, planar_weights16_inc
+        ldp             q4, q20, [x8]           // inc0={1..8}, inc1={9..16}
+        movi            v6.8h, #64
+        movi            v7.8h, #16
+        sub             v5.8h, v6.8h, v4.8h     // dec0={63..56}
+        sub             v21.8h, v6.8h, v20.8h   // dec1={55..48}
+
+        mov             w9, #4
+1:
+        mul             v16.8h, v5.8h,  v0.8h
+        mul             v17.8h, v5.8h,  v2.8h
+        mul             v18.8h, v21.8h, v0.8h
+        mul             v19.8h, v21.8h, v2.8h
+        mla             v16.8h, v4.8h,  v1.8h
+        mla             v17.8h, v4.8h,  v3.8h
+        mla             v18.8h, v20.8h, v1.8h
+        mla             v19.8h, v20.8h, v3.8h
+        add             v4.8h,  v4.8h,  v7.8h
+        sub             v5.8h,  v5.8h,  v7.8h
+        add             v20.8h, v20.8h, v7.8h
+        sub             v21.8h, v21.8h, v7.8h
+        urshr           v16.8h, v16.8h, #6
+        urshr           v17.8h, v17.8h, #6
+        urshr           v18.8h, v18.8h, #6
+        urshr           v19.8h, v19.8h, #6
+
+        stp             q16, q18, [x0], #32
+        stp             q17, q19, [x1], #32
+        subs            w9, w9, #1
+        b.ne            1b
+        ret
+endfunc
+
+// =============================================================================
+// 10-bit Angular Prediction — All 33 Modes (2..34) x 4 Sizes (4x4..32x32)
+// =============================================================================
+
+.macro ang_ref_setup_10 size, shift
+        mov             x14, sp
+        tbz             w7, #31, 2f
+  .if \shift > 0
+        asr             w8, w7, #\shift
+  .else
+        mov             w8, w7
+  .endif
+        cmn             w8, #1
+        b.ge            2f
+        sub             sp, sp, #160
+        mov             x9, x6
+        add             x6, sp, #64
+  .if \size == 4
+        ldr             q0, [x9]
+        str             q0, [x6]
+  .elseif \size == 8
+        ldp             q0, q1, [x9]
+        stp             q0, q1, [x6]
+  .elseif \size == 16
+        ldp             q0, q1, [x9]
+        ldr             q2, [x9, #32]
+        stp             q0, q1, [x6]
+        str             q2, [x6, #32]
+  .else
+        ldp             q0, q1, [x9]
+        ldp             q2, q3, [x9, #32]
+        ldrh            w10, [x9, #64]
+        stp             q0, q1, [x6]
+        stp             q2, q3, [x6, #32]
+        strh            w10, [x6, #64]
+  .endif
+        sub             w10, w5, #11
+        movrel          x9, hevc_pos_inv_angle
+        ldrh            w10, [x9, x10, lsl #1]
+        add             w11, w10, #128
+        mov             x13, x6
+        neg             w8, w8
+1:
+        lsr             w15, w11, #8
+        ldrh            w15, [x12, x15, lsl #1]
+        strh            w15, [x13, #-2]!
+        add             w11, w11, w10
+        subs            w8, w8, #1
+        b.ne            1b
+2:
+        add             x6, x6, #2
+.endm
+
+.macro ang10_col8 dst_v
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw #1
+        ldr             q24, [x13]
+        ldr             q25, [x13, #2]
+        dup             v26.8h, w12
+        dup             v27.8h, w11
+        mul             \dst_v\().8h, v24.8h, v26.8h
+        mla             \dst_v\().8h, v25.8h, v27.8h
+        urshr           \dst_v\().8h, \dst_v\().8h, #5
+.endm
+
+// -----------------------------------------------------------------------------
+// pred_angular_4x4_10_neon
+// -----------------------------------------------------------------------------
+function ff_hevc_pred_angular_4x4_10_neon, export=1
+        lsl             x3, x3, #1
+        cmp             w5, #18
+        b.lt            .Lang4_10_h
+
+        cmp             w5, #26
+        b.eq            .Lang4_10_m26
+        cmp             w5, #34
+        b.eq            .Lang4_10_m34
+        cmp             w5, #18
+        b.eq            .Lang4_10_m18
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x1, #2
+        sub             x12, x2, #2
+        ang_ref_setup_10 4, 3
+
+        mov             w9, w7
+        mov             w15, #32
+        mov             w16, #4
+.Lang4_10_vloop:
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw #1
+        ldr             d0, [x13]
+        ldr             d1, [x13, #2]
+        dup             v2.4h, w12
+        dup             v3.4h, w11
+        mul             v0.4h, v0.4h, v2.4h
+        mla             v0.4h, v1.4h, v3.4h
+        urshr           v0.4h, v0.4h, #5
+        str             d0, [x0]
+        add             x0, x0, x3
+        subs            w16, w16, #1
+        b.ne            .Lang4_10_vloop
+        mov             sp, x14
+        ret
+
+.Lang4_10_m26:
+        ldr             d0, [x1]
+        add             x10, x0, x3, lsl #1
+        str             d0, [x0]
+        str             d0, [x0, x3]
+        str             d0, [x10]
+        str             d0, [x10, x3]
+        cbnz            w4, 9f
+        ld1r            {v5.4h}, [x1]
+        sub             x8, x2, #2
+        ld1r            {v1.4h}, [x8]
+        ldr             d2, [x2]
+        mov             w8, #1023
+        movi            v6.4h, #0
+        dup             v7.4h, w8
+        shsub           v2.4h, v2.4h, v1.4h
+        add             v5.4h, v5.4h, v2.4h
+        smax            v5.4h, v5.4h, v6.4h
+        smin            v5.4h, v5.4h, v7.4h
+        add             x9, x0, x3
+        add             x11, x10, x3
+        st1             {v5.h}[0], [x0]
+        st1             {v5.h}[1], [x9]
+        st1             {v5.h}[2], [x10]
+        st1             {v5.h}[3], [x11]
+9:      ret
+
+.Lang4_10_m34:
+        ldr             d0, [x1, #2]
+        ldr             d1, [x1, #4]
+        ldr             d2, [x1, #6]
+        ldr             d3, [x1, #8]
+        add             x10, x0, x3, lsl #1
+        str             d0, [x0]
+        str             d1, [x0, x3]
+        str             d2, [x10]
+        str             d3, [x10, x3]
+        ret
+
+.Lang4_10_m18:
+        ldr             d0, [x2]
+        rev64           v0.4h, v0.4h
+        ldr             d1, [x1, #-2]
+        ext             v2.8b, v0.8b, v1.8b, #6
+        ext             v3.8b, v0.8b, v1.8b, #4
+        ext             v4.8b, v0.8b, v1.8b, #2
+        add             x10, x0, x3, lsl #1
+        str             d1, [x0]
+        str             d2, [x0, x3]
+        str             d3, [x10]
+        str             d4, [x10, x3]
+        ret
+
+.Lang4_10_h:
+        cmp             w5, #10
+        b.eq            .Lang4_10_m10
+        cmp             w5, #2
+        b.eq            .Lang4_10_m2
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x2, #2
+        sub             x12, x1, #2
+        ang_ref_setup_10 4, 3
+
+        mov             w9, w7
+        mov             w15, #32
+.macro ang4_10_col dst_v
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw #1
+        ldr             d24, [x13]
+        ldr             d25, [x13, #2]
+        dup             v26.4h, w12
+        dup             v27.4h, w11
+        mul             \dst_v\().4h, v24.4h, v26.4h
+        mla             \dst_v\().4h, v25.4h, v27.4h
+        urshr           \dst_v\().4h, \dst_v\().4h, #5
+.endm
+        ang4_10_col     v0
+        ang4_10_col     v1
+        ang4_10_col     v2
+        ang4_10_col     v3
+.purgem ang4_10_col
+
+        trn1            v4.4h, v0.4h, v1.4h
+        trn2            v5.4h, v0.4h, v1.4h
+        trn1            v6.4h, v2.4h, v3.4h
+        trn2            v7.4h, v2.4h, v3.4h
+        trn1            v0.2s, v4.2s, v6.2s
+        trn2            v2.2s, v4.2s, v6.2s
+        trn1            v1.2s, v5.2s, v7.2s
+        trn2            v3.2s, v5.2s, v7.2s
+
+        add             x10, x0, x3, lsl #1
+        str             d0, [x0]
+        str             d1, [x0, x3]
+        str             d2, [x10]
+        str             d3, [x10, x3]
+        mov             sp, x14
+        ret
+
+.Lang4_10_m10:
+        ld4r            {v0.4h, v1.4h, v2.4h, v3.4h}, [x2]
+        add             x10, x0, x3, lsl #1
+        str             d0, [x0]
+        str             d1, [x0, x3]
+        str             d2, [x10]
+        str             d3, [x10, x3]
+        cbnz            w4, 9f
+        sub             x7, x1, #2
+        ld1r            {v5.4h}, [x2]
+        ld1r            {v1.4h}, [x7]
+        ldr             d2, [x1]
+        mov             w8, #1023
+        movi            v6.4h, #0
+        dup             v7.4h, w8
+        shsub           v2.4h, v2.4h, v1.4h
+        add             v5.4h, v5.4h, v2.4h
+        smax            v5.4h, v5.4h, v6.4h
+        smin            v5.4h, v5.4h, v7.4h
+        str             d5, [x0]
+9:      ret
+
+.Lang4_10_m2:
+        ldr             d0, [x2, #2]
+        ldr             d1, [x2, #4]
+        ldr             d2, [x2, #6]
+        ldr             d3, [x2, #8]
+        add             x10, x0, x3, lsl #1
+        str             d0, [x0]
+        str             d1, [x0, x3]
+        str             d2, [x10]
+        str             d3, [x10, x3]
+        ret
+endfunc
+
+// -----------------------------------------------------------------------------
+// pred_angular_8x8_10_neon
+// -----------------------------------------------------------------------------
+function ff_hevc_pred_angular_8x8_10_neon, export=1
+        lsl             x3, x3, #1
+        cmp             w5, #18
+        b.lt            .Lang8_10_h
+
+        cmp             w5, #26
+        b.eq            .Lang8_10_m26
+        cmp             w5, #34
+        b.eq            .Lang8_10_m34
+        cmp             w5, #18
+        b.eq            .Lang8_10_m18
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x1, #2
+        sub             x12, x2, #2
+        ang_ref_setup_10 8, 2
+
+        mov             w9, w7
+        mov             w15, #32
+        mov             w16, #8
+.Lang8_10_vloop:
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw #1
+        ldr             q0, [x13]
+        ldr             q1, [x13, #2]
+        dup             v2.8h, w12
+        dup             v3.8h, w11
+        mul             v0.8h, v0.8h, v2.8h
+        mla             v0.8h, v1.8h, v3.8h
+        urshr           v0.8h, v0.8h, #5
+        str             q0, [x0]
+        add             x0, x0, x3
+        subs            w16, w16, #1
+        b.ne            .Lang8_10_vloop
+        mov             sp, x14
+        ret
+
+.Lang8_10_m26:
+        ldr             q0, [x1]
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             q0, [x0]
+        str             q0, [x0, x3]
+        str             q0, [x10]
+        str             q0, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             q0, [x11]
+        str             q0, [x11, x3]
+        str             q0, [x12]
+        str             q0, [x12, x3]
+        cbnz            w4, 9f
+        ld1r            {v5.8h}, [x1]
+        sub             x8, x2, #2
+        ld1r            {v1.8h}, [x8]
+        ldr             q2, [x2]
+        mov             w8, #1023
+        movi            v6.8h, #0
+        dup             v7.8h, w8
+        shsub           v2.8h, v2.8h, v1.8h
+        add             v5.8h, v5.8h, v2.8h
+        smax            v5.8h, v5.8h, v6.8h
+        smin            v5.8h, v5.8h, v7.8h
+        add             x9, x0, x3
+        add             x13, x10, x3
+        st1             {v5.h}[0], [x0]
+        st1             {v5.h}[1], [x9]
+        st1             {v5.h}[2], [x10]
+        st1             {v5.h}[3], [x13]
+        add             x9, x11, x3
+        add             x13, x12, x3
+        st1             {v5.h}[4], [x11]
+        st1             {v5.h}[5], [x9]
+        st1             {v5.h}[6], [x12]
+        st1             {v5.h}[7], [x13]
+9:      ret
+
+.Lang8_10_m34:
+        ldr             q0, [x1, #2]
+        ldr             q1, [x1, #4]
+        ldr             q2, [x1, #6]
+        ldr             q3, [x1, #8]
+        ldr             q4, [x1, #10]
+        ldr             q5, [x1, #12]
+        ldr             q6, [x1, #14]
+        ldr             q7, [x1, #16]
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             q0, [x0]
+        str             q1, [x0, x3]
+        str             q2, [x10]
+        str             q3, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             q4, [x11]
+        str             q5, [x11, x3]
+        str             q6, [x12]
+        str             q7, [x12, x3]
+        ret
+
+.Lang8_10_m18:
+        ldr             q0, [x2]
+        rev64           v0.8h, v0.8h
+        ext             v0.16b, v0.16b, v0.16b, #8
+        ldr             q1, [x1, #-2]
+        ext             v2.16b, v0.16b, v1.16b, #14
+        ext             v3.16b, v0.16b, v1.16b, #12
+        ext             v4.16b, v0.16b, v1.16b, #10
+        ext             v5.16b, v0.16b, v1.16b, #8
+        ext             v6.16b, v0.16b, v1.16b, #6
+        ext             v7.16b, v0.16b, v1.16b, #4
+        ext             v16.16b, v0.16b, v1.16b, #2
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             q1, [x0]
+        str             q2, [x0, x3]
+        str             q3, [x10]
+        str             q4, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             q5, [x11]
+        str             q6, [x11, x3]
+        str             q7, [x12]
+        str             q16, [x12, x3]
+        ret
+
+.Lang8_10_h:
+        cmp             w5, #10
+        b.eq            .Lang8_10_m10
+        cmp             w5, #2
+        b.eq            .Lang8_10_m2
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x2, #2
+        sub             x12, x1, #2
+        ang_ref_setup_10 8, 2
+
+        mov             w9, w7
+        mov             w15, #32
+        ang10_col8      v0
+        ang10_col8      v1
+        ang10_col8      v2
+        ang10_col8      v3
+        ang10_col8      v4
+        ang10_col8      v5
+        ang10_col8      v6
+        ang10_col8      v7
+
+        transpose_8x8_16b
+
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             q16, [x0]
+        str             q17, [x0, x3]
+        str             q18, [x10]
+        str             q19, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             q20, [x11]
+        str             q21, [x11, x3]
+        str             q22, [x12]
+        str             q23, [x12, x3]
+        mov             sp, x14
+        ret
+
+.Lang8_10_m10:
+        add             x8, x0, x3
+        lsl             x9, x3, #1
+        mov             x6, x0
+        mov             x7, x2
+        ld4r            {v0.8h, v1.8h, v2.8h, v3.8h}, [x2], #8
+        st1             {v0.8h}, [x0], x9
+        st1             {v1.8h}, [x8], x9
+        ld4r            {v4.8h, v5.8h, v6.8h, v7.8h}, [x2]
+        st1             {v2.8h}, [x0], x9
+        st1             {v3.8h}, [x8], x9
+        st1             {v4.8h}, [x0], x9
+        st1             {v5.8h}, [x8], x9
+        st1             {v6.8h}, [x0]
+        st1             {v7.8h}, [x8]
+        cbnz            w4, 9f
+        sub             x10, x1, #2
+        ld1r            {v5.8h}, [x7]
+        ld1r            {v1.8h}, [x10]
+        ldr             q2, [x1]
+        mov             w8, #1023
+        movi            v6.8h, #0
+        dup             v7.8h, w8
+        shsub           v2.8h, v2.8h, v1.8h
+        add             v5.8h, v5.8h, v2.8h
+        smax            v5.8h, v5.8h, v6.8h
+        smin            v5.8h, v5.8h, v7.8h
+        str             q5, [x6]
+9:      ret
+
+.Lang8_10_m2:
+        ldr             q0, [x2, #2]
+        ldr             q1, [x2, #4]
+        ldr             q2, [x2, #6]
+        ldr             q3, [x2, #8]
+        ldr             q4, [x2, #10]
+        ldr             q5, [x2, #12]
+        ldr             q6, [x2, #14]
+        ldr             q7, [x2, #16]
+        add             x10, x0, x3, lsl #1
+        add             x11, x0, x3, lsl #2
+        str             q0, [x0]
+        str             q1, [x0, x3]
+        str             q2, [x10]
+        str             q3, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             q4, [x11]
+        str             q5, [x11, x3]
+        str             q6, [x12]
+        str             q7, [x12, x3]
+        ret
+endfunc
+
+// -----------------------------------------------------------------------------
+// pred_angular_16x16_10_neon
+// -----------------------------------------------------------------------------
+function ff_hevc_pred_angular_16x16_10_neon, export=1
+        lsl             x3, x3, #1
+        cmp             w5, #18
+        b.lt            .Lang16_10_h
+
+        cmp             w5, #26
+        b.eq            .Lang16_10_m26
+        cmp             w5, #34
+        b.eq            .Lang16_10_m34
+        cmp             w5, #18
+        b.eq            .Lang16_10_m18
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x1, #2
+        sub             x12, x2, #2
+        ang_ref_setup_10 16, 1
+
+        mov             w9, w7
+        mov             w15, #32
+        mov             w16, #16
+.Lang16_10_vloop:
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw #1
+        ldp             q0, q1, [x13]
+        add             x17, x13, #2
+        ldp             q2, q3, [x17]
+        dup             v4.8h, w12
+        dup             v5.8h, w11
+        mul             v0.8h, v0.8h, v4.8h
+        mul             v1.8h, v1.8h, v4.8h
+        mla             v0.8h, v2.8h, v5.8h
+        mla             v1.8h, v3.8h, v5.8h
+        urshr           v0.8h, v0.8h, #5
+        urshr           v1.8h, v1.8h, #5
+        stp             q0, q1, [x0]
+        add             x0, x0, x3
+        subs            w16, w16, #1
+        b.ne            .Lang16_10_vloop
+        mov             sp, x14
+        ret
+
+.Lang16_10_m26:
+        ldp             q0, q1, [x1]
+        mov             x7, x0
+        add             x8, x0, x3
+        lsl             x9, x3, #1
+        mov             w10, #8
+1:
+        stp             q0, q1, [x7]
+        stp             q0, q1, [x8]
+        add             x7, x7, x9
+        add             x8, x8, x9
+        subs            w10, w10, #1
+        b.ne            1b
+        cbnz            w4, 9f
+        ld1r            {v5.8h}, [x1]
+        sub             x8, x2, #2
+        ld1r            {v1.8h}, [x8]
+        ldp             q2, q3, [x2]
+        mov             w8, #1023
+        movi            v6.8h, #0
+        dup             v7.8h, w8
+        shsub           v2.8h, v2.8h, v1.8h
+        shsub           v3.8h, v3.8h, v1.8h
+        add             v2.8h, v2.8h, v5.8h
+        add             v3.8h, v3.8h, v5.8h
+        smax            v2.8h, v2.8h, v6.8h
+        smax            v3.8h, v3.8h, v6.8h
+        smin            v2.8h, v2.8h, v7.8h
+        smin            v3.8h, v3.8h, v7.8h
+        add             x10, x0, x3, lsl #1
+        add             x9, x0, x3
+        add             x11, x10, x3
+        st1             {v2.h}[0], [x0]
+        add             x0, x10, x3, lsl #1
+        st1             {v2.h}[1], [x9]
+        st1             {v2.h}[2], [x10]
+        st1             {v2.h}[3], [x11]
+        add             x10, x0, x3, lsl #1
+        add             x9, x0, x3
+        add             x11, x10, x3
+        st1             {v2.h}[4], [x0]
+        add             x0, x10, x3, lsl #1
+        st1             {v2.h}[5], [x9]
+        st1             {v2.h}[6], [x10]
+        st1             {v2.h}[7], [x11]
+        add             x10, x0, x3, lsl #1
+        add             x9, x0, x3
+        add             x11, x10, x3
+        st1             {v3.h}[0], [x0]
+        add             x0, x10, x3, lsl #1
+        st1             {v3.h}[1], [x9]
+        st1             {v3.h}[2], [x10]
+        st1             {v3.h}[3], [x11]
+        add             x10, x0, x3, lsl #1
+        add             x9, x0, x3
+        add             x11, x10, x3
+        st1             {v3.h}[4], [x0]
+        st1             {v3.h}[5], [x9]
+        st1             {v3.h}[6], [x10]
+        st1             {v3.h}[7], [x11]
+9:      ret
+
+.Lang16_10_m34:
+        add             x6, x1, #2
+        add             x7, x1, #4
+        add             x8, x0, x3
+        lsl             x10, x3, #1
+        mov             w9, #8
+1:
+        ldp             q0, q1, [x6]
+        ldp             q2, q3, [x7]
+        add             x6, x6, #4
+        add             x7, x7, #4
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x8]
+        add             x0, x0, x10
+        add             x8, x8, x10
+        subs            w9, w9, #1
+        b.ne            1b
+        ret
+
+.Lang16_10_m18:
+        sub             sp, sp, #64
+        ldp             q0, q1, [x2]
+        rev64           v0.8h, v0.8h
+        rev64           v1.8h, v1.8h
+        ext             v0.16b, v0.16b, v0.16b, #8
+        ext             v1.16b, v1.16b, v1.16b, #8
+        stp             q1, q0, [sp]
+        sub             x8, x1, #2
+        ldp             q2, q3, [x8]
+        stp             q2, q3, [sp, #32]
+        add             x9, sp, #32
+        mov             w10, #16
+1:
+        ldp             q0, q1, [x9]
+        sub             x9, x9, #2
+        stp             q0, q1, [x0]
+        add             x0, x0, x3
+        subs            w10, w10, #1
+        b.ne            1b
+        add             sp, sp, #64
+        ret
+
+.Lang16_10_h:
+        cmp             w5, #10
+        b.eq            .Lang16_10_m10
+        cmp             w5, #2
+        b.eq            .Lang16_10_m2
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x2, #2
+        sub             x12, x1, #2
+        ang_ref_setup_10 16, 1
+
+        mov             w15, #32
+        mov             w4, #2
+.Lang16_10_hy:
+        mov             x17, x0
+        mov             w9, w7
+        mov             w16, #2
+.Lang16_10_hx:
+        ang10_col8      v0
+        ang10_col8      v1
+        ang10_col8      v2
+        ang10_col8      v3
+        ang10_col8      v4
+        ang10_col8      v5
+        ang10_col8      v6
+        ang10_col8      v7
+
+        transpose_8x8_16b
+
+        add             x10, x17, x3, lsl #1
+        add             x11, x17, x3, lsl #2
+        str             q16, [x17]
+        str             q17, [x17, x3]
+        str             q18, [x10]
+        str             q19, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             q20, [x11]
+        str             q21, [x11, x3]
+        str             q22, [x12]
+        str             q23, [x12, x3]
+
+        add             x17, x17, #16
+        subs            w16, w16, #1
+        b.ne            .Lang16_10_hx
+
+        add             x6, x6, #16
+        add             x0, x0, x3, lsl #3
+        subs            w4, w4, #1
+        b.ne            .Lang16_10_hy
+        mov             sp, x14
+        ret
+
+.Lang16_10_m10:
+        mov             x6, x0
+        mov             x7, x2
+        add             x8, x0, x3
+        lsl             x9, x3, #1
+        mov             w10, #8
+1:
+        ld2r            {v0.8h, v1.8h}, [x2], #4
+        stp             q0, q0, [x0]
+        stp             q1, q1, [x8]
+        add             x0, x0, x9
+        add             x8, x8, x9
+        subs            w10, w10, #1
+        b.ne            1b
+        cbnz            w4, 9f
+        sub             x10, x1, #2
+        ld1r            {v5.8h}, [x7]
+        ld1r            {v1.8h}, [x10]
+        ldp             q2, q3, [x1]
+        mov             w8, #1023
+        movi            v6.8h, #0
+        dup             v7.8h, w8
+        shsub           v2.8h, v2.8h, v1.8h
+        shsub           v3.8h, v3.8h, v1.8h
+        add             v2.8h, v2.8h, v5.8h
+        add             v3.8h, v3.8h, v5.8h
+        smax            v2.8h, v2.8h, v6.8h
+        smax            v3.8h, v3.8h, v6.8h
+        smin            v2.8h, v2.8h, v7.8h
+        smin            v3.8h, v3.8h, v7.8h
+        stp             q2, q3, [x6]
+9:      ret
+
+.Lang16_10_m2:
+        add             x6, x2, #2
+        add             x7, x2, #4
+        add             x8, x0, x3
+        lsl             x10, x3, #1
+        mov             w9, #8
+1:
+        ldp             q0, q1, [x6]
+        ldp             q2, q3, [x7]
+        add             x6, x6, #4
+        add             x7, x7, #4
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x8]
+        add             x0, x0, x10
+        add             x8, x8, x10
+        subs            w9, w9, #1
+        b.ne            1b
+        ret
+endfunc
+
+// -----------------------------------------------------------------------------
+// pred_angular_32x32_10_neon
+// -----------------------------------------------------------------------------
+function ff_hevc_pred_angular_32x32_10_neon, export=1
+        lsl             x3, x3, #1
+        cmp             w5, #18
+        b.lt            .Lang32_10_h
+
+        cmp             w5, #26
+        b.eq            .Lang32_10_m26
+        cmp             w5, #34
+        b.eq            .Lang32_10_m34
+        cmp             w5, #18
+        b.eq            .Lang32_10_m18
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x1, #2
+        sub             x12, x2, #2
+        ang_ref_setup_10 32, 0
+
+        mov             w9, w7
+        mov             w15, #32
+        mov             w16, #32
+.Lang32_10_vloop:
+        asr             w10, w9, #5
+        and             w11, w9, #31
+        sub             w12, w15, w11
+        add             w9, w9, w7
+        add             x13, x6, w10, sxtw #1
+        ldp             q0, q1, [x13]
+        ldp             q2, q3, [x13, #32]
+        add             x17, x13, #2
+        ldp             q4, q5, [x17]
+        ldp             q6, q7, [x17, #32]
+        dup             v16.8h, w12
+        dup             v17.8h, w11
+        mul             v0.8h, v0.8h, v16.8h
+        mul             v1.8h, v1.8h, v16.8h
+        mul             v2.8h, v2.8h, v16.8h
+        mul             v3.8h, v3.8h, v16.8h
+        mla             v0.8h, v4.8h, v17.8h
+        mla             v1.8h, v5.8h, v17.8h
+        mla             v2.8h, v6.8h, v17.8h
+        mla             v3.8h, v7.8h, v17.8h
+        urshr           v0.8h, v0.8h, #5
+        urshr           v1.8h, v1.8h, #5
+        urshr           v2.8h, v2.8h, #5
+        urshr           v3.8h, v3.8h, #5
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x0, #32]
+        add             x0, x0, x3
+        subs            w16, w16, #1
+        b.ne            .Lang32_10_vloop
+        mov             sp, x14
+        ret
+
+.Lang32_10_m26:
+        ldp             q0, q1, [x1]
+        ldp             q2, q3, [x1, #32]
+        add             x8, x0, x3
+        lsl             x10, x3, #1
+        mov             w9, #16
+1:
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x0, #32]
+        stp             q0, q1, [x8]
+        stp             q2, q3, [x8, #32]
+        add             x0, x0, x10
+        add             x8, x8, x10
+        subs            w9, w9, #1
+        b.ne            1b
+        ret
+
+.Lang32_10_m34:
+        add             x6, x1, #2
+        add             x7, x1, #4
+        add             x8, x0, x3
+        lsl             x10, x3, #1
+        mov             w9, #16
+1:
+        ldp             q0, q1, [x6]
+        ldp             q2, q3, [x6, #32]
+        ldp             q4, q5, [x7]
+        ldp             q6, q7, [x7, #32]
+        add             x6, x6, #4
+        add             x7, x7, #4
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x0, #32]
+        stp             q4, q5, [x8]
+        stp             q6, q7, [x8, #32]
+        add             x0, x0, x10
+        add             x8, x8, x10
+        subs            w9, w9, #1
+        b.ne            1b
+        ret
+
+.Lang32_10_m18:
+        sub             sp, sp, #128
+        ldp             q0, q1, [x2]
+        ldp             q2, q3, [x2, #32]
+        rev64           v0.8h, v0.8h
+        rev64           v1.8h, v1.8h
+        rev64           v2.8h, v2.8h
+        rev64           v3.8h, v3.8h
+        ext             v0.16b, v0.16b, v0.16b, #8
+        ext             v1.16b, v1.16b, v1.16b, #8
+        ext             v2.16b, v2.16b, v2.16b, #8
+        ext             v3.16b, v3.16b, v3.16b, #8
+        stp             q3, q2, [sp]
+        stp             q1, q0, [sp, #32]
+        sub             x8, x1, #2
+        ldp             q4, q5, [x8]
+        ldp             q6, q7, [x8, #32]
+        stp             q4, q5, [sp, #64]
+        stp             q6, q7, [sp, #96]
+        add             x9, sp, #64
+        mov             w10, #32
+1:
+        ldp             q0, q1, [x9]
+        ldp             q2, q3, [x9, #32]
+        sub             x9, x9, #2
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x0, #32]
+        add             x0, x0, x3
+        subs            w10, w10, #1
+        b.ne            1b
+        add             sp, sp, #128
+        ret
+
+.Lang32_10_h:
+        cmp             w5, #10
+        b.eq            .Lang32_10_m10
+        cmp             w5, #2
+        b.eq            .Lang32_10_m2
+
+        movrel          x8, hevc_intra_pred_angle
+        sub             w9, w5, #2
+        ldrsb           w7, [x8, x9]
+        sub             x6, x2, #2
+        sub             x12, x1, #2
+        ang_ref_setup_10 32, 0
+
+        mov             w15, #32
+        mov             w4, #4
+.Lang32_10_hy:
+        mov             x17, x0
+        mov             w9, w7
+        mov             w16, #4
+.Lang32_10_hx:
+        ang10_col8      v0
+        ang10_col8      v1
+        ang10_col8      v2
+        ang10_col8      v3
+        ang10_col8      v4
+        ang10_col8      v5
+        ang10_col8      v6
+        ang10_col8      v7
+
+        transpose_8x8_16b
+
+        add             x10, x17, x3, lsl #1
+        add             x11, x17, x3, lsl #2
+        str             q16, [x17]
+        str             q17, [x17, x3]
+        str             q18, [x10]
+        str             q19, [x10, x3]
+        add             x12, x11, x3, lsl #1
+        str             q20, [x11]
+        str             q21, [x11, x3]
+        str             q22, [x12]
+        str             q23, [x12, x3]
+
+        add             x17, x17, #16
+        subs            w16, w16, #1
+        b.ne            .Lang32_10_hx
+
+        add             x6, x6, #16
+        add             x0, x0, x3, lsl #3
+        subs            w4, w4, #1
+        b.ne            .Lang32_10_hy
+        mov             sp, x14
+        ret
+
+.Lang32_10_m10:
+        add             x8, x0, x3
+        lsl             x9, x3, #1
+        mov             w10, #16
+1:
+        ld2r            {v0.8h, v1.8h}, [x2], #4
+        stp             q0, q0, [x0]
+        stp             q0, q0, [x0, #32]
+        stp             q1, q1, [x8]
+        stp             q1, q1, [x8, #32]
+        add             x0, x0, x9
+        add             x8, x8, x9
+        subs            w10, w10, #1
+        b.ne            1b
+        ret
+
+.Lang32_10_m2:
+        add             x6, x2, #2
+        add             x7, x2, #4
+        add             x8, x0, x3
+        lsl             x10, x3, #1
+        mov             w9, #16
+1:
+        ldp             q0, q1, [x6]
+        ldp             q2, q3, [x6, #32]
+        ldp             q4, q5, [x7]
+        ldp             q6, q7, [x7, #32]
+        add             x6, x6, #4
+        add             x7, x7, #4
+        stp             q0, q1, [x0]
+        stp             q2, q3, [x0, #32]
+        stp             q4, q5, [x8]
+        stp             q6, q7, [x8, #32]
+        add             x0, x0, x10
+        add             x8, x8, x10
+        subs            w9, w9, #1
+        b.ne            1b
+        ret
+endfunc
+
+.purgem ang_ref_setup_10
+.purgem ang10_col8
+.purgem transpose_8x8_8b
+.purgem transpose_8x16_8b
+.purgem transpose_8x8_16b

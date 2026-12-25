@@ -254,11 +254,11 @@ endconst
         uni_w_stage     uni_w_n8,    \o0, \i0, \t0, \o1, \i1, \t1, \o2, \i2, \t2
 .endm
 
-.macro put_hevc type
+// =============================================================================
+// VVC 16-bit NEON 1D Horizontal QPEL (put & uni, signed filter support)
+// =============================================================================
+.macro vvc_put_qpel_h type
 .ifc \type, qpel
-        // void put_hevc_qpel_h(int16_t *dst,
-        //                      uint8_t *_src, ptrdiff_t _srcstride,
-        //                      int height, intptr_t mx, intptr_t my, int width)
         dst        .req x0
         dststride  .req x7
         src        .req x1
@@ -267,11 +267,7 @@ endconst
         heightw    .req w3
         mx         .req x4
         width      .req w6
-.endif
-.ifc \type, qpel_uni
-        // void put_hevc_qpel_uni_h(uint8_t *_dst,  ptrdiff_t _dststride,
-        //                          uint8_t *_src, ptrdiff_t _srcstride,
-        //                          int height, intptr_t mx, intptr_t my, int width)
+.else
         dst        .req x0
         dststride  .req x1
         src        .req x2
@@ -281,20 +277,6 @@ endconst
         mx         .req x5
         width      .req w7
 .endif
-.ifc \type, qpel_bi
-        // void put_hevc_qpel_bi_h(uint8_t *_dst, ptrdiff_t _dststride,
-        //                         uint8_t *_src, ptrdiff_t _srcstride,
-        //                         int16_t *src2, int height, intptr_t mx,
-        //                         intptr_t my, int width)
-        dst        .req x0
-        dststride  .req x1
-        src        .req x2
-        srcstride  .req x3
-        height     .req x5
-        heightw    .req w5
-        mx         .req x6
-        width      .req w8
-.endif
 
 .ifc \type, qpel
 function ff_hevc_put_hevc_h4_8_neon, export=0
@@ -302,10 +284,8 @@ function ff_hevc_put_hevc_h4_8_neon, export=0
         uxtl            v17.8h,  v17.8b
         uxtl            v18.8h,  v18.8b
         uxtl            v19.8h,  v19.8b
-
         mul             v23.4h,  v16.4h, v0.h[0]
         mul             v24.4h,  v18.4h, v0.h[0]
-
 .irpc i, 1234567
         ext             v20.16b, v16.16b, v17.16b, #(2*\i)
         ext             v21.16b, v18.16b, v19.16b, #(2*\i)
@@ -314,76 +294,14 @@ function ff_hevc_put_hevc_h4_8_neon, export=0
 .endr
         ret
 endfunc
-.endif
 
-.ifnc \type, qpel_bi
-function ff_vvc_put_\type\()_h4_8_neon, export=1
-        vvc_load_filter mx
-        sub             src, src, #3
-        mov             mx, x30
-.ifc \type, qpel
-        mov             dststride, #(VVC_MAX_PB_SIZE << 1)
-        lsl             x13, srcstride, #1 // srcstridel
-        mov             x14, #(VVC_MAX_PB_SIZE << 2)
-.else
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-.endif
-        b               1f
-endfunc
-.endif // !qpel_bi
-
-function ff_hevc_put_hevc_\type\()_h4_8_neon, export=1
-        load_filter     mx
-.ifc \type, qpel_bi
-        mov             x16, #(HEVC_MAX_PB_SIZE << 2) // src2bstridel
-        add             x15, x4, #(HEVC_MAX_PB_SIZE << 1) // src2b
-.endif
-        sub             src, src, #3
-        mov             mx, x30
-.ifc \type, qpel
-        mov             dststride, #(HEVC_MAX_PB_SIZE << 1)
-        lsl             x13, srcstride, #1 // srcstridel
-        mov             x14, #(HEVC_MAX_PB_SIZE << 2)
-.else
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-.endif
-1:
-        add             x10, dst, dststride // dstb
-        add             x12, src, srcstride // srcb
-0:      ld1             {v16.8b, v17.8b}, [src], x13
-        ld1             {v18.8b, v19.8b}, [x12], x13
-.ifc \type, qpel_bi
-        ld1             {v25.8h}, [ x4], x16
-        ld1             {v26.8h}, [x15], x16
-.endif
-
-        bl              ff_hevc_put_hevc_h4_8_neon
-        subs            heightw, heightw, #2
-
-.ifc \type, qpel
-        st1             {v23.4h}, [dst], x14
-        st1             {v24.4h}, [x10], x14
-.else
-        post_h_2reg     \type, .4h, v23, v24, v25, v26
-        st1             {v23.s}[0], [dst], x14
-        st1             {v24.s}[0], [x10], x14
-.endif
-        b.gt            0b // double line
-        ret             mx
-endfunc
-
-.ifc \type, qpel
 function ff_hevc_put_hevc_h8_8_neon, export=0
         uxtl            v16.8h,  v16.8b
         uxtl            v17.8h,  v17.8b
         uxtl            v18.8h,  v18.8b
         uxtl            v19.8h,  v19.8b
-
         mul             v23.8h,  v16.8h, v0.h[0]
         mul             v24.8h,  v18.8h, v0.h[0]
-
 .irpc i, 1234567
         ext             v20.16b, v16.16b, v17.16b, #(2*\i)
         ext             v21.16b, v18.16b, v19.16b, #(2*\i)
@@ -392,119 +310,12 @@ function ff_hevc_put_hevc_h8_8_neon, export=0
 .endr
         ret
 endfunc
-.endif
 
-function ff_hevc_put_hevc_\type\()_h6_8_neon, export=1
-        load_filter     mx
-.ifc \type, qpel_bi
-        mov             x16, #(HEVC_MAX_PB_SIZE << 2) // src2bstridel
-        add             x15, x4, #(HEVC_MAX_PB_SIZE << 1) // src2b
-.endif
-        sub             src, src, #3
-        mov             mx, x30
-.ifc \type, qpel
-        mov             dststride, #(HEVC_MAX_PB_SIZE << 1)
-        lsl             x13, srcstride, #1 // srcstridel
-        mov             x14, #((HEVC_MAX_PB_SIZE << 2) - 8)
-.else
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-        sub             x14, x14, #4
-.endif
-        add             x10, dst, dststride // dstb
-        add             x12, src, srcstride // srcb
-0:      ld1             {v16.8b, v17.8b}, [src], x13
-        ld1             {v18.8b, v19.8b}, [x12], x13
-.ifc \type, qpel_bi
-        ld1             {v25.8h}, [ x4], x16
-        ld1             {v26.8h}, [x15], x16
-.endif
-
-        bl              ff_hevc_put_hevc_h8_8_neon
-        subs            heightw, heightw, #2
-
-.ifc \type, qpel
-        st1             {v23.4h},   [dst], #8
-        st1             {v24.4h},   [x10], #8
-        st1             {v23.s}[2], [dst], x14
-        st1             {v24.s}[2], [x10], x14
-.else
-        post_h_2reg     \type, .8h, v23, v24, v25, v26
-        st1             {v23.s}[0], [dst], #4
-        st1             {v24.s}[0], [x10], #4
-        st1             {v23.h}[2], [dst], x14
-        st1             {v24.h}[2], [x10], x14
-.endif
-        b.gt            0b // double line
-        ret             mx
-endfunc
-
-.ifnc \type, qpel_bi
-function ff_vvc_put_\type\()_h8_8_neon, export=1
-        vvc_load_filter mx
-        sub             src, src, #3
-        mov             mx, x30
-.ifc \type, qpel
-        mov             dststride, #(VVC_MAX_PB_SIZE << 1)
-        lsl             x13, srcstride, #1 // srcstridel
-        mov             x14, #(VVC_MAX_PB_SIZE << 2)
-.else
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-.endif
-        b               1f
-endfunc
-.endif // !qpel_bi
-
-function ff_hevc_put_hevc_\type\()_h8_8_neon, export=1
-        load_filter     mx
-.ifc \type, qpel_bi
-        mov             x16, #(HEVC_MAX_PB_SIZE << 2) // src2bstridel
-        add             x15, x4, #(HEVC_MAX_PB_SIZE << 1) // src2b
-.endif
-        sub             src, src, #3
-        mov             mx, x30
-.ifc \type, qpel
-        mov             dststride, #(HEVC_MAX_PB_SIZE << 1)
-        lsl             x13, srcstride, #1 // srcstridel
-        mov             x14, #(HEVC_MAX_PB_SIZE << 2)
-.else
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-.endif
-1:
-        add             x10, dst, dststride // dstb
-        add             x12, src, srcstride // srcb
-0:      ld1             {v16.8b, v17.8b}, [src], x13
-        ld1             {v18.8b, v19.8b}, [x12], x13
-.ifc \type, qpel_bi
-        ld1             {v25.8h}, [ x4], x16
-        ld1             {v26.8h}, [x15], x16
-.endif
-
-        bl              ff_hevc_put_hevc_h8_8_neon
-        subs            heightw, heightw, #2
-
-.ifc \type, qpel
-        st1             {v23.8h}, [dst], x14
-        st1             {v24.8h}, [x10], x14
-.else
-        post_h_2reg     \type, .8h, v23, v24, v25, v26
-        st1             {v23.8b}, [dst], x14
-        st1             {v24.8b}, [x10], x14
-.endif
-        b.gt            0b // double line
-        ret             mx
-endfunc
-
-.ifc \type, qpel
 function ff_hevc_put_hevc_h16_8_neon, export=0
         uxtl            v17.8h,  v17.8b
         uxtl            v18.8h,  v18.8b
-
         uxtl            v20.8h,  v20.8b
         uxtl            v21.8h,  v21.8b
-
         mul             v26.8h,  v16.8h, v0.h[0]
         mul             v27.8h,  v17.8h, v0.h[0]
         mul             v28.8h,  v19.8h, v0.h[0]
@@ -512,13 +323,10 @@ function ff_hevc_put_hevc_h16_8_neon, export=0
 .irpc i, 1234567
         ext             v22.16b, v16.16b, v17.16b, #(2*\i)
         ext             v23.16b, v17.16b, v18.16b, #(2*\i)
-
         ext             v24.16b, v19.16b, v20.16b, #(2*\i)
         ext             v25.16b, v20.16b, v21.16b, #(2*\i)
-
         mla             v26.8h,  v22.8h, v0.h[\i]
         mla             v27.8h,  v23.8h, v0.h[\i]
-
         mla             v28.8h,  v24.8h, v0.h[\i]
         mla             v29.8h,  v25.8h, v0.h[\i]
 .endr
@@ -526,417 +334,154 @@ function ff_hevc_put_hevc_h16_8_neon, export=0
 endfunc
 .endif
 
-function ff_hevc_put_hevc_\type\()_h12_8_neon, export=1
-        load_filter     mx
-        sxtw            height, heightw
-.ifc \type, qpel_bi
-        ldrh            w8, [sp] // width
-        mov             x16, #(HEVC_MAX_PB_SIZE << 2) // src2bstridel
-        lsl             x17, height, #7 // src2b reset (height * (HEVC_MAX_PB_SIZE << 1))
-        add             x15, x4, #(HEVC_MAX_PB_SIZE << 1) // src2b
-.endif
+function ff_vvc_put_\type\()_h4_8_neon, export=1
+        vvc_load_filter mx
         sub             src, src, #3
         mov             mx, x30
 .ifc \type, qpel
-        mov             dststride, #(HEVC_MAX_PB_SIZE << 1)
-        lsl             x13, srcstride, #1 // srcstridel
-        mov             x14, #((HEVC_MAX_PB_SIZE << 2) - 16)
+        mov             dststride, #(VVC_MAX_PB_SIZE << 1)
+        lsl             x13, srcstride, #1
+        mov             x14, #(VVC_MAX_PB_SIZE << 2)
 .else
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-        sub             x14, x14, #8
+        lsl             x14, dststride, #1
+        lsl             x13, srcstride, #1
 .endif
-        add             x10, dst, dststride // dstb
-        add             x12, src, srcstride // srcb
-0:      mov             x9, height
-1:      ld1             {v16.8b-v18.8b}, [src], x13
-        ld1             {v19.8b-v21.8b}, [x12], x13
-
-        uxtl            v16.8h,  v16.8b
-        uxtl            v19.8h,  v19.8b
-        bl              ff_hevc_put_hevc_h16_8_neon
-        subs            x9, x9, #2
-
+        add             x10, dst, dststride
+        add             x12, src, srcstride
+0:      ld1             {v16.8b, v17.8b}, [src], x13
+        ld1             {v18.8b, v19.8b}, [x12], x13
+        bl              ff_hevc_put_hevc_h4_8_neon
+        subs            heightw, heightw, #2
 .ifc \type, qpel
-        st1             {v26.8h}, [dst], #16
-        st1             {v28.8h}, [x10], #16
-        st1             {v27.4h}, [dst], x14
-        st1             {v29.4h}, [x10], x14
+        st1             {v23.4h}, [dst], x14
+        st1             {v24.4h}, [x10], x14
 .else
-.ifc \type, qpel_bi
-        ld1             {v16.8h, v17.8h}, [ x4], x16
-        ld1             {v18.8h, v19.8h}, [x15], x16
-.endif
-        post_h_4reg     \type, v26, v27, v28, v29, v16, v17, v18, v19
-        st1             {v26.8b},   [dst], #8
-        st1             {v28.8b},   [x10], #8
-        st1             {v27.s}[0], [dst], x14
-        st1             {v29.s}[0], [x10], x14
-.endif
-        b.gt            1b // double line
-        subs            width, width, #12
-        // reset src
-        msub            src, srcstride, height, src
-        msub            x12, srcstride, height, x12
-        // reset dst
-        msub            dst, dststride, height, dst
-        msub            x10, dststride, height, x10
-.ifc \type, qpel_bi
-        // reset xsrc
-        sub             x4,  x4,  x17
-        sub             x15, x15, x17
-        add             x4,  x4,  #24
-        add             x15, x15, #24
-.endif
-        add             src, src, #12
-        add             x12, x12, #12
-.ifc \type, qpel
-        add             dst, dst, #24
-        add             x10, x10, #24
-.else
-        add             dst, dst, #12
-        add             x10, x10, #12
+        sqrshrun        v23.8b, v23.8h, #6
+        sqrshrun        v24.8b, v24.8h, #6
+        st1             {v23.s}[0], [dst], x14
+        st1             {v24.s}[0], [x10], x14
 .endif
         b.gt            0b
         ret             mx
 endfunc
 
-.ifc \type, qpel
-// VVC qpel h16: self-contained int16-domain implementation
-function ff_vvc_put_qpel_h16_8_neon, export=1
+function ff_vvc_put_\type\()_h8_8_neon, export=1
         vvc_load_filter mx
-        sxtw            height, heightw
         sub             src, src, #3
         mov             mx, x30
+.ifc \type, qpel
         mov             dststride, #(VVC_MAX_PB_SIZE << 1)
-        lsl             x13, srcstride, #1 // srcstridel
+        lsl             x13, srcstride, #1
         mov             x14, #(VVC_MAX_PB_SIZE << 2)
-        add             x10, dst, dststride // dstb
-        add             x12, src, srcstride // srcb
-1:      ld1             {v16.8b-v18.8b}, [src], x13
-        ld1             {v19.8b-v21.8b}, [x12], x13
-        uxtl            v16.8h,  v16.8b
-        uxtl            v19.8h,  v19.8b
-        bl              ff_hevc_put_hevc_h16_8_neon
-        subs            height, height, #2
-        st1             {v26.8h, v27.8h}, [dst], x14
-        st1             {v28.8h, v29.8h}, [x10], x14
-        b.gt            1b // double line
-        ret             mx
-endfunc
-
-// HEVC qpel h16: byte-domain widening multiply
-function ff_hevc_put_hevc_qpel_h16_8_neon, export=1
-        load_qpel_filterb mx, x15
-        sxtw            height, heightw
-        sub             src, src, #3
-        mov             dststride, #(HEVC_MAX_PB_SIZE << 1)
-1:
-        ld1             {v16.16b, v17.16b}, [src], srcstride
-        ext             v18.16b, v16.16b, v17.16b, #1
-        ext             v19.16b, v16.16b, v17.16b, #2
-        ext             v20.16b, v16.16b, v17.16b, #3
-        ext             v21.16b, v16.16b, v17.16b, #4
-        ext             v22.16b, v16.16b, v17.16b, #5
-        ext             v23.16b, v16.16b, v17.16b, #6
-        ext             v24.16b, v16.16b, v17.16b, #7
-        calc_qpelb      v26, v16, v18, v19, v20, v21, v22, v23, v24
-        calc_qpelb2     v27, v16, v18, v19, v20, v21, v22, v23, v24
-        stp             q26, q27, [dst]
-        add             dst, dst, dststride
-        subs            height, height, #1
-        b.gt            1b
-        ret
-endfunc
-
-.endif // qpel-only h16 functions
-
-// h24: process 24 pixels per row as 16 + 8, reusing h16 subroutine.
-function ff_hevc_put_hevc_\type\()_h24_8_neon, export=1
-        load_filter     mx
-        sxtw            height, heightw
-.ifc \type, qpel_bi
-        ldrh            w8, [sp] // width
-        mov             x16, #(HEVC_MAX_PB_SIZE << 2) // src2bstridel
-        lsl             x17, height, #7 // src2b reset
-        add             x15, x4, #(HEVC_MAX_PB_SIZE << 1) // src2b
-.endif
-        sub             src, src, #3
-.ifnc \type, qpel
-        mov             mx, x30
-.endif
-.ifc \type, qpel
-        mov             dststride, #(HEVC_MAX_PB_SIZE << 1)
-        lsl             x13, srcstride, #1 // srcstridel
-        mov             x14, #((HEVC_MAX_PB_SIZE << 2) - 32)
 .else
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-        sub             x14, x14, #16
+        lsl             x14, dststride, #1
+        lsl             x13, srcstride, #1
 .endif
-        add             x10, dst, dststride // dstb
-        add             x12, src, srcstride // srcb
-0:
-.ifc \type, qpel
-        // Preserve filter index (mx) and lr so h16 gets correct mx; ret uses lr
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x4, x30, [sp, #-16]!
-        ldr             x4, [sp]
-.endif
-        // Load 32 bytes for row1 and row2 (need 24+7=31)
-        ld1             {v16.8b-v18.8b}, [src], x13
-        ld1             {v19.8b-v21.8b}, [x12], x13
-
-        uxtl            v16.8h, v16.8b
-        uxtl            v19.8h, v19.8b
-        bl              ff_hevc_put_hevc_h16_8_neon
-        subs            heightw, heightw, #2
-
-.ifc \type, qpel
-        st1             {v26.8h, v27.8h}, [dst], #32
-        st1             {v28.8h, v29.8h}, [x10], #32
-.else
-.ifc \type, qpel_bi
-        ld1             {v16.8h, v17.8h}, [ x4], x16
-        ld1             {v18.8h, v19.8h}, [x15], x16
-.endif
-        post_h_4reg     \type, v26, v27, v28, v29, v16, v17, v18, v19
-        st1             {v26.8b, v27.8b}, [dst], #16
-        st1             {v28.8b, v29.8b}, [x10], #16
-.endif
-        // Reload for second half (8 pixels at offset +16)
-        sub             src, src, x13
-        sub             x12, x12, x13
-        add             src, src, #16
-        add             x12, x12, #16
-        ld1             {v16.8b, v17.8b}, [src], x13
+        add             x10, dst, dststride
+        add             x12, src, srcstride
+0:      ld1             {v16.8b, v17.8b}, [src], x13
         ld1             {v18.8b, v19.8b}, [x12], x13
         bl              ff_hevc_put_hevc_h8_8_neon
-
+        subs            heightw, heightw, #2
 .ifc \type, qpel
         st1             {v23.8h}, [dst], x14
         st1             {v24.8h}, [x10], x14
 .else
-.ifc \type, qpel_bi
-        ld1             {v25.8h}, [ x4], x16
-        ld1             {v26.8h}, [x15], x16
-        sub             x4,  x4,  #48
-        sub             x15, x15, #48
-.endif
-        post_h_2reg     \type, .8h, v23, v24, v25, v26
+        sqrshrun        v23.8b, v23.8h, #6
+        sqrshrun        v24.8b, v24.8h, #6
         st1             {v23.8b}, [dst], x14
         st1             {v24.8b}, [x10], x14
 .endif
-        // Reset src pointers back (undo +16 offset)
-        sub             src, src, #16
-        sub             x12, x12, #16
-.ifc \type, qpel
-        ldp             x4, x30, [sp], #16
-        AARCH64_VALIDATE_LINK_REGISTER
-.endif
         b.gt            0b
-.ifc \type, qpel
-        ret
-.else
         ret             mx
-.endif
 endfunc
 
-.ifnc \type, qpel // qpel h16 already defined above; only emit for qpel_uni/qpel_bi
-.ifnc \type, qpel_bi
 function ff_vvc_put_\type\()_h16_8_neon, export=1
         vvc_load_filter mx
         sxtw            height, heightw
         sub             src, src, #3
         mov             mx, x30
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-        b               0f
-endfunc
-.endif // !qpel_bi
-
-function ff_hevc_put_hevc_\type\()_h16_8_neon, export=1
-        load_filter     mx
-        sxtw            height, heightw
-        mov             mx, x30
-.ifc \type, qpel_bi
-        ldrh            w8, [sp] // width
-        mov             x16, #(HEVC_MAX_PB_SIZE << 2) // src2bstridel
-        add             x15, x4, #(HEVC_MAX_PB_SIZE << 1) // src2b
+.ifc \type, qpel
+        mov             dststride, #(VVC_MAX_PB_SIZE << 1)
+        lsl             x13, srcstride, #1
+        mov             x14, #(VVC_MAX_PB_SIZE << 2)
+.else
+        lsl             x14, dststride, #1
+        lsl             x13, srcstride, #1
 .endif
-        sub             src, src, #3
-        mov             mx, x30
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-0:
-        add             x10, dst, dststride // dstb
-        add             x12, src, srcstride // srcb
-
+        add             x10, dst, dststride
+        add             x12, src, srcstride
 1:      ld1             {v16.8b-v18.8b}, [src], x13
         ld1             {v19.8b-v21.8b}, [x12], x13
-
         uxtl            v16.8h,  v16.8b
         uxtl            v19.8h,  v19.8b
         bl              ff_hevc_put_hevc_h16_8_neon
         subs            height, height, #2
-
-.ifc \type, qpel_bi
-        ld1             {v16.8h, v17.8h}, [ x4], x16
-        ld1             {v18.8h, v19.8h}, [x15], x16
-.endif
-        post_h_4reg     \type, v26, v27, v28, v29, v16, v17, v18, v19
-        st1             {v26.8b, v27.8b}, [dst], x14
-        st1             {v28.8b, v29.8b}, [x10], x14
-        b.gt            1b // double line
-        ret             mx
-endfunc
-.endif // !qpel
-
 .ifc \type, qpel
-// VVC qpel h32: self-contained int16-domain implementation
-function ff_vvc_put_qpel_h32_8_neon, export=1
-        vvc_load_filter mx
-        sxtw            height, heightw
-        mov             mx, x30
-        sub             src, src, #3
-        mov             dststride, #(VVC_MAX_PB_SIZE << 1)
-        lsl             x13, srcstride, #1 // srcstridel
-        mov             x14, #(VVC_MAX_PB_SIZE << 2)
-        sub             x14, x14, width, uxtw #1
-        sub             x13, x13, width, uxtw
-        sub             x13, x13, #8
-        add             x10, dst, dststride // dstb
-        add             x12, src, srcstride // srcb
-0:      mov             w9, width
-        ld1             {v16.8b}, [src], #8
-        ld1             {v19.8b}, [x12], #8
-        uxtl            v16.8h, v16.8b
-        uxtl            v19.8h, v19.8b
-1:
-        ld1             {v17.8b-v18.8b}, [src], #16
-        ld1             {v20.8b-v21.8b}, [x12], #16
-        bl              ff_hevc_put_hevc_h16_8_neon
-        subs            w9, w9, #16
-        mov             v16.16b, v18.16b
-        mov             v19.16b, v21.16b
-        st1             {v26.8h, v27.8h}, [dst], #32
-        st1             {v28.8h, v29.8h}, [x10], #32
-        b.gt            1b // double line
-        subs            height, height, #2
-        add             src, src, x13
-        add             x12, x12, x13
-        add             dst, dst, x14
-        add             x10, x10, x14
-        b.gt            0b
+        st1             {v26.8h, v27.8h}, [dst], x14
+        st1             {v28.8h, v29.8h}, [x10], x14
+.else
+        sqrshrun        v26.8b,  v26.8h, #6
+        sqrshrun2       v26.16b, v27.8h, #6
+        sqrshrun        v28.8b,  v28.8h, #6
+        sqrshrun2       v28.16b, v29.8h, #6
+        st1             {v26.16b}, [dst], x14
+        st1             {v28.16b}, [x10], x14
+.endif
+        b.gt            1b
         ret             mx
 endfunc
 
-// HEVC qpel h32: byte-domain widening multiply with width loop
-function ff_hevc_put_hevc_qpel_h32_8_neon, export=1
-        load_qpel_filterb mx, x15
-        sxtw            height, heightw
-        sub             src, src, #3
-        mov             dststride, #(HEVC_MAX_PB_SIZE << 1)
-        sub             x13, dststride, width, uxtw #1 // stride adjustment
-0:
-        mov             w9, width
-        mov             x10, src
-        mov             x11, dst
-1:
-        ld1             {v16.16b, v17.16b}, [x10]
-        add             x10, x10, #16
-        ext             v18.16b, v16.16b, v17.16b, #1
-        ext             v19.16b, v16.16b, v17.16b, #2
-        ext             v20.16b, v16.16b, v17.16b, #3
-        ext             v21.16b, v16.16b, v17.16b, #4
-        ext             v22.16b, v16.16b, v17.16b, #5
-        ext             v23.16b, v16.16b, v17.16b, #6
-        ext             v24.16b, v16.16b, v17.16b, #7
-        calc_qpelb      v26, v16, v18, v19, v20, v21, v22, v23, v24
-        calc_qpelb2     v27, v16, v18, v19, v20, v21, v22, v23, v24
-        stp             q26, q27, [x11], #32
-        subs            w9, w9, #16
-        b.gt            1b
-        add             src, src, srcstride
-        add             dst, dst, x13
-        add             dst, dst, width, uxtw #1
-        subs            height, height, #1
-        b.gt            0b
-        ret
-endfunc
-
-.else // qpel_uni, qpel_bi
-
-.ifnc \type, qpel_bi
 function ff_vvc_put_\type\()_h32_8_neon, export=1
         vvc_load_filter mx
         sxtw            height, heightw
         sub             src, src, #3
         mov             mx, x30
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
+.ifc \type, qpel
+        mov             dststride, #(VVC_MAX_PB_SIZE << 1)
+        lsl             x13, srcstride, #1
+        mov             x14, #(VVC_MAX_PB_SIZE << 2)
+        sub             x14, x14, width, uxtw #1
+.else
+        lsl             x14, dststride, #1
+        lsl             x13, srcstride, #1
         sub             x14, x14, width, uxtw
-        b               1f
-endfunc
-.endif // !qpel_bi
-
-function ff_hevc_put_hevc_\type\()_h32_8_neon, export=1
-        load_filter     mx
-        sxtw            height, heightw
-        mov             mx, x30
-.ifc \type, qpel_bi
-        ldrh            w8, [sp] // width
-        mov             x16, #(HEVC_MAX_PB_SIZE << 2) // src2bstridel
-        lsl             x17, x5, #7 // src2b reset
-        add             x15, x4, #(HEVC_MAX_PB_SIZE << 1) // src2b
-        sub             x16, x16, width, uxtw #1
 .endif
-        sub             src, src, #3
-        mov             mx, x30
-        lsl             x14, dststride, #1 // dststridel
-        lsl             x13, srcstride, #1 // srcstridel
-        sub             x14, x14, width, uxtw
-1:
         sub             x13, x13, width, uxtw
         sub             x13, x13, #8
-        add             x10, dst, dststride // dstb
-        add             x12, src, srcstride // srcb
+        add             x10, dst, dststride
+        add             x12, src, srcstride
 0:      mov             w9, width
         ld1             {v16.8b}, [src], #8
         ld1             {v19.8b}, [x12], #8
         uxtl            v16.8h, v16.8b
         uxtl            v19.8h, v19.8b
-1:
-        ld1             {v17.8b-v18.8b}, [src], #16
+1:      ld1             {v17.8b-v18.8b}, [src], #16
         ld1             {v20.8b-v21.8b}, [x12], #16
-
         bl              ff_hevc_put_hevc_h16_8_neon
         subs            w9, w9, #16
-
         mov             v16.16b, v18.16b
         mov             v19.16b, v21.16b
-.ifc \type, qpel_bi
-        ld1             {v20.8h, v21.8h}, [ x4], #32
-        ld1             {v22.8h, v23.8h}, [x15], #32
+.ifc \type, qpel
+        st1             {v26.8h, v27.8h}, [dst], #32
+        st1             {v28.8h, v29.8h}, [x10], #32
+.else
+        sqrshrun        v26.8b,  v26.8h, #6
+        sqrshrun2       v26.16b, v27.8h, #6
+        sqrshrun        v28.8b,  v28.8h, #6
+        sqrshrun2       v28.16b, v29.8h, #6
+        st1             {v26.16b}, [dst], #16
+        st1             {v28.16b}, [x10], #16
 .endif
-        post_h_4reg     \type, v26, v27, v28, v29, v20, v21, v22, v23
-        st1             {v26.8b, v27.8b}, [dst], #16
-        st1             {v28.8b, v29.8b}, [x10], #16
-        b.gt            1b // double line
+        b.gt            1b
         subs            height, height, #2
         add             src, src, x13
         add             x12, x12, x13
         add             dst, dst, x14
         add             x10, x10, x14
-.ifc \type, qpel_bi
-        add             x4,  x4,  x16
-        add             x15, x15, x16
-.endif
         b.gt            0b
         ret             mx
 endfunc
-
-.endif // qpel vs qpel_uni/qpel_bi
 
 .unreq height
 .unreq heightw
@@ -948,9 +493,324 @@ endfunc
 .unreq mx
 .endm
 
-put_hevc qpel
-put_hevc qpel_uni
-put_hevc qpel_bi
+vvc_put_qpel_h qpel
+vvc_put_qpel_h qpel_uni
+
+// =============================================================================
+// HEVC Byte-Domain NEON 1D Horizontal QPEL (put, uni, bi — ALL widths 4..64)
+// =============================================================================
+
+.macro qpel_b_chunk8 d_lo, s0, s1
+        ext             v18.16b, \s0\().16b, \s1\().16b, #1
+        ext             v19.16b, \s0\().16b, \s1\().16b, #2
+        ext             v20.16b, \s0\().16b, \s1\().16b, #3
+        ext             v21.16b, \s0\().16b, \s1\().16b, #4
+        ext             v22.16b, \s0\().16b, \s1\().16b, #5
+        ext             v23.16b, \s0\().16b, \s1\().16b, #6
+        ext             v24.16b, \s0\().16b, \s1\().16b, #7
+        calc_qpelb      \d_lo, \s0, v18, v19, v20, v21, v22, v23, v24
+.endm
+
+.macro qpel_b_chunk16 d_lo, d_hi, s0, s1
+        ext             v18.16b, \s0\().16b, \s1\().16b, #1
+        ext             v19.16b, \s0\().16b, \s1\().16b, #2
+        ext             v20.16b, \s0\().16b, \s1\().16b, #3
+        ext             v21.16b, \s0\().16b, \s1\().16b, #4
+        ext             v22.16b, \s0\().16b, \s1\().16b, #5
+        ext             v23.16b, \s0\().16b, \s1\().16b, #6
+        ext             v24.16b, \s0\().16b, \s1\().16b, #7
+        calc_qpelb      \d_lo, \s0, v18, v19, v20, v21, v22, v23, v24
+        calc_qpelb2     \d_hi, \s0, v18, v19, v20, v21, v22, v23, v24
+.endm
+
+.macro qpel_h_store16 mode, doff, s2off=0
+  .ifc \mode, put
+        stp             q25, q26, [x0, #\doff]
+  .endif
+  .ifc \mode, uni
+        sqrshrun        v25.8b,  v25.8h, #6
+        sqrshrun2       v25.16b, v26.8h, #6
+        str             q25, [x0, #\doff]
+  .endif
+  .ifc \mode, bi
+        ldp             q27, q28, [x4, #\s2off]
+        sqadd           v25.8h, v25.8h, v27.8h
+        sqadd           v26.8h, v26.8h, v28.8h
+        sqrshrun        v25.8b,  v25.8h, #7
+        sqrshrun2       v25.16b, v26.8h, #7
+        str             q25, [x0, #\doff]
+  .endif
+.endm
+
+.macro emit_hevc_qpel_h_neon mode, fn_prefix
+.macro _qh_setup_\mode
+  .ifc \mode, put
+        load_qpel_filterb x4, x15
+        mov             w5, w3
+        mov             x3, x2
+        sub             x2, x1, #3
+        mov             x1, #(HEVC_MAX_PB_SIZE * 2)
+  .endif
+  .ifc \mode, uni
+        load_qpel_filterb x5, x15
+        mov             w5, w4
+        sub             x2, x2, #3
+  .endif
+  .ifc \mode, bi
+        load_qpel_filterb x6, x15
+        sub             x2, x2, #3
+        mov             x10, #(HEVC_MAX_PB_SIZE * 2)
+  .endif
+.endm
+
+function \fn_prefix\()4_8_neon, export=1
+        _qh_setup_\mode
+1:      ldr             q16, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk8   v25, v16, v16
+  .ifc \mode, put
+        str             d25, [x0]
+  .endif
+  .ifc \mode, uni
+        sqrshrun        v25.8b, v25.8h, #6
+        str             s25, [x0]
+  .endif
+  .ifc \mode, bi
+        ldr             d27, [x4]
+        add             x4, x4, x10
+        sqadd           v25.4h, v25.4h, v27.4h
+        sqrshrun        v25.8b, v25.8h, #7
+        str             s25, [x0]
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        ret
+endfunc
+
+function \fn_prefix\()6_8_neon, export=1
+        _qh_setup_\mode
+1:      ldr             q16, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk8   v25, v16, v16
+  .ifc \mode, put
+        str             d25, [x0]
+        add             x9, x0, #8
+        st1             {v25.s}[2], [x9]
+  .endif
+  .ifc \mode, uni
+        sqrshrun        v25.8b, v25.8h, #6
+        str             s25, [x0]
+        add             x9, x0, #4
+        st1             {v25.h}[2], [x9]
+  .endif
+  .ifc \mode, bi
+        ldr             q27, [x4]
+        add             x4, x4, x10
+        sqadd           v25.8h, v25.8h, v27.8h
+        sqrshrun        v25.8b, v25.8h, #7
+        str             s25, [x0]
+        add             x9, x0, #4
+        st1             {v25.h}[2], [x9]
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        ret
+endfunc
+
+function \fn_prefix\()8_8_neon, export=1
+        _qh_setup_\mode
+1:      ldr             q16, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk8   v25, v16, v16
+  .ifc \mode, put
+        str             q25, [x0]
+  .endif
+  .ifc \mode, uni
+        sqrshrun        v25.8b, v25.8h, #6
+        str             d25, [x0]
+  .endif
+  .ifc \mode, bi
+        ldr             q27, [x4]
+        add             x4, x4, x10
+        sqadd           v25.8h, v25.8h, v27.8h
+        sqrshrun        v25.8b, v25.8h, #7
+        str             d25, [x0]
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        ret
+endfunc
+
+function \fn_prefix\()12_8_neon, export=1
+        _qh_setup_\mode
+1:      ldr             q16, [x2]
+        ldr             s17, [x2, #16]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+  .ifc \mode, put
+        str             q25, [x0]
+        str             d26, [x0, #16]
+  .endif
+  .ifc \mode, uni
+        sqrshrun        v25.8b, v25.8h, #6
+        sqrshrun        v26.8b, v26.8h, #6
+        str             d25, [x0]
+        str             s26, [x0, #8]
+  .endif
+  .ifc \mode, bi
+        ldr             q27, [x4]
+        ldr             d28, [x4, #16]
+        add             x4, x4, x10
+        sqadd           v25.8h, v25.8h, v27.8h
+        sqadd           v26.4h, v26.4h, v28.4h
+        sqrshrun        v25.8b, v25.8h, #7
+        sqrshrun        v26.8b, v26.8h, #7
+        str             d25, [x0]
+        str             s26, [x0, #8]
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        ret
+endfunc
+
+function \fn_prefix\()16_8_neon, export=1
+        _qh_setup_\mode
+1:      ldr             q16, [x2]
+        ldr             d17, [x2, #16]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_h_store16  \mode, 0, 0
+  .ifc \mode, bi
+        add             x4, x4, x10
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        ret
+endfunc
+
+function \fn_prefix\()24_8_neon, export=1
+        _qh_setup_\mode
+1:      ldp             q16, q17, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_h_store16  \mode, 0, 0
+        qpel_b_chunk8   v25, v17, v17
+  .ifc \mode, put
+        str             q25, [x0, #32]
+  .endif
+  .ifc \mode, uni
+        sqrshrun        v25.8b, v25.8h, #6
+        str             d25, [x0, #16]
+  .endif
+  .ifc \mode, bi
+        ldr             q27, [x4, #32]
+        add             x4, x4, x10
+        sqadd           v25.8h, v25.8h, v27.8h
+        sqrshrun        v25.8b, v25.8h, #7
+        str             d25, [x0, #16]
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        ret
+endfunc
+
+function \fn_prefix\()32_8_neon, export=1
+        _qh_setup_\mode
+1:      ldp             q16, q17, [x2]
+        ldr             d29, [x2, #32]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_h_store16  \mode, 0, 0
+        qpel_b_chunk16  v25, v26, v17, v29
+  .ifc \mode, put
+        qpel_h_store16  \mode, 32, 0
+  .else
+        qpel_h_store16  \mode, 16, 32
+  .endif
+  .ifc \mode, bi
+        add             x4, x4, x10
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        ret
+endfunc
+
+function \fn_prefix\()48_8_neon, export=1
+        _qh_setup_\mode
+1:      ldp             q16, q17, [x2]
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_h_store16  \mode, 0, 0
+        ldr             q16, [x2, #32]
+        qpel_b_chunk16  v25, v26, v17, v16
+  .ifc \mode, put
+        qpel_h_store16  \mode, 32, 0
+  .else
+        qpel_h_store16  \mode, 16, 32
+  .endif
+        ldr             d17, [x2, #48]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+  .ifc \mode, put
+        qpel_h_store16  \mode, 64, 0
+  .else
+        qpel_h_store16  \mode, 32, 64
+  .endif
+  .ifc \mode, bi
+        add             x4, x4, x10
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        ret
+endfunc
+
+function \fn_prefix\()64_8_neon, export=1
+        _qh_setup_\mode
+1:      ldp             q16, q17, [x2]
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_h_store16  \mode, 0, 0
+        ldr             q16, [x2, #32]
+        qpel_b_chunk16  v25, v26, v17, v16
+  .ifc \mode, put
+        qpel_h_store16  \mode, 32, 0
+  .else
+        qpel_h_store16  \mode, 16, 32
+  .endif
+        ldr             q17, [x2, #48]
+        qpel_b_chunk16  v25, v26, v16, v17
+  .ifc \mode, put
+        qpel_h_store16  \mode, 64, 0
+  .else
+        qpel_h_store16  \mode, 32, 64
+  .endif
+        ldr             d16, [x2, #64]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v17, v16
+  .ifc \mode, put
+        qpel_h_store16  \mode, 96, 0
+  .else
+        qpel_h_store16  \mode, 48, 96
+  .endif
+  .ifc \mode, bi
+        add             x4, x4, x10
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        ret
+endfunc
+.endm
+
+emit_hevc_qpel_h_neon put, ff_hevc_put_hevc_qpel_h
+emit_hevc_qpel_h_neon uni, ff_hevc_put_hevc_qpel_uni_h
+emit_hevc_qpel_h_neon bi,  ff_hevc_put_hevc_qpel_bi_h
 
 .macro qpel_v4_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
         ld1             {\tmp\().s}[0], [x1], x2
@@ -3113,2975 +2973,2058 @@ function ff_hevc_put_hevc_qpel_uni_w_v48_8_neon, export=1
         ret
 endfunc
 
-.macro qpel_uni_hv4_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().4h}, [sp], x9
-        calc_qpelh      v1, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqrshrn, #12
-        sqxtun          v1.8b, v1.8h
-        subs            w4, w4, #1
-        st1             {v1.s}[0], [x0], x1
-.endm
-
-function hevc_put_hevc_qpel_uni_hv4_8_end_neon
-        mov             x9, #(HEVC_MAX_PB_SIZE * 2)
-        load_qpel_filterh x6, x5
-        ldr             d16, [sp]
-        ldr             d17, [sp, x9]
-        add             sp, sp, x9, lsl #1
-        ldr             d18, [sp]
-        ldr             d19, [sp, x9]
-        add             sp, sp, x9, lsl #1
-        ldr             d20, [sp]
-        ldr             d21, [sp, x9]
-        add             sp, sp, x9, lsl #1
-        ldr             d22, [sp]
-        add             sp, sp, x9
-1:      calc_all qpel_uni_hv4_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_uni_hv6_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().8h}, [sp], x9
-        calc_qpelh      v1, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqrshrn, #12
-        calc_qpelh2     v1, v2, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqrshrn2, #12
-        sqxtun          v1.8b, v1.8h
-        st1             {v1.s}[0], [x0], #4
-        subs            w4, w4, #1
-        st1             {v1.h}[2], [x0], x1
-.endm
-
-function hevc_put_hevc_qpel_uni_hv6_8_end_neon
-        mov             x9, #(HEVC_MAX_PB_SIZE * 2)
-        load_qpel_filterh x6, x5
-        sub             x1, x1, #4
-        ldr             q16, [sp]
-        ldr             q17, [sp, x9]
-        add             sp, sp, x9, lsl #1
-        ldr             q18, [sp]
-        ldr             q19, [sp, x9]
-        add             sp, sp, x9, lsl #1
-        ldr             q20, [sp]
-        ldr             q21, [sp, x9]
-        add             sp, sp, x9, lsl #1
-        ldr             q22, [sp]
-        add             sp, sp, x9
-1:      calc_all qpel_uni_hv6_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_uni_hv8_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().8h}, [sp], x9
-        calc_qpelh      v1, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqrshrn, #12
-        calc_qpelh2     v1, v2, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqrshrn2, #12
-        sqxtun          v1.8b, v1.8h
-        subs            w4, w4, #1
-        st1             {v1.8b}, [x0], x1
-.endm
-
-function hevc_put_hevc_qpel_uni_hv8_8_end_neon
-        mov             x9, #(HEVC_MAX_PB_SIZE * 2)
-        load_qpel_filterh x6, x5
-        ldr             q16, [sp]
-        ldr             q17, [sp, x9]
-        add             sp, sp, x9, lsl #1
-        ldr             q18, [sp]
-        ldr             q19, [sp, x9]
-        add             sp, sp, x9, lsl #1
-        ldr             q20, [sp]
-        ldr             q21, [sp, x9]
-        add             sp, sp, x9, lsl #1
-        ldr             q22, [sp]
-        add             sp, sp, x9
-1:      calc_all qpel_uni_hv8_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_uni_hv12_end_step tmp0, tmp1, src0, src1, src2, src3, src4, src5, src6, src7, src8, src9, src10, src11, src12, src13, src14, src15
-        ld1             {\tmp0\().8h, \tmp1\().8h}, [sp], x9
-        calc_qpelh      v1,     \src0,  \src1, \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sqrshrn, #12
-        calc_qpelh2     v1, v2, \src0, \src1,  \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sqrshrn2, #12
-        calc_qpelh      v2,     \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sqrshrn, #12
-        sqxtun          v1.8b, v1.8h
-        sqxtun2         v1.16b, v2.8h
-        st1             {v1.8b}, [x0], #8
-        subs            w4, w4, #1
-        st1             {v1.s}[2], [x0], x1
-.endm
-
-function hevc_put_hevc_qpel_uni_hv12_8_end_neon
-        mov             x9, #(HEVC_MAX_PB_SIZE * 2)
-        load_qpel_filterh x6, x5
-        sub             x1, x1, #8
-        ld1             {v16.8h, v17.8h}, [sp], x9
-        ld1             {v18.8h, v19.8h}, [sp], x9
-        ld1             {v20.8h, v21.8h}, [sp], x9
-        ld1             {v22.8h, v23.8h}, [sp], x9
-        ld1             {v24.8h, v25.8h}, [sp], x9
-        ld1             {v26.8h, v27.8h}, [sp], x9
-        ld1             {v28.8h, v29.8h}, [sp], x9
-1:      calc_all2 qpel_uni_hv12_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_uni_hv16_end_step tmp0, tmp1, src0, src1, src2, src3, src4, src5, src6, src7, src8, src9, src10, src11, src12, src13, src14, src15
-        ld1             {\tmp0\().8h, \tmp1\().8h}, [x8], x9
-        calc_qpelh      v1,     \src0, \src1, \src2,  \src3,  \src4,  \src5,  \src6,  \src7,  sqrshrn,  #12
-        calc_qpelh2     v1, v2, \src0, \src1, \src2,  \src3,  \src4,  \src5,  \src6,  \src7,  sqrshrn2, #12
-        calc_qpelh      v2,     \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sqrshrn,  #12
-        calc_qpelh2     v2, v3, \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sqrshrn2, #12
-        sqxtun          v1.8b, v1.8h
-        subs            x11, x11, #1
-        sqxtun2         v1.16b, v2.8h
-        st1             {v1.16b}, [x10], x1
-.endm
-
-function hevc_put_hevc_qpel_uni_hv16_8_end_neon
-        mov             x9, #(HEVC_MAX_PB_SIZE * 2)
-        load_qpel_filterh x6, x5
-        sub             w12, w9, w7, lsl #1
-0:      mov             x8, sp          // src
-        ld1             {v16.8h, v17.8h}, [x8], x9
-        mov             w11, w4         // height
-        ld1             {v18.8h, v19.8h}, [x8], x9
-        mov             x10, x0         // dst
-        ld1             {v20.8h, v21.8h}, [x8], x9
-        ld1             {v22.8h, v23.8h}, [x8], x9
-        ld1             {v24.8h, v25.8h}, [x8], x9
-        ld1             {v26.8h, v27.8h}, [x8], x9
-        ld1             {v28.8h, v29.8h}, [x8], x9
-1:      calc_all2 qpel_uni_hv16_end_step
-2:      add             x0, x0, #16
-        add             sp, sp, #32
-        subs            w7, w7, #16
-        b.ne            0b
-        mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_uni_hv suffix
-function ff_hevc_put_hevc_qpel_uni_hv4_8_\suffix, export=1
-        add             w10, w4, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x30, x14,[sp, #-48]!
-        stp             x4, x6, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        add             x0, sp, #48
-        mov             x2, x3
-        add             x3, x4, #7
-        mov             x4, x5
-        bl              X(ff_hevc_put_hevc_qpel_h4_8_\suffix)
-        ldp             x4, x6, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldp             x30, x14, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_uni_hv4_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_hv6_8_\suffix, export=1
-        add             w10, w4, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x30, x14,[sp, #-48]!
-        stp             x4, x6, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        add             x0, sp, #48
-        mov             x2, x3
-        add             w3, w4, #7
-        mov             x4, x5
-        bl              X(ff_hevc_put_hevc_qpel_h6_8_\suffix)
-        ldp             x4, x6, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldp             x30, x14, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_uni_hv6_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_hv8_8_\suffix, export=1
-        add             w10, w4, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x30, x14,[sp, #-48]!
-        stp             x4, x6, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        add             x0, sp, #48
-        mov             x2, x3
-        add             w3, w4, #7
-        mov             x4, x5
-        bl              X(ff_hevc_put_hevc_qpel_h8_8_\suffix)
-        ldp             x4, x6, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldp             x30, x14, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_uni_hv8_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_hv12_8_\suffix, export=1
-        add             w10, w4, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x6, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        mov             x2, x3
-        add             x0, sp, #64
-        add             w3, w4, #7
-        mov             x4, x5
-        mov             w6, #12
-        bl              X(ff_hevc_put_hevc_qpel_h12_8_\suffix)
-        ldr             x14,    [sp, #48]
-        ldp             x4, x6, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_uni_hv12_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_hv16_8_\suffix, export=1
-        add             w10, w4, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x6, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        add             x0, sp, #64
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        mov             x2, x3
-        add             w3, w4, #7
-        mov             x4, x5
-        bl              X(ff_hevc_put_hevc_qpel_h16_8_\suffix)
-        ldr             x14,    [sp, #48]
-        ldp             x4, x6, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_uni_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_hv24_8_\suffix, export=1
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x4, x5, [sp, #-64]!
-        stp             x2, x3, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        stp             x6, x30, [sp, #48]
-        mov             x7, #16
-        bl              X(ff_hevc_put_hevc_qpel_uni_hv16_8_\suffix)
-        ldp             x2, x3, [sp, #16]
-        add             x2, x2, #16
-        ldp             x0, x1, [sp, #32]
-        ldp             x4, x5, [sp], #48
-        mov             x7, #8
-        add             x0, x0, #16
-        ldr             x6, [sp]
-        bl              X(ff_hevc_put_hevc_qpel_uni_hv8_8_\suffix)
-        ldr             x30, [sp, #8]
-        add             sp, sp, #16
-        AARCH64_VALIDATE_LINK_REGISTER
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_hv32_8_\suffix, export=1
-        add             w10, w4, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x6, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        sub             x1, x2, x3, lsl #1
-        add             x0, sp, #64
-        sub             x1, x1, x3
-        mov             x2, x3
-        add             w3, w4, #7
-        mov             x4, x5
-        mov             w6, #32
-        bl              X(ff_hevc_put_hevc_qpel_h32_8_\suffix)
-        ldr             x14,    [sp, #48]
-        ldp             x4, x6, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_uni_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_hv48_8_\suffix, export=1
-        add             w10, w4, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x6, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        mov             x2, x3
-        add             x0, sp, #64
-        add             w3, w4, #7
-        mov             x4, x5
-.ifc \suffix, neon
-        mov             w6, #48
-        bl              X(ff_hevc_put_hevc_qpel_h32_8_\suffix)
-.else
-        bl              X(ff_hevc_put_hevc_qpel_h48_8_\suffix)
-.endif
-        ldr             x14,    [sp, #48]
-        ldp             x4, x6, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_uni_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_hv64_8_\suffix, export=1
-        add             w10, w4, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x6, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        add             x0, sp, #64
-        sub             x1, x2, x3, lsl #1
-        mov             x2, x3
-        sub             x1, x1, x3
-        add             w3, w4, #7
-        mov             x4, x5
-.ifc \suffix, neon
-        mov             w6, #64
-        bl              X(ff_hevc_put_hevc_qpel_h32_8_\suffix)
-.else
-        bl              X(ff_hevc_put_hevc_qpel_h64_8_\suffix)
-.endif
-        ldr             x14,    [sp, #48]
-        ldp             x4, x6, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_uni_hv16_8_end_neon
-endfunc
-.endm
-
-qpel_uni_hv neon
-
-#if HAVE_I8MM
-ENABLE_I8MM
-
-qpel_uni_hv neon_i8mm
-
-DISABLE_I8MM
-#endif
-
-.macro QPEL_UNI_W_H_HEADER elems=4s
+// =============================================================================
+// 1. HEVC Byte-Domain NEON 1D qpel_uni_w_h{4..64}_8_neon (unrolled, 0 spills)
+// =============================================================================
+.macro QPEL_UNI_W_H_BSETUP
         ldr             x12, [sp]
+        load_qpel_filterb x12, x9
         sub             x2, x2, #3
-        movrel          x9, qpel_filters
-        add             x9, x9, x12, lsl #3
-        ld1r            {v28.2d}, [x9]
         mov             w10, #-6
         sub             w10, w10, w5
-        dup             v30.\elems, w6          // wx
-        dup             v31.4s, w10             // shift
-        dup             v29.4s, w7              // ox
+        dup             v30.8h, w6
+        dup             v29.4s, w7
+        dup             v31.4s, w10
+.endm
+
+.macro qpel_uni_w_post8 val
+        smull           v27.4s, \val\().4h, v30.4h
+        smull2          v28.4s, \val\().8h, v30.8h
+        sqrshl          v27.4s, v27.4s, v31.4s
+        sqrshl          v28.4s, v28.4s, v31.4s
+        sqadd           v27.4s, v27.4s, v29.4s
+        sqadd           v28.4s, v28.4s, v29.4s
+        sqxtn           \val\().4h, v27.4s
+        sqxtn2          \val\().8h, v28.4s
+        sqxtun          \val\().8b, \val\().8h
+.endm
+
+.macro qpel_uni_w_post16 v_lo, v_hi, d_out
+        smull           v27.4s, \v_lo\().4h, v30.4h
+        smull2          v28.4s, \v_lo\().8h, v30.8h
+        smull           v18.4s, \v_hi\().4h, v30.4h
+        smull2          v19.4s, \v_hi\().8h, v30.8h
+        sqrshl          v27.4s, v27.4s, v31.4s
+        sqrshl          v28.4s, v28.4s, v31.4s
+        sqrshl          v18.4s, v18.4s, v31.4s
+        sqrshl          v19.4s, v19.4s, v31.4s
+        sqadd           v27.4s, v27.4s, v29.4s
+        sqadd           v28.4s, v28.4s, v29.4s
+        sqadd           v18.4s, v18.4s, v29.4s
+        sqadd           v19.4s, v19.4s, v29.4s
+        sqxtn           v27.4h, v27.4s
+        sqxtn2          v27.8h, v28.4s
+        sqxtn           v18.4h, v18.4s
+        sqxtn2          v18.8h, v19.4s
+        sqxtun          \d_out\().8b,  v27.8h
+        sqxtun2         \d_out\().16b, v18.8h
 .endm
 
 function ff_hevc_put_hevc_qpel_uni_w_h4_8_neon, export=1
-        QPEL_UNI_W_H_HEADER 4h
-        sxtl            v0.8h,   v28.8b
-1:
-        ld1             {v1.8b, v2.8b}, [x2], x3
-        subs            w4,  w4,  #1
-        uxtl            v1.8h,   v1.8b
-        uxtl            v2.8h,   v2.8b
-        ext             v3.16b,  v1.16b,  v2.16b,  #2
-        ext             v4.16b,  v1.16b,  v2.16b,  #4
-        ext             v5.16b,  v1.16b,  v2.16b,  #6
-        ext             v6.16b,  v1.16b,  v2.16b,  #8
-        ext             v7.16b,  v1.16b,  v2.16b,  #10
-        ext             v16.16b, v1.16b,  v2.16b,  #12
-        ext             v17.16b, v1.16b,  v2.16b,  #14
-        mul             v18.4h,  v1.4h,   v0.h[0]
-        mla             v18.4h,  v3.4h,   v0.h[1]
-        mla             v18.4h,  v4.4h,   v0.h[2]
-        mla             v18.4h,  v5.4h,   v0.h[3]
-        mla             v18.4h,  v6.4h,   v0.h[4]
-        mla             v18.4h,  v7.4h,   v0.h[5]
-        mla             v18.4h,  v16.4h,  v0.h[6]
-        mla             v18.4h,  v17.4h,  v0.h[7]
-        uni_w_post      v16, v18
-        str             s16, [x0]
-        add             x0,  x0,  x1
-        b.hi            1b
+        QPEL_UNI_W_H_BSETUP
+1:      ldr             q16, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk8   v25, v16, v16
+        smull           v27.4s, v25.4h, v30.4h
+        sqrshl          v27.4s, v27.4s, v31.4s
+        sqadd           v27.4s, v27.4s, v29.4s
+        sqxtn           v27.4h, v27.4s
+        sqxtun          v27.8b, v27.8h
+        str             s27, [x0]
+        add             x0, x0, x1
+        subs            w4, w4, #1
+        b.ne            1b
         ret
 endfunc
 
 function ff_hevc_put_hevc_qpel_uni_w_h6_8_neon, export=1
-        QPEL_UNI_W_H_HEADER 8h
-        sub             x1,  x1,  #4
-        sxtl            v0.8h,   v28.8b
-1:
-        ld1             {v1.8b, v2.8b}, [x2], x3
-        subs            w4,  w4,  #1
-        uxtl            v1.8h,   v1.8b
-        uxtl            v2.8h,   v2.8b
-        ext             v3.16b,  v1.16b,  v2.16b,  #2
-        ext             v4.16b,  v1.16b,  v2.16b,  #4
-        ext             v5.16b,  v1.16b,  v2.16b,  #6
-        ext             v6.16b,  v1.16b,  v2.16b,  #8
-        ext             v7.16b,  v1.16b,  v2.16b,  #10
-        ext             v16.16b, v1.16b,  v2.16b,  #12
-        ext             v17.16b, v1.16b,  v2.16b,  #14
-        mul             v18.8h,  v1.8h,   v0.h[0]
-        mla             v18.8h,  v3.8h,   v0.h[1]
-        mla             v18.8h,  v4.8h,   v0.h[2]
-        mla             v18.8h,  v5.8h,   v0.h[3]
-        mla             v18.8h,  v6.8h,   v0.h[4]
-        mla             v18.8h,  v7.8h,   v0.h[5]
-        mla             v18.8h,  v16.8h,  v0.h[6]
-        mla             v18.8h,  v17.8h,  v0.h[7]
-        uni_w_post      v16, v18, v17
-        str             s16, [x0], #4
-        st1             {v16.h}[2], [x0], x1
-        b.hi            1b
+        QPEL_UNI_W_H_BSETUP
+        sub             x1, x1, #4
+1:      ldr             q16, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk8   v25, v16, v16
+        qpel_uni_w_post8 v25
+        str             s25, [x0], #4
+        st1             {v25.h}[2], [x0], x1
+        subs            w4, w4, #1
+        b.ne            1b
         ret
 endfunc
 
 function ff_hevc_put_hevc_qpel_uni_w_h8_8_neon, export=1
-        QPEL_UNI_W_H_HEADER 8h
-        sxtl            v0.8h,   v28.8b
-1:
-        ld1             {v1.8b, v2.8b}, [x2], x3
-        subs            w4,  w4,  #1
-        uxtl            v1.8h,   v1.8b
-        uxtl            v2.8h,   v2.8b
-        ext             v3.16b,  v1.16b,  v2.16b,  #2
-        ext             v4.16b,  v1.16b,  v2.16b,  #4
-        ext             v5.16b,  v1.16b,  v2.16b,  #6
-        ext             v6.16b,  v1.16b,  v2.16b,  #8
-        ext             v7.16b,  v1.16b,  v2.16b,  #10
-        ext             v16.16b, v1.16b,  v2.16b,  #12
-        ext             v17.16b, v1.16b,  v2.16b,  #14
-        mul             v18.8h,  v1.8h,   v0.h[0]
-        mla             v18.8h,  v3.8h,   v0.h[1]
-        mla             v18.8h,  v4.8h,   v0.h[2]
-        mla             v18.8h,  v5.8h,   v0.h[3]
-        mla             v18.8h,  v6.8h,   v0.h[4]
-        mla             v18.8h,  v7.8h,   v0.h[5]
-        mla             v18.8h,  v16.8h,  v0.h[6]
-        mla             v18.8h,  v17.8h,  v0.h[7]
-        uni_w_post      v16, v18, v17
-        st1             {v16.8b}, [x0], x1
-        b.hi            1b
+        QPEL_UNI_W_H_BSETUP
+1:      ldr             q16, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk8   v25, v16, v16
+        qpel_uni_w_post8 v25
+        str             d25, [x0]
+        add             x0, x0, x1
+        subs            w4, w4, #1
+        b.ne            1b
         ret
 endfunc
 
 function ff_hevc_put_hevc_qpel_uni_w_h12_8_neon, export=1
-        QPEL_UNI_W_H_HEADER 8h
-        add             x13, x0,  #8
-        sxtl            v0.8h,   v28.8b
-1:
-        ld1             {v1.8b, v2.8b, v3.8b}, [x2], x3
-        subs            w4,  w4,  #1
-        uxtl            v1.8h,   v1.8b
-        uxtl            v2.8h,   v2.8b
-        uxtl            v3.8h,   v3.8b
-        ext             v4.16b,  v1.16b,  v2.16b,  #2
-        ext             v5.16b,  v1.16b,  v2.16b,  #4
-        ext             v6.16b,  v1.16b,  v2.16b,  #6
-        ext             v7.16b,  v1.16b,  v2.16b,  #8
-        ext             v16.16b, v1.16b,  v2.16b,  #10
-        ext             v17.16b, v1.16b,  v2.16b,  #12
-        ext             v18.16b, v1.16b,  v2.16b,  #14
-        mul             v19.8h,  v1.8h,   v0.h[0]
-        mla             v19.8h,  v4.8h,   v0.h[1]
-        mla             v19.8h,  v5.8h,   v0.h[2]
-        mla             v19.8h,  v6.8h,   v0.h[3]
-        mla             v19.8h,  v7.8h,   v0.h[4]
-        mla             v19.8h,  v16.8h,  v0.h[5]
-        mla             v19.8h,  v17.8h,  v0.h[6]
-        mla             v19.8h,  v18.8h,  v0.h[7]
-        ext             v4.16b,  v2.16b,  v3.16b,  #2
-        ext             v5.16b,  v2.16b,  v3.16b,  #4
-        ext             v6.16b,  v2.16b,  v3.16b,  #6
-        ext             v7.16b,  v2.16b,  v3.16b,  #8
-        ext             v16.16b, v2.16b,  v3.16b,  #10
-        ext             v17.16b, v2.16b,  v3.16b,  #12
-        ext             v18.16b, v2.16b,  v3.16b,  #14
-        mul             v20.4h,  v2.4h,   v0.h[0]
-        mla             v20.4h,  v4.4h,   v0.h[1]
-        mla             v20.4h,  v5.4h,   v0.h[2]
-        mla             v20.4h,  v6.4h,   v0.h[3]
-        mla             v20.4h,  v7.4h,   v0.h[4]
-        mla             v20.4h,  v16.4h,  v0.h[5]
-        mla             v20.4h,  v17.4h,  v0.h[6]
-        mla             v20.4h,  v18.4h,  v0.h[7]
-        uni_w_post      v16, v19, v18, v17, v20
-        st1             {v16.8b},   [x0],  x1
-        st1             {v17.s}[0], [x13], x1
-        b.hi            1b
+        QPEL_UNI_W_H_BSETUP
+1:      ldr             q16, [x2]
+        ldr             s17, [x2, #16]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        smull           v27.4s, v25.4h, v30.4h
+        smull2          v28.4s, v25.8h, v30.8h
+        smull           v18.4s, v26.4h, v30.4h
+        sqrshl          v27.4s, v27.4s, v31.4s
+        sqrshl          v28.4s, v28.4s, v31.4s
+        sqrshl          v18.4s, v18.4s, v31.4s
+        sqadd           v27.4s, v27.4s, v29.4s
+        sqadd           v28.4s, v28.4s, v29.4s
+        sqadd           v18.4s, v18.4s, v29.4s
+        sqxtn           v27.4h, v27.4s
+        sqxtn2          v27.8h, v28.4s
+        sqxtn           v18.4h, v18.4s
+        sqxtun          v27.8b, v27.8h
+        sqxtun          v18.8b, v18.8h
+        str             d27, [x0]
+        str             s18, [x0, #8]
+        add             x0, x0, x1
+        subs            w4, w4, #1
+        b.ne            1b
         ret
 endfunc
 
 function ff_hevc_put_hevc_qpel_uni_w_h16_8_neon, export=1
-        QPEL_UNI_W_H_HEADER 8h
-        sxtl            v0.8h,   v28.8b
-1:
-        ld1             {v1.8b, v2.8b, v3.8b}, [x2], x3
-        subs            w4,  w4,  #1
-        uxtl            v1.8h,   v1.8b
-        uxtl            v2.8h,   v2.8b
-        uxtl            v3.8h,   v3.8b
-        ext             v4.16b,  v1.16b,  v2.16b,  #2
-        ext             v5.16b,  v1.16b,  v2.16b,  #4
-        ext             v6.16b,  v1.16b,  v2.16b,  #6
-        ext             v7.16b,  v1.16b,  v2.16b,  #8
-        ext             v16.16b, v1.16b,  v2.16b,  #10
-        ext             v17.16b, v1.16b,  v2.16b,  #12
-        ext             v18.16b, v1.16b,  v2.16b,  #14
-        mul             v19.8h,  v1.8h,   v0.h[0]
-        mla             v19.8h,  v4.8h,   v0.h[1]
-        mla             v19.8h,  v5.8h,   v0.h[2]
-        mla             v19.8h,  v6.8h,   v0.h[3]
-        mla             v19.8h,  v7.8h,   v0.h[4]
-        mla             v19.8h,  v16.8h,  v0.h[5]
-        mla             v19.8h,  v17.8h,  v0.h[6]
-        mla             v19.8h,  v18.8h,  v0.h[7]
-        ext             v4.16b,  v2.16b,  v3.16b,  #2
-        ext             v5.16b,  v2.16b,  v3.16b,  #4
-        ext             v6.16b,  v2.16b,  v3.16b,  #6
-        ext             v7.16b,  v2.16b,  v3.16b,  #8
-        ext             v16.16b, v2.16b,  v3.16b,  #10
-        ext             v17.16b, v2.16b,  v3.16b,  #12
-        ext             v18.16b, v2.16b,  v3.16b,  #14
-        mul             v20.8h,  v2.8h,   v0.h[0]
-        mla             v20.8h,  v4.8h,   v0.h[1]
-        mla             v20.8h,  v5.8h,   v0.h[2]
-        mla             v20.8h,  v6.8h,   v0.h[3]
-        mla             v20.8h,  v7.8h,   v0.h[4]
-        mla             v20.8h,  v16.8h,  v0.h[5]
-        mla             v20.8h,  v17.8h,  v0.h[6]
-        mla             v20.8h,  v18.8h,  v0.h[7]
-        uni_w_post      v16, v19, v18, v17, v20, v19
-        st1             {v16.8b, v17.8b}, [x0], x1
-        b.hi            1b
+        QPEL_UNI_W_H_BSETUP
+1:      ldr             q16, [x2]
+        ldr             d17, [x2, #16]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0]
+        add             x0, x0, x1
+        subs            w4, w4, #1
+        b.ne            1b
         ret
 endfunc
 
 function ff_hevc_put_hevc_qpel_uni_w_h24_8_neon, export=1
-        QPEL_UNI_W_H_HEADER 8h
-        sxtl            v0.8h,   v28.8b
-1:
-        ld1             {v1.8b, v2.8b, v3.8b, v4.8b}, [x2], x3
-        subs            w4,  w4,  #1
-        uxtl            v1.8h,   v1.8b
-        uxtl            v2.8h,   v2.8b
-        uxtl            v3.8h,   v3.8b
-        uxtl            v4.8h,   v4.8b
-        ext             v5.16b,  v1.16b,  v2.16b,  #2
-        ext             v6.16b,  v1.16b,  v2.16b,  #4
-        ext             v7.16b,  v1.16b,  v2.16b,  #6
-        ext             v16.16b, v1.16b,  v2.16b,  #8
-        ext             v17.16b, v1.16b,  v2.16b,  #10
-        ext             v18.16b, v1.16b,  v2.16b,  #12
-        ext             v19.16b, v1.16b,  v2.16b,  #14
-        mul             v20.8h,  v1.8h,   v0.h[0]
-        mla             v20.8h,  v5.8h,   v0.h[1]
-        mla             v20.8h,  v6.8h,   v0.h[2]
-        mla             v20.8h,  v7.8h,   v0.h[3]
-        mla             v20.8h,  v16.8h,  v0.h[4]
-        mla             v20.8h,  v17.8h,  v0.h[5]
-        mla             v20.8h,  v18.8h,  v0.h[6]
-        mla             v20.8h,  v19.8h,  v0.h[7]
-        ext             v5.16b,  v2.16b,  v3.16b,  #2
-        ext             v6.16b,  v2.16b,  v3.16b,  #4
-        ext             v7.16b,  v2.16b,  v3.16b,  #6
-        ext             v16.16b, v2.16b,  v3.16b,  #8
-        ext             v17.16b, v2.16b,  v3.16b,  #10
-        ext             v18.16b, v2.16b,  v3.16b,  #12
-        ext             v19.16b, v2.16b,  v3.16b,  #14
-        mul             v21.8h,  v2.8h,   v0.h[0]
-        mla             v21.8h,  v5.8h,   v0.h[1]
-        mla             v21.8h,  v6.8h,   v0.h[2]
-        mla             v21.8h,  v7.8h,   v0.h[3]
-        mla             v21.8h,  v16.8h,  v0.h[4]
-        mla             v21.8h,  v17.8h,  v0.h[5]
-        mla             v21.8h,  v18.8h,  v0.h[6]
-        mla             v21.8h,  v19.8h,  v0.h[7]
-        ext             v5.16b,  v3.16b,  v4.16b,  #2
-        ext             v6.16b,  v3.16b,  v4.16b,  #4
-        ext             v7.16b,  v3.16b,  v4.16b,  #6
-        ext             v16.16b, v3.16b,  v4.16b,  #8
-        ext             v17.16b, v3.16b,  v4.16b,  #10
-        ext             v18.16b, v3.16b,  v4.16b,  #12
-        ext             v19.16b, v3.16b,  v4.16b,  #14
-        mul             v22.8h,  v3.8h,   v0.h[0]
-        mla             v22.8h,  v5.8h,   v0.h[1]
-        mla             v22.8h,  v6.8h,   v0.h[2]
-        mla             v22.8h,  v7.8h,   v0.h[3]
-        mla             v22.8h,  v16.8h,  v0.h[4]
-        mla             v22.8h,  v17.8h,  v0.h[5]
-        mla             v22.8h,  v18.8h,  v0.h[6]
-        mla             v22.8h,  v19.8h,  v0.h[7]
-        uni_w_post      v16, v20, v19, v17, v21, v20, v18, v22, v21
-        st1             {v16.8b, v17.8b, v18.8b}, [x0], x1
-        b.hi            1b
+        QPEL_UNI_W_H_BSETUP
+1:      ldp             q16, q17, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0]
+        qpel_b_chunk8   v25, v17, v17
+        qpel_uni_w_post8 v25
+        str             d25, [x0, #16]
+        add             x0, x0, x1
+        subs            w4, w4, #1
+        b.ne            1b
         ret
 endfunc
 
 function ff_hevc_put_hevc_qpel_uni_w_h32_8_neon, export=1
-        QPEL_UNI_W_H_HEADER 8h
-        ldr             w10, [sp, #16]        // width
-        ld1             {v1.8b}, [x2], #8
-        sub             x3,  x3,  w10, uxtw   // decrement src stride
-        mov             w11, w10              // original width
-        sub             x3,  x3,  #8          // decrement src stride
-        sub             x1,  x1,  w10, uxtw   // decrement dst stride
-        sxtl            v0.8h,   v28.8b
-        uxtl            v1.8h,   v1.8b
-1:
-        ld1             {v2.8b, v3.8b}, [x2], #16
-        subs            w10, w10, #16         // width
-        uxtl            v2.8h,   v2.8b
-        uxtl            v3.8h,   v3.8b
-        ext             v4.16b,  v1.16b,  v2.16b,  #2
-        ext             v5.16b,  v1.16b,  v2.16b,  #4
-        ext             v6.16b,  v1.16b,  v2.16b,  #6
-        ext             v7.16b,  v1.16b,  v2.16b,  #8
-        ext             v16.16b, v1.16b,  v2.16b,  #10
-        ext             v17.16b, v1.16b,  v2.16b,  #12
-        ext             v18.16b, v1.16b,  v2.16b,  #14
-        mul             v19.8h,  v1.8h,   v0.h[0]
-        mla             v19.8h,  v4.8h,   v0.h[1]
-        mla             v19.8h,  v5.8h,   v0.h[2]
-        mla             v19.8h,  v6.8h,   v0.h[3]
-        mla             v19.8h,  v7.8h,   v0.h[4]
-        mla             v19.8h,  v16.8h,  v0.h[5]
-        mla             v19.8h,  v17.8h,  v0.h[6]
-        mla             v19.8h,  v18.8h,  v0.h[7]
-        ext             v4.16b,  v2.16b,  v3.16b,  #2
-        ext             v5.16b,  v2.16b,  v3.16b,  #4
-        ext             v6.16b,  v2.16b,  v3.16b,  #6
-        ext             v7.16b,  v2.16b,  v3.16b,  #8
-        ext             v16.16b, v2.16b,  v3.16b,  #10
-        ext             v17.16b, v2.16b,  v3.16b,  #12
-        ext             v18.16b, v2.16b,  v3.16b,  #14
-        mul             v20.8h,  v2.8h,   v0.h[0]
-        mla             v20.8h,  v4.8h,   v0.h[1]
-        mla             v20.8h,  v5.8h,   v0.h[2]
-        mla             v20.8h,  v6.8h,   v0.h[3]
-        mla             v20.8h,  v7.8h,   v0.h[4]
-        mla             v20.8h,  v16.8h,  v0.h[5]
-        mla             v20.8h,  v17.8h,  v0.h[6]
-        mla             v20.8h,  v18.8h,  v0.h[7]
-        uni_w_post      v16, v19, v18, v17, v20, v19
-        st1             {v16.8b, v17.8b}, [x0], #16
-        mov             v1.16b,  v3.16b
-        b.gt            1b
-        subs            w4,  w4,  #1          // height
-        add             x2,  x2,  x3
-        b.le            9f
-        ld1             {v1.8b}, [x2], #8
-        mov             w10, w11
-        add             x0,  x0,  x1
-        uxtl            v1.8h,   v1.8b
-        b               1b
-9:
-        ret
-endfunc
-
-#if HAVE_I8MM
-ENABLE_I8MM
-function ff_hevc_put_hevc_qpel_uni_w_h4_8_neon_i8mm, export=1
-        QPEL_UNI_W_H_HEADER
-1:
-        ld1             {v0.16b}, [x2], x3
-        ext             v1.16b, v0.16b, v0.16b, #1
-        ext             v2.16b, v0.16b, v0.16b, #2
-        ext             v3.16b, v0.16b, v0.16b, #3
-        zip1            v0.2d, v0.2d, v1.2d
-        zip1            v2.2d, v2.2d, v3.2d
-        movi            v16.16b, #0
-        movi            v17.16b, #0
-        usdot           v16.4s, v0.16b, v28.16b
-        usdot           v17.4s, v2.16b, v28.16b
-        addp            v16.4s, v16.4s, v17.4s
-        mul             v16.4s, v16.4s, v30.4s
-        sqrshl          v16.4s, v16.4s, v31.4s
-        sqadd           v16.4s, v16.4s, v29.4s
-        sqxtn           v16.4h, v16.4s
-        sqxtun          v16.8b, v16.8h
-        str             s16, [x0]
+        QPEL_UNI_W_H_BSETUP
+1:      ldp             q16, q17, [x2]
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0]
+        ldr             d16, [x2, #32]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v17, v16
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0, #16]
         add             x0, x0, x1
         subs            w4, w4, #1
-        b.hi            1b
+        b.ne            1b
         ret
 endfunc
 
-function ff_hevc_put_hevc_qpel_uni_w_h6_8_neon_i8mm, export=1
-        QPEL_UNI_W_H_HEADER
-        sub             x1, x1, #4
-1:
-        ld1             {v0.16b}, [x2], x3
-        ext             v1.16b, v0.16b, v0.16b, #1
-        ext             v2.16b, v0.16b, v0.16b, #2
-        ext             v3.16b, v0.16b, v0.16b, #3
-        ext             v4.16b, v0.16b, v0.16b, #4
-        ext             v5.16b, v0.16b, v0.16b, #5
-        zip1            v0.2d, v0.2d, v1.2d
-        zip1            v2.2d, v2.2d, v3.2d
-        zip1            v4.2d, v4.2d, v5.2d
-        movi            v16.16b, #0
-        movi            v17.16b, #0
-        movi            v18.16b, #0
-        usdot           v16.4s, v0.16b, v28.16b
-        usdot           v17.4s, v2.16b, v28.16b
-        usdot           v18.4s, v4.16b, v28.16b
-        addp            v16.4s, v16.4s, v17.4s
-        addp            v18.4s, v18.4s, v18.4s
-        mul             v16.4s, v16.4s, v30.4s
-        mul             v18.2s, v18.2s, v30.2s
-        sqrshl          v16.4s, v16.4s, v31.4s
-        sqrshl          v18.2s, v18.2s, v31.2s
-        sqadd           v16.4s, v16.4s, v29.4s
-        sqadd           v18.2s, v18.2s, v29.2s
-        sqxtn           v16.4h, v16.4s
-        sqxtn2          v16.8h, v18.4s
-        sqxtun          v16.8b, v16.8h
-        str             s16, [x0], #4
-        st1             {v16.h}[2], [x0], x1
-        subs            w4, w4, #1
-        b.hi            1b
-        ret
-endfunc
-
-
-.macro  QPEL_UNI_W_H_CALC s0, s1, s2, s3, d0, d1, d2, d3
-        movi            \d0\().16b, #0
-        movi            \d1\().16b, #0
-        movi            \d2\().16b, #0
-        movi            \d3\().16b, #0
-        usdot           \d0\().4s, \s0\().16b, v28.16b
-        usdot           \d1\().4s, \s1\().16b, v28.16b
-        usdot           \d2\().4s, \s2\().16b, v28.16b
-        usdot           \d3\().4s, \s3\().16b, v28.16b
-        addp            \d0\().4s, \d0\().4s, \d1\().4s
-        addp            \d2\().4s, \d2\().4s, \d3\().4s
-        mul             \d0\().4s, \d0\().4s, v30.4s
-        mul             \d2\().4s, \d2\().4s, v30.4s
-        sqrshl          \d0\().4s, \d0\().4s, v31.4s
-        sqrshl          \d2\().4s, \d2\().4s, v31.4s
-        sqadd           \d0\().4s, \d0\().4s, v29.4s
-        sqadd           \d2\().4s, \d2\().4s, v29.4s
-.endm
-
-.macro  QPEL_UNI_W_H_CALC_HALF s0, s1, d0, d1
-        movi            \d0\().16b, #0
-        movi            \d1\().16b, #0
-        usdot           \d0\().4s, \s0\().16b, v28.16b
-        usdot           \d1\().4s, \s1\().16b, v28.16b
-        addp            \d0\().4s, \d0\().4s, \d1\().4s
-        mul             \d0\().4s, \d0\().4s, v30.4s
-        sqrshl          \d0\().4s, \d0\().4s, v31.4s
-        sqadd           \d0\().4s, \d0\().4s, v29.4s
-.endm
-
-
-function ff_hevc_put_hevc_qpel_uni_w_h8_8_neon_i8mm, export=1
-        QPEL_UNI_W_H_HEADER
-1:
-        ld1             {v16.16b, v17.16b}, [x2], x3
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        zip1            v0.2d, v16.2d, v1.2d
-        zip1            v2.2d, v2.2d, v3.2d
-        zip1            v4.2d, v4.2d, v5.2d
-        zip1            v6.2d, v6.2d, v7.2d
-        QPEL_UNI_W_H_CALC  v0, v2, v4, v6,  v18, v19, v20, v21
-        sqxtn           v18.4h, v18.4s
-        sqxtn2          v18.8h, v20.4s
-        sqxtun          v18.8b, v18.8h
-        str             d18, [x0]
+function ff_hevc_put_hevc_qpel_uni_w_h48_8_neon, export=1
+        QPEL_UNI_W_H_BSETUP
+1:      ldp             q16, q17, [x2]
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0]
+        ldr             q16, [x2, #32]
+        qpel_b_chunk16  v25, v26, v17, v16
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0, #16]
+        ldr             d17, [x2, #48]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0, #32]
         add             x0, x0, x1
         subs            w4, w4, #1
-        b.hi            1b
+        b.ne            1b
         ret
 endfunc
 
-function ff_hevc_put_hevc_qpel_uni_w_h12_8_neon_i8mm, export=1
-        QPEL_UNI_W_H_HEADER
-        add             x13, x0, #8
-1:
-        ld1             {v16.16b, v17.16b}, [x2], x3
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        zip1            v18.2d, v16.2d, v1.2d
-        zip1            v19.2d, v2.2d, v3.2d
-        zip1            v20.2d, v4.2d, v5.2d
-        zip1            v21.2d, v6.2d, v7.2d
-        zip2            v22.2d, v16.2d, v1.2d
-        zip2            v23.2d, v2.2d, v3.2d
-        QPEL_UNI_W_H_CALC  v18, v19, v20, v21, v0, v2, v4, v6
-        QPEL_UNI_W_H_CALC_HALF v22, v23, v24, v25
-        sqxtn           v0.4h, v0.4s
-        sqxtn2          v0.8h, v4.4s
-        sqxtn           v1.4h, v24.4s
-        sqxtun          v0.8b, v0.8h
-        sqxtun          v1.8b, v1.8h
-
-        str             d0, [x0]
-        str             s1, [x13]
+function ff_hevc_put_hevc_qpel_uni_w_h64_8_neon, export=1
+        QPEL_UNI_W_H_BSETUP
+1:      ldp             q16, q17, [x2]
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0]
+        ldr             q16, [x2, #32]
+        qpel_b_chunk16  v25, v26, v17, v16
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0, #16]
+        ldr             q17, [x2, #48]
+        qpel_b_chunk16  v25, v26, v16, v17
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0, #32]
+        ldr             d16, [x2, #64]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v17, v16
+        qpel_uni_w_post16 v25, v26, v25
+        str             q25, [x0, #48]
         add             x0, x0, x1
-        add             x13, x13, x1
         subs            w4, w4, #1
-        b.hi            1b
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_h16_8_neon_i8mm, export=1
-        QPEL_UNI_W_H_HEADER
-1:
-        ld1             {v16.16b, v17.16b}, [x2], x3
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        QPEL_UNI_W_H_CALC  v16, v2, v1, v3, v18, v19, v20, v21   // v18: 0, 8, 2, 10 v20: 1, 9, 3, 11
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v23, v24, v25    // v22: 4, 12, 6, 14 v24: 5, 13, 7, 15
-        sqxtn           v0.4h, v18.4s
-        sqxtn2          v0.8h, v22.4s
-        sqxtn           v1.4h, v20.4s
-        sqxtn2          v1.8h, v24.4s
-        trn1            v2.8h, v0.8h, v1.8h
-        trn2            v3.8h, v0.8h, v1.8h
-        sqxtun          v0.8b, v2.8h
-        sqxtun2         v0.16b, v3.8h
-        st1             {v0.16b}, [x0], x1
-        subs            w4, w4, #1
-        b.hi            1b
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_h24_8_neon_i8mm, export=1
-        QPEL_UNI_W_H_HEADER
-        sub             x1, x1, #16
-1:
-        ld1             {v16.16b, v17.16b}, [x2], x3
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        QPEL_UNI_W_H_CALC  v16, v2, v1, v3, v18, v19, v20, v21
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v23, v24, v25
-        sqxtn           v18.4h, v18.4s
-        sqxtn2          v18.8h, v22.4s
-        sqxtn           v19.4h, v20.4s
-        sqxtn2          v19.8h, v24.4s
-        trn1            v20.8h, v18.8h, v19.8h
-        trn2            v21.8h, v18.8h, v19.8h
-        sqxtun          v26.8b, v20.8h
-        sqxtun2         v26.16b, v21.8h                         // 0-15
-        ext             v1.16b, v17.16b, v17.16b, #1
-        ext             v2.16b, v17.16b, v17.16b, #2
-        ext             v3.16b, v17.16b, v17.16b, #3
-        ext             v4.16b, v17.16b, v17.16b, #4
-        ext             v5.16b, v17.16b, v17.16b, #5
-        ext             v6.16b, v17.16b, v17.16b, #6
-        ext             v7.16b, v17.16b, v17.16b, #7
-        zip1            v0.2d, v17.2d, v1.2d
-        zip1            v2.2d, v2.2d, v3.2d
-        zip1            v4.2d, v4.2d, v5.2d
-        zip1            v6.2d, v6.2d, v7.2d
-        QPEL_UNI_W_H_CALC  v0, v2, v4, v6, v18, v19, v20, v21
-        sqxtn           v18.4h, v18.4s
-        sqxtn2          v18.8h, v20.4s
-        sqxtun          v27.8b, v18.8h
-
-        st1             {v26.16b}, [x0], #16
-        st1             {v27.8b}, [x0], x1
-        subs            w4, w4, #1
-        b.hi            1b
-        ret
-endfunc
-
-
-function ff_hevc_put_hevc_qpel_uni_w_h32_8_neon_i8mm, export=1
-        QPEL_UNI_W_H_HEADER
-1:
-        ld1             {v16.16b, v17.16b, v18.16b}, [x2], x3
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        QPEL_UNI_W_H_CALC  v16, v2, v1, v3, v0, v19, v20, v21
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v23, v24, v25
-        sqxtn           v0.4h, v0.4s
-        sqxtn2          v0.8h, v22.4s
-        sqxtn           v19.4h, v20.4s
-        sqxtn2          v19.8h, v24.4s
-        trn1            v20.8h, v0.8h, v19.8h
-        trn2            v21.8h, v0.8h, v19.8h
-        sqxtun          v26.8b, v20.8h
-        sqxtun2         v26.16b, v21.8h                         // 0-15
-        ext             v1.16b, v17.16b, v18.16b, #1
-        ext             v2.16b, v17.16b, v18.16b, #2
-        ext             v3.16b, v17.16b, v18.16b, #3
-        ext             v4.16b, v17.16b, v18.16b, #4
-        ext             v5.16b, v17.16b, v18.16b, #5
-        ext             v6.16b, v17.16b, v18.16b, #6
-        ext             v7.16b, v17.16b, v18.16b, #7
-        QPEL_UNI_W_H_CALC  v17, v2, v1, v3, v0, v19, v20, v21
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v23, v24, v25
-        sqxtn           v0.4h, v0.4s
-        sqxtn2          v0.8h, v22.4s
-        sqxtn           v19.4h, v20.4s
-        sqxtn2          v19.8h, v24.4s
-        trn1            v20.8h, v0.8h, v19.8h
-        trn2            v21.8h, v0.8h, v19.8h
-        sqxtun          v27.8b, v20.8h
-        sqxtun2         v27.16b, v21.8h                         // 16-31
-        st1             {v26.16b, v27.16b}, [x0], x1
-        subs            w4, w4, #1
-        b.hi            1b
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_h48_8_neon_i8mm, export=1
-        QPEL_UNI_W_H_HEADER
-1:
-        ld1             {v16.16b, v17.16b, v18.16b, v19.16b}, [x2], x3
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        QPEL_UNI_W_H_CALC  v16, v2, v1, v3, v20, v24, v21, v0
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v24, v23, v0
-        sqxtn           v20.4h, v20.4s
-        sqxtn2          v20.8h, v22.4s
-        sqxtn           v21.4h, v21.4s
-        sqxtn2          v21.8h, v23.4s
-        trn1            v22.8h, v20.8h, v21.8h
-        trn2            v23.8h, v20.8h, v21.8h
-        sqxtun          v25.8b, v22.8h
-        sqxtun2         v25.16b, v23.8h                         // 0-15
-        ext             v1.16b, v17.16b, v18.16b, #1
-        ext             v2.16b, v17.16b, v18.16b, #2
-        ext             v3.16b, v17.16b, v18.16b, #3
-        ext             v4.16b, v17.16b, v18.16b, #4
-        ext             v5.16b, v17.16b, v18.16b, #5
-        ext             v6.16b, v17.16b, v18.16b, #6
-        ext             v7.16b, v17.16b, v18.16b, #7
-        QPEL_UNI_W_H_CALC  v17, v2, v1, v3, v20, v24, v21, v0
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v24, v23, v0
-        sqxtn           v20.4h, v20.4s
-        sqxtn2          v20.8h, v22.4s
-        sqxtn           v21.4h, v21.4s
-        sqxtn2          v21.8h, v23.4s
-        trn1            v22.8h, v20.8h, v21.8h
-        trn2            v23.8h, v20.8h, v21.8h
-        sqxtun          v26.8b, v22.8h
-        sqxtun2         v26.16b, v23.8h                         // 16-31
-        ext             v1.16b, v18.16b, v19.16b, #1
-        ext             v2.16b, v18.16b, v19.16b, #2
-        ext             v3.16b, v18.16b, v19.16b, #3
-        ext             v4.16b, v18.16b, v19.16b, #4
-        ext             v5.16b, v18.16b, v19.16b, #5
-        ext             v6.16b, v18.16b, v19.16b, #6
-        ext             v7.16b, v18.16b, v19.16b, #7
-        QPEL_UNI_W_H_CALC  v18, v2, v1, v3, v20, v24, v21, v0
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v24, v23, v0
-        sqxtn           v20.4h, v20.4s
-        sqxtn2          v20.8h, v22.4s
-        sqxtn           v21.4h, v21.4s
-        sqxtn2          v21.8h, v23.4s
-        trn1            v22.8h, v20.8h, v21.8h
-        trn2            v23.8h, v20.8h, v21.8h
-        sqxtun          v27.8b, v22.8h
-        sqxtun2         v27.16b, v23.8h                         // 32-47
-        st1             {v25.16b, v26.16b, v27.16b}, [x0], x1
-        subs            w4, w4, #1
-        b.hi            1b
-        ret
-endfunc
-
-
-
-function ff_hevc_put_hevc_qpel_uni_w_h64_8_neon_i8mm, export=1
-        QPEL_UNI_W_H_HEADER
-        sub             x3, x3, #64
-1:
-        ld1             {v16.16b, v17.16b, v18.16b, v19.16b}, [x2], #64
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        QPEL_UNI_W_H_CALC  v16, v2, v1, v3, v20, v24, v21, v0
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v24, v23, v0
-        sqxtn           v20.4h, v20.4s
-        sqxtn2          v20.8h, v22.4s
-        sqxtn           v21.4h, v21.4s
-        sqxtn2          v21.8h, v23.4s
-        trn1            v22.8h, v20.8h, v21.8h
-        trn2            v23.8h, v20.8h, v21.8h
-        sqxtun          v16.8b, v22.8h
-        sqxtun2         v16.16b, v23.8h                         // 0-15
-        ext             v1.16b, v17.16b, v18.16b, #1
-        ext             v2.16b, v17.16b, v18.16b, #2
-        ext             v3.16b, v17.16b, v18.16b, #3
-        ext             v4.16b, v17.16b, v18.16b, #4
-        ext             v5.16b, v17.16b, v18.16b, #5
-        ext             v6.16b, v17.16b, v18.16b, #6
-        ext             v7.16b, v17.16b, v18.16b, #7
-        QPEL_UNI_W_H_CALC  v17, v2, v1, v3, v20, v24, v21, v0
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v24, v23, v0
-        sqxtn           v20.4h, v20.4s
-        sqxtn2          v20.8h, v22.4s
-        sqxtn           v21.4h, v21.4s
-        sqxtn2          v21.8h, v23.4s
-        trn1            v22.8h, v20.8h, v21.8h
-        trn2            v23.8h, v20.8h, v21.8h
-        sqxtun          v17.8b, v22.8h
-        sqxtun2         v17.16b, v23.8h                         // 16-31
-        ext             v1.16b, v18.16b, v19.16b, #1
-        ext             v2.16b, v18.16b, v19.16b, #2
-        ext             v3.16b, v18.16b, v19.16b, #3
-        ext             v4.16b, v18.16b, v19.16b, #4
-        ext             v5.16b, v18.16b, v19.16b, #5
-        ext             v6.16b, v18.16b, v19.16b, #6
-        ext             v7.16b, v18.16b, v19.16b, #7
-        QPEL_UNI_W_H_CALC  v18, v2, v1, v3, v20, v24, v21, v0
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v24, v23, v0
-        ld1             {v0.16b}, [x2], x3
-        sqxtn           v20.4h, v20.4s
-        sqxtn2          v20.8h, v22.4s
-        sqxtn           v21.4h, v21.4s
-        sqxtn2          v21.8h, v23.4s
-        trn1            v22.8h, v20.8h, v21.8h
-        trn2            v23.8h, v20.8h, v21.8h
-        sqxtun          v18.8b, v22.8h
-        sqxtun2         v18.16b, v23.8h                         // 32-47
-        ext             v1.16b, v19.16b, v0.16b, #1
-        ext             v2.16b, v19.16b, v0.16b, #2
-        ext             v3.16b, v19.16b, v0.16b, #3
-        ext             v4.16b, v19.16b, v0.16b, #4
-        ext             v5.16b, v19.16b, v0.16b, #5
-        ext             v6.16b, v19.16b, v0.16b, #6
-        ext             v7.16b, v19.16b, v0.16b, #7
-        QPEL_UNI_W_H_CALC  v19, v2, v1, v3, v20, v24, v21, v0
-        QPEL_UNI_W_H_CALC  v4, v6, v5, v7, v22, v24, v23, v0
-        sqxtn           v20.4h, v20.4s
-        sqxtn2          v20.8h, v22.4s
-        sqxtn           v21.4h, v21.4s
-        sqxtn2          v21.8h, v23.4s
-        trn1            v22.8h, v20.8h, v21.8h
-        trn2            v23.8h, v20.8h, v21.8h
-        sqxtun          v19.8b, v22.8h
-        sqxtun2         v19.16b, v23.8h                         // 48-63
-
-        st1             {v16.16b, v17.16b, v18.16b, v19.16b}, [x0], x1
-        subs            w4, w4, #1
-        b.hi            1b
-        ret
-endfunc
-
-.macro QPEL_H_HEADER
-        movrel          x9, qpel_filters
-        add             x9, x9, x4, lsl #3
-        ldr             x11, [x9]
-        dup             v31.2d, x11
-        sub             x1, x1, #3
-.endm
-
-.macro VVC_QPEL_H_HEADER
-        ld1r            {v31.2d}, [x4]
-        sub             x1, x1, #3
-.endm
-
-function ff_vvc_put_qpel_h4_8_neon_i8mm, export=1
-        VVC_QPEL_H_HEADER
-        mov             x10, #VVC_MAX_PB_SIZE * 2
-        b               1f
-endfunc
-
-function ff_hevc_put_hevc_qpel_h4_8_neon_i8mm, export=1
-        QPEL_H_HEADER
-        mov             x10, #HEVC_MAX_PB_SIZE * 2
-1:
-        ld1             {v0.16b}, [x1], x2
-        ext             v1.16b, v0.16b, v0.16b, #1
-        ext             v2.16b, v0.16b, v0.16b, #2
-        ext             v3.16b, v0.16b, v0.16b, #3
-        zip1            v0.2d, v0.2d, v1.2d
-        zip1            v2.2d, v2.2d, v3.2d
-        movi            v16.16b, #0
-        movi            v17.16b, #0
-        usdot           v16.4s, v0.16b, v31.16b
-        usdot           v17.4s, v2.16b, v31.16b
-        addp            v16.4s, v16.4s, v17.4s
-        sqxtn           v16.4h, v16.4s
-        str             d16, [x0]
-        add             x0, x0, x10
-        subs            w3, w3, #1
         b.ne            1b
         ret
 endfunc
 
-function ff_hevc_put_hevc_qpel_h6_8_neon_i8mm, export=1
-        QPEL_H_HEADER
-        mov             x10, #HEVC_MAX_PB_SIZE * 2
-        add             x15, x0, #8
-1:
-        ld1             {v0.16b}, [x1], x2
-        ext             v1.16b, v0.16b, v0.16b, #1
-        ext             v2.16b, v0.16b, v0.16b, #2
-        ext             v3.16b, v0.16b, v0.16b, #3
-        ext             v4.16b, v0.16b, v0.16b, #4
-        ext             v5.16b, v0.16b, v0.16b, #5
-        zip1            v0.2d, v0.2d, v1.2d
-        zip1            v2.2d, v2.2d, v3.2d
-        zip1            v4.2d, v4.2d, v5.2d
-        movi            v16.16b, #0
-        movi            v17.16b, #0
-        movi            v18.16b, #0
-        usdot           v16.4s, v0.16b, v31.16b
-        usdot           v17.4s, v2.16b, v31.16b
-        usdot           v18.4s, v4.16b, v31.16b
-        addp            v16.4s, v16.4s, v17.4s
-        addp            v18.4s, v18.4s, v18.4s
-        sqxtn           v16.4h, v16.4s
-        sqxtn           v18.4h, v18.4s
-        str             d16, [x0]
-        str             s18, [x15]
-        add             x0, x0, x10
-        add             x15, x15, x10
-        subs            w3, w3, #1
-        b.ne            1b
-        ret
-endfunc
-
-function ff_vvc_put_qpel_h8_8_neon_i8mm, export=1
-        VVC_QPEL_H_HEADER
-        mov             x10, #VVC_MAX_PB_SIZE * 2
-        b               1f
-endfunc
-
-function ff_hevc_put_hevc_qpel_h8_8_neon_i8mm, export=1
-        QPEL_H_HEADER
-        mov             x10, #HEVC_MAX_PB_SIZE * 2
-1:
-        ld1             {v0.16b}, [x1], x2
-        ext             v1.16b, v0.16b, v0.16b, #1
-        ext             v2.16b, v0.16b, v0.16b, #2
-        ext             v3.16b, v0.16b, v0.16b, #3
-        ext             v4.16b, v0.16b, v0.16b, #4
-        ext             v5.16b, v0.16b, v0.16b, #5
-        ext             v6.16b, v0.16b, v0.16b, #6
-        ext             v7.16b, v0.16b, v0.16b, #7
-        zip1            v0.2d, v0.2d, v1.2d
-        zip1            v2.2d, v2.2d, v3.2d
-        zip1            v4.2d, v4.2d, v5.2d
-        zip1            v6.2d, v6.2d, v7.2d
-        movi            v16.16b, #0
-        movi            v17.16b, #0
-        movi            v18.16b, #0
-        movi            v19.16b, #0
-        usdot           v16.4s, v0.16b, v31.16b
-        usdot           v17.4s, v2.16b, v31.16b
-        usdot           v18.4s, v4.16b, v31.16b
-        usdot           v19.4s, v6.16b, v31.16b
-        addp            v16.4s, v16.4s, v17.4s
-        addp            v18.4s, v18.4s, v19.4s
-        sqxtn           v16.4h, v16.4s
-        sqxtn2          v16.8h, v18.4s
-        str             q16, [x0]
-        add             x0, x0, x10
-        subs            w3, w3, #1
-        b.ne            1b
-        ret
-endfunc
-
-.macro QPEL_H_CALC s0, s1, s2, s3, d0, d1, d2, d3
-        movi            \d0\().16b, #0
-        movi            \d1\().16b, #0
-        movi            \d2\().16b, #0
-        movi            \d3\().16b, #0
-        usdot           \d0\().4s, \s0\().16b, v31.16b
-        usdot           \d1\().4s, \s1\().16b, v31.16b
-        usdot           \d2\().4s, \s2\().16b, v31.16b
-        usdot           \d3\().4s, \s3\().16b, v31.16b
-.endm
-
-function ff_hevc_put_hevc_qpel_h12_8_neon_i8mm, export=1
-        QPEL_H_HEADER
-        mov             x10, #HEVC_MAX_PB_SIZE * 2
-        add             x15, x0, #16
-1:
-        ld1             {v16.16b, v17.16b}, [x1], x2
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        zip1            v18.2d, v4.2d, v5.2d
-        zip1            v19.2d, v6.2d, v7.2d
-        QPEL_H_CALC     v16, v1, v2, v3, v20, v21, v22, v23
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        movi            v24.16b, #0
-        movi            v25.16b, #0
-        usdot           v24.4s, v18.16b, v31.16b
-        usdot           v25.4s, v19.16b, v31.16b
-        addp            v24.4s, v24.4s, v25.4s
-        trn1            v26.4s, v20.4s, v21.4s
-        trn2            v27.4s, v20.4s, v21.4s
-        sqxtn           v26.4h, v26.4s
-        sqxtn           v27.4h, v27.4s
-        sqxtn2          v26.8h, v24.4s
-
-        str             q26, [x0]
-        str             d27, [x15]
-        add             x0, x0, x10
-        add             x15, x15, x10
-        subs            w3, w3, #1
-        b.ne            1b
-        ret
-endfunc
-
-function ff_vvc_put_qpel_h16_8_neon_i8mm, export=1
-        VVC_QPEL_H_HEADER
-        mov             x10, #VVC_MAX_PB_SIZE * 2
-        b               1f
-endfunc
-
-function ff_hevc_put_hevc_qpel_h16_8_neon_i8mm, export=1
-        QPEL_H_HEADER
-        mov             x10, #HEVC_MAX_PB_SIZE * 2
-1:
-        ld1             {v16.16b, v17.16b}, [x1], x2
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-
-        QPEL_H_CALC     v16, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-
-        sqxtn           v18.4h, v22.4s
-        sqxtn2          v18.8h, v26.4s
-        sqxtn           v19.4h, v23.4s
-        sqxtn2          v19.8h, v27.4s
-
-        stp             q18, q19, [x0]
-        add             x0, x0, x10
-        subs            w3, w3, #1
-        b.ne            1b
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_h24_8_neon_i8mm, export=1
-        QPEL_H_HEADER
-        mov             x10, #HEVC_MAX_PB_SIZE * 2
-        add             x15, x0, #32
-1:
-        ld1             {v16.16b, v17.16b}, [x1], x2
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        QPEL_H_CALC     v16, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v18.4h, v22.4s
-        sqxtn2          v18.8h, v26.4s
-        sqxtn           v19.4h, v23.4s
-        sqxtn2          v19.8h, v27.4s
-        stp             q18, q19, [x0]
-        add             x0, x0, x10
-        ext             v1.16b, v17.16b, v17.16b, #1
-        ext             v2.16b, v17.16b, v17.16b, #2
-        ext             v3.16b, v17.16b, v17.16b, #3
-        ext             v4.16b, v17.16b, v17.16b, #4
-        ext             v5.16b, v17.16b, v17.16b, #5
-        ext             v6.16b, v17.16b, v17.16b, #6
-        ext             v7.16b, v17.16b, v17.16b, #7
-        zip1            v0.2d, v17.2d, v1.2d
-        zip1            v2.2d, v2.2d, v3.2d
-        zip1            v4.2d, v4.2d, v5.2d
-        zip1            v6.2d, v6.2d, v7.2d
-        QPEL_H_CALC     v0, v2, v4, v6, v20, v21, v22, v23
-        addp            v20.4s, v20.4s, v21.4s
-        addp            v22.4s, v22.4s, v23.4s
-        sqxtn           v20.4h, v20.4s
-        sqxtn2          v20.8h, v22.4s
-        str             q20, [x15]
-        add             x15, x15, x10
-        subs            w3, w3, #1
-        b.ne            1b
-        ret
-endfunc
-
-function ff_vvc_put_qpel_h32_8_neon_i8mm, export=1
-        VVC_QPEL_H_HEADER
-        mov             x10, #VVC_MAX_PB_SIZE * 2
-        add             x15, x0, #32
-        b               1f
-endfunc
-
-function ff_hevc_put_hevc_qpel_h32_8_neon_i8mm, export=1
-        QPEL_H_HEADER
-        mov             x10, #HEVC_MAX_PB_SIZE * 2
-        add             x15, x0, #32
-1:
-        ld1             {v16.16b, v17.16b, v18.16b}, [x1], x2
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        QPEL_H_CALC     v16, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v20.4h, v22.4s
-        sqxtn2          v20.8h, v26.4s
-        sqxtn           v21.4h, v23.4s
-        sqxtn2          v21.8h, v27.4s
-        stp             q20, q21, [x0]
-        add             x0, x0, x10
-        ext             v1.16b, v17.16b, v18.16b, #1
-        ext             v2.16b, v17.16b, v18.16b, #2
-        ext             v3.16b, v17.16b, v18.16b, #3
-        ext             v4.16b, v17.16b, v18.16b, #4
-        ext             v5.16b, v17.16b, v18.16b, #5
-        ext             v6.16b, v17.16b, v18.16b, #6
-        ext             v7.16b, v17.16b, v18.16b, #7
-        QPEL_H_CALC     v17, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v20.4h, v22.4s
-        sqxtn2          v20.8h, v26.4s
-        sqxtn           v21.4h, v23.4s
-        sqxtn2          v21.8h, v27.4s
-        stp             q20, q21, [x15]
-        add             x15, x15, x10
-        subs            w3, w3, #1
-        b.ne            1b
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_h48_8_neon_i8mm, export=1
-        QPEL_H_HEADER
-        mov             x10, #HEVC_MAX_PB_SIZE * 2 - 64
-1:
-        ld1             {v16.16b, v17.16b, v18.16b, v19.16b}, [x1], x2
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        QPEL_H_CALC     v16, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v20.4h, v22.4s
-        sqxtn2          v20.8h, v26.4s
-        sqxtn           v21.4h, v23.4s
-        sqxtn2          v21.8h, v27.4s
-        stp             q20, q21, [x0], #32
-
-        ext             v1.16b, v17.16b, v18.16b, #1
-        ext             v2.16b, v17.16b, v18.16b, #2
-        ext             v3.16b, v17.16b, v18.16b, #3
-        ext             v4.16b, v17.16b, v18.16b, #4
-        ext             v5.16b, v17.16b, v18.16b, #5
-        ext             v6.16b, v17.16b, v18.16b, #6
-        ext             v7.16b, v17.16b, v18.16b, #7
-        QPEL_H_CALC     v17, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v20.4h, v22.4s
-        sqxtn2          v20.8h, v26.4s
-        sqxtn           v21.4h, v23.4s
-        sqxtn2          v21.8h, v27.4s
-        stp             q20, q21, [x0], #32
-        ext             v1.16b, v18.16b, v19.16b, #1
-        ext             v2.16b, v18.16b, v19.16b, #2
-        ext             v3.16b, v18.16b, v19.16b, #3
-        ext             v4.16b, v18.16b, v19.16b, #4
-        ext             v5.16b, v18.16b, v19.16b, #5
-        ext             v6.16b, v18.16b, v19.16b, #6
-        ext             v7.16b, v18.16b, v19.16b, #7
-        QPEL_H_CALC     v18, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v20.4h, v22.4s
-        sqxtn2          v20.8h, v26.4s
-        sqxtn           v21.4h, v23.4s
-        sqxtn2          v21.8h, v27.4s
-        stp             q20, q21, [x0]
-        add             x0, x0, x10
-        subs            w3, w3, #1
-        b.ne            1b
-        ret
-endfunc
-
-.macro put_qpel_h64_8_neon_i8mm
-        ld1             {v16.16b, v17.16b, v18.16b, v19.16b}, [x1], #64
-        ext             v1.16b, v16.16b, v17.16b, #1
-        ext             v2.16b, v16.16b, v17.16b, #2
-        ext             v3.16b, v16.16b, v17.16b, #3
-        ext             v4.16b, v16.16b, v17.16b, #4
-        ext             v5.16b, v16.16b, v17.16b, #5
-        ext             v6.16b, v16.16b, v17.16b, #6
-        ext             v7.16b, v16.16b, v17.16b, #7
-        QPEL_H_CALC     v16, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v20.4h, v22.4s
-        sqxtn2          v20.8h, v26.4s
-        sqxtn           v21.4h, v23.4s
-        sqxtn2          v21.8h, v27.4s
-        stp             q20, q21, [x0], #32
-
-        ext             v1.16b, v17.16b, v18.16b, #1
-        ext             v2.16b, v17.16b, v18.16b, #2
-        ext             v3.16b, v17.16b, v18.16b, #3
-        ext             v4.16b, v17.16b, v18.16b, #4
-        ext             v5.16b, v17.16b, v18.16b, #5
-        ext             v6.16b, v17.16b, v18.16b, #6
-        ext             v7.16b, v17.16b, v18.16b, #7
-        QPEL_H_CALC     v17, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v20.4h, v22.4s
-        sqxtn2          v20.8h, v26.4s
-        sqxtn           v21.4h, v23.4s
-        sqxtn2          v21.8h, v27.4s
-        stp             q20, q21, [x0], #32
-        ext             v1.16b, v18.16b, v19.16b, #1
-        ext             v2.16b, v18.16b, v19.16b, #2
-        ext             v3.16b, v18.16b, v19.16b, #3
-        ext             v4.16b, v18.16b, v19.16b, #4
-        ext             v5.16b, v18.16b, v19.16b, #5
-        ext             v6.16b, v18.16b, v19.16b, #6
-        ext             v7.16b, v18.16b, v19.16b, #7
-        QPEL_H_CALC     v18, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v20.4h, v22.4s
-        sqxtn2          v20.8h, v26.4s
-        sqxtn           v21.4h, v23.4s
-        sqxtn2          v21.8h, v27.4s
-        stp             q20, q21, [x0], #32
-        ld1             {v28.8b}, [x1], x2
-        ext             v1.16b, v19.16b, v28.16b, #1
-        ext             v2.16b, v19.16b, v28.16b, #2
-        ext             v3.16b, v19.16b, v28.16b, #3
-        ext             v4.16b, v19.16b, v28.16b, #4
-        ext             v5.16b, v19.16b, v28.16b, #5
-        ext             v6.16b, v19.16b, v28.16b, #6
-        ext             v7.16b, v19.16b, v28.16b, #7
-        QPEL_H_CALC     v19, v1, v2, v3, v20, v21, v22, v23
-        QPEL_H_CALC     v4, v5, v6, v7, v24, v25, v26, v27
-        addp            v20.4s, v20.4s, v22.4s
-        addp            v21.4s, v21.4s, v23.4s
-        addp            v24.4s, v24.4s, v26.4s
-        addp            v25.4s, v25.4s, v27.4s
-        trn1            v22.4s, v20.4s, v21.4s
-        trn2            v23.4s, v20.4s, v21.4s
-        trn1            v26.4s, v24.4s, v25.4s
-        trn2            v27.4s, v24.4s, v25.4s
-        sqxtn           v20.4h, v22.4s
-        sqxtn2          v20.8h, v26.4s
-        sqxtn           v21.4h, v23.4s
-        sqxtn2          v21.8h, v27.4s
-        stp             q20, q21, [x0]
-        add             x0, x0, x10
-.endm
-
-function ff_vvc_put_qpel_h64_8_neon_i8mm, export=1
-        VVC_QPEL_H_HEADER
-        mov             x10, #(VVC_MAX_PB_SIZE * 2 - 32 * 3)
-        sub             x2, x2, #64
-        b               1f
-endfunc
-
-function ff_hevc_put_hevc_qpel_h64_8_neon_i8mm, export=1
-        QPEL_H_HEADER
-        mov             x10, #32
-        sub             x2, x2, #64
-1:
-        put_qpel_h64_8_neon_i8mm
-        subs            w3, w3, #1
-        b.ne            1b
-        ret
-endfunc
-
-function ff_vvc_put_qpel_h128_8_neon_i8mm, export=1
-        VVC_QPEL_H_HEADER
-        sub             x11, x2, #128
-        mov             x10, #32
-        mov             x2, #0
-1:
-        put_qpel_h64_8_neon_i8mm
-        subs            w3, w3, #1
-        put_qpel_h64_8_neon_i8mm
-        add             x1, x1, x11
-        b.ne            1b
-        ret
-endfunc
-
-DISABLE_I8MM
+// =============================================================================
+// 2. NEW Scalar-C -> NEON: 8-bit QPEL bi_w_h & bi_w_v (4..64)
+//    Note: ARM64 indexed smlal.h[i] requires Rm in v0..v15 -> save d9 (1 reg)
+// =============================================================================
+// Reads stack args BEFORE decrementing sp! Saves d9 on stack (16B).
+// Outputs: v9.s[0]=wx1, v9.h[2]=wx0, v9.h[3]=wx1 (in v0..v15 for indexed smlal!)
+//          v29.4s=(ox+1)<<(denom+6), v31.4s=-(denom+7), x16=mx, x17=my, x10=128
+.macro qpel_load_bi_w_1d
+        ldr             w8, [sp, #0]            // wx1
+#if defined(__APPLE__)
+        ldr             w9, [sp, #4]            // ox
+        ldr             x16, [sp, #8]           // mx
+        ldr             x17, [sp, #16]          // my
+#else
+        ldr             w9, [sp, #8]            // ox
+        ldr             x16, [sp, #16]          // mx
+        ldr             x17, [sp, #24]          // my
 #endif
-
-function vvc_put_qpel_hv4_8_end_neon
-        vvc_load_qpel_filterh x5
-        mov             x7, #(VVC_MAX_PB_SIZE * 2)
-        b               1f
-endfunc
-
-.macro qpel_hv4_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().4h}, [sp], x7
-        calc_qpelh      v1, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqshrn
-        subs            w3, w3, #1
-        st1             {v1.4h}, [x0], x7
-.endm
-
-function hevc_put_hevc_qpel_hv4_8_end_neon
-        mov             x7, #(HEVC_MAX_PB_SIZE * 2)
-        load_qpel_filterh x5, x4
-1:
-        ldr             d16, [sp]
-        ldr             d17, [sp, x7]
-        add             sp, sp, x7, lsl #1
-        ldr             d18, [sp]
-        ldr             d19, [sp, x7]
-        add             sp, sp, x7, lsl #1
-        ldr             d20, [sp]
-        ldr             d21, [sp, x7]
-        add             sp, sp, x7, lsl #1
-        ldr             d22, [sp]
-        add             sp, sp, x7
-1:      calc_all qpel_hv4_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_hv6_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().8h}, [sp], x7
-        calc_qpelh      v1, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqshrn
-        calc_qpelh2     v1, v2, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqshrn2
-        st1             {v1.4h}, [x0], #8
-        subs            w3, w3, #1
-        st1             {v1.s}[2], [x0], x8
-.endm
-
-function hevc_put_hevc_qpel_hv6_8_end_neon
-        mov             x7, #(HEVC_MAX_PB_SIZE * 2)
-        mov             x8, #120
-        load_qpel_filterh x5, x4
-        ldr             q16, [sp]
-        ldr             q17, [sp, x7]
-        add             sp, sp, x7, lsl #1
-        ldr             q18, [sp]
-        ldr             q19, [sp, x7]
-        add             sp, sp, x7, lsl #1
-        ldr             q20, [sp]
-        ldr             q21, [sp, x7]
-        add             sp, sp, x7, lsl #1
-        ldr             q22, [sp]
-        add             sp, sp, x7
-1:      calc_all qpel_hv6_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-function vvc_put_qpel_hv8_8_end_neon
-        vvc_load_qpel_filterh x5
-        mov             x7, #(VVC_MAX_PB_SIZE * 2)
-        b               1f
-endfunc
-
-.macro qpel_hv8_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().8h}, [sp], x7
-        calc_qpelh      v1, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqshrn
-        calc_qpelh2     v1, v2, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sqshrn2
-        subs            w3, w3, #1
-        st1             {v1.8h}, [x0], x7
-.endm
-
-function hevc_put_hevc_qpel_hv8_8_end_neon
-        mov             x7, #128
-        load_qpel_filterh x5, x4
-1:
-        ldr             q16, [sp]
-        ldr             q17, [sp, x7]
-        add             sp, sp, x7, lsl #1
-        ldr             q18, [sp]
-        ldr             q19, [sp, x7]
-        add             sp, sp, x7, lsl #1
-        ldr             q20, [sp]
-        ldr             q21, [sp, x7]
-        add             sp, sp, x7, lsl #1
-        ldr             q22, [sp]
-        add             sp, sp, x7
-1:      calc_all qpel_hv8_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_hv12_end_step tmp0, tmp1, src0, src1, src2, src3, src4, src5, src6, src7, src8, src9, src10, src11, src12, src13, src14, src15
-        ld1             {\tmp0\().8h, \tmp1\().8h}, [sp], x7
-        calc_qpelh      v1,     \src0,  \src1, \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sqshrn
-        calc_qpelh2     v1, v2, \src0, \src1,  \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sqshrn2
-        calc_qpelh      v2,     \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sqshrn
-        st1             {v1.8h}, [x0], #16
-        subs            w3, w3, #1
-        st1             {v2.4h}, [x0], x8
-.endm
-
-function hevc_put_hevc_qpel_hv12_8_end_neon
-        mov             x7, #128
-        load_qpel_filterh x5, x4
-        mov             x8, #112
-        ld1             {v16.8h, v17.8h}, [sp], x7
-        ld1             {v18.8h, v19.8h}, [sp], x7
-        ld1             {v20.8h, v21.8h}, [sp], x7
-        ld1             {v22.8h, v23.8h}, [sp], x7
-        ld1             {v24.8h, v25.8h}, [sp], x7
-        ld1             {v26.8h, v27.8h}, [sp], x7
-        ld1             {v28.8h, v29.8h}, [sp], x7
-1:      calc_all2 qpel_hv12_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-function vvc_put_qpel_hv16_8_end_neon
-        vvc_load_qpel_filterh x5
-        mov             x7, #(VVC_MAX_PB_SIZE * 2)
-        b               1f
-endfunc
-
-.macro qpel_hv16_end_step tmp0, tmp1, src0, src1, src2, src3, src4, src5, src6, src7, src8, src9, src10, src11, src12, src13, src14, src15
-        ld1             {\tmp0\().8h, \tmp1\().8h}, [sp], x7
-        calc_qpelh      v1,     \src0,  \src1, \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sqshrn
-        calc_qpelh2     v1, v2, \src0, \src1,  \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sqshrn2
-        calc_qpelh      v2,     \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sqshrn
-        calc_qpelh2     v2, v3, \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sqshrn2
-        subs            w3, w3, #1
-        st1             {v1.8h, v2.8h}, [x0], x7
-.endm
-
-function hevc_put_hevc_qpel_hv16_8_end_neon
-        mov             x7, #128
-        load_qpel_filterh x5, x4
-1:
-        ld1             {v16.8h, v17.8h}, [sp], x7
-        ld1             {v18.8h, v19.8h}, [sp], x7
-        ld1             {v20.8h, v21.8h}, [sp], x7
-        ld1             {v22.8h, v23.8h}, [sp], x7
-        ld1             {v24.8h, v25.8h}, [sp], x7
-        ld1             {v26.8h, v27.8h}, [sp], x7
-        ld1             {v28.8h, v29.8h}, [sp], x7
-1:      calc_all2 qpel_hv16_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-function vvc_put_qpel_hv32_8_end_neon
-        vvc_load_qpel_filterh x5
-        mov             x7, #(VVC_MAX_PB_SIZE * 2)
-        b               0f
-endfunc
-
-.macro qpel_hv32_end_step tmp0, tmp1, src0, src1, src2, src3, src4, src5, src6, src7, src8, src9, src10, src11, src12, src13, src14, src15
-        ld1             {\tmp0\().8h, \tmp1\().8h}, [x8], x7
-        calc_qpelh      v1,     \src0,  \src1, \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sqshrn
-        calc_qpelh2     v1, v2, \src0, \src1,  \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sqshrn2
-        calc_qpelh      v2,     \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sqshrn
-        calc_qpelh2     v2, v3, \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sqshrn2
-        subs            x9, x9, #1
-        st1             {v1.8h, v2.8h}, [x5], x7
-.endm
-
-function hevc_put_hevc_qpel_hv32_8_end_neon
-        mov             x7, #128
-        load_qpel_filterh x5, x4
-0:      mov             x8, sp          // src
-        ld1             {v16.8h, v17.8h}, [x8], x7
-        mov             w9, w3          // height
-        ld1             {v18.8h, v19.8h}, [x8], x7
-        mov             x5, x0          // dst
-        ld1             {v20.8h, v21.8h}, [x8], x7
-        ld1             {v22.8h, v23.8h}, [x8], x7
-        ld1             {v24.8h, v25.8h}, [x8], x7
-        ld1             {v26.8h, v27.8h}, [x8], x7
-        ld1             {v28.8h, v29.8h}, [x8], x7
-1:      calc_all2 qpel_hv32_end_step
-2:      add             x0, x0, #32
-        add             sp, sp, #32
-        subs            w6, w6, #16
-        b.hi            0b
-        mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_hv suffix
-function ff_hevc_put_hevc_qpel_hv4_8_\suffix, export=1
-        add             w10, w3, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x0, sp, #48
-        sub             x1, x1, x2, lsl #1
-        add             x3, x3, #7
-        sub             x1, x1, x2
-        bl              X(ff_hevc_put_hevc_qpel_h4_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_hv4_8_end_neon
-endfunc
-
-function ff_vvc_put_qpel_hv4_8_\suffix, export=1
-        add             w10, w3, #8
-        lsl             x10, x10, #8
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x0, sp, #48
-        sub             x1, x1, x2, lsl #1
-        add             x3, x3, #7
-        sub             x1, x1, x2
-        bl              X(ff_vvc_put_qpel_h4_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               vvc_put_qpel_hv4_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_hv6_8_\suffix, export=1
-        add             w10, w3, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x0, sp, #48
-        sub             x1, x1, x2, lsl #1
-        add             x3, x3, #7
-        sub             x1, x1, x2
-        bl              X(ff_hevc_put_hevc_qpel_h6_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_hv6_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_hv8_8_\suffix, export=1
-        add             w10, w3, #8
-        lsl             x10, x10, #7
-        sub             x1, x1, x2, lsl #1
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x0, sp, #48
-        add             x3, x3, #7
-        sub             x1, x1, x2
-        bl              X(ff_hevc_put_hevc_qpel_h8_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_hv8_8_end_neon
-endfunc
-
-function ff_vvc_put_qpel_hv8_8_\suffix, export=1
-        add             w10, w3, #8
-        lsl             x10, x10, #8
-        sub             x1, x1, x2, lsl #1
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x0, sp, #48
-        add             x3, x3, #7
-        sub             x1, x1, x2
-        bl              X(ff_vvc_put_qpel_h8_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               vvc_put_qpel_hv8_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_hv12_8_\suffix, export=1
-        add             w10, w3, #8
-        lsl             x10, x10, #7
-        sub             x1, x1, x2, lsl #1
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x0, sp, #48
-        add             x3, x3, #7
-        sub             x1, x1, x2
-        mov             w6, #12
-        bl              X(ff_hevc_put_hevc_qpel_h12_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_hv12_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_hv16_8_\suffix, export=1
-        add             w10, w3, #8
-        lsl             x10, x10, #7
-        sub             x1, x1, x2, lsl #1
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x3, x3, #7
-        add             x0, sp, #48
-        sub             x1, x1, x2
-        bl              X(ff_hevc_put_hevc_qpel_h16_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_hv16_8_end_neon
-endfunc
-
-function ff_vvc_put_qpel_hv16_8_\suffix, export=1
-        add             w10, w3, #8
-        lsl             x10, x10, #8
-        sub             x1, x1, x2, lsl #1
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x3, x3, #7
-        add             x0, sp, #48
-        sub             x1, x1, x2
-        bl              X(ff_vvc_put_qpel_h16_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               vvc_put_qpel_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_hv24_8_\suffix, export=1
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x4, x5, [sp, #-64]!
-        stp             x2, x3, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x30, [sp, #48]
-        bl              X(ff_hevc_put_hevc_qpel_hv12_8_\suffix)
-        ldp             x0, x1, [sp, #32]
-        ldp             x2, x3, [sp, #16]
-        ldp             x4, x5, [sp], #48
-        add             x1, x1, #12
-        add             x0, x0, #24
-        bl              X(ff_hevc_put_hevc_qpel_hv12_8_\suffix)
-        ldr             x30, [sp], #16
-        AARCH64_VALIDATE_LINK_REGISTER
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_hv32_8_\suffix, export=1
-        add             w10, w3, #8
-        sub             x1, x1, x2, lsl #1
-        lsl             x10, x10, #7
-        sub             x1, x1, x2
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x3, x3, #7
-        add             x0, sp, #48
-        mov             w6, #32
-        bl              X(ff_hevc_put_hevc_qpel_h32_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_hv32_8_end_neon
-endfunc
-
-function ff_vvc_put_qpel_hv32_8_\suffix, export=1
-        add             w10, w3, #8
-        sub             x1, x1, x2, lsl #1
-        lsl             x10, x10, #8
-        sub             x1, x1, x2
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x5,  x30, [sp, #-48]!
-        stp             x0,  x3,  [sp, #16]
-        str             x14,      [sp, #32]
-        add             x3, x3, #7
-        add             x0, sp, #48
-        mov             w6, #32
-        bl              X(ff_vvc_put_qpel_h32_8_\suffix)
-        ldr             x14,      [sp, #32]
-        ldp             x0,  x3,  [sp, #16]
-        ldp             x5,  x30, [sp], #48
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               vvc_put_qpel_hv32_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_hv48_8_\suffix, export=1
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x4, x5, [sp, #-64]!
-        stp             x2, x3, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x30, [sp, #48]
-        bl              X(ff_hevc_put_hevc_qpel_hv24_8_\suffix)
-        ldp             x0, x1, [sp, #32]
-        ldp             x2, x3, [sp, #16]
-        ldp             x4, x5, [sp], #48
-        add             x1, x1, #24
-        add             x0, x0, #48
-        bl              X(ff_hevc_put_hevc_qpel_hv24_8_\suffix)
-        ldr             x30, [sp], #16
-        AARCH64_VALIDATE_LINK_REGISTER
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_hv64_8_\suffix, export=1
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x4, x5, [sp, #-64]!
-        stp             x2, x3, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x30, [sp, #48]
-        mov             x6, #32
-        bl              X(ff_hevc_put_hevc_qpel_hv32_8_\suffix)
-        ldp             x0, x1, [sp, #32]
-        ldp             x2, x3, [sp, #16]
-        ldp             x4, x5, [sp], #48
-        add             x1, x1, #32
-        add             x0, x0, #64
-        mov             x6, #32
-        bl              X(ff_hevc_put_hevc_qpel_hv32_8_\suffix)
-        ldr             x30, [sp], #16
-        AARCH64_VALIDATE_LINK_REGISTER
-        ret
-endfunc
-
-function ff_vvc_put_qpel_hv64_8_\suffix, export=1
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x4, x5, [sp, #-64]!
-        stp             x2, x3, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x30, [sp, #48]
-        mov             x6, #32
-        bl              X(ff_vvc_put_qpel_hv32_8_\suffix)
-        ldp             x0, x1, [sp, #32]
-        ldp             x2, x3, [sp, #16]
-        ldp             x4, x5, [sp], #48
-        add             x1, x1, #32
-        add             x0, x0, #64
-        mov             x6, #32
-        bl              X(ff_vvc_put_qpel_hv32_8_\suffix)
-        ldr             x30, [sp], #16
-        AARCH64_VALIDATE_LINK_REGISTER
-        ret
-endfunc
-
-function ff_vvc_put_qpel_hv128_8_\suffix, export=1
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x4, x5, [sp, #-64]!
-        stp             x2, x3, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x30, [sp, #48]
-        mov             x6, #64
-        bl              X(ff_vvc_put_qpel_hv64_8_\suffix)
-        ldp             x0, x1, [sp, #32]
-        ldp             x2, x3, [sp, #16]
-        ldp             x4, x5, [sp], #48
-        add             x1, x1, #64
-        add             x0, x0, #128
-        mov             x6, #64
-        bl              X(ff_vvc_put_qpel_hv64_8_\suffix)
-        ldr             x30, [sp], #16
-        AARCH64_VALIDATE_LINK_REGISTER
-        ret
-endfunc
-
-.endm
-
-qpel_hv neon
-
-#if HAVE_I8MM
-ENABLE_I8MM
-
-qpel_hv neon_i8mm
-
-DISABLE_I8MM
-#endif
-
-.macro QPEL_UNI_W_HV_HEADER width, suffix
-        ldp             x14, x15, [sp]          // mx, my
-        ldr             w13, [sp, #16]          // width
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x19, x30, [sp, #-80]!
-        stp             x20, x21, [sp, #16]
-        stp             x22, x23, [sp, #32]
-        stp             x24, x25, [sp, #48]
-        stp             x26, x27, [sp, #64]
-        mov             x19, sp
-        mov             x11, #(HEVC_MAX_PB_SIZE*(HEVC_MAX_PB_SIZE+8)*2)
-        sub             sp, sp, x11
-        mov             x20, x0
-        mov             x21, x1
-        mov             x0, sp
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        mov             x2, x3
-        add             w3, w4, #7
-        mov             w22, w4                 // height
-        mov             x4, x14                 // mx
-        mov             x23, x15                // my
-        mov             w24, w6                 // wx
-        mov             w25, w7                 // ox
-        mov             w26, #-6
-        sub             w26, w26, w5            // -shift
-        mov             w27, w13                // width
-.ifc \suffix, neon
-.if \width >= 32
-        mov             w6,  #\width
-        bl              X(ff_hevc_put_hevc_qpel_h32_8_neon)
-.elseif \width == 24
-        bl              X(ff_hevc_put_hevc_qpel_h24_8_neon)
-.else
-        mov             w6,  #\width
-        bl              X(ff_hevc_put_hevc_qpel_h\width\()_8_\suffix)
-.endif
-.else
-        bl              X(ff_hevc_put_hevc_qpel_h\width\()_8_\suffix)
-.endif
-        movrel          x9, qpel_filters
-        add             x9, x9, x23, lsl #3
-        ld1             {v0.8b}, [x9]
-        sxtl            v0.8h, v0.8b
+        str             d9, [sp, #-16]!
+        mov             v9.s[0], w8
+        mov             v9.h[2], w7
+        mov             v9.h[3], w8
+        add             w6, w6, #6              // log2Wd = denom + 6
+        add             w9, w9, #1              // ox + 1
+        lsl             w9, w9, w6              // (ox + 1) << log2Wd
+        dup             v29.4s, w9
+        add             w6, w6, #1              // log2Wd + 1
+        neg             w6, w6
+        dup             v31.4s, w6
         mov             x10, #(HEVC_MAX_PB_SIZE * 2)
-        dup             v28.4s, w24
-        dup             v29.4s, w25
-        dup             v30.4s, w26
 .endm
 
-.macro QPEL_UNI_W_HV_END
-        mov             sp, x19
-        ldp             x20, x21, [sp, #16]
-        ldp             x22, x23, [sp, #32]
-        ldp             x24, x25, [sp, #48]
-        ldp             x26, x27, [sp, #64]
-        ldp             x19, x30, [sp], #80
-        AARCH64_VALIDATE_LINK_REGISTER
-.endm
-
-.macro QPEL_UNI_W_HV_4
-        sshr            v26.4s, v26.4s, #6
-        mul             v24.4s, v26.4s, v28.4s
-        sqrshl          v24.4s, v24.4s, v30.4s
-        sqadd           v24.4s, v24.4s, v29.4s
-        sqxtn           v24.4h, v24.4s
-        sqxtun          v24.8b, v24.8h
-        st1             {v24.s}[0], [x20], x21
-.endm
-
-.macro QPEL_FILTER_H    dst, src0, src1, src2, src3, src4, src5, src6, src7
-        smull           \dst\().4s, \src0\().4h, v0.h[0]
-        smlal           \dst\().4s, \src1\().4h, v0.h[1]
-        smlal           \dst\().4s, \src2\().4h, v0.h[2]
-        smlal           \dst\().4s, \src3\().4h, v0.h[3]
-        smlal           \dst\().4s, \src4\().4h, v0.h[4]
-        smlal           \dst\().4s, \src5\().4h, v0.h[5]
-        smlal           \dst\().4s, \src6\().4h, v0.h[6]
-        smlal           \dst\().4s, \src7\().4h, v0.h[7]
-.endm
-
-.macro QPEL_FILTER_H2    dst, src0, src1, src2, src3, src4, src5, src6, src7
-        smull2          \dst\().4s, \src0\().8h, v0.h[0]
-        smlal2          \dst\().4s, \src1\().8h, v0.h[1]
-        smlal2          \dst\().4s, \src2\().8h, v0.h[2]
-        smlal2          \dst\().4s, \src3\().8h, v0.h[3]
-        smlal2          \dst\().4s, \src4\().8h, v0.h[4]
-        smlal2          \dst\().4s, \src5\().8h, v0.h[5]
-        smlal2          \dst\().4s, \src6\().8h, v0.h[6]
-        smlal2          \dst\().4s, \src7\().8h, v0.h[7]
-.endm
-
-.macro qpel_uni_w_hv4_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().4h}, [sp], x10
-        QPEL_FILTER_H   v26, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7
-        subs            w22, w22, #1
-        QPEL_UNI_W_HV_4
-.endm
-
-.macro qpel_uni_w_hv_tail type, step
-        ldr             \type\()16, [sp]
-        ldr             \type\()17, [sp, x10]
-        add             sp, sp, x10, lsl #1
-        ldr             \type\()18, [sp]
-        ldr             \type\()19, [sp, x10]
-        add             sp, sp, x10, lsl #1
-        ldr             \type\()20, [sp]
-        ldr             \type\()21, [sp, x10]
-        add             sp, sp, x10, lsl #1
-        ldr             \type\()22, [sp]
-        add             sp, sp, x10
-1:      calc_all        \step
-2:
-        QPEL_UNI_W_HV_END
+.macro qpel_bi_w_1d_ret
+        ldr             d9, [sp], #16
         ret
 .endm
 
-function hevc_put_hevc_qpel_uni_w_hv4_8_end_neon
-        qpel_uni_w_hv_tail d, qpel_uni_w_hv4_end_step
-endfunc
-
-// hv6: process 6 pixels (4 + 2), use 8-element loads/stores
-.macro QPEL_UNI_W_HV_6
-        sshr            v26.4s, v26.4s, #6
-        sshr            v27.4s, v27.4s, #6
-        mul             v24.4s, v26.4s, v28.4s
-        mul             v25.4s, v27.4s, v28.4s
-        sqrshl          v24.4s, v24.4s, v30.4s
-        sqrshl          v25.4s, v25.4s, v30.4s
-        sqadd           v24.4s, v24.4s, v29.4s
-        sqadd           v25.4s, v25.4s, v29.4s
-        sqxtn           v24.4h, v24.4s
-        sqxtn2          v24.8h, v25.4s
-        sqxtun          v24.8b, v24.8h
-        add             x15, x20, #4            // avoid st1 postincrement stall
-        st1             {v24.s}[0], [x20], x21
-        st1             {v24.h}[2], [x15]
-.endm
-
-.macro qpel_uni_w_hv6_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().8h}, [sp], x10
-        QPEL_FILTER_H   v26, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7
-        QPEL_FILTER_H2  v27, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7
-        subs            w22, w22, #1
-        QPEL_UNI_W_HV_6
-.endm
-
-function hevc_put_hevc_qpel_uni_w_hv6_8_end_neon
-        qpel_uni_w_hv_tail q, qpel_uni_w_hv6_end_step
-endfunc
-
-.macro QPEL_UNI_W_HV_8
-        sshr            v26.4s, v26.4s, #6
-        sshr            v27.4s, v27.4s, #6
-        mul             v24.4s, v26.4s, v28.4s
-        mul             v25.4s, v27.4s, v28.4s
-        sqrshl          v24.4s, v24.4s, v30.4s
-        sqrshl          v25.4s, v25.4s, v30.4s
-        sqadd           v24.4s, v24.4s, v29.4s
-        sqadd           v25.4s, v25.4s, v29.4s
-        sqxtn           v24.4h, v24.4s
-        sqxtn2          v24.8h, v25.4s
-        sqxtun          v24.8b, v24.8h
-        st1             {v24.d}[0], [x20], x21
-.endm
-
-.macro qpel_uni_w_hv8_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().8h}, [sp], x10
-        QPEL_FILTER_H   v26, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7
-        QPEL_FILTER_H2  v27, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7
-        subs            w22, w22, #1
-        QPEL_UNI_W_HV_8
-.endm
-
-function hevc_put_hevc_qpel_uni_w_hv8_8_end_neon
-        qpel_uni_w_hv_tail q, qpel_uni_w_hv8_end_step
-endfunc
-
-// hv12: process 12 pixels = 8 + 4
-// Input: v16-v23 hold first 8 elements per row (q registers)
-//        v1-v7,v31 hold elements 8-11 per row (d registers, only .4h used)
-// Output: 12 bytes to [x20], advance by x21
-.macro QPEL_UNI_W_HV_12
-        sshr            v24.4s, v24.4s, #6
-        sshr            v25.4s, v25.4s, #6
-        sshr            v26.4s, v26.4s, #6
-        mul             v24.4s, v24.4s, v28.4s
-        mul             v25.4s, v25.4s, v28.4s
-        mul             v26.4s, v26.4s, v28.4s
-        sqrshl          v24.4s, v24.4s, v30.4s
-        sqrshl          v25.4s, v25.4s, v30.4s
-        sqrshl          v26.4s, v26.4s, v30.4s
-        sqadd           v24.4s, v24.4s, v29.4s
-        sqadd           v25.4s, v25.4s, v29.4s
-        sqadd           v26.4s, v26.4s, v29.4s
-        sqxtn           v24.4h, v24.4s
-        sqxtn2          v24.8h, v25.4s
-        sqxtn           v26.4h, v26.4s
-        sqxtun          v24.8b, v24.8h
-        sqxtun          v26.8b, v26.8h
-        add             x15, x20, #8            // avoid st1 postincrement stall
-        st1             {v24.d}[0], [x20], x21
-        st1             {v26.s}[0], [x15]
-.endm
-
-.macro qpel_uni_w_hv12_end_step tmp0, tmp1, src0, src1, src2, src3, src4, src5, src6, src7, src8, src9, src10, src11, src12, src13, src14, src15
-        ldr             \tmp0, [sp]
-        ldr             \tmp1, [sp, #16]
-        add             sp, sp, x10
-        QPEL_FILTER_H   v24, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7
-        QPEL_FILTER_H2  v25, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7
-        QPEL_FILTER_H   v26, \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15
-        subs            w22, w22, #1
-        QPEL_UNI_W_HV_12
-.endm
-
-function hevc_put_hevc_qpel_uni_w_hv12_8_end_neon
-        // Load first 7 rows of 12 elements each
-        // Each row: q16-q22 (first 8 elements) + d1-d7 (elements 8-11)
-        ldr             q16, [sp]
-        ldr             d1, [sp, #16]
-        add             sp, sp, x10
-        ldr             q17, [sp]
-        ldr             d2, [sp, #16]
-        add             sp, sp, x10
-        ldr             q18, [sp]
-        ldr             d3, [sp, #16]
-        add             sp, sp, x10
-        ldr             q19, [sp]
-        ldr             d4, [sp, #16]
-        add             sp, sp, x10
-        ldr             q20, [sp]
-        ldr             d5, [sp, #16]
-        add             sp, sp, x10
-        ldr             q21, [sp]
-        ldr             d6, [sp, #16]
-        add             sp, sp, x10
-        ldr             q22, [sp]
-        ldr             d7, [sp, #16]
-        add             sp, sp, x10
-1:
-        qpel_uni_w_hv12_end_step q23, d31, v16, v17, v18, v19, v20, v21, v22, v23, v1, v2, v3, v4, v5, v6, v7, v31
-        b.eq            2f
-
-        qpel_uni_w_hv12_end_step q16, d1, v17, v18, v19, v20, v21, v22, v23, v16, v2, v3, v4, v5, v6, v7, v31, v1
-        b.eq            2f
-
-        qpel_uni_w_hv12_end_step q17, d2, v18, v19, v20, v21, v22, v23, v16, v17, v3, v4, v5, v6, v7, v31, v1, v2
-        b.eq            2f
-
-        qpel_uni_w_hv12_end_step q18, d3, v19, v20, v21, v22, v23, v16, v17, v18, v4, v5, v6, v7, v31, v1, v2, v3
-        b.eq            2f
-
-        qpel_uni_w_hv12_end_step q19, d4, v20, v21, v22, v23, v16, v17, v18, v19, v5, v6, v7, v31, v1, v2, v3, v4
-        b.eq            2f
-
-        qpel_uni_w_hv12_end_step q20, d5, v21, v22, v23, v16, v17, v18, v19, v20, v6, v7, v31, v1, v2, v3, v4, v5
-        b.eq            2f
-
-        qpel_uni_w_hv12_end_step q21, d6, v22, v23, v16, v17, v18, v19, v20, v21, v7, v31, v1, v2, v3, v4, v5, v6
-        b.eq            2f
-
-        qpel_uni_w_hv12_end_step q22, d7, v23, v16, v17, v18, v19, v20, v21, v22, v31, v1, v2, v3, v4, v5, v6, v7
-        b.hi            1b
-
-2:
-        QPEL_UNI_W_HV_END
-        ret
-endfunc
-
-.macro QPEL_UNI_W_HV_16
-        sshr            v24.4s, v24.4s, #6
-        sshr            v25.4s, v25.4s, #6
-        sshr            v26.4s, v26.4s, #6
-        sshr            v27.4s, v27.4s, #6
-        mul             v24.4s, v24.4s, v28.4s
-        mul             v25.4s, v25.4s, v28.4s
-        mul             v26.4s, v26.4s, v28.4s
-        mul             v27.4s, v27.4s, v28.4s
-        sqrshl          v24.4s, v24.4s, v30.4s
-        sqrshl          v25.4s, v25.4s, v30.4s
-        sqrshl          v26.4s, v26.4s, v30.4s
-        sqrshl          v27.4s, v27.4s, v30.4s
-        sqadd           v24.4s, v24.4s, v29.4s
-        sqadd           v25.4s, v25.4s, v29.4s
-        sqadd           v26.4s, v26.4s, v29.4s
-        sqadd           v27.4s, v27.4s, v29.4s
-        sqxtn           v24.4h, v24.4s
-        sqxtn2          v24.8h, v25.4s
+// Uses ONLY v26, v27, v28 temps (+ v9, v29, v31 params), outputs 8B into \val
+.macro qpel_bi_w_post8 val, s2ptr, s2off=0
+        ldr             q28, [\s2ptr, #\s2off]
+        mov             v26.16b, v29.16b
+        mov             v27.16b, v29.16b
+        smlal           v26.4s, \val\().4h, v9.h[3]
+        smlal2          v27.4s, \val\().8h, v9.h[3]
+        smlal           v26.4s, v28.4h, v9.h[2]
+        smlal2          v27.4s, v28.8h, v9.h[2]
+        sshl            v26.4s, v26.4s, v31.4s
+        sshl            v27.4s, v27.4s, v31.4s
         sqxtn           v26.4h, v26.4s
         sqxtn2          v26.8h, v27.4s
-        sqxtun          v24.8b, v24.8h
+        sqxtun          \val\().8b, v26.8h
+.endm
+
+// Uses ONLY v26, v27, v28 temps (+ v9, v29, v31), inputs v24(lo), v25(hi) -> outputs 16B in v24
+.macro qpel_bi_w_post16_tight s2ptr, s2off=0
+        ldr             q28, [\s2ptr, #\s2off]
+        mov             v26.16b, v29.16b
+        mov             v27.16b, v29.16b
+        smlal           v26.4s, v24.4h, v9.h[3]
+        smlal2          v27.4s, v24.8h, v9.h[3]
+        smlal           v26.4s, v28.4h, v9.h[2]
+        smlal2          v27.4s, v28.8h, v9.h[2]
+        sshl            v26.4s, v26.4s, v31.4s
+        sshl            v27.4s, v27.4s, v31.4s
+        sqxtn           v26.4h, v26.4s
+        sqxtn2          v26.8h, v27.4s
+        sqxtun          v24.8b, v26.8h
+        ldr             q28, [\s2ptr, #(\s2off + 16)]
+        mov             v26.16b, v29.16b
+        mov             v27.16b, v29.16b
+        smlal           v26.4s, v25.4h, v9.h[3]
+        smlal2          v27.4s, v25.8h, v9.h[3]
+        smlal           v26.4s, v28.4h, v9.h[2]
+        smlal2          v27.4s, v28.8h, v9.h[2]
+        sshl            v26.4s, v26.4s, v31.4s
+        sshl            v27.4s, v27.4s, v31.4s
+        sqxtn           v26.4h, v26.4s
+        sqxtn2          v26.8h, v27.4s
         sqxtun2         v24.16b, v26.8h
-
-        st1             {v24.16b}, [x20], x21
 .endm
 
-.macro qpel_uni_w_hv16_end_step tmp0, tmp1, src0, src1, src2, src3, src4, src5, src6, src7, src8, src9, src10, src11, src12, src13, src14, src15
-        ldp             \tmp0, \tmp1, [x11]
-        add             x11, x11, x10
-        QPEL_FILTER_H   v24, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7
-        QPEL_FILTER_H2  v25, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7
-        QPEL_FILTER_H   v26, \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15
-        QPEL_FILTER_H2  v27, \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15
-        subs            w22, w22, #1
-        QPEL_UNI_W_HV_16
-.endm
-
-function hevc_put_hevc_qpel_uni_w_hv16_8_end_neon
-        mov             x11, sp
-        mov             w12, w22
-        mov             x13, x20
-        mov             x14, sp
-3:
-        ldp             q16, q1, [x11]
-        add             x11, x11, x10
-        ldp             q17, q2, [x11]
-        add             x11, x11, x10
-        ldp             q18, q3, [x11]
-        add             x11, x11, x10
-        ldp             q19, q4, [x11]
-        add             x11, x11, x10
-        ldp             q20, q5, [x11]
-        add             x11, x11, x10
-        ldp             q21, q6, [x11]
-        add             x11, x11, x10
-        ldp             q22, q7, [x11]
-        add             x11, x11, x10
-1:
-        qpel_uni_w_hv16_end_step q23, q31, v16, v17, v18, v19, v20, v21, v22, v23, v1, v2, v3, v4, v5, v6, v7, v31
-        b.eq            2f
-
-        qpel_uni_w_hv16_end_step q16, q1, v17, v18, v19, v20, v21, v22, v23, v16, v2, v3, v4, v5, v6, v7, v31, v1
-        b.eq            2f
-
-        qpel_uni_w_hv16_end_step q17, q2, v18, v19, v20, v21, v22, v23, v16, v17, v3, v4, v5, v6, v7, v31, v1, v2
-        b.eq            2f
-
-        qpel_uni_w_hv16_end_step q18, q3, v19, v20, v21, v22, v23, v16, v17, v18, v4, v5, v6, v7, v31, v1, v2, v3
-        b.eq            2f
-
-        qpel_uni_w_hv16_end_step q19, q4, v20, v21, v22, v23, v16, v17, v18, v19, v5, v6, v7, v31, v1, v2, v3, v4
-        b.eq            2f
-
-        qpel_uni_w_hv16_end_step q20, q5, v21, v22, v23, v16, v17, v18, v19, v20, v6, v7, v31, v1, v2, v3, v4, v5
-        b.eq            2f
-
-        qpel_uni_w_hv16_end_step q21, q6, v22, v23, v16, v17, v18, v19, v20, v21, v7, v31, v1, v2, v3, v4, v5, v6
-        b.eq            2f
-
-        qpel_uni_w_hv16_end_step q22, q7, v23, v16, v17, v18, v19, v20, v21, v22, v31, v1, v2, v3, v4, v5, v6, v7
-        b.hi            1b
-
-2:
-        subs            w27, w27, #16
-        add             x11, x14, #32
-        add             x20, x13, #16
-        mov             w22, w12
-        cmp             w27, #8
-        b.eq            .Lqpel_uni_w_hv24_tail
-        mov             x14, x11
-        mov             x13, x20
-        b.hi            3b
-        QPEL_UNI_W_HV_END
-        ret
-
-// hv24 tail: process remaining 8 columns (16-23) via tail-call to hv8
-// sp is set to the start of tail data.
-// This reuses the stack frame setup by ff_hevc_put_hevc_qpel_uni_w_hv24_8_neon.
-// hv8 will restore the original lr and return to the caller.
-.Lqpel_uni_w_hv24_tail:
-        mov             sp, x11
-        b               hevc_put_hevc_qpel_uni_w_hv8_8_end_neon
-endfunc
-
-.macro qpel_uni_w_hv suffix
-function ff_hevc_put_hevc_qpel_uni_w_hv4_8_\suffix, export=1
-        QPEL_UNI_W_HV_HEADER 4, \suffix
-        b               hevc_put_hevc_qpel_uni_w_hv4_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_hv6_8_\suffix, export=1
-        QPEL_UNI_W_HV_HEADER 6, \suffix
-        b               hevc_put_hevc_qpel_uni_w_hv6_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_hv8_8_\suffix, export=1
-        QPEL_UNI_W_HV_HEADER 8, \suffix
-        b               hevc_put_hevc_qpel_uni_w_hv8_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_hv12_8_\suffix, export=1
-        QPEL_UNI_W_HV_HEADER 12, \suffix
-        b               hevc_put_hevc_qpel_uni_w_hv12_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_hv24_8_\suffix, export=1
-        QPEL_UNI_W_HV_HEADER 24, \suffix
-        b               hevc_put_hevc_qpel_uni_w_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_hv16_8_\suffix, export=1
-        QPEL_UNI_W_HV_HEADER 16, \suffix
-        b               hevc_put_hevc_qpel_uni_w_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_hv32_8_\suffix, export=1
-        QPEL_UNI_W_HV_HEADER 32, \suffix
-        b               hevc_put_hevc_qpel_uni_w_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_hv48_8_\suffix, export=1
-        QPEL_UNI_W_HV_HEADER 48, \suffix
-        b               hevc_put_hevc_qpel_uni_w_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_uni_w_hv64_8_\suffix, export=1
-        QPEL_UNI_W_HV_HEADER 64, \suffix
-        b               hevc_put_hevc_qpel_uni_w_hv16_8_end_neon
-endfunc
-.endm
-
-qpel_uni_w_hv neon
-
-.macro qpel_bi_hv4_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().4h}, [sp], x9
-        calc_qpelh      v1, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sshr
-        ld1             {v5.4h}, [x4], x9 // src2
-        saddw           v1.4s, v1.4s, v5.4h
-        rshrn           v1.4h, v1.4s, #7
-        sqxtun          v1.8b, v1.8h
+function ff_hevc_put_hevc_qpel_bi_w_h4_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x16, x9
+        sub             x2, x2, #3
+1:      ldr             q16, [x2]
+        ldr             d28, [x4]
+        add             x2, x2, x3
+        add             x4, x4, x10
+        qpel_b_chunk8   v25, v16, v16
+        mov             v26.16b, v29.16b
+        smlal           v26.4s, v25.4h, v9.h[3]
+        smlal           v26.4s, v28.4h, v9.h[2]
+        sshl            v26.4s, v26.4s, v31.4s
+        sqxtn           v26.4h, v26.4s
+        sqxtun          v26.8b, v26.8h
+        str             s26, [x0]
+        add             x0, x0, x1
         subs            w5, w5, #1
-        st1             {v1.s}[0], [x0], x1
-.endm
-
-function hevc_put_hevc_qpel_bi_hv4_8_end_neon
-        mov             x9, #(HEVC_MAX_PB_SIZE * 2)
-        load_qpel_filterh x7, x6
-        ld1             {v16.4h}, [sp], x9
-        ld1             {v17.4h}, [sp], x9
-        ld1             {v18.4h}, [sp], x9
-        ld1             {v19.4h}, [sp], x9
-        ld1             {v20.4h}, [sp], x9
-        ld1             {v21.4h}, [sp], x9
-        ld1             {v22.4h}, [sp], x9
-1:      calc_all qpel_bi_hv4_end_step
-2:      mov             sp, x14
-        ret
+        b.ne            1b
+        qpel_bi_w_1d_ret
 endfunc
 
-.macro qpel_bi_hv6_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().8h}, [sp], x9
-        calc_qpelh      v1, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sshr
-        calc_qpelh2     v2, v2, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sshr
-        ld1             {v5.8h}, [x4], x9 // src2
-        saddw           v1.4s, v1.4s, v5.4h
-        saddw2          v2.4s, v2.4s, v5.8h
-        rshrn           v1.4h, v1.4s, #7
-        rshrn2          v1.8h, v2.4s, #7
-        sqxtun          v1.8b, v1.8h
-        st1             {v1.s}[0], [x0], #4
-        subs            w5, w5, #1
-        st1             {v1.h}[2], [x0], x1
-.endm
-
-function hevc_put_hevc_qpel_bi_hv6_8_end_neon
-        mov             x9, #(HEVC_MAX_PB_SIZE * 2)
-        load_qpel_filterh x7, x6
+function ff_hevc_put_hevc_qpel_bi_w_h6_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x16, x9
+        sub             x2, x2, #3
         sub             x1, x1, #4
-        ld1             {v16.8h}, [sp], x9
-        ld1             {v17.8h}, [sp], x9
-        ld1             {v18.8h}, [sp], x9
-        ld1             {v19.8h}, [sp], x9
-        ld1             {v20.8h}, [sp], x9
-        ld1             {v21.8h}, [sp], x9
-        ld1             {v22.8h}, [sp], x9
-1:      calc_all qpel_bi_hv6_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_bi_hv8_end_step tmp, src0, src1, src2, src3, src4, src5, src6, src7
-        ld1             {\tmp\().8h}, [sp], x9
-        calc_qpelh      v1, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sshr
-        calc_qpelh2     v2, v2, \src0, \src1, \src2, \src3, \src4, \src5, \src6, \src7, sshr
-        ld1             {v5.8h}, [x4], x9 // src2
-        saddw           v1.4s, v1.4s, v5.4h
-        saddw2          v2.4s, v2.4s, v5.8h
-        rshrn           v1.4h, v1.4s, #7
-        rshrn2          v1.8h, v2.4s, #7
-        sqxtun          v1.8b, v1.8h
+1:      ldr             q16, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk8   v25, v16, v16
+        qpel_bi_w_post8 v25, x4, 0
+        add             x4, x4, x10
+        str             s25, [x0], #4
+        st1             {v25.h}[2], [x0], x1
         subs            w5, w5, #1
-        st1             {v1.8b}, [x0], x1
+        b.ne            1b
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_h8_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x16, x9
+        sub             x2, x2, #3
+1:      ldr             q16, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk8   v25, v16, v16
+        qpel_bi_w_post8 v25, x4, 0
+        add             x4, x4, x10
+        str             d25, [x0]
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_h12_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x16, x9
+        sub             x2, x2, #3
+1:      ldr             q16, [x2]
+        ldr             s17, [x2, #16]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 0
+        add             x4, x4, x10
+        str             d24, [x0]
+        add             x9, x0, #8
+        st1             {v24.s}[2], [x9]
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_h16_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x16, x9
+        sub             x2, x2, #3
+1:      ldr             q16, [x2]
+        ldr             d17, [x2, #16]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 0
+        add             x4, x4, x10
+        str             q24, [x0]
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_h24_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x16, x9
+        sub             x2, x2, #3
+1:      ldp             q16, q17, [x2]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 0
+        str             q24, [x0]
+        qpel_b_chunk8   v25, v17, v17
+        qpel_bi_w_post8 v25, x4, 32
+        str             d25, [x0, #16]
+        add             x4, x4, x10
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_h32_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x16, x9
+        sub             x2, x2, #3
+1:      ldp             q16, q17, [x2]
+        qpel_b_chunk16  v25, v26, v16, v17
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 0
+        str             q24, [x0]
+        ldr             d16, [x2, #32]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v17, v16
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 32
+        str             q24, [x0, #16]
+        add             x4, x4, x10
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_h48_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x16, x9
+        sub             x2, x2, #3
+1:      ldp             q16, q17, [x2]
+        qpel_b_chunk16  v25, v26, v16, v17
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 0
+        str             q24, [x0]
+        ldr             q16, [x2, #32]
+        qpel_b_chunk16  v25, v26, v17, v16
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 32
+        str             q24, [x0, #16]
+        ldr             d17, [x2, #48]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v16, v17
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 64
+        str             q24, [x0, #32]
+        add             x4, x4, x10
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_h64_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x16, x9
+        sub             x2, x2, #3
+1:      ldp             q16, q17, [x2]
+        qpel_b_chunk16  v25, v26, v16, v17
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 0
+        str             q24, [x0]
+        ldr             q16, [x2, #32]
+        qpel_b_chunk16  v25, v26, v17, v16
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 32
+        str             q24, [x0, #16]
+        ldr             q17, [x2, #48]
+        qpel_b_chunk16  v25, v26, v16, v17
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 64
+        str             q24, [x0, #32]
+        ldr             d16, [x2, #64]
+        add             x2, x2, x3
+        qpel_b_chunk16  v25, v26, v17, v16
+        mov             v24.16b, v25.16b
+        mov             v25.16b, v26.16b
+        qpel_bi_w_post16_tight x4, 96
+        str             q24, [x0, #48]
+        add             x4, x4, x10
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+        qpel_bi_w_1d_ret
+endfunc
+
+// --- qpel_bi_w_v{4..64}_8_neon (8-row rolling uint8 ring in v16..v23) ---
+.macro qpel_bi_w_v_preload sz
+        ldr             \sz\()16, [x2]
+        add             x2, x2, x3
+        ldr             \sz\()17, [x2]
+        add             x2, x2, x3
+        ldr             \sz\()18, [x2]
+        add             x2, x2, x3
+        ldr             \sz\()19, [x2]
+        add             x2, x2, x3
+        ldr             \sz\()20, [x2]
+        add             x2, x2, x3
+        ldr             \sz\()21, [x2]
+        add             x2, x2, x3
+        ldr             \sz\()22, [x2]
+        add             x2, x2, x3
 .endm
 
-function hevc_put_hevc_qpel_bi_hv8_8_end_neon
-        mov             x9, #(HEVC_MAX_PB_SIZE * 2)
-        load_qpel_filterh x7, x6
-        ld1             {v16.8h}, [sp], x9
-        ld1             {v17.8h}, [sp], x9
-        ld1             {v18.8h}, [sp], x9
-        ld1             {v19.8h}, [sp], x9
-        ld1             {v20.8h}, [sp], x9
-        ld1             {v21.8h}, [sp], x9
-        ld1             {v22.8h}, [sp], x9
-1:      calc_all qpel_bi_hv8_end_step
-2:      mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_bi_hv16_end_step tmp0, tmp1, src0, src1, src2, src3, src4, src5, src6, src7, src8, src9, src10, src11, src12, src13, src14, src15
-        ld1             {\tmp0\().8h, \tmp1\().8h}, [x8], x9
-        calc_qpelh      v1,     \src0,  \src1, \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sshr
-        calc_qpelh2     v2, v2, \src0, \src1,  \src2,  \src3,  \src4,  \src5,  \src6,  \src7, sshr
-        calc_qpelh      v3,     \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sshr
-        calc_qpelh2     v4, v4, \src8, \src9, \src10, \src11, \src12, \src13, \src14, \src15, sshr
-        ld1             {v5.8h, v6.8h}, [x12], x9 // src2
-        saddw           v1.4s, v1.4s, v5.4h
-        saddw2          v2.4s, v2.4s, v5.8h
-        saddw           v3.4s, v3.4s, v6.4h
-        saddw2          v4.4s, v4.4s, v6.8h
-        rshrn           v1.4h, v1.4s, #7
-        rshrn2          v1.8h, v2.4s, #7
-        rshrn           v2.4h, v3.4s, #7
-        rshrn2          v2.8h, v4.4s, #7
-        sqxtun          v1.8b, v1.8h
-        sqxtun2         v1.16b, v2.8h
-        subs            x11, x11, #1
-        st1             {v1.16b}, [x7], x1
+.macro qpel_bi_w_v4_step tmp, s0, s1, s2, s3, s4, s5, s6, s7
+        ldr             s\tmp, [x2]
+        ldr             d28, [x4]
+        add             x2, x2, x3
+        add             x4, x4, x10
+        calc_qpelb      v24, \s0, \s1, \s2, \s3, \s4, \s5, \s6, \s7
+        mov             v26.16b, v29.16b
+        smlal           v26.4s, v24.4h, v9.h[3]
+        smlal           v26.4s, v28.4h, v9.h[2]
+        sshl            v26.4s, v26.4s, v31.4s
+        sqxtn           v26.4h, v26.4s
+        sqxtun          v26.8b, v26.8h
+        str             s26, [x0]
+        add             x0, x0, x1
+        subs            w5, w5, #1
 .endm
 
-function hevc_put_hevc_qpel_bi_hv16_8_end_neon
-        load_qpel_filterh x7, x8
-        mov             x9, #(HEVC_MAX_PB_SIZE * 2)
-        mov             x10, x6
-0:      mov             x8, sp          // src
-        ld1             {v16.8h, v17.8h}, [x8], x9
-        mov             w11, w5         // height
-        ld1             {v18.8h, v19.8h}, [x8], x9
-        mov             x12, x4         // src2
-        ld1             {v20.8h, v21.8h}, [x8], x9
-        mov             x7, x0          // dst
-        ld1             {v22.8h, v23.8h}, [x8], x9
-        ld1             {v24.8h, v25.8h}, [x8], x9
-        ld1             {v26.8h, v27.8h}, [x8], x9
-        ld1             {v28.8h, v29.8h}, [x8], x9
-1:      calc_all2 qpel_bi_hv16_end_step
-2:      add             x0, x0, #16
-        add             sp, sp, #32
-        subs            x10, x10, #16
-        add             x4, x4, #32
-        b.ne            0b
-        mov             sp, x14
-        ret
-endfunc
-
-.macro qpel_bi_hv suffix
-function ff_hevc_put_hevc_qpel_bi_hv4_8_\suffix, export=1
-        add             w10, w5, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10 // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x5, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        add             x0, sp, #64
-        mov             x2, x3
-        add             w3, w5, #7
-        mov             x4, x6
-        bl              X(ff_hevc_put_hevc_qpel_h4_8_\suffix)
-        ldp             x4, x5, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldr             x14,    [sp, #48]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_bi_hv4_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_bi_hv6_8_\suffix, export=1
-        add             w10, w5, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x5, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        add             x0, sp, #64
-        mov             x2, x3
-        add             x3, x5, #7
-        mov             x4, x6
-        bl              X(ff_hevc_put_hevc_qpel_h6_8_\suffix)
-        ldp             x4, x5, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldr             x14,    [sp, #48]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_bi_hv6_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_bi_hv8_8_\suffix, export=1
-        add             w10, w5, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x5, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        add             x0, sp, #64
-        mov             x2, x3
-        add             x3, x5, #7
-        mov             x4, x6
-        bl              X(ff_hevc_put_hevc_qpel_h8_8_\suffix)
-        ldp             x4, x5, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldr             x14,    [sp, #48]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        b               hevc_put_hevc_qpel_bi_hv8_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_bi_hv12_8_\suffix, export=1
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x6, x7, [sp, #-80]!
-        stp             x4, x5, [sp, #16]
-        stp             x2, x3, [sp, #32]
-        stp             x0, x1, [sp, #48]
-        str             x30, [sp, #64]
-        bl              X(ff_hevc_put_hevc_qpel_bi_hv8_8_\suffix)
-        ldp             x4, x5, [sp, #16]
-        ldp             x2, x3, [sp, #32]
-        ldp             x0, x1, [sp, #48]
-        ldp             x6, x7, [sp], #64
-        add             x4, x4, #16
-        add             x2, x2, #8
-        add             x0, x0, #8
-        bl              X(ff_hevc_put_hevc_qpel_bi_hv4_8_\suffix)
-        ldr             x30, [sp], #16
-        AARCH64_VALIDATE_LINK_REGISTER
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_bi_hv16_8_\suffix, export=1
-        add             w10, w5, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x5, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        add             x0, sp, #64
-        sub             x1, x2, x3, lsl #1
-        sub             x1, x1, x3
-        mov             x2, x3
-        add             w3, w5, #7
-        mov             x4, x6
-        bl              X(ff_hevc_put_hevc_qpel_h16_8_\suffix)
-        ldp             x4, x5, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldr             x14,    [sp, #48]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        mov             x6, #16          // width
-        b               hevc_put_hevc_qpel_bi_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_bi_hv24_8_\suffix, export=1
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x6, x7, [sp, #-80]!
-        stp             x4, x5, [sp, #16]
-        stp             x2, x3, [sp, #32]
-        stp             x0, x1, [sp, #48]
-        str             x30, [sp, #64]
-        bl              X(ff_hevc_put_hevc_qpel_bi_hv16_8_\suffix)
-        ldp             x4, x5, [sp, #16]
-        ldp             x2, x3, [sp, #32]
-        ldp             x0, x1, [sp, #48]
-        ldp             x6, x7, [sp], #64
-        add             x4, x4, #32
-        add             x2, x2, #16
-        add             x0, x0, #16
-        bl              X(ff_hevc_put_hevc_qpel_bi_hv8_8_\suffix)
-        ldr             x30, [sp], #16
-        AARCH64_VALIDATE_LINK_REGISTER
-        ret
-endfunc
-
-function ff_hevc_put_hevc_qpel_bi_hv32_8_\suffix, export=1
-        add             w10, w5, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10         // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x5, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        add             x0, sp, #64
-        sub             x1, x2, x3, lsl #1
-        mov             x2, x3
-        sub             x1, x1, x3
-        add             w3, w5, #7
-        mov             x4, x6
-        mov             w6, #32
-        bl              X(ff_hevc_put_hevc_qpel_h32_8_\suffix)
-        ldp             x4, x5, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldr             x14,    [sp, #48]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        mov             x6, #32 // width
-        b               hevc_put_hevc_qpel_bi_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_bi_hv48_8_\suffix, export=1
-        add             w10, w5, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10 // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x5, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        add             x0, sp, #64
-        sub             x1, x2, x3, lsl #1
-        mov             x2, x3
-        sub             x1, x1, x3
-        add             w3, w5, #7
-        mov             x4, x6
-.ifc \suffix, neon
-        mov             w6, #48
-        bl              X(ff_hevc_put_hevc_qpel_h32_8_\suffix)
-.else
-        bl              X(ff_hevc_put_hevc_qpel_h48_8_\suffix)
-.endif
-        ldp             x4, x5, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldr             x14,    [sp, #48]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        mov             x6, #48 // width
-        b               hevc_put_hevc_qpel_bi_hv16_8_end_neon
-endfunc
-
-function ff_hevc_put_hevc_qpel_bi_hv64_8_\suffix, export=1
-        add             w10, w5, #8
-        lsl             x10, x10, #7
-        mov             x14, sp
-        sub             sp, sp, x10 // tmp_array
-        AARCH64_SIGN_LINK_REGISTER
-        stp             x7, x30, [sp, #-64]!
-        stp             x4, x5, [sp, #16]
-        stp             x0, x1, [sp, #32]
-        str             x14,    [sp, #48]
-        add             x0, sp, #64
-        sub             x1, x2, x3, lsl #1
-        mov             x2, x3
-        sub             x1, x1, x3
-        add             w3, w5, #7
-        mov             x4, x6
-.ifc \suffix, neon
-        mov             w6, #64
-        bl              X(ff_hevc_put_hevc_qpel_h32_8_\suffix)
-.else
-        bl              X(ff_hevc_put_hevc_qpel_h64_8_\suffix)
-.endif
-        ldp             x4, x5, [sp, #16]
-        ldp             x0, x1, [sp, #32]
-        ldr             x14,    [sp, #48]
-        ldp             x7, x30, [sp], #64
-        AARCH64_VALIDATE_LINK_REGISTER
-        mov             x6, #64          // width
-        b               hevc_put_hevc_qpel_bi_hv16_8_end_neon
-endfunc
+.macro qpel_bi_w_v8_step tmp, s0, s1, s2, s3, s4, s5, s6, s7, is6=0
+        ldr             d\tmp, [x2]
+        add             x2, x2, x3
+        calc_qpelb      v24, \s0, \s1, \s2, \s3, \s4, \s5, \s6, \s7
+        qpel_bi_w_post8 v24, x4, 0
+        add             x4, x4, x10
+  .if \is6
+        str             s24, [x0], #4
+        st1             {v24.h}[2], [x0], x1
+  .else
+        str             d24, [x0]
+        add             x0, x0, x1
+  .endif
+        subs            w5, w5, #1
 .endm
 
-qpel_bi_hv neon
+.macro qpel_bi_w_v16_step tmp, s0, s1, s2, s3, s4, s5, s6, s7, is12=0
+        ldr             q\tmp, [x2]
+        add             x2, x2, x3
+        calc_qpelb      v24, \s0, \s1, \s2, \s3, \s4, \s5, \s6, \s7
+        calc_qpelb2     v25, \s0, \s1, \s2, \s3, \s4, \s5, \s6, \s7
+        qpel_bi_w_post16_tight x4, 0
+        add             x4, x4, x10
+  .if \is12
+        str             d24, [x0]
+        add             x9, x0, #8
+        st1             {v24.s}[2], [x9]
+  .else
+        str             q24, [x0]
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+.endm
+
+.macro qpel_bi_w_v_ring8 step_op, flag=0
+1:      \step_op 23, v16, v17, v18, v19, v20, v21, v22, v23, \flag
+        b.eq            2f
+        \step_op 16, v17, v18, v19, v20, v21, v22, v23, v16, \flag
+        b.eq            2f
+        \step_op 17, v18, v19, v20, v21, v22, v23, v16, v17, \flag
+        b.eq            2f
+        \step_op 18, v19, v20, v21, v22, v23, v16, v17, v18, \flag
+        b.eq            2f
+        \step_op 19, v20, v21, v22, v23, v16, v17, v18, v19, \flag
+        b.eq            2f
+        \step_op 20, v21, v22, v23, v16, v17, v18, v19, v20, \flag
+        b.eq            2f
+        \step_op 21, v22, v23, v16, v17, v18, v19, v20, v21, \flag
+        b.eq            2f
+        \step_op 22, v23, v16, v17, v18, v19, v20, v21, v22, \flag
+        b.ne            1b
+2:
+.endm
+
+function ff_hevc_put_hevc_qpel_bi_w_v4_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x17, x9
+        sub             x2, x2, x3, lsl #1
+        sub             x2, x2, x3
+        qpel_bi_w_v_preload s
+1:      qpel_bi_w_v4_step 23, v16, v17, v18, v19, v20, v21, v22, v23
+        b.eq            2f
+        qpel_bi_w_v4_step 16, v17, v18, v19, v20, v21, v22, v23, v16
+        b.eq            2f
+        qpel_bi_w_v4_step 17, v18, v19, v20, v21, v22, v23, v16, v17
+        b.eq            2f
+        qpel_bi_w_v4_step 18, v19, v20, v21, v22, v23, v16, v17, v18
+        b.eq            2f
+        qpel_bi_w_v4_step 19, v20, v21, v22, v23, v16, v17, v18, v19
+        b.eq            2f
+        qpel_bi_w_v4_step 20, v21, v22, v23, v16, v17, v18, v19, v20
+        b.eq            2f
+        qpel_bi_w_v4_step 21, v22, v23, v16, v17, v18, v19, v20, v21
+        b.eq            2f
+        qpel_bi_w_v4_step 22, v23, v16, v17, v18, v19, v20, v21, v22
+        b.ne            1b
+2:      qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_v6_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x17, x9
+        sub             x2, x2, x3, lsl #1
+        sub             x2, x2, x3
+        sub             x1, x1, #4
+        qpel_bi_w_v_preload d
+        qpel_bi_w_v_ring8 qpel_bi_w_v8_step, 1
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_v8_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x17, x9
+        sub             x2, x2, x3, lsl #1
+        sub             x2, x2, x3
+        qpel_bi_w_v_preload d
+        qpel_bi_w_v_ring8 qpel_bi_w_v8_step, 0
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_v12_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x17, x9
+        sub             x2, x2, x3, lsl #1
+        sub             x2, x2, x3
+        qpel_bi_w_v_preload q
+        qpel_bi_w_v_ring8 qpel_bi_w_v16_step, 1
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_v16_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x17, x9
+        sub             x2, x2, x3, lsl #1
+        sub             x2, x2, x3
+        qpel_bi_w_v_preload q
+        qpel_bi_w_v_ring8 qpel_bi_w_v16_step, 0
+        qpel_bi_w_1d_ret
+endfunc
+
+function ff_hevc_put_hevc_qpel_bi_w_v24_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x17, x9
+        sub             x2, x2, x3, lsl #1
+        sub             x2, x2, x3
+        mov             w12, w5
+        mov             x13, x0
+        mov             x14, x2
+        mov             x15, x4
+        qpel_bi_w_v_preload q
+        qpel_bi_w_v_ring8 qpel_bi_w_v16_step, 0
+        add             x0, x13, #16
+        add             x2, x14, #16
+        add             x4, x15, #32
+        mov             w5, w12
+        qpel_bi_w_v_preload d
+        qpel_bi_w_v_ring8 qpel_bi_w_v8_step, 0
+        qpel_bi_w_1d_ret
+endfunc
+
+.irp w, 32, 48, 64
+function ff_hevc_put_hevc_qpel_bi_w_v\w\()_8_neon, export=1
+        qpel_load_bi_w_1d
+        load_qpel_filterb x17, x9
+        sub             x2, x2, x3, lsl #1
+        sub             x2, x2, x3
+        mov             w12, w5
+        mov             x13, x0
+        mov             x14, x2
+        mov             x15, x4
+        mov             w11, #(\w / 16)
+3:      mov             x0, x13
+        mov             x2, x14
+        mov             x4, x15
+        mov             w5, w12
+        qpel_bi_w_v_preload q
+        qpel_bi_w_v_ring8 qpel_bi_w_v16_step, 0
+        add             x13, x13, #16
+        add             x14, x14, #16
+        add             x15, x15, #32
+        subs            w11, w11, #1
+        b.ne            3b
+        qpel_bi_w_1d_ret
+endfunc
+.endr
+
+// =============================================================================
+// 3. I8MM usmmla 1D Horizontal QPEL (HEVC put/uni/bi/uni_w/bi_w + VVC 4..128)
+// =============================================================================
+const qpel_usmmla_tables, align=4
+        // +0:  idx0 (v1): px 0..3 from [src]       ([s0..s7 | s2..s9])
+        .byte  0,  1,  2,  3,  4,  5,  6,  7,  2,  3,  4,  5,  6,  7,  8,  9
+        // +16: idx1 (v2): px 4..7 from [src]       ([s4..s11 | s6..s13])
+        .byte  4,  5,  6,  7,  8,  9, 10, 11,  6,  7,  8,  9, 10, 11, 12, 13
+        // +32: idx2 (v4): px 8..11 from [src,#7]   ([s8..s15 | s10..s17])
+        .byte  1,  2,  3,  4,  5,  6,  7,  8,  3,  4,  5,  6,  7,  8,  9, 10
+        // +48: idx3 (v5): px 12..15 from [src,#7]  ([s12..s19 | s14..s21])
+        .byte  5,  6,  7,  8,  9, 10, 11, 12,  7,  8,  9, 10, 11, 12, 13, 14
+        // +64: flt_shuf: [f0..f7 | 0, f0..f6]
+        .byte  0,  1,  2,  3,  4,  5,  6,  7, 16,  0,  1,  2,  3,  4,  5,  6
+endconst
 
 #if HAVE_I8MM
 ENABLE_I8MM
 
-qpel_uni_w_hv neon_i8mm
+.macro qpel_usmmla_setup freg, tmp, is_vvc=0
+        movrel          \tmp, qpel_usmmla_tables
+        ldp             q1, q2, [\tmp]
+        ldp             q4, q5, [\tmp, #32]
+        ldr             q6, [\tmp, #64]
+  .if \is_vvc
+        ldr             d0, [\freg]
+        ldrsb           w8, [\freg, #7]
+        lsl             w8, w8, #16
+        dup             v3.4s, w8
+  .else
+        movrel          \tmp, qpel_filters
+        add             \tmp, \tmp, \freg, lsl #3
+        ldr             d0, [\tmp]
+        ldrsb           w8, [\tmp, #7]
+        neg             w8, w8
+        lsl             w8, w8, #8
+        dup             v3.8h, w8
+  .endif
+        tbl             v0.16b, {v0.16b}, v6.16b
+.endm
 
-qpel_bi_hv neon_i8mm
+// Parameterized temp regs (t0..t3, default 24..27 for 1D & narrow HV; 12..15 for wide HV!)
+.macro qpel_usmmla_row4 d_lo, sptr, is_vvc=0, t0=24, t1=25, t2=26
+        ldr             q\t0, [\sptr]
+        tbl             v\t2\().16b, {v\t0\().16b}, v1.16b
+        ext             v\t1\().16b, v\t0\().16b, v\t0\().16b, #7
+        movi            \d_lo\().16b, #0
+        usmmla          \d_lo\().4s, v\t2\().16b, v0.16b
+        xtn             \d_lo\().4h, \d_lo\().4s
+  .if \is_vvc
+        uxtl            v6.8h, v\t1\().8b
+        mla             \d_lo\().4h, v6.4h, v3.4h
+  .else
+        umlsl           \d_lo\().8h, v\t1\().8b, v3.8b
+  .endif
+.endm
+
+.macro qpel_usmmla_row8 d_lo, sptr, is_vvc=0, t0=24, t1=25, t2=26, t3=27
+        ldr             q\t0, [\sptr]
+        tbl             v\t2\().16b, {v\t0\().16b}, v1.16b
+        tbl             v\t3\().16b, {v\t0\().16b}, v2.16b
+        ext             v\t1\().16b, v\t0\().16b, v\t0\().16b, #7
+        movi            \d_lo\().16b, #0
+        movi            v\t0\().16b, #0
+        usmmla          \d_lo\().4s, v\t2\().16b, v0.16b
+        usmmla          v\t0\().4s, v\t3\().16b, v0.16b
+        xtn             \d_lo\().4h, \d_lo\().4s
+        xtn2            \d_lo\().8h, v\t0\().4s
+  .if \is_vvc
+        uxtl            v6.8h, v\t1\().8b
+        mla             \d_lo\().8h, v6.8h, v3.8h
+  .else
+        umlsl           \d_lo\().8h, v\t1\().8b, v3.8b
+  .endif
+.endm
+
+.macro qpel_usmmla_row12 d_lo, d_hi, sptr, is_vvc=0, t0=24, t1=25, t2=26, t3=27
+        ldr             q\t0, [\sptr]
+        ldr             s\t1, [\sptr, #16]
+        tbl             v\t2\().16b, {v\t0\().16b}, v1.16b
+        tbl             v\t3\().16b, {v\t0\().16b}, v2.16b
+        ext             v\t1\().16b, v\t0\().16b, v\t1\().16b, #7
+        tbl             v6.16b,  {v\t1\().16b}, v4.16b
+        movi            \d_lo\().16b, #0
+        movi            v\t0\().16b, #0
+        movi            \d_hi\().16b, #0
+        usmmla          \d_lo\().4s, v\t2\().16b, v0.16b
+        usmmla          v\t0\().4s, v\t3\().16b, v0.16b
+        usmmla          \d_hi\().4s, v6.16b, v0.16b
+        xtn             \d_lo\().4h, \d_lo\().4s
+        xtn2            \d_lo\().8h, v\t0\().4s
+        xtn             \d_hi\().4h, \d_hi\().4s
+  .if \is_vvc
+        uxtl            v6.8h, v\t1\().8b
+        uxtl2           v7.8h, v\t1\().16b
+        mla             \d_lo\().8h, v6.8h, v3.8h
+        mla             \d_hi\().4h, v7.4h, v3.4h
+  .else
+        umlsl           \d_lo\().8h, v\t1\().8b,  v3.8b
+        umlsl2          \d_hi\().8h, v\t1\().16b, v3.16b
+  .endif
+.endm
+
+.macro qpel_usmmla_row16 d_lo, d_hi, sptr, off=0, is_vvc=0, t0=24, t1=25, t2=26, t3=27
+        ldr             q\t0, [\sptr, #\off]
+        ldr             q\t1, [\sptr, #(\off + 7)]
+        tbl             v\t2\().16b, {v\t0\().16b}, v1.16b
+        tbl             v\t3\().16b, {v\t0\().16b}, v2.16b
+        tbl             v6.16b,  {v\t1\().16b}, v4.16b
+        tbl             v7.16b,  {v\t1\().16b}, v5.16b
+        movi            \d_lo\().16b, #0
+        movi            v\t0\().16b, #0
+        movi            \d_hi\().16b, #0
+        usmmla          \d_lo\().4s, v\t2\().16b, v0.16b
+        usmmla          v\t0\().4s, v\t3\().16b, v0.16b
+        movi            v\t2\().16b, #0
+        usmmla          \d_hi\().4s, v6.16b, v0.16b
+        usmmla          v\t2\().4s, v7.16b, v0.16b
+        xtn             \d_lo\().4h, \d_lo\().4s
+        xtn2            \d_lo\().8h, v\t0\().4s
+        xtn             \d_hi\().4h, \d_hi\().4s
+        xtn2            \d_hi\().8h, v\t2\().4s
+  .if \is_vvc
+        uxtl            v6.8h, v\t1\().8b
+        uxtl2           v7.8h, v\t1\().16b
+        mla             \d_lo\().8h, v6.8h, v3.8h
+        mla             \d_hi\().8h, v7.8h, v3.8h
+  .else
+        umlsl           \d_lo\().8h, v\t1\().8b,  v3.8b
+        umlsl2          \d_hi\().8h, v\t1\().16b, v3.16b
+  .endif
+.endm
+
+.macro qpel_i8mm_h_store16 mode, doff, s2off=0
+  .ifc \mode, put
+        stp             q16, q17, [x0, #\doff]
+  .endif
+  .ifc \mode, uni
+        sqrshrun        v16.8b,  v16.8h, #6
+        sqrshrun2       v16.16b, v17.8h, #6
+        str             q16, [x0, #\doff]
+  .endif
+  .ifc \mode, bi
+        ldp             q20, q21, [x4, #\s2off]
+        sqadd           v16.8h, v16.8h, v20.8h
+        sqadd           v17.8h, v17.8h, v21.8h
+        sqrshrun        v16.8b,  v16.8h, #7
+        sqrshrun2       v16.16b, v17.8h, #7
+        str             q16, [x0, #\doff]
+  .endif
+  .ifc \mode, uni_w
+        qpel_uni_w_post16 v16, v17, v16
+        str             q16, [x0, #\doff]
+  .endif
+  .ifc \mode, bi_w
+        mov             v24.16b, v16.16b
+        mov             v25.16b, v17.16b
+        qpel_bi_w_post16_tight x4, \s2off
+        str             q24, [x0, #\doff]
+  .endif
+.endm
+
+.macro qpel_i8mm_h_prologue mode, is_vvc=0
+  .ifc \mode, put
+        qpel_usmmla_setup x4, x9, is_vvc=\is_vvc
+        mov             w5, w3
+        mov             x3, x2
+        sub             x2, x1, #3
+    .if \is_vvc
+        mov             x1, #(VVC_MAX_PB_SIZE * 2)
+    .else
+        mov             x1, #(HEVC_MAX_PB_SIZE * 2)
+    .endif
+  .endif
+  .ifc \mode, uni
+        qpel_usmmla_setup x5, x9, is_vvc=0
+        mov             w5, w4
+        sub             x2, x2, #3
+  .endif
+  .ifc \mode, bi
+        qpel_usmmla_setup x6, x9, is_vvc=0
+        sub             x2, x2, #3
+        mov             x10, #(HEVC_MAX_PB_SIZE * 2)
+  .endif
+  .ifc \mode, uni_w
+        ldr             x12, [sp]
+        qpel_usmmla_setup x12, x9, is_vvc=0
+        sub             x2, x2, #3
+        mov             w10, #-6
+        sub             w10, w10, w5
+        dup             v30.8h, w6
+        dup             v29.4s, w7
+        dup             v31.4s, w10
+        mov             w5, w4
+  .endif
+  .ifc \mode, bi_w
+        qpel_load_bi_w_1d
+        qpel_usmmla_setup x16, x9, is_vvc=0
+        sub             x2, x2, #3
+  .endif
+.endm
+
+.macro emit_qpel_h_i8mm mode, fn_prefix, w, is_vvc=0
+function \fn_prefix\()\w\()_8_neon_i8mm, export=1
+        qpel_i8mm_h_prologue \mode, \is_vvc
+1:
+  .if \w == 4
+        qpel_usmmla_row4 v16, x2, \is_vvc
+        add             x2, x2, x3
+    .ifc \mode, put
+        str             d16, [x0]
+    .endif
+    .ifc \mode, uni
+        sqrshrun        v16.8b, v16.8h, #6
+        str             s16, [x0]
+    .endif
+    .ifc \mode, bi
+        ldr             d20, [x4]
+        add             x4, x4, x10
+        sqadd           v16.4h, v16.4h, v20.4h
+        sqrshrun        v16.8b, v16.8h, #7
+        str             s16, [x0]
+    .endif
+    .ifc \mode, uni_w
+        smull           v27.4s, v16.4h, v30.4h
+        sqrshl          v27.4s, v27.4s, v31.4s
+        sqadd           v27.4s, v27.4s, v29.4s
+        sqxtn           v27.4h, v27.4s
+        sqxtun          v27.8b, v27.8h
+        str             s27, [x0]
+    .endif
+    .ifc \mode, bi_w
+        ldr             d28, [x4]
+        add             x4, x4, x10
+        mov             v26.16b, v29.16b
+        smlal           v26.4s, v16.4h, v9.h[3]
+        smlal           v26.4s, v28.4h, v9.h[2]
+        sshl            v26.4s, v26.4s, v31.4s
+        sqxtn           v26.4h, v26.4s
+        sqxtun          v26.8b, v26.8h
+        str             s26, [x0]
+    .endif
+  .elseif \w == 6
+        qpel_usmmla_row8 v16, x2, \is_vvc
+        add             x2, x2, x3
+    .ifc \mode, put
+        str             d16, [x0]
+        add             x9, x0, #8
+        st1             {v16.s}[2], [x9]
+    .endif
+    .ifc \mode, uni
+        sqrshrun        v16.8b, v16.8h, #6
+        str             s16, [x0]
+        add             x9, x0, #4
+        st1             {v16.h}[2], [x9]
+    .endif
+    .ifc \mode, bi
+        ldr             q20, [x4]
+        add             x4, x4, x10
+        sqadd           v16.8h, v16.8h, v20.8h
+        sqrshrun        v16.8b, v16.8h, #7
+        str             s16, [x0]
+        add             x9, x0, #4
+        st1             {v16.h}[2], [x9]
+    .endif
+    .ifc \mode, uni_w
+        qpel_uni_w_post8 v16
+        str             s16, [x0]
+        add             x9, x0, #4
+        st1             {v16.h}[2], [x9]
+    .endif
+    .ifc \mode, bi_w
+        qpel_bi_w_post8 v16, x4, 0
+        add             x4, x4, x10
+        str             s16, [x0]
+        add             x9, x0, #4
+        st1             {v16.h}[2], [x9]
+    .endif
+  .elseif \w == 8
+        qpel_usmmla_row8 v16, x2, \is_vvc
+        add             x2, x2, x3
+    .ifc \mode, put
+        str             q16, [x0]
+    .endif
+    .ifc \mode, uni
+        sqrshrun        v16.8b, v16.8h, #6
+        str             d16, [x0]
+    .endif
+    .ifc \mode, bi
+        ldr             q20, [x4]
+        add             x4, x4, x10
+        sqadd           v16.8h, v16.8h, v20.8h
+        sqrshrun        v16.8b, v16.8h, #7
+        str             d16, [x0]
+    .endif
+    .ifc \mode, uni_w
+        qpel_uni_w_post8 v16
+        str             d16, [x0]
+    .endif
+    .ifc \mode, bi_w
+        qpel_bi_w_post8 v16, x4, 0
+        add             x4, x4, x10
+        str             d16, [x0]
+    .endif
+  .elseif \w == 12
+        qpel_usmmla_row12 v16, v17, x2, \is_vvc
+        add             x2, x2, x3
+    .ifc \mode, put
+        str             q16, [x0]
+        str             d17, [x0, #16]
+    .endif
+    .ifc \mode, uni
+        sqrshrun        v16.8b, v16.8h, #6
+        sqrshrun        v17.8b, v17.8h, #6
+        str             d16, [x0]
+        str             s17, [x0, #8]
+    .endif
+    .ifc \mode, bi
+        ldr             q20, [x4]
+        ldr             d21, [x4, #16]
+        add             x4, x4, x10
+        sqadd           v16.8h, v16.8h, v20.8h
+        sqadd           v17.4h, v17.4h, v21.4h
+        sqrshrun        v16.8b, v16.8h, #7
+        sqrshrun        v17.8b, v17.8h, #7
+        str             d16, [x0]
+        str             s17, [x0, #8]
+    .endif
+    .ifc \mode, uni_w
+        qpel_uni_w_post16 v16, v17, v16
+        str             d16, [x0]
+        add             x9, x0, #8
+        st1             {v16.s}[2], [x9]
+    .endif
+    .ifc \mode, bi_w
+        mov             v24.16b, v16.16b
+        mov             v25.16b, v17.16b
+        qpel_bi_w_post16_tight x4, 0
+        add             x4, x4, x10
+        str             d24, [x0]
+        add             x9, x0, #8
+        st1             {v24.s}[2], [x9]
+    .endif
+  .elseif \w == 16
+        qpel_usmmla_row16 v16, v17, x2, 0, \is_vvc
+        add             x2, x2, x3
+        qpel_i8mm_h_store16 \mode, 0, 0
+    .ifc \mode, bi
+        add             x4, x4, x10
+    .endif
+    .ifc \mode, bi_w
+        add             x4, x4, x10
+    .endif
+  .elseif \w == 24
+        qpel_usmmla_row16 v16, v17, x2, 0, \is_vvc
+        qpel_i8mm_h_store16 \mode, 0, 0
+        add             x11, x2, #16
+        qpel_usmmla_row8 v16, x11, \is_vvc
+        add             x2, x2, x3
+    .ifc \mode, put
+        str             q16, [x0, #32]
+    .endif
+    .ifc \mode, uni
+        sqrshrun        v16.8b, v16.8h, #6
+        str             d16, [x0, #16]
+    .endif
+    .ifc \mode, bi
+        ldr             q20, [x4, #32]
+        add             x4, x4, x10
+        sqadd           v16.8h, v16.8h, v20.8h
+        sqrshrun        v16.8b, v16.8h, #7
+        str             d16, [x0, #16]
+    .endif
+    .ifc \mode, uni_w
+        qpel_uni_w_post8 v16
+        str             d16, [x0, #16]
+    .endif
+    .ifc \mode, bi_w
+        qpel_bi_w_post8 v16, x4, 32
+        add             x4, x4, x10
+        str             d16, [x0, #16]
+    .endif
+  .elseif \w == 32
+        qpel_usmmla_row16 v16, v17, x2, 0, \is_vvc
+        qpel_i8mm_h_store16 \mode, 0, 0
+        qpel_usmmla_row16 v16, v17, x2, 16, \is_vvc
+        add             x2, x2, x3
+    .ifc \mode, put
+        qpel_i8mm_h_store16 \mode, 32, 0
+    .else
+        qpel_i8mm_h_store16 \mode, 16, 32
+    .endif
+    .ifc \mode, bi
+        add             x4, x4, x10
+    .endif
+    .ifc \mode, bi_w
+        add             x4, x4, x10
+    .endif
+  .elseif \w == 48
+        qpel_usmmla_row16 v16, v17, x2, 0, \is_vvc
+        qpel_i8mm_h_store16 \mode, 0, 0
+        qpel_usmmla_row16 v16, v17, x2, 16, \is_vvc
+    .ifc \mode, put
+        qpel_i8mm_h_store16 \mode, 32, 0
+    .else
+        qpel_i8mm_h_store16 \mode, 16, 32
+    .endif
+        qpel_usmmla_row16 v16, v17, x2, 32, \is_vvc
+        add             x2, x2, x3
+    .ifc \mode, put
+        qpel_i8mm_h_store16 \mode, 64, 0
+    .else
+        qpel_i8mm_h_store16 \mode, 32, 64
+    .endif
+    .ifc \mode, bi
+        add             x4, x4, x10
+    .endif
+    .ifc \mode, bi_w
+        add             x4, x4, x10
+    .endif
+  .elseif \w == 64
+        qpel_usmmla_row16 v16, v17, x2, 0, \is_vvc
+        qpel_i8mm_h_store16 \mode, 0, 0
+        qpel_usmmla_row16 v16, v17, x2, 16, \is_vvc
+    .ifc \mode, put
+        qpel_i8mm_h_store16 \mode, 32, 0
+    .else
+        qpel_i8mm_h_store16 \mode, 16, 32
+    .endif
+        qpel_usmmla_row16 v16, v17, x2, 32, \is_vvc
+    .ifc \mode, put
+        qpel_i8mm_h_store16 \mode, 64, 0
+    .else
+        qpel_i8mm_h_store16 \mode, 32, 64
+    .endif
+        qpel_usmmla_row16 v16, v17, x2, 48, \is_vvc
+        add             x2, x2, x3
+    .ifc \mode, put
+        qpel_i8mm_h_store16 \mode, 96, 0
+    .else
+        qpel_i8mm_h_store16 \mode, 48, 96
+    .endif
+    .ifc \mode, bi
+        add             x4, x4, x10
+    .endif
+    .ifc \mode, bi_w
+        add             x4, x4, x10
+    .endif
+  .else
+        qpel_usmmla_row16 v16, v17, x2, 0, 1
+        stp             q16, q17, [x0, #0]
+        qpel_usmmla_row16 v16, v17, x2, 16, 1
+        stp             q16, q17, [x0, #32]
+        qpel_usmmla_row16 v16, v17, x2, 32, 1
+        stp             q16, q17, [x0, #64]
+        qpel_usmmla_row16 v16, v17, x2, 48, 1
+        stp             q16, q17, [x0, #96]
+        qpel_usmmla_row16 v16, v17, x2, 64, 1
+        stp             q16, q17, [x0, #128]
+        qpel_usmmla_row16 v16, v17, x2, 80, 1
+        stp             q16, q17, [x0, #160]
+        qpel_usmmla_row16 v16, v17, x2, 96, 1
+        stp             q16, q17, [x0, #192]
+        qpel_usmmla_row16 v16, v17, x2, 112, 1
+        add             x2, x2, x3
+        stp             q16, q17, [x0, #224]
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+        b.ne            1b
+  .ifc \mode, bi_w
+        qpel_bi_w_1d_ret
+  .else
+        ret
+  .endif
+endfunc
+.endm
+
+.irp w, 4, 6, 8, 12, 16, 24, 32, 48, 64
+emit_qpel_h_i8mm put,   ff_hevc_put_hevc_qpel_h,       \w, 0
+emit_qpel_h_i8mm uni,   ff_hevc_put_hevc_qpel_uni_h,   \w, 0
+emit_qpel_h_i8mm bi,    ff_hevc_put_hevc_qpel_bi_h,    \w, 0
+emit_qpel_h_i8mm uni_w, ff_hevc_put_hevc_qpel_uni_w_h, \w, 0
+emit_qpel_h_i8mm bi_w,  ff_hevc_put_hevc_qpel_bi_w_h,  \w, 0
+.endr
+
+.irp w, 4, 8, 16, 32, 64, 128
+emit_qpel_h_i8mm put,   ff_vvc_put_qpel_h,             \w, 1
+.endr
 
 DISABLE_I8MM
 #endif // HAVE_I8MM
+
+// =============================================================================
+// 4. Fused Single-Pass Rolling-Window 2D QPEL HV (NEON & I8MM, HEVC & VVC)
+//    Register layout (100% legal ARM64 indexed smull/smlal Rm in v0..v15!):
+//      v0..v7  : H filter / usmmla tables (v6,v7 temps in i8mm; v1..v7 temps in vvc neon)
+//      v8      : V filter (int16x8, Rm <= v15!)
+//      v9      : wx (v9.s[0]=wx1, v9.h[2]=wx0, v9.h[3]=wx1, Rm <= v15!)
+//      v10     : ox / bi_w_offset (wide)  |  v29 (narrow)
+//      v11     : -shift           (wide)  |  v31 (narrow)
+//      v12..15 : 4 temps          (wide)  |  v24..27 (narrow)
+//      v16..31 : 8-row x 2-reg ring (wide) | v16..23: 8-row ring (narrow)
+//    Narrow (w<=8) saves ONLY d8..d9 (16B)! Wide (w>=12) saves d8..d15 (64B)!
+// =============================================================================
+
+.macro qpel_hv_h_row isa, codec, width, d_lo, d_hi=v15, t0=12, t1=13, t2=14, t3=15
+  .ifc \isa, i8mm
+    .ifc \codec, vvc
+      .if \width == 4
+        qpel_usmmla_row4  \d_lo, x2, 1, \t0, \t1, \t2
+      .elseif \width == 8
+        qpel_usmmla_row8  \d_lo, x2, 1, \t0, \t1, \t2, \t3
+      .else
+        qpel_usmmla_row16 \d_lo, \d_hi, x2, 0, 1, \t0, \t1, \t2, \t3
+      .endif
+    .else
+      .if \width == 4
+        qpel_usmmla_row4  \d_lo, x2, 0, \t0, \t1, \t2
+      .elseif \width == 8
+        qpel_usmmla_row8  \d_lo, x2, 0, \t0, \t1, \t2, \t3
+      .elseif \width == 12
+        qpel_usmmla_row12 \d_lo, \d_hi, x2, 0, \t0, \t1, \t2, \t3
+      .else
+        qpel_usmmla_row16 \d_lo, \d_hi, x2, 0, 0, \t0, \t1, \t2, \t3
+      .endif
+    .endif
+        add             x2, x2, x3
+  .else
+    .ifc \codec, vvc
+      .if \width == 4
+        ldr             q\t0, [x2]
+        add             x2, x2, x3
+        uxtl            v1.8h, v\t0\().8b
+        uxtl2           v2.8h, v\t0\().16b
+        mul             \d_lo\().4h, v1.4h, v0.h[0]
+        .irpc i, 1234567
+        ext             v\t2\().16b, v1.16b, v2.16b, #(2*\i)
+        mla             \d_lo\().4h, v\t2\().4h, v0.h[\i]
+        .endr
+      .elseif \width == 8
+        ldr             q\t0, [x2]
+        add             x2, x2, x3
+        uxtl            v1.8h, v\t0\().8b
+        uxtl2           v2.8h, v\t0\().16b
+        mul             \d_lo\().8h, v1.8h, v0.h[0]
+        .irpc i, 1234567
+        ext             v\t2\().16b, v1.16b, v2.16b, #(2*\i)
+        mla             \d_lo\().8h, v\t2\().8h, v0.h[\i]
+        .endr
+      .else
+        ldr             q\t0, [x2]
+        ldr             d\t1, [x2, #16]
+        add             x2, x2, x3
+        uxtl            v1.8h, v\t0\().8b
+        uxtl2           v2.8h, v\t0\().16b
+        uxtl            v3.8h, v\t1\().8b
+        mul             \d_lo\().8h, v1.8h, v0.h[0]
+        mul             \d_hi\().8h, v2.8h, v0.h[0]
+        .irpc i, 1234567
+        ext             v\t2\().16b, v1.16b, v2.16b, #(2*\i)
+        ext             v\t3\().16b, v2.16b, v3.16b, #(2*\i)
+        mla             \d_lo\().8h, v\t2\().8h, v0.h[\i]
+        mla             \d_hi\().8h, v\t3\().8h, v0.h[\i]
+        .endr
+      .endif
+    .else
+      .if \width <= 8
+        ldr             q\t0, [x2]
+        add             x2, x2, x3
+        ext             v\t2\().16b, v\t0\().16b, v\t0\().16b, #1
+        ext             v\t3\().16b, v\t0\().16b, v\t0\().16b, #2
+        umull           \d_lo\().8h, v\t2\().8b, v1.8b
+        umlsl           \d_lo\().8h, v\t0\().8b, v0.8b
+        umlsl           \d_lo\().8h, v\t3\().8b, v2.8b
+        ext             v\t2\().16b, v\t0\().16b, v\t0\().16b, #3
+        ext             v\t3\().16b, v\t0\().16b, v\t0\().16b, #4
+        umlal           \d_lo\().8h, v\t2\().8b, v3.8b
+        umlal           \d_lo\().8h, v\t3\().8b, v4.8b
+        ext             v\t2\().16b, v\t0\().16b, v\t0\().16b, #5
+        ext             v\t3\().16b, v\t0\().16b, v\t0\().16b, #6
+        umlsl           \d_lo\().8h, v\t2\().8b, v5.8b
+        umlal           \d_lo\().8h, v\t3\().8b, v6.8b
+        ext             v\t2\().16b, v\t0\().16b, v\t0\().16b, #7
+        umlsl           \d_lo\().8h, v\t2\().8b, v7.8b
+      .else
+        ldr             q\t0, [x2]
+        .if \width == 12
+        ldr             s\t1, [x2, #16]
+        .else
+        ldr             d\t1, [x2, #16]
+        .endif
+        add             x2, x2, x3
+        ext             v\t2\().16b, v\t0\().16b, v\t1\().16b, #1
+        ext             v\t3\().16b, v\t0\().16b, v\t1\().16b, #2
+        umull           \d_lo\().8h, v\t2\().8b,  v1.8b
+        umull2          \d_hi\().8h, v\t2\().16b, v1.16b
+        umlsl           \d_lo\().8h, v\t0\().8b,  v0.8b
+        umlsl2          \d_hi\().8h, v\t0\().16b, v0.16b
+        umlsl           \d_lo\().8h, v\t3\().8b,  v2.8b
+        umlsl2          \d_hi\().8h, v\t3\().16b, v2.16b
+        ext             v\t2\().16b, v\t0\().16b, v\t1\().16b, #3
+        ext             v\t3\().16b, v\t0\().16b, v\t1\().16b, #4
+        umlal           \d_lo\().8h, v\t2\().8b,  v3.8b
+        umlal2          \d_hi\().8h, v\t2\().16b, v3.16b
+        umlal           \d_lo\().8h, v\t3\().8b,  v4.8b
+        umlal2          \d_hi\().8h, v\t3\().16b, v4.16b
+        ext             v\t2\().16b, v\t0\().16b, v\t1\().16b, #5
+        ext             v\t3\().16b, v\t0\().16b, v\t1\().16b, #6
+        umlsl           \d_lo\().8h, v\t2\().8b,  v5.8b
+        umlsl2          \d_hi\().8h, v\t2\().16b, v5.16b
+        umlal           \d_lo\().8h, v\t3\().8b,  v6.8b
+        umlal2          \d_hi\().8h, v\t3\().16b, v6.16b
+        ext             v\t2\().16b, v\t0\().16b, v\t1\().16b, #7
+        umlsl           \d_lo\().8h, v\t2\().8b,  v7.8b
+        umlsl2          \d_hi\().8h, v\t2\().16b, v7.16b
+      .endif
+    .endif
+  .endif
+.endm
+
+// Vertical 8-tap filter on 4px -> v\a0.4s (using v8.h[0..7]!)
+.macro qpel_v8tap_4s a0, r0, r1, r2, r3, r4, r5, r6, r7
+        smull           v\a0\().4s, \r0\().4h, v8.h[0]
+        smlal           v\a0\().4s, \r1\().4h, v8.h[1]
+        smlal           v\a0\().4s, \r2\().4h, v8.h[2]
+        smlal           v\a0\().4s, \r3\().4h, v8.h[3]
+        smlal           v\a0\().4s, \r4\().4h, v8.h[4]
+        smlal           v\a0\().4s, \r5\().4h, v8.h[5]
+        smlal           v\a0\().4s, \r6\().4h, v8.h[6]
+        smlal           v\a0\().4s, \r7\().4h, v8.h[7]
+.endm
+
+// Vertical 8-tap filter on 8px -> v\a0.4s (lo4), v\a1.4s (hi4) (using v8.h[0..7]!)
+.macro qpel_v8tap_8s a0, a1, r0, r1, r2, r3, r4, r5, r6, r7
+        smull           v\a0\().4s, \r0\().4h, v8.h[0]
+        smull2          v\a1\().4s, \r0\().8h, v8.h[0]
+        smlal           v\a0\().4s, \r1\().4h, v8.h[1]
+        smlal2          v\a1\().4s, \r1\().8h, v8.h[1]
+        smlal           v\a0\().4s, \r2\().4h, v8.h[2]
+        smlal2          v\a1\().4s, \r2\().8h, v8.h[2]
+        smlal           v\a0\().4s, \r3\().4h, v8.h[3]
+        smlal2          v\a1\().4s, \r3\().8h, v8.h[3]
+        smlal           v\a0\().4s, \r4\().4h, v8.h[4]
+        smlal2          v\a1\().4s, \r4\().8h, v8.h[4]
+        smlal           v\a0\().4s, \r5\().4h, v8.h[5]
+        smlal2          v\a1\().4s, \r5\().8h, v8.h[5]
+        smlal           v\a0\().4s, \r6\().4h, v8.h[6]
+        smlal2          v\a1\().4s, \r6\().8h, v8.h[6]
+        smlal           v\a0\().4s, \r7\().4h, v8.h[7]
+        smlal2          v\a1\().4s, \r7\().8h, v8.h[7]
+.endm
+
+// Post-process 4px (v\a0.4s) -> store to [x0, #doff] (v9=wx, \vo=offset, \vs=-shift, \tm=temp)
+.macro qpel_hv_post4 mode, a0, tm, vo, vs, doff=0, s2off=0
+  .ifc \mode, put
+        sqshrn          v\a0\().4h, v\a0\().4s, #6
+        str             d\a0, [x0, #\doff]
+  .endif
+  .ifc \mode, uni
+        sqrshrn         v\a0\().4h, v\a0\().4s, #12
+        sqxtun          v\a0\().8b, v\a0\().8h
+        str             s\a0, [x0, #\doff]
+  .endif
+  .ifc \mode, bi
+        ldr             d\tm, [x4, #\s2off]
+        sshr            v\a0\().4s, v\a0\().4s, #6
+        saddw           v\a0\().4s, v\a0\().4s, v\tm\().4h
+        rshrn           v\a0\().4h, v\a0\().4s, #7
+        sqxtun          v\a0\().8b, v\a0\().8h
+        str             s\a0, [x0, #\doff]
+  .endif
+  .ifc \mode, uni_w
+        sshr            v\a0\().4s, v\a0\().4s, #6
+        mul             v\a0\().4s, v\a0\().4s, v9.s[0]
+        sqrshl          v\a0\().4s, v\a0\().4s, \vs\().4s
+        sqadd           v\a0\().4s, v\a0\().4s, \vo\().4s
+        sqxtn           v\a0\().4h, v\a0\().4s
+        sqxtun          v\a0\().8b, v\a0\().8h
+        str             s\a0, [x0, #\doff]
+  .endif
+  .ifc \mode, bi_w
+        ldr             d\tm, [x4, #\s2off]
+        sshr            v\a0\().4s, v\a0\().4s, #6
+        mul             v\a0\().4s, v\a0\().4s, v9.s[0]
+        add             v\a0\().4s, v\a0\().4s, \vo\().4s
+        smlal           v\a0\().4s, v\tm\().4h, v9.h[2]
+        sshl            v\a0\().4s, v\a0\().4s, \vs\().4s
+        sqxtn           v\a0\().4h, v\a0\().4s
+        sqxtun          v\a0\().8b, v\a0\().8h
+        str             s\a0, [x0, #\doff]
+  .endif
+.endm
+
+// Post-process 8px (v\a0.4s, v\a1.4s) -> output into \dstreg
+.macro qpel_hv_post8_reg mode, a0, a1, dstreg, tm, vo, vs, s2off=0, is_hi=0
+  .ifc \mode, put
+        sqshrn          \dstreg\().4h, v\a0\().4s, #6
+        sqshrn2         \dstreg\().8h, v\a1\().4s, #6
+  .endif
+  .ifc \mode, uni
+        sqrshrn         v\a0\().4h, v\a0\().4s, #12
+        sqrshrn2        v\a0\().8h, v\a1\().4s, #12
+    .if \is_hi
+        sqxtun2         \dstreg\().16b, v\a0\().8h
+    .else
+        sqxtun          \dstreg\().8b,  v\a0\().8h
+    .endif
+  .endif
+  .ifc \mode, bi
+        ldr             q\tm, [x4, #\s2off]
+        sshr            v\a0\().4s, v\a0\().4s, #6
+        sshr            v\a1\().4s, v\a1\().4s, #6
+        saddw           v\a0\().4s, v\a0\().4s, v\tm\().4h
+        saddw2          v\a1\().4s, v\a1\().4s, v\tm\().8h
+        rshrn           v\a0\().4h, v\a0\().4s, #7
+        rshrn2          v\a0\().8h, v\a1\().4s, #7
+    .if \is_hi
+        sqxtun2         \dstreg\().16b, v\a0\().8h
+    .else
+        sqxtun          \dstreg\().8b,  v\a0\().8h
+    .endif
+  .endif
+  .ifc \mode, uni_w
+        sshr            v\a0\().4s, v\a0\().4s, #6
+        sshr            v\a1\().4s, v\a1\().4s, #6
+        mul             v\a0\().4s, v\a0\().4s, v9.s[0]
+        mul             v\a1\().4s, v\a1\().4s, v9.s[0]
+        sqrshl          v\a0\().4s, v\a0\().4s, \vs\().4s
+        sqrshl          v\a1\().4s, v\a1\().4s, \vs\().4s
+        sqadd           v\a0\().4s, v\a0\().4s, \vo\().4s
+        sqadd           v\a1\().4s, v\a1\().4s, \vo\().4s
+        sqxtn           v\a0\().4h, v\a0\().4s
+        sqxtn2          v\a0\().8h, v\a1\().4s
+    .if \is_hi
+        sqxtun2         \dstreg\().16b, v\a0\().8h
+    .else
+        sqxtun          \dstreg\().8b,  v\a0\().8h
+    .endif
+  .endif
+  .ifc \mode, bi_w
+        ldr             q\tm, [x4, #\s2off]
+        sshr            v\a0\().4s, v\a0\().4s, #6
+        sshr            v\a1\().4s, v\a1\().4s, #6
+        mul             v\a0\().4s, v\a0\().4s, v9.s[0]
+        mul             v\a1\().4s, v\a1\().4s, v9.s[0]
+        add             v\a0\().4s, v\a0\().4s, \vo\().4s
+        add             v\a1\().4s, v\a1\().4s, \vo\().4s
+        smlal           v\a0\().4s, v\tm\().4h, v9.h[2]
+        smlal2          v\a1\().4s, v\tm\().8h, v9.h[2]
+        sshl            v\a0\().4s, v\a0\().4s, \vs\().4s
+        sshl            v\a1\().4s, v\a1\().4s, \vs\().4s
+        sqxtn           v\a0\().4h, v\a0\().4s
+        sqxtn2          v\a0\().8h, v\a1\().4s
+    .if \is_hi
+        sqxtun2         \dstreg\().16b, v\a0\().8h
+    .else
+        sqxtun          \dstreg\().8b,  v\a0\().8h
+    .endif
+  .endif
+.endm
+
+// Vertical step + store for narrow (4/6/8 px): temps=24..27, vo=v29, vs=v31 (or vo=v10, vs=v11 for w=24 tail!)
+.macro qpel_hv_v_out4 mode, r0, r1, r2, r3, r4, r5, r6, r7
+        qpel_v8tap_4s   24, \r0, \r1, \r2, \r3, \r4, \r5, \r6, \r7
+        qpel_hv_post4   \mode, 24, 27, v29, v31, 0, 0
+  .ifc \mode, bi
+        add             x4, x4, x10
+  .endif
+  .ifc \mode, bi_w
+        add             x4, x4, x10
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+.endm
+
+.macro qpel_hv_v_out8 mode, r0, r1, r2, r3, r4, r5, r6, r7, is6=0, vo=v29, vs=v31
+        qpel_v8tap_8s   24, 25, \r0, \r1, \r2, \r3, \r4, \r5, \r6, \r7
+        qpel_hv_post8_reg \mode, 24, 25, v26, 27, \vo, \vs, 0, 0
+  .ifc \mode, put
+    .if \is6
+        str             d26, [x0]
+        add             x9, x0, #8
+        st1             {v26.s}[2], [x9]
+    .else
+        str             q26, [x0]
+    .endif
+  .else
+    .if \is6
+        str             s26, [x0]
+        add             x9, x0, #4
+        st1             {v26.h}[2], [x9]
+    .else
+        str             d26, [x0]
+    .endif
+  .endif
+  .ifc \mode, bi
+        add             x4, x4, x10
+  .endif
+  .ifc \mode, bi_w
+        add             x4, x4, x10
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+.endm
+
+// Vertical step + store for wide (12/16 px): 4-chain interleaved smull/smlal into v12..v15!
+// Reuses dead oldest ring pair (\l0, \h0) to load src2 in bi/bi_w!
+.macro qpel_hv_v_out16 mode, l0, h0, l1, h1, l2, h2, l3, h3, l4, h4, l5, h5, l6, h6, l7, h7, is12=0
+        smull           v12.4s, \l0\().4h, v8.h[0]
+        smull2          v13.4s, \l0\().8h, v8.h[0]
+        smull           v14.4s, \h0\().4h, v8.h[0]
+  .if \is12 == 0
+        smull2          v15.4s, \h0\().8h, v8.h[0]
+  .endif
+        smlal           v12.4s, \l1\().4h, v8.h[1]
+        smlal2          v13.4s, \l1\().8h, v8.h[1]
+        smlal           v14.4s, \h1\().4h, v8.h[1]
+  .if \is12 == 0
+        smlal2          v15.4s, \h1\().8h, v8.h[1]
+  .endif
+        smlal           v12.4s, \l2\().4h, v8.h[2]
+        smlal2          v13.4s, \l2\().8h, v8.h[2]
+        smlal           v14.4s, \h2\().4h, v8.h[2]
+  .if \is12 == 0
+        smlal2          v15.4s, \h2\().8h, v8.h[2]
+  .endif
+        smlal           v12.4s, \l3\().4h, v8.h[3]
+        smlal2          v13.4s, \l3\().8h, v8.h[3]
+        smlal           v14.4s, \h3\().4h, v8.h[3]
+  .if \is12 == 0
+        smlal2          v15.4s, \h3\().8h, v8.h[3]
+  .endif
+        smlal           v12.4s, \l4\().4h, v8.h[4]
+        smlal2          v13.4s, \l4\().8h, v8.h[4]
+        smlal           v14.4s, \h4\().4h, v8.h[4]
+  .if \is12 == 0
+        smlal2          v15.4s, \h4\().8h, v8.h[4]
+  .endif
+        smlal           v12.4s, \l5\().4h, v8.h[5]
+        smlal2          v13.4s, \l5\().8h, v8.h[5]
+        smlal           v14.4s, \h5\().4h, v8.h[5]
+  .if \is12 == 0
+        smlal2          v15.4s, \h5\().8h, v8.h[5]
+  .endif
+        smlal           v12.4s, \l6\().4h, v8.h[6]
+        smlal2          v13.4s, \l6\().8h, v8.h[6]
+        smlal           v14.4s, \h6\().4h, v8.h[6]
+  .if \is12 == 0
+        smlal2          v15.4s, \h6\().8h, v8.h[6]
+  .endif
+        smlal           v12.4s, \l7\().4h, v8.h[7]
+        smlal2          v13.4s, \l7\().8h, v8.h[7]
+        smlal           v14.4s, \h7\().4h, v8.h[7]
+  .if \is12 == 0
+        smlal2          v15.4s, \h7\().8h, v8.h[7]
+  .endif
+
+  .ifc \mode, put
+        sqshrn          v12.4h, v12.4s, #6
+        sqshrn2         v12.8h, v13.4s, #6
+        sqshrn          v14.4h, v14.4s, #6
+    .if \is12
+        str             q12, [x0]
+        str             d14, [x0, #16]
+    .else
+        sqshrn2         v14.8h, v15.4s, #6
+        stp             q12, q14, [x0]
+    .endif
+  .endif
+  .ifc \mode, uni
+        sqrshrn         v12.4h, v12.4s, #12
+        sqrshrn2        v12.8h, v13.4s, #12
+        sqrshrn         v14.4h, v14.4s, #12
+    .if \is12
+        sqxtun          v12.8b, v12.8h
+        sqxtun          v14.8b, v14.8h
+        str             d12, [x0]
+        str             s14, [x0, #8]
+    .else
+        sqrshrn2        v14.8h, v15.4s, #12
+        sqxtun          v12.8b,  v12.8h
+        sqxtun2         v12.16b, v14.8h
+        str             q12, [x0]
+    .endif
+  .endif
+  .ifc \mode, bi
+        ld1             {\l0\().8h, \h0\().8h}, [x4], x10
+        sshr            v12.4s, v12.4s, #6
+        sshr            v13.4s, v13.4s, #6
+        sshr            v14.4s, v14.4s, #6
+    .if \is12 == 0
+        sshr            v15.4s, v15.4s, #6
+    .endif
+        saddw           v12.4s, v12.4s, \l0\().4h
+        saddw2          v13.4s, v13.4s, \l0\().8h
+        saddw           v14.4s, v14.4s, \h0\().4h
+    .if \is12 == 0
+        saddw2          v15.4s, v15.4s, \h0\().8h
+    .endif
+        rshrn           v12.4h, v12.4s, #7
+        rshrn2          v12.8h, v13.4s, #7
+        rshrn           v14.4h, v14.4s, #7
+    .if \is12
+        sqxtun          v12.8b, v12.8h
+        sqxtun          v14.8b, v14.8h
+        str             d12, [x0]
+        str             s14, [x0, #8]
+    .else
+        rshrn2          v14.8h, v15.4s, #7
+        sqxtun          v12.8b,  v12.8h
+        sqxtun2         v12.16b, v14.8h
+        str             q12, [x0]
+    .endif
+  .endif
+  .ifc \mode, uni_w
+        sshr            v12.4s, v12.4s, #6
+        sshr            v13.4s, v13.4s, #6
+        sshr            v14.4s, v14.4s, #6
+    .if \is12 == 0
+        sshr            v15.4s, v15.4s, #6
+    .endif
+        mul             v12.4s, v12.4s, v9.s[0]
+        mul             v13.4s, v13.4s, v9.s[0]
+        mul             v14.4s, v14.4s, v9.s[0]
+    .if \is12 == 0
+        mul             v15.4s, v15.4s, v9.s[0]
+    .endif
+        sqrshl          v12.4s, v12.4s, v11.4s
+        sqrshl          v13.4s, v13.4s, v11.4s
+        sqrshl          v14.4s, v14.4s, v11.4s
+    .if \is12 == 0
+        sqrshl          v15.4s, v15.4s, v11.4s
+    .endif
+        sqadd           v12.4s, v12.4s, v10.4s
+        sqadd           v13.4s, v13.4s, v10.4s
+        sqadd           v14.4s, v14.4s, v10.4s
+    .if \is12 == 0
+        sqadd           v15.4s, v15.4s, v10.4s
+    .endif
+        sqxtn           v12.4h, v12.4s
+        sqxtn2          v12.8h, v13.4s
+        sqxtn           v14.4h, v14.4s
+    .if \is12
+        sqxtun          v12.8b, v12.8h
+        sqxtun          v14.8b, v14.8h
+        str             d12, [x0]
+        str             s14, [x0, #8]
+    .else
+        sqxtn2          v14.8h, v15.4s
+        sqxtun          v12.8b,  v12.8h
+        sqxtun2         v12.16b, v14.8h
+        str             q12, [x0]
+    .endif
+  .endif
+  .ifc \mode, bi_w
+        ld1             {\l0\().8h, \h0\().8h}, [x4], x10
+        sshr            v12.4s, v12.4s, #6
+        sshr            v13.4s, v13.4s, #6
+        sshr            v14.4s, v14.4s, #6
+    .if \is12 == 0
+        sshr            v15.4s, v15.4s, #6
+    .endif
+        mul             v12.4s, v12.4s, v9.s[0]
+        mul             v13.4s, v13.4s, v9.s[0]
+        mul             v14.4s, v14.4s, v9.s[0]
+    .if \is12 == 0
+        mul             v15.4s, v15.4s, v9.s[0]
+    .endif
+        add             v12.4s, v12.4s, v10.4s
+        add             v13.4s, v13.4s, v10.4s
+        add             v14.4s, v14.4s, v10.4s
+    .if \is12 == 0
+        add             v15.4s, v15.4s, v10.4s
+    .endif
+        smlal           v12.4s, \l0\().4h, v9.h[2]
+        smlal2          v13.4s, \l0\().8h, v9.h[2]
+        smlal           v14.4s, \h0\().4h, v9.h[2]
+    .if \is12 == 0
+        smlal2          v15.4s, \h0\().8h, v9.h[2]
+    .endif
+        sshl            v12.4s, v12.4s, v11.4s
+        sshl            v13.4s, v13.4s, v11.4s
+        sshl            v14.4s, v14.4s, v11.4s
+    .if \is12 == 0
+        sshl            v15.4s, v15.4s, v11.4s
+    .endif
+        sqxtn           v12.4h, v12.4s
+        sqxtn2          v12.8h, v13.4s
+        sqxtn           v14.4h, v14.4s
+    .if \is12
+        sqxtun          v12.8b, v12.8h
+        sqxtun          v14.8b, v14.8h
+        str             d12, [x0]
+        str             s14, [x0, #8]
+    .else
+        sqxtn2          v14.8h, v15.4s
+        sqxtun          v12.8b,  v12.8h
+        sqxtun2         v12.16b, v14.8h
+        str             q12, [x0]
+    .endif
+  .endif
+        add             x0, x0, x1
+        subs            w5, w5, #1
+.endm
+
+// Prologue for fused QPEL HV:
+// 1. Reads ALL stack args FIRST (before modifying sp!)
+// 2. Saves d8..d9 (narrow: is_wide=0) OR d8..d15 (wide: is_wide=1)
+// 3. Sets up v0..v7 (H flt), v8 (V flt), v9 (wx), vo (v29/v10), vs (v31/v11), x2 -= 3*x3 + 3
+.macro qpel_hv_prologue isa, codec, mode, is_wide=0
+  .ifc \mode, put
+        mov             x16, x4
+        mov             x17, x5
+        mov             w5, w3
+        mov             x3, x2
+        mov             x2, x1
+    .ifc \codec, vvc
+        mov             x1, #(VVC_MAX_PB_SIZE * 2)
+    .else
+        mov             x1, #(HEVC_MAX_PB_SIZE * 2)
+    .endif
+  .endif
+  .ifc \mode, uni
+        mov             x16, x5
+        mov             x17, x6
+        mov             w5, w4
+  .endif
+  .ifc \mode, bi
+        mov             x16, x6
+        mov             x17, x7
+        mov             x10, #(HEVC_MAX_PB_SIZE * 2)
+  .endif
+  .ifc \mode, uni_w
+        ldr             x16, [sp, #0]
+        ldr             x17, [sp, #8]
+        mov             w8, w6                  // wx
+        mov             w9, w7                  // ox
+        add             w10, w5, #6
+        neg             w10, w10                // -(denom+6)
+        mov             w5, w4
+  .endif
+  .ifc \mode, bi_w
+        ldr             w8, [sp, #0]            // wx1
+#if defined(__APPLE__)
+        ldr             w9, [sp, #4]            // ox
+        ldr             x16, [sp, #8]           // mx
+        ldr             x17, [sp, #16]          // my
+#else
+        ldr             w9, [sp, #8]            // ox
+        ldr             x16, [sp, #16]          // mx
+        ldr             x17, [sp, #24]          // my
+#endif
+        add             w6, w6, #6              // log2Wd = denom + 6
+        add             w9, w9, #1              // ox + 1
+        lsl             w9, w9, w6              // (ox + 1) << log2Wd
+        add             w10, w6, #1
+        neg             w10, w10                // -(denom+7)
+  .endif
+
+  .if \is_wide
+        stp             d8,  d9,  [sp, #-64]!
+        stp             d10, d11, [sp, #16]
+        stp             d12, d13, [sp, #32]
+        stp             d14, d15, [sp, #48]
+  .else
+        stp             d8,  d9,  [sp, #-16]!
+  .endif
+
+  .ifc \mode, uni_w
+        mov             v9.s[0], w8
+    .if \is_wide
+        dup             v10.4s, w9
+        dup             v11.4s, w10
+    .else
+        dup             v29.4s, w9
+        dup             v31.4s, w10
+    .endif
+  .endif
+  .ifc \mode, bi_w
+        mov             v9.s[0], w8             // wx1 (s32)
+        mov             v9.h[2], w7             // wx0 (s16)
+        mov             v9.h[3], w8             // wx1 (s16)
+    .if \is_wide
+        dup             v10.4s, w9
+        dup             v11.4s, w10
+    .else
+        dup             v29.4s, w9
+        dup             v31.4s, w10
+    .endif
+        mov             x10, #(HEVC_MAX_PB_SIZE * 2)
+  .endif
+
+        // Load H filter (v0..v7 or usmmla v0..v5) and V filter (v8.8h)
+  .ifc \isa, i8mm
+    .ifc \codec, vvc
+        qpel_usmmla_setup x16, x9, is_vvc=1
+        ldr             d8, [x17]
+    .else
+        qpel_usmmla_setup x16, x9, is_vvc=0
+        movrel          x9, qpel_filters
+        add             x9, x9, x17, lsl #3
+        ldr             d8, [x9]
+    .endif
+        sxtl            v8.8h, v8.8b
+  .else
+    .ifc \codec, vvc
+        ldr             d0, [x16]
+        sxtl            v0.8h, v0.8b
+        ldr             d8, [x17]
+        sxtl            v8.8h, v8.8b
+    .else
+        load_qpel_filterb x16, x9
+        movrel          x9, qpel_filters
+        add             x9, x9, x17, lsl #3
+        ldr             d8, [x9]
+        sxtl            v8.8h, v8.8b
+    .endif
+  .endif
+        sub             x2, x2, x3, lsl #1
+        sub             x2, x2, x3
+        sub             x2, x2, #3
+.endm
+
+.macro qpel_hv_epilogue is_wide=0
+  .if \is_wide
+        ldp             d14, d15, [sp, #48]
+        ldp             d12, d13, [sp, #32]
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp], #64
+  .else
+        ldp             d8,  d9,  [sp], #16
+  .endif
+        ret
+.endm
+
+// Run 1 strip of 4, 6, or 8 px using 8-row ring v16..v23 and temps v24..v27
+.macro qpel_hv_run_narrow isa, codec, mode, w, vo=v29, vs=v31
+  .if \w == 4
+        qpel_hv_h_row   \isa, \codec, 4, v16, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 4, v17, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 4, v18, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 4, v19, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 4, v20, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 4, v21, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 4, v22, v27, 24, 25, 26, 27
+1:      qpel_hv_h_row   \isa, \codec, 4, v23, v27, 24, 25, 26, 27
+        qpel_hv_v_out4  \mode, v16, v17, v18, v19, v20, v21, v22, v23
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 4, v16, v27, 24, 25, 26, 27
+        qpel_hv_v_out4  \mode, v17, v18, v19, v20, v21, v22, v23, v16
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 4, v17, v27, 24, 25, 26, 27
+        qpel_hv_v_out4  \mode, v18, v19, v20, v21, v22, v23, v16, v17
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 4, v18, v27, 24, 25, 26, 27
+        qpel_hv_v_out4  \mode, v19, v20, v21, v22, v23, v16, v17, v18
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 4, v19, v27, 24, 25, 26, 27
+        qpel_hv_v_out4  \mode, v20, v21, v22, v23, v16, v17, v18, v19
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 4, v20, v27, 24, 25, 26, 27
+        qpel_hv_v_out4  \mode, v21, v22, v23, v16, v17, v18, v19, v20
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 4, v21, v27, 24, 25, 26, 27
+        qpel_hv_v_out4  \mode, v22, v23, v16, v17, v18, v19, v20, v21
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 4, v22, v27, 24, 25, 26, 27
+        qpel_hv_v_out4  \mode, v23, v16, v17, v18, v19, v20, v21, v22
+        b.ne            1b
+2:
+  .else
+        qpel_hv_h_row   \isa, \codec, 8, v16, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 8, v17, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 8, v18, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 8, v19, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 8, v20, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 8, v21, v27, 24, 25, 26, 27
+        qpel_hv_h_row   \isa, \codec, 8, v22, v27, 24, 25, 26, 27
+1:      qpel_hv_h_row   \isa, \codec, 8, v23, v27, 24, 25, 26, 27
+        qpel_hv_v_out8  \mode, v16, v17, v18, v19, v20, v21, v22, v23, (\w == 6), \vo, \vs
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 8, v16, v27, 24, 25, 26, 27
+        qpel_hv_v_out8  \mode, v17, v18, v19, v20, v21, v22, v23, v16, (\w == 6), \vo, \vs
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 8, v17, v27, 24, 25, 26, 27
+        qpel_hv_v_out8  \mode, v18, v19, v20, v21, v22, v23, v16, v17, (\w == 6), \vo, \vs
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 8, v18, v27, 24, 25, 26, 27
+        qpel_hv_v_out8  \mode, v19, v20, v21, v22, v23, v16, v17, v18, (\w == 6), \vo, \vs
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 8, v19, v27, 24, 25, 26, 27
+        qpel_hv_v_out8  \mode, v20, v21, v22, v23, v16, v17, v18, v19, (\w == 6), \vo, \vs
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 8, v20, v27, 24, 25, 26, 27
+        qpel_hv_v_out8  \mode, v21, v22, v23, v16, v17, v18, v19, v20, (\w == 6), \vo, \vs
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 8, v21, v27, 24, 25, 26, 27
+        qpel_hv_v_out8  \mode, v22, v23, v16, v17, v18, v19, v20, v21, (\w == 6), \vo, \vs
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, 8, v22, v27, 24, 25, 26, 27
+        qpel_hv_v_out8  \mode, v23, v16, v17, v18, v19, v20, v21, v22, (\w == 6), \vo, \vs
+        b.ne            1b
+2:
+  .endif
+.endm
+
+// Run 1 strip of 12 or 16 px using 8-row x 2-reg ring in v16..v31 and temps v12..v15!
+.macro qpel_hv_run_16 isa, codec, mode, hw=16, is12=0
+        qpel_hv_h_row   \isa, \codec, \hw, v16, v17, 12, 13, 14, 15
+        qpel_hv_h_row   \isa, \codec, \hw, v18, v19, 12, 13, 14, 15
+        qpel_hv_h_row   \isa, \codec, \hw, v20, v21, 12, 13, 14, 15
+        qpel_hv_h_row   \isa, \codec, \hw, v22, v23, 12, 13, 14, 15
+        qpel_hv_h_row   \isa, \codec, \hw, v24, v25, 12, 13, 14, 15
+        qpel_hv_h_row   \isa, \codec, \hw, v26, v27, 12, 13, 14, 15
+        qpel_hv_h_row   \isa, \codec, \hw, v28, v29, 12, 13, 14, 15
+1:      qpel_hv_h_row   \isa, \codec, \hw, v30, v31, 12, 13, 14, 15
+        qpel_hv_v_out16 \mode, v16,v17, v18,v19, v20,v21, v22,v23, v24,v25, v26,v27, v28,v29, v30,v31, \is12
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, \hw, v16, v17, 12, 13, 14, 15
+        qpel_hv_v_out16 \mode, v18,v19, v20,v21, v22,v23, v24,v25, v26,v27, v28,v29, v30,v31, v16,v17, \is12
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, \hw, v18, v19, 12, 13, 14, 15
+        qpel_hv_v_out16 \mode, v20,v21, v22,v23, v24,v25, v26,v27, v28,v29, v30,v31, v16,v17, v18,v19, \is12
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, \hw, v20, v21, 12, 13, 14, 15
+        qpel_hv_v_out16 \mode, v22,v23, v24,v25, v26,v27, v28,v29, v30,v31, v16,v17, v18,v19, v20,v21, \is12
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, \hw, v22, v23, 12, 13, 14, 15
+        qpel_hv_v_out16 \mode, v24,v25, v26,v27, v28,v29, v30,v31, v16,v17, v18,v19, v20,v21, v22,v23, \is12
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, \hw, v24, v25, 12, 13, 14, 15
+        qpel_hv_v_out16 \mode, v26,v27, v28,v29, v30,v31, v16,v17, v18,v19, v20,v21, v22,v23, v24,v25, \is12
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, \hw, v26, v27, 12, 13, 14, 15
+        qpel_hv_v_out16 \mode, v28,v29, v30,v31, v16,v17, v18,v19, v20,v21, v22,v23, v24,v25, v26,v27, \is12
+        b.eq            2f
+        qpel_hv_h_row   \isa, \codec, \hw, v28, v29, 12, 13, 14, 15
+        qpel_hv_v_out16 \mode, v30,v31, v16,v17, v18,v19, v20,v21, v22,v23, v24,v25, v26,v27, v28,v29, \is12
+        b.ne            1b
+2:
+.endm
+
+.macro emit_qpel_hv isa, codec, mode, fn_prefix, suffix, w
+function \fn_prefix\()\w\()_8_\suffix, export=1
+  .if \w <= 8
+        qpel_hv_prologue \isa, \codec, \mode, is_wide=0
+        qpel_hv_run_narrow \isa, \codec, \mode, \w, v29, v31
+        qpel_hv_epilogue is_wide=0
+  .elseif \w == 12
+        qpel_hv_prologue \isa, \codec, \mode, is_wide=1
+        qpel_hv_run_16  \isa, \codec, \mode, hw=12, is12=1
+        qpel_hv_epilogue is_wide=1
+  .elseif \w == 16
+        qpel_hv_prologue \isa, \codec, \mode, is_wide=1
+        qpel_hv_run_16  \isa, \codec, \mode, hw=16, is12=0
+        qpel_hv_epilogue is_wide=1
+  .elseif \w == 24
+        qpel_hv_prologue \isa, \codec, \mode, is_wide=1
+        mov             w12, w5
+        mov             x13, x0
+        mov             x14, x2
+    .ifc \mode, bi
+        mov             x15, x4
+    .endif
+    .ifc \mode, bi_w
+        mov             x15, x4
+    .endif
+        qpel_hv_run_16  \isa, \codec, \mode, hw=16, is12=0
+    .ifc \mode, put
+        add             x0, x13, #32
+    .else
+        add             x0, x13, #16
+    .endif
+        add             x2, x14, #16
+    .ifc \mode, bi
+        add             x4, x15, #32
+    .endif
+    .ifc \mode, bi_w
+        add             x4, x15, #32
+    .endif
+        mov             w5, w12
+        // Tail 8px uses v10/v11 (already populated by is_wide=1 prologue!)
+        qpel_hv_run_narrow \isa, \codec, \mode, 8, v10, v11
+        qpel_hv_epilogue is_wide=1
+  .else
+        qpel_hv_prologue \isa, \codec, \mode, is_wide=1
+        mov             w12, w5
+        mov             x13, x0
+        mov             x14, x2
+    .ifc \mode, bi
+        mov             x15, x4
+    .endif
+    .ifc \mode, bi_w
+        mov             x15, x4
+    .endif
+        mov             w11, #(\w / 16)
+3:      mov             x0, x13
+        mov             x2, x14
+    .ifc \mode, bi
+        mov             x4, x15
+    .endif
+    .ifc \mode, bi_w
+        mov             x4, x15
+    .endif
+        mov             w5, w12
+        qpel_hv_run_16  \isa, \codec, \mode, hw=16, is12=0
+    .ifc \mode, put
+        add             x13, x13, #32
+    .else
+        add             x13, x13, #16
+    .endif
+        add             x14, x14, #16
+    .ifc \mode, bi
+        add             x15, x15, #32
+    .endif
+    .ifc \mode, bi_w
+        add             x15, x15, #32
+    .endif
+        subs            w11, w11, #1
+        b.ne            3b
+        qpel_hv_epilogue is_wide=1
+  .endif
+endfunc
+.endm
+
+// Instantiate ALL Fused 2D QPEL HV functions (NEON)
+.irp w, 4, 6, 8, 12, 16, 24, 32, 48, 64
+emit_qpel_hv neon, hevc, put,   ff_hevc_put_hevc_qpel_hv,       neon, \w
+emit_qpel_hv neon, hevc, uni,   ff_hevc_put_hevc_qpel_uni_hv,   neon, \w
+emit_qpel_hv neon, hevc, bi,    ff_hevc_put_hevc_qpel_bi_hv,    neon, \w
+emit_qpel_hv neon, hevc, uni_w, ff_hevc_put_hevc_qpel_uni_w_hv, neon, \w
+emit_qpel_hv neon, hevc, bi_w,  ff_hevc_put_hevc_qpel_bi_w_hv,  neon, \w
+.endr
+
+.irp w, 4, 8, 16, 32, 64, 128
+emit_qpel_hv neon, vvc,  put,   ff_vvc_put_qpel_hv,             neon, \w
+.endr
+
+#if HAVE_I8MM
+ENABLE_I8MM
+.irp w, 4, 6, 8, 12, 16, 24, 32, 48, 64
+emit_qpel_hv i8mm, hevc, put,   ff_hevc_put_hevc_qpel_hv,       neon_i8mm, \w
+emit_qpel_hv i8mm, hevc, uni,   ff_hevc_put_hevc_qpel_uni_hv,   neon_i8mm, \w
+emit_qpel_hv i8mm, hevc, bi,    ff_hevc_put_hevc_qpel_bi_hv,    neon_i8mm, \w
+emit_qpel_hv i8mm, hevc, uni_w, ff_hevc_put_hevc_qpel_uni_w_hv, neon_i8mm, \w
+emit_qpel_hv i8mm, hevc, bi_w,  ff_hevc_put_hevc_qpel_bi_w_hv,  neon_i8mm, \w
+.endr
+
+.irp w, 4, 8, 16, 32, 64, 128
+emit_qpel_hv i8mm, vvc,  put,   ff_vvc_put_qpel_hv,             neon_i8mm, \w
+.endr
+DISABLE_I8MM
+#endif // HAVE_I8MM
+

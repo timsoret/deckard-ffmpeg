@@ -276,34 +276,37 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
 
         /* ============ qpel ============ */
         NEON8_FNASSIGN(c->put_hevc_qpel, 0, 0, pel_pixels,);
-        NEON8_FNASSIGN_QPEL_H(c->put_hevc_qpel, qpel);
+        NEON8_FNASSIGN(c->put_hevc_qpel, 0, 1, qpel_h,);
         NEON8_FNASSIGN(c->put_hevc_qpel, 1, 0, qpel_v,);
         NEON8_FNASSIGN(c->put_hevc_qpel, 1, 1, qpel_hv,);
 
         /* qpel_uni: pixels, h, v, hv */
         NEON8_FNASSIGN(c->put_hevc_qpel_uni, 0, 0, pel_uni_pixels,);
-        NEON8_FNASSIGN_QPEL_H(c->put_hevc_qpel_uni, qpel_uni);
+        NEON8_FNASSIGN(c->put_hevc_qpel_uni, 0, 1, qpel_uni_h,);
         NEON8_FNASSIGN(c->put_hevc_qpel_uni, 1, 0, qpel_uni_v,);
         NEON8_FNASSIGN(c->put_hevc_qpel_uni, 1, 1, qpel_uni_hv,);
 
         /* qpel_bi: pixels, h, v, hv */
         NEON8_FNASSIGN(c->put_hevc_qpel_bi, 0, 0, pel_bi_pixels,);
-        NEON8_FNASSIGN_QPEL_H(c->put_hevc_qpel_bi, qpel_bi);
+        NEON8_FNASSIGN(c->put_hevc_qpel_bi, 0, 1, qpel_bi_h,);
         NEON8_FNASSIGN(c->put_hevc_qpel_bi, 1, 0, qpel_bi_v,);
         NEON8_FNASSIGN(c->put_hevc_qpel_bi, 1, 1, qpel_bi_hv,);
 
         /* qpel_uni_w: pixels, h, v, hv */
         NEON8_FNASSIGN(c->put_hevc_qpel_uni_w, 0, 0, pel_uni_w_pixels,);
-        NEON8_FNASSIGN_SHARED_32(c->put_hevc_qpel_uni_w, 0, 1, qpel_uni_w_h,);
+        NEON8_FNASSIGN(c->put_hevc_qpel_uni_w, 0, 1, qpel_uni_w_h,);
         NEON8_FNASSIGN(c->put_hevc_qpel_uni_w, 1, 0, qpel_uni_w_v,);
         NEON8_FNASSIGN(c->put_hevc_qpel_uni_w, 1, 1, qpel_uni_w_hv,);
 
-        /* qpel_bi_w: pixels only */
+        /* qpel_bi_w: pixels, h, v, hv */
         NEON8_FNASSIGN_PARTIAL_6(c->put_hevc_qpel_bi_w, 0, 0, pel_bi_w_pixels,);
+        NEON8_FNASSIGN(c->put_hevc_qpel_bi_w, 0, 1, qpel_bi_w_h,);
+        NEON8_FNASSIGN(c->put_hevc_qpel_bi_w, 1, 0, qpel_bi_w_v,);
+        NEON8_FNASSIGN(c->put_hevc_qpel_bi_w, 1, 1, qpel_bi_w_hv,);
 
         /* ============ epel ============ */
         NEON8_FNASSIGN(c->put_hevc_epel, 0, 0, pel_pixels,);
-        NEON8_FNASSIGN_SHARED_32(c->put_hevc_epel, 0, 1, epel_h,);
+        NEON8_FNASSIGN(c->put_hevc_epel, 0, 1, epel_h,);
         NEON8_FNASSIGN(c->put_hevc_epel, 1, 0, epel_v,);
         NEON8_FNASSIGN(c->put_hevc_epel, 1, 1, epel_hv,);
 
@@ -321,12 +324,15 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
 
         /* epel_uni_w: pixels, h, v, hv */
         NEON8_FNASSIGN(c->put_hevc_epel_uni_w, 0, 0, pel_uni_w_pixels,);
-        NEON8_FNASSIGN_SHARED_32(c->put_hevc_epel_uni_w, 0, 1, epel_uni_w_h,);
+        NEON8_FNASSIGN(c->put_hevc_epel_uni_w, 0, 1, epel_uni_w_h,);
         NEON8_FNASSIGN(c->put_hevc_epel_uni_w, 1, 0, epel_uni_w_v,);
         NEON8_FNASSIGN(c->put_hevc_epel_uni_w, 1, 1, epel_uni_w_hv,);
 
-        /* epel_bi_w: pixels only */
+        /* epel_bi_w: pixels, h, v, hv */
         NEON8_FNASSIGN_PARTIAL_6(c->put_hevc_epel_bi_w, 0, 0, pel_bi_w_pixels,);
+        NEON8_FNASSIGN(c->put_hevc_epel_bi_w, 0, 1, epel_bi_w_h,);
+        NEON8_FNASSIGN(c->put_hevc_epel_bi_w, 1, 0, epel_bi_w_v,);
+        NEON8_FNASSIGN(c->put_hevc_epel_bi_w, 1, 1, epel_bi_w_hv,);
 
 #if HAVE_DOTPROD && !HAVE_BIGENDIAN
         if (have_dotprod(cpu_flags))
@@ -341,18 +347,30 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
             /* i8mm overrides: qpel */
             NEON8_FNASSIGN(c->put_hevc_qpel, 0, 1, qpel_h, _i8mm);
             NEON8_FNASSIGN(c->put_hevc_qpel, 1, 1, qpel_hv, _i8mm);
+            NEON8_FNASSIGN(c->put_hevc_qpel_uni, 0, 1, qpel_uni_h, _i8mm);
             NEON8_FNASSIGN(c->put_hevc_qpel_uni, 1, 1, qpel_uni_hv, _i8mm);
             NEON8_FNASSIGN(c->put_hevc_qpel_uni_w, 0, 1, qpel_uni_w_h, _i8mm);
             NEON8_FNASSIGN(c->put_hevc_qpel_uni_w, 1, 1, qpel_uni_w_hv, _i8mm);
+            NEON8_FNASSIGN(c->put_hevc_qpel_bi, 0, 1, qpel_bi_h, _i8mm);
             NEON8_FNASSIGN(c->put_hevc_qpel_bi, 1, 1, qpel_bi_hv, _i8mm);
+            NEON8_FNASSIGN(c->put_hevc_qpel_bi_w, 0, 1, qpel_bi_w_h, _i8mm);
+            NEON8_FNASSIGN(c->put_hevc_qpel_bi_w, 1, 1, qpel_bi_w_hv, _i8mm);
 
-            /* i8mm overrides: epel */
-            NEON8_FNASSIGN(c->put_hevc_epel, 0, 1, epel_h, _i8mm);
-            NEON8_FNASSIGN(c->put_hevc_epel, 1, 1, epel_hv, _i8mm);
-            NEON8_FNASSIGN(c->put_hevc_epel_uni, 1, 1, epel_uni_hv, _i8mm);
-            NEON8_FNASSIGN(c->put_hevc_epel_uni_w, 0, 1, epel_uni_w_h, _i8mm);
-            NEON8_FNASSIGN(c->put_hevc_epel_uni_w, 1, 1, epel_uni_w_hv, _i8mm);
-            NEON8_FNASSIGN(c->put_hevc_epel_bi, 1, 1, epel_bi_hv, _i8mm);
+            /* i8mm overrides: epel (usmmla strictly beats byte-domain NEON at w=4;
+             * byte-domain NEON & fused NEON HV are faster for w >= 6 on Apple Silicon) */
+            c->put_hevc_epel[1][0][1]       = ff_hevc_put_hevc_epel_h4_8_neon_i8mm;
+            c->put_hevc_epel[1][1][1]       = ff_hevc_put_hevc_epel_hv4_8_neon_i8mm;
+            c->put_hevc_epel_uni[1][0][1]   = ff_hevc_put_hevc_epel_uni_h4_8_neon_i8mm;
+            c->put_hevc_epel_uni[1][1][1]   = ff_hevc_put_hevc_epel_uni_hv4_8_neon_i8mm;
+            c->put_hevc_epel_uni_w[1][0][1] = ff_hevc_put_hevc_epel_uni_w_h4_8_neon_i8mm;
+            c->put_hevc_epel_uni_w[7][0][1] = ff_hevc_put_hevc_epel_uni_w_h32_8_neon_i8mm;
+            c->put_hevc_epel_uni_w[8][0][1] = ff_hevc_put_hevc_epel_uni_w_h48_8_neon_i8mm;
+            c->put_hevc_epel_uni_w[9][0][1] = ff_hevc_put_hevc_epel_uni_w_h64_8_neon_i8mm;
+            c->put_hevc_epel_uni_w[1][1][1] = ff_hevc_put_hevc_epel_uni_w_hv4_8_neon_i8mm;
+            c->put_hevc_epel_bi[1][0][1]    = ff_hevc_put_hevc_epel_bi_h4_8_neon_i8mm;
+            c->put_hevc_epel_bi[1][1][1]    = ff_hevc_put_hevc_epel_bi_hv4_8_neon_i8mm;
+            c->put_hevc_epel_bi_w[1][0][1]  = ff_hevc_put_hevc_epel_bi_w_h4_8_neon_i8mm;
+            c->put_hevc_epel_bi_w[1][1][1]  = ff_hevc_put_hevc_epel_bi_w_hv4_8_neon_i8mm;
         }
 
     }

@@ -68,24 +68,6 @@ SAO_EDGE_FILTER_PROTO(vvc,  8x8,   12);
 
 #undef SAO_EDGE_FILTER_PROTO
 
-#define NEON8_FNPROTO_PARTIAL_6(fn, args, ext) \
-    void ff_hevc_put_hevc_##fn##_h4_8_neon##ext args;  \
-    void ff_hevc_put_hevc_##fn##_h6_8_neon##ext args;  \
-    void ff_hevc_put_hevc_##fn##_h8_8_neon##ext args;  \
-    void ff_hevc_put_hevc_##fn##_h12_8_neon##ext args; \
-    void ff_hevc_put_hevc_##fn##_h16_8_neon##ext args; \
-    void ff_hevc_put_hevc_##fn##_h32_8_neon##ext args;
-
-NEON8_FNPROTO_PARTIAL_6(qpel, (int16_t *dst, const uint8_t *_src, ptrdiff_t _srcstride, int height,
-        intptr_t mx, intptr_t my, int width),)
-
-NEON8_FNPROTO_PARTIAL_6(qpel_uni, (uint8_t *_dst, ptrdiff_t _dststride, const uint8_t *_src,
-        ptrdiff_t _srcstride, int height, intptr_t mx, intptr_t my, int width),)
-
-NEON8_FNPROTO_PARTIAL_6(qpel_bi, (uint8_t *_dst, ptrdiff_t _dststride, const uint8_t *_src,
-        ptrdiff_t _srcstride, const int16_t *src2, int height, intptr_t
-        mx, intptr_t my, int width),)
-
 #define NEON8_FNPROTO(fn, args, ext) \
     void ff_hevc_put_hevc_##fn##4_8_neon##ext args; \
     void ff_hevc_put_hevc_##fn##6_8_neon##ext args; \
@@ -96,6 +78,48 @@ NEON8_FNPROTO_PARTIAL_6(qpel_bi, (uint8_t *_dst, ptrdiff_t _dststride, const uin
     void ff_hevc_put_hevc_##fn##32_8_neon##ext args; \
     void ff_hevc_put_hevc_##fn##48_8_neon##ext args; \
     void ff_hevc_put_hevc_##fn##64_8_neon##ext args
+
+NEON8_FNPROTO(qpel_h, (int16_t *dst, const uint8_t *_src, ptrdiff_t _srcstride, int height,
+        intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(qpel_uni_h, (uint8_t *_dst, ptrdiff_t _dststride, const uint8_t *_src,
+        ptrdiff_t _srcstride, int height, intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(qpel_uni_h, (uint8_t *_dst, ptrdiff_t _dststride, const uint8_t *_src,
+        ptrdiff_t _srcstride, int height, intptr_t mx, intptr_t my, int width), _i8mm);
+
+NEON8_FNPROTO(qpel_bi_h, (uint8_t *_dst, ptrdiff_t _dststride, const uint8_t *_src,
+        ptrdiff_t _srcstride, const int16_t *src2, int height, intptr_t
+        mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(qpel_bi_h, (uint8_t *_dst, ptrdiff_t _dststride, const uint8_t *_src,
+        ptrdiff_t _srcstride, const int16_t *src2, int height, intptr_t
+        mx, intptr_t my, int width), _i8mm);
+
+NEON8_FNPROTO(qpel_bi_w_h, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(qpel_bi_w_h, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width), _i8mm);
+
+NEON8_FNPROTO(qpel_bi_w_v, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(qpel_bi_w_hv, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(qpel_bi_w_hv, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width), _i8mm);
 
 #define NEON8_FNPROTO_PARTIAL_4(fn, args, ext) \
     void ff_hevc_put_hevc_##fn##4_8_neon##ext args; \
@@ -126,6 +150,35 @@ NEON8_FNPROTO(pel_bi_w_pixels, (uint8_t *_dst, ptrdiff_t _dststride,
 NEON8_FNPROTO(epel_bi_h, (uint8_t *dst, ptrdiff_t dststride,
         const uint8_t *src, ptrdiff_t srcstride, const int16_t *src2,
         int height, intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(epel_bi_h, (uint8_t *dst, ptrdiff_t dststride,
+        const uint8_t *src, ptrdiff_t srcstride, const int16_t *src2,
+        int height, intptr_t mx, intptr_t my, int width), _i8mm);
+
+NEON8_FNPROTO(epel_bi_w_h, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(epel_bi_w_h, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width), _i8mm);
+
+NEON8_FNPROTO(epel_bi_w_v, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(epel_bi_w_hv, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(epel_bi_w_hv, (uint8_t *_dst, ptrdiff_t _dststride,
+        const uint8_t *_src, ptrdiff_t _srcstride, const int16_t *src2,
+        int height, int denom, int wx0, int wx1,
+        int ox, intptr_t mx, intptr_t my, int width), _i8mm);
 
 NEON8_FNPROTO(epel_bi_v, (uint8_t *dst, ptrdiff_t dststride,
         const uint8_t *src, ptrdiff_t srcstride, const int16_t *src2,
@@ -159,6 +212,10 @@ NEON8_FNPROTO(epel_uni_v, (uint8_t *dst,  ptrdiff_t dststride,
 NEON8_FNPROTO(epel_uni_h, (uint8_t *dst,  ptrdiff_t dststride,
         const uint8_t *src, ptrdiff_t srcstride,
         int height, intptr_t mx, intptr_t my, int width),);
+
+NEON8_FNPROTO(epel_uni_h, (uint8_t *dst,  ptrdiff_t dststride,
+        const uint8_t *src, ptrdiff_t srcstride,
+        int height, intptr_t mx, intptr_t my, int width), _i8mm);
 
 NEON8_FNPROTO(epel_uni_hv, (uint8_t *dst, ptrdiff_t _dststride,
         const uint8_t *src, ptrdiff_t srcstride,
