@@ -347,8 +347,8 @@ cglobal aac_quantize_bands, 5, 5, 8, out, in, scaled, size, is_signed, maxval, Q
     vcvtsi2ss    xm3, xm3, dword maxvalm
     vbroadcastss m3, xm3
 %else
-    vbroadcastss m0, xm0
-    vbroadcastss m1, xm1
+    vbroadcastss m0, xmm0
+    vbroadcastss m1, xmm1
     vxorps       xm3, xm3, xm3
     vcvtsi2ss    xm3, xm3, maxvald
     vbroadcastss m3, xm3
@@ -501,8 +501,8 @@ cglobal aac_quantize_bands, 5, 5, 8, out, in, scaled, size, is_signed, maxval, Q
     vcvtsi2ss    xm3, xm3, dword maxvalm
     vbroadcastss ym3, xm3
 %else
-    vbroadcastss ym0, xm0
-    vbroadcastss ym1, xm1
+    vbroadcastss ym0, xmm0
+    vbroadcastss ym1, xmm1
     vxorps       xm3, xm3, xm3
     vcvtsi2ss    xm3, xm3, maxvald
     vbroadcastss ym3, xm3
