@@ -700,9 +700,12 @@ static av_always_inline void mpv_motion_internal(MpegEncContext *s,
 
     switch (s->mv_type) {
     case MV_TYPE_16X16:
-        if (CONFIG_MPEG4_DECODER && !is_mpeg12 && s->mcsel) {
+#if CONFIG_MPEG4_DECODER
+        if (!is_mpeg12 && s->mcsel) {
             ff_mpeg4_mcsel_motion(s, dest_y, dest_cb, dest_cr, ref_picture);
-        } else if (!is_mpeg12 && s->quarter_sample) {
+        } else
+#endif
+        if (!is_mpeg12 && s->quarter_sample) {
             qpel_motion(s, dest_y, dest_cb, dest_cr,
                         0, 0, 0,
                         ref_picture, pix_op, qpix_op,

@@ -404,11 +404,13 @@ static av_cold int init_matrices(MPVMainEncContext *const m, AVCodecContext *avc
         s->q_inter_matrix16 = s->q_intra_matrix16 + 32;
     }
 
-    if (CONFIG_MPEG4_ENCODER && s->c.codec_id == AV_CODEC_ID_MPEG4 &&
-        s->mpeg_quant) {
+#if CONFIG_MPEG4_ENCODER
+    if (s->c.codec_id == AV_CODEC_ID_MPEG4 && s->mpeg_quant) {
         intra_matrix = ff_mpeg4_default_intra_matrix;
         inter_matrix = ff_mpeg4_default_non_intra_matrix;
-    } else if (s->c.out_format == FMT_H263 || s->c.out_format == FMT_H261) {
+    } else
+#endif
+    if (s->c.out_format == FMT_H263 || s->c.out_format == FMT_H261) {
         intra_matrix =
         inter_matrix = ff_mpeg1_default_non_intra_matrix;
     } else {
@@ -883,8 +885,7 @@ av_cold int ff_mpv_encode_init(AVCodecContext *avctx)
         s->rtp_mode   = 0; /* Sliced encoding not supported */
         break;
     case AV_CODEC_ID_H263:
-        if (!CONFIG_H263_ENCODER)
-            return AVERROR_ENCODER_NOT_FOUND;
+#if CONFIG_H263_ENCODER
         if (ff_match_2uint16(ff_h263_format, FF_ARRAY_ELEMS(ff_h263_format),
                              s->c.width, s->c.height) == 8) {
             av_log(avctx, AV_LOG_ERROR,
@@ -898,6 +899,9 @@ av_cold int ff_mpv_encode_init(AVCodecContext *avctx)
         avctx->delay  = 0;
         s->c.low_delay  = 1;
         break;
+#else
+        return AVERROR_ENCODER_NOT_FOUND;
+#endif
     case AV_CODEC_ID_H263P:
         s->c.out_format = FMT_H263;
         /* Fx */
@@ -2909,9 +2913,10 @@ static void write_mb_info(MPVEncContext *const s)
     int offset = put_bits_count(&s->pb);
     int mba  = s->c.mb_x + s->c.mb_width * (s->c.mb_y % s->gob_index);
     int gobn = s->c.mb_y / s->gob_index;
-    int pred_x, pred_y;
-    if (CONFIG_H263_ENCODER)
-        ff_h263_pred_motion(&s->c, 0, 0, &pred_x, &pred_y);
+    int pred_x = 0, pred_y = 0;
+#if CONFIG_H263_ENCODER
+    ff_h263_pred_motion(&s->c, 0, 0, &pred_x, &pred_y);
+#endif
     bytestream_put_le32(&ptr, offset);
     bytestream_put_byte(&ptr, s->c.qscale);
     bytestream_put_byte(&ptr, gobn);
@@ -3361,7 +3366,8 @@ static int encode_thread(AVCodecContext *c, void *arg){
                         }
                     }
                 }
-                if(CONFIG_MPEG4_ENCODER && mb_type&CANDIDATE_MB_TYPE_DIRECT){
+#if CONFIG_MPEG4_ENCODER
+                if(mb_type&CANDIDATE_MB_TYPE_DIRECT){
                     int mx= s->b_direct_mv_table[xy][0];
                     int my= s->b_direct_mv_table[xy][1];
 
@@ -3372,7 +3378,7 @@ static int encode_thread(AVCodecContext *c, void *arg){
                     encode_mb_hq(s, &backup_s, &best_s, pb, pb2, tex_pb,
                                  &dmin, &next_block, mx, my);
                 }
-                if(CONFIG_MPEG4_ENCODER && mb_type&CANDIDATE_MB_TYPE_DIRECT0){
+                if(mb_type&CANDIDATE_MB_TYPE_DIRECT0){
                     backup_s.dquant = 0;
                     s->c.mv_dir   = MV_DIR_FORWARD | MV_DIR_BACKWARD | MV_DIRECT;
                     s->c.mb_intra = 0;
@@ -3380,6 +3386,7 @@ static int encode_thread(AVCodecContext *c, void *arg){
                     encode_mb_hq(s, &backup_s, &best_s, pb, pb2, tex_pb,
                                  &dmin, &next_block, 0, 0);
                 }
+#endif
                 if (!best_s.c.mb_intra && s->mpv_flags & FF_MPV_FLAG_SKIP_RD) {
                     int coded=0;
                     for(i=0; i<6; i++)
@@ -3387,10 +3394,13 @@ static int encode_thread(AVCodecContext *c, void *arg){
                     if(coded){
                         int mx,my;
                         memcpy(s->c.mv, best_s.c.mv, sizeof(s->c.mv));
-                        if (CONFIG_MPEG4_ENCODER && best_s.c.mv_dir & MV_DIRECT) {
+#if CONFIG_MPEG4_ENCODER
+                        if (best_s.c.mv_dir & MV_DIRECT) {
                             mx=my=0; //FIXME find the one we actually used
                             ff_mpeg4_set_direct_mv(&s->c, mx, my);
-                        } else if (best_s.c.mv_dir & MV_DIR_BACKWARD) {
+                        } else
+#endif
+                        if (best_s.c.mv_dir & MV_DIR_BACKWARD) {
                             mx = s->c.mv[1][0][0];
                             my = s->c.mv[1][0][1];
                         }else{
@@ -3485,20 +3495,20 @@ static int encode_thread(AVCodecContext *c, void *arg){
                     }
                     break;
                 case CANDIDATE_MB_TYPE_DIRECT:
-                    if (CONFIG_MPEG4_ENCODER) {
-                        s->c.mv_dir = MV_DIR_FORWARD|MV_DIR_BACKWARD|MV_DIRECT;
-                        s->c.mb_intra = 0;
-                        motion_x=s->b_direct_mv_table[xy][0];
-                        motion_y=s->b_direct_mv_table[xy][1];
-                        ff_mpeg4_set_direct_mv(&s->c, motion_x, motion_y);
-                    }
+#if CONFIG_MPEG4_ENCODER
+                    s->c.mv_dir = MV_DIR_FORWARD|MV_DIR_BACKWARD|MV_DIRECT;
+                    s->c.mb_intra = 0;
+                    motion_x=s->b_direct_mv_table[xy][0];
+                    motion_y=s->b_direct_mv_table[xy][1];
+                    ff_mpeg4_set_direct_mv(&s->c, motion_x, motion_y);
+#endif
                     break;
                 case CANDIDATE_MB_TYPE_DIRECT0:
-                    if (CONFIG_MPEG4_ENCODER) {
-                        s->c.mv_dir = MV_DIR_FORWARD|MV_DIR_BACKWARD|MV_DIRECT;
-                        s->c.mb_intra = 0;
-                        ff_mpeg4_set_direct_mv(&s->c, 0, 0);
-                    }
+#if CONFIG_MPEG4_ENCODER
+                    s->c.mv_dir = MV_DIR_FORWARD|MV_DIR_BACKWARD|MV_DIRECT;
+                    s->c.mb_intra = 0;
+                    ff_mpeg4_set_direct_mv(&s->c, 0, 0);
+#endif
                     break;
                 case CANDIDATE_MB_TYPE_BIDIR:
                     s->c.mv_dir = MV_DIR_FORWARD | MV_DIR_BACKWARD;
@@ -3601,10 +3611,11 @@ static int encode_thread(AVCodecContext *c, void *arg){
                     s, s->new_pic->data[2] + s->c.mb_x*8  + s->c.mb_y*s->c.uvlinesize*chr_h,
                     s->c.dest[2], w>>1, h>>s->c.chroma_y_shift, s->c.uvlinesize);
             }
-            if (s->loop_filter) {
-                if (CONFIG_H263_ENCODER && s->c.out_format == FMT_H263)
-                    ff_h263_loop_filter(&s->c);
+#if CONFIG_H263_ENCODER
+            if (s->loop_filter && s->c.out_format == FMT_H263) {
+                ff_h263_loop_filter(&s->c);
             }
+#endif
             ff_dlog(s->c.avctx, "MB %d %d bits\n",
                     s->c.mb_x + s->c.mb_y * s->c.mb_stride, put_bits_count(&s->pb));
         }
