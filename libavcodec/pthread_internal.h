@@ -21,9 +21,9 @@
 
 #include "avcodec.h"
 
-/* H.264 slice threading seems to be buggy with more than 16 threads,
- * limit the number of threads to 16 for automatic detection */
-#define MAX_AUTO_THREADS 16
+/* Default auto-thread ceiling (32T) with lazy worker spin-up in pthread_frame.c
+ * and slicethread.c. H.264 slice-threading remains capped at 16 in pthread_slice.c. */
+#define MAX_AUTO_THREADS 32
 
 int ff_slice_thread_init(AVCodecContext *avctx);
 void ff_slice_thread_free(AVCodecContext *avctx);

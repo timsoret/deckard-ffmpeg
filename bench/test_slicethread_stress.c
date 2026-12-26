@@ -161,5 +161,17 @@ int main(int argc, char **argv)
     if (run_suite(0, 0, iters)) return 1;
     if (run_suite(0, 1, iters / 2)) return 1;
     if (run_suite(4, 0, iters)) return 1;
+    /* I-028: 32-thread lazy worker spin-up (0-exec create/free + ramping 1..32 jobs) */
+    for (int z = 0; z < 32; z++) {
+        AVSliceThread *zctx = NULL;
+        int znb = avpriv_slicethread_create2(&zctx, NULL, stress_worker, NULL, 32);
+        if (znb != 32 || !zctx) {
+            fprintf(stderr, "32T lazy 0-exec create2 failed (ret=%d)\n", znb);
+            return 1;
+        }
+        avpriv_slicethread_free(&zctx);
+    }
+    if (run_suite(32, 0, iters / 4 > 500 ? iters / 4 : 500)) return 1;
+    if (run_suite(32, 1, iters / 8 > 250 ? iters / 8 : 250)) return 1;
     return 0;
 }

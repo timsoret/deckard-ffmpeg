@@ -372,11 +372,14 @@ int ff_h264_update_thread_context(AVCodecContext *dst,
 
     // SPS/PPS
     for (int i = 0; i < FF_ARRAY_ELEMS(h->ps.sps_list); i++)
-        av_refstruct_replace(&h->ps.sps_list[i], h1->ps.sps_list[i]);
+        if (h->ps.sps_list[i] != h1->ps.sps_list[i])
+            av_refstruct_replace(&h->ps.sps_list[i], h1->ps.sps_list[i]);
     for (int i = 0; i < FF_ARRAY_ELEMS(h->ps.pps_list); i++)
-        av_refstruct_replace(&h->ps.pps_list[i], h1->ps.pps_list[i]);
+        if (h->ps.pps_list[i] != h1->ps.pps_list[i])
+            av_refstruct_replace(&h->ps.pps_list[i], h1->ps.pps_list[i]);
 
-    av_refstruct_replace(&h->ps.pps, h1->ps.pps);
+    if (h->ps.pps != h1->ps.pps)
+        av_refstruct_replace(&h->ps.pps, h1->ps.pps);
     h->ps.sps = h1->ps.sps;
 
     if (need_reinit || !inited) {

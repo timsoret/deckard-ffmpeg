@@ -543,16 +543,18 @@ def list_asm_files(repo_root: str, mode: str, explicit_files):
             p = subprocess.run(["git", "-C", repo_root, "rev-parse", "--verify", base],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if p.returncode == 0:
-                out = subprocess.check_output(
-                    ["git", "-C", repo_root, "diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD", "--", "*.asm"],
-                    text=True
-                )
-                return sorted(
-                    l.strip() for l in out.splitlines()
-                    if l.strip().endswith(".asm")
-                    and os.path.basename(l.strip()) not in ("x86util.asm", "x86inc.asm", "ops_include.asm", "uops_macros.gen.asm")
-                    and not l.strip().endswith("_template.asm")
-                )
+                for spec in (f"{base}...HEAD", f"{base}..HEAD"):
+                    r = subprocess.run(
+                        ["git", "-C", repo_root, "diff", "--name-only", "--diff-filter=ACMR", spec, "--", "*.asm"],
+                        text=True, capture_output=True
+                    )
+                    if r.returncode == 0:
+                        return sorted(
+                            l.strip() for l in r.stdout.splitlines()
+                            if l.strip().endswith(".asm")
+                            and os.path.basename(l.strip()) not in ("x86util.asm", "x86inc.asm", "ops_include.asm", "uops_macros.gen.asm")
+                            and not l.strip().endswith("_template.asm")
+                        )
     res = []
     for root, _, files in os.walk(repo_root):
         if any(skip in root.replace("\\", "/") for skip in ("/.git", "/build", "/out", "/patches")):

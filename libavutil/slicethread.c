@@ -31,7 +31,7 @@
 #include <emmintrin.h>
 #endif
 
-#define MAX_AUTO_THREADS 16
+#define MAX_AUTO_THREADS 32
 
 #if HAVE_PTHREADS || HAVE_W32THREADS || HAVE_OS2THREADS
 
@@ -74,12 +74,15 @@ typedef struct WorkerContext {
     unsigned        id;
     atomic_int      sleeping;
     int             ready;
+    int             started;
+    uint64_t        init_epoch;
     uint8_t         pad[64];
 } WorkerContext;
 
 struct AVSliceThread {
     WorkerContext   *workers;
     int             nb_threads;
+    int             nb_started_workers;
     int             nb_active_threads;
     int             nb_jobs;
     unsigned        worker_tid_offset;
@@ -182,7 +185,7 @@ static void *attribute_align_arg thread_worker(void *v)
     WorkerContext *w = v;
     AVSliceThread *ctx = w->ctx;
     const unsigned my_id = w->id;
-    uint64_t seen_epoch = 0;
+    uint64_t seen_epoch = w->init_epoch;
 
     pthread_mutex_lock(&w->mutex);
     w->ready = 1;
@@ -306,6 +309,7 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
     ctx->worker_func       = worker_func;
     ctx->main_func         = main_func;
     ctx->nb_threads        = nb_threads;
+    ctx->nb_started_workers = 0;
     ctx->nb_active_threads = 0;
     ctx->nb_jobs           = 0;
     ctx->worker_tid_offset = 0;
@@ -336,34 +340,46 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
         return AVERROR(ret);
     }
 
-    for (i = 0; i < nb_workers; i++) {
+    /* Lazy worker spin-up (Law 4 / I-028): workers are spawned on demand on
+     * first execute2() that needs them, avoiding up to 31 pthread_create calls
+     * on short opens, metadata probes, or low-job-count frames. */
+    (void)i;
+    return nb_threads;
+}
+
+static void slicethread_ensure_workers(AVSliceThread *ctx, int need_workers)
+{
+    int start_from = ctx->nb_started_workers;
+    int i, created = start_from;
+
+    if (need_workers <= start_from)
+        return;
+
+    for (i = start_from; i < need_workers; i++) {
         WorkerContext *w = &ctx->workers[i];
-        w->ctx = ctx;
-        w->id  = (unsigned)i;
-        w->ready = 0;
+        w->ctx        = ctx;
+        w->id         = (unsigned)i;
+        w->ready      = 0;
+        w->started    = 0;
+        w->init_epoch = ctx->caller_epoch;
         atomic_init(&w->sleeping, 0);
 
-        if ((ret = pthread_mutex_init(&w->mutex, NULL))) {
-            ctx->nb_threads = main_func ? i : i + 1;
-            avpriv_slicethread_free(pctx);
-            return AVERROR(ret);
-        }
-        if ((ret = pthread_cond_init(&w->cond, NULL))) {
+        if (pthread_mutex_init(&w->mutex, NULL))
+            break;
+        if (pthread_cond_init(&w->cond, NULL)) {
             pthread_mutex_destroy(&w->mutex);
-            ctx->nb_threads = main_func ? i : i + 1;
-            avpriv_slicethread_free(pctx);
-            return AVERROR(ret);
+            break;
         }
-        if ((ret = pthread_create(&w->thread, NULL, thread_worker, w))) {
+        if (pthread_create(&w->thread, NULL, thread_worker, w)) {
             pthread_cond_destroy(&w->cond);
             pthread_mutex_destroy(&w->mutex);
-            ctx->nb_threads = main_func ? i : i + 1;
-            avpriv_slicethread_free(pctx);
-            return AVERROR(ret);
+            break;
         }
+        w->started = 1;
+        created = i + 1;
     }
 
-    for (i = 0; i < nb_workers; i++) {
+    for (i = start_from; i < created; i++) {
         WorkerContext *w = &ctx->workers[i];
         pthread_mutex_lock(&w->mutex);
         while (!w->ready)
@@ -371,7 +387,11 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
         pthread_mutex_unlock(&w->mutex);
     }
 
-    return nb_threads;
+    ctx->nb_started_workers = created;
+    if (created < need_workers) {
+        /* OS refused further thread creation; clamp nb_threads safely. */
+        ctx->nb_threads = ctx->main_func ? created : (created + 1);
+    }
 }
 
 int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_main)
@@ -381,7 +401,17 @@ int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_mai
     unsigned nb_active, spin_us = 0;
 
     av_assert0(nb_jobs > 0);
-    nb_active              = (unsigned)FFMIN(nb_jobs, ctx->nb_threads);
+    nb_active  = (unsigned)FFMIN(nb_jobs, ctx->nb_threads);
+    nb_workers = (int)nb_active - (run_main ? 0 : 1);
+    if (nb_workers > ctx->nb_started_workers) {
+        slicethread_ensure_workers(ctx, nb_workers);
+        nb_active  = (unsigned)FFMIN(nb_jobs, ctx->nb_threads);
+        nb_workers = (int)nb_active - (run_main ? 0 : 1);
+        if (nb_workers > ctx->nb_started_workers) {
+            nb_workers = ctx->nb_started_workers;
+            nb_active  = (unsigned)(nb_workers + (run_main ? 0 : 1));
+        }
+    }
     ctx->nb_jobs           = nb_jobs;
     ctx->nb_active_threads = (int)nb_active;
     ctx->worker_tid_offset = run_main ? 0U : 1U;
@@ -389,10 +419,6 @@ int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_mai
     atomic_store_explicit(&ctx->current_job, 0, memory_order_relaxed);
     atomic_store_explicit(&ctx->workers_done, 0, memory_order_relaxed);
     atomic_store_explicit(&ctx->main_waiting, 0, memory_order_relaxed);
-
-    nb_workers = (int)nb_active;
-    if (!run_main)
-        nb_workers--;
 
     if (nb_workers > 0) {
         /* Adaptive time-bounded spin: stay at 0 us (immediate OS sleep) for periodic
@@ -442,6 +468,10 @@ int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_mai
 
     if (run_main) {
         ret = ctx->main_func(ctx->priv);
+        if (nb_workers == 0) {
+            run_jobs_work(ctx, 0U, (unsigned)nb_jobs, 1U);
+            is_last = 1;
+        }
     } else {
         run_jobs_work(ctx, 0U, (unsigned)nb_jobs, nb_active);
         if (nb_workers == 0)
@@ -491,9 +521,7 @@ av_cold void avpriv_slicethread_free(AVSliceThread **pctx)
     if (!ctx)
         return;
 
-    nb_workers = ctx->nb_threads;
-    if (!ctx->main_func)
-        nb_workers--;
+    nb_workers = ctx->nb_started_workers;
 
     if (nb_workers > 0) {
         uint64_t next_epoch = ++ctx->caller_epoch;

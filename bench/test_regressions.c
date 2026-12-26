@@ -1111,6 +1111,267 @@ static int test_issue22_gif_battle_regressions(void)
     return 0;
 }
 
+/* ---------- Issue #23 (I-028): 32-Thread Lazy Spin-Up, Partial-Ramp Flush & 1T/16T/24T/32T Parity ---------- */
+static int i028_decode_mpeg4_pkts(const AVCodec *dec, AVPacket **pkts, int nb_pkts,
+                                  int threads, int max_send, int flush_after,
+                                  uint64_t *out_hash)
+{
+    AVCodecContext *ctx = avcodec_alloc_context3(dec);
+    AVFrame *frm = av_frame_alloc();
+    if (!ctx || !frm) {
+        av_frame_free(&frm);
+        avcodec_free_context(&ctx);
+        return -1;
+    }
+    ctx->width  = 160;
+    ctx->height = 120;
+    ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+    ctx->thread_count = threads;
+    ctx->thread_type  = (threads > 1) ? FF_THREAD_FRAME : 0;
+    if (avcodec_open2(ctx, dec, NULL) < 0) {
+        av_frame_free(&frm);
+        avcodec_free_context(&ctx);
+        return -2;
+    }
+
+    if (max_send == 0) {
+        /* 0-frame open+close (lazy 1-thread Law-4 fast path) */
+        av_frame_free(&frm);
+        avcodec_free_context(&ctx);
+        return 0;
+    }
+
+    int count = 0;
+    uint64_t h = 14695981039346656037ULL;
+
+    if (flush_after > 0) {
+        /* Partially ramp workers (< thread_count), flush, then decode full stream */
+        for (int i = 0; i < flush_after && i < nb_pkts; i++) {
+            avcodec_send_packet(ctx, pkts[i]);
+            while (avcodec_receive_frame(ctx, frm) == 0)
+                av_frame_unref(frm);
+        }
+        avcodec_flush_buffers(ctx);
+    }
+
+    int lim = (max_send > 0 && max_send < nb_pkts) ? max_send : nb_pkts;
+    for (int i = 0; i < lim; i++) {
+        int r = avcodec_send_packet(ctx, pkts[i]);
+        if (r < 0) {
+            av_frame_free(&frm);
+            avcodec_free_context(&ctx);
+            return -3;
+        }
+        while (avcodec_receive_frame(ctx, frm) == 0) {
+            for (int p = 0; p < 3; p++) {
+                int ph = (p == 0) ? frm->height : (frm->height >> 1);
+                int pw = (p == 0) ? frm->width  : (frm->width  >> 1);
+                for (int y = 0; y < ph; y++)
+                    h = gif_reg_fnv64(h, frm->data[p] + (ptrdiff_t)y * frm->linesize[p], (size_t)pw);
+            }
+            count++;
+            av_frame_unref(frm);
+            if (max_send == 1 && count == 1)
+                goto done;
+        }
+    }
+    avcodec_send_packet(ctx, NULL);
+    while (avcodec_receive_frame(ctx, frm) == 0) {
+        for (int p = 0; p < 3; p++) {
+            int ph = (p == 0) ? frm->height : (frm->height >> 1);
+            int pw = (p == 0) ? frm->width  : (frm->width  >> 1);
+            for (int y = 0; y < ph; y++)
+                h = gif_reg_fnv64(h, frm->data[p] + (ptrdiff_t)y * frm->linesize[p], (size_t)pw);
+        }
+        count++;
+        av_frame_unref(frm);
+        if (max_send == 1 && count == 1)
+            break;
+    }
+
+done:
+    av_frame_free(&frm);
+    avcodec_free_context(&ctx);
+    if (out_hash)
+        *out_hash = h;
+    return count;
+}
+
+static int test_issue23_gif_32t_lazy_parity(void)
+{
+    /* Always-enabled 40-frame animated GIF exercising 32T Frame-MT lazy init,
+     * 0-frame open/close, 1-frame thumbnail, partial-ramp flush, and 1T==16T==24T==32T parity. */
+    const AVCodec *dec = avcodec_find_decoder(AV_CODEC_ID_GIF);
+    if (!dec) return 0;
+
+    enum { NGIF = 40 };
+    uint8_t buf[1024];
+    size_t pos = 0;
+    static const uint8_t hdr[] = {
+        'G','I','F','8','9','a', 2,0, 2,0, 0x81,0,0,
+        0x11,0x22,0x33, 0x44,0x55,0x66, 0x77,0x88,0x99, 0xaa,0xbb,0xcc
+    };
+    memcpy(buf + pos, hdr, sizeof(hdr));
+    pos += sizeof(hdr);
+    for (int f = 0; f < NGIF; f++) {
+        uint8_t trans = (uint8_t)(f & 3);
+        uint8_t frm[] = {
+            0x21,0xf9,0x04,(uint8_t)(0x04 | ((f & 1) ? 1 : 0)),0x02,0x00,trans,0x00,
+            0x2c, 0,0, 0,0, 2,0, 2,0, 0x00, 0x02, 0x03, 0x04,0x8a,0x16, 0x00
+        };
+        memcpy(buf + pos, frm, sizeof(frm));
+        pos += sizeof(frm);
+    }
+    buf[pos++] = 0x3b;
+
+    char path[512];
+    make_tmp_path(path, sizeof(path), "deckard_reg_i028_32t.gif");
+    if (write_raw_file(path, buf, pos) < 0) return 1;
+
+    uint64_t h1 = 0, h16 = 0, h24 = 0, h32 = 0, ht1 = 0, ht32 = 0;
+    int f1   = gif_reg_decode_file(path, 1,  1, 0, &h1,   NULL);
+    int f16  = gif_reg_decode_file(path, 16, 1, 0, &h16,  NULL);
+    int f24  = gif_reg_decode_file(path, 24, 1, 0, &h24,  NULL);
+    int f32  = gif_reg_decode_file(path, 32, 1, 0, &h32,  NULL);
+    int ft1  = gif_reg_decode_file(path, 1,  1, 1, &ht1,  NULL);
+    int ft32 = gif_reg_decode_file(path, 32, 1, 1, &ht32, NULL);
+    remove(path);
+
+    if (f1 != NGIF || f16 != NGIF || f24 != NGIF || f32 != NGIF ||
+        h1 != h16 || h1 != h24 || h1 != h32 || ft1 != 1 || ft32 != 1 || ht1 != ht32) {
+        fprintf(stderr, "FAIL #23-gif: n=%d/%d/%d/%d h=%llx/%llx/%llx/%llx t=%d/%d ht=%llx/%llx\n",
+                f1, f16, f24, f32,
+                (unsigned long long)h1, (unsigned long long)h16,
+                (unsigned long long)h24, (unsigned long long)h32,
+                ft1, ft32, (unsigned long long)ht1, (unsigned long long)ht32);
+        return 1;
+    }
+    return 0;
+}
+
+static int test_issue23_lazy_32t_threading(void)
+{
+    if (test_issue23_gif_32t_lazy_parity())
+        return 1;
+
+    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+    const AVCodec *dec = avcodec_find_decoder(AV_CODEC_ID_MPEG4);
+    if (!enc || !dec) {
+        printf("PASS #23 (I-028: 32T lazy GIF thumbnail & 1T==16T==24T==32T parity; mpeg4 encoder absent)\n");
+        return 0;
+    }
+
+    /* 1. Encode a 48-frame B/P-frame MPEG-4 test stream in memory */
+    AVCodecContext *ectx = avcodec_alloc_context3(enc);
+    if (!ectx) return 1;
+    ectx->width = 160;
+    ectx->height = 120;
+    ectx->pix_fmt = AV_PIX_FMT_YUV420P;
+    ectx->time_base = (AVRational){1, 30};
+    ectx->framerate = (AVRational){30, 1};
+    ectx->gop_size = 12;
+    ectx->max_b_frames = 2;
+    ectx->bit_rate = 600000;
+    if (avcodec_open2(ectx, enc, NULL) < 0) {
+        avcodec_free_context(&ectx);
+        return 1;
+    }
+
+    enum { NFRAMES = 48 };
+    AVPacket *pkts[NFRAMES + 8];
+    int nb_pkts = 0;
+    AVFrame *src = av_frame_alloc();
+    if (!src) { avcodec_free_context(&ectx); return 1; }
+    src->format = AV_PIX_FMT_YUV420P;
+    src->width = 160;
+    src->height = 120;
+    if (av_frame_get_buffer(src, 32) < 0) {
+        av_frame_free(&src);
+        avcodec_free_context(&ectx);
+        return 1;
+    }
+
+    for (int f = 0; f < NFRAMES; f++) {
+        av_frame_make_writable(src);
+        for (int y = 0; y < 120; y++)
+            for (int x = 0; x < 160; x++)
+                src->data[0][y * src->linesize[0] + x] = (uint8_t)((x * 3 + y * 5 + f * 17) & 0xff);
+        for (int y = 0; y < 60; y++)
+            for (int x = 0; x < 80; x++) {
+                src->data[1][y * src->linesize[1] + x] = (uint8_t)((x * 2 + f * 9 + 64) & 0xff);
+                src->data[2][y * src->linesize[2] + x] = (uint8_t)((y * 4 + f * 13 + 96) & 0xff);
+            }
+        src->pts = f;
+        if (avcodec_send_frame(ectx, src) < 0) {
+            av_frame_free(&src);
+            avcodec_free_context(&ectx);
+            return 1;
+        }
+        while (nb_pkts < NFRAMES + 8) {
+            AVPacket *p = av_packet_alloc();
+            if (avcodec_receive_packet(ectx, p) == 0) {
+                pkts[nb_pkts++] = p;
+            } else {
+                av_packet_free(&p);
+                break;
+            }
+        }
+    }
+    avcodec_send_frame(ectx, NULL);
+    while (nb_pkts < NFRAMES + 8) {
+        AVPacket *p = av_packet_alloc();
+        if (avcodec_receive_packet(ectx, p) == 0) {
+            pkts[nb_pkts++] = p;
+        } else {
+            av_packet_free(&p);
+            break;
+        }
+    }
+    av_frame_free(&src);
+    avcodec_free_context(&ectx);
+
+    int fail = 0;
+    /* 2. Lazy 32T 0-frame open+close cycles (Law-4) */
+    for (int i = 0; i < 16 && !fail; i++) {
+        if (i028_decode_mpeg4_pkts(dec, pkts, nb_pkts, 32, 0, 0, NULL) != 0)
+            fail = 1;
+    }
+
+    /* 3. Lazy 32T 1-frame thumbnail (partial worker init + clean free) */
+    uint64_t ht1 = 0, ht32 = 0;
+    int nt1  = i028_decode_mpeg4_pkts(dec, pkts, nb_pkts, 1,  1, 0, &ht1);
+    int nt32 = i028_decode_mpeg4_pkts(dec, pkts, nb_pkts, 32, 1, 0, &ht32);
+    if (nt1 != 1 || nt32 != 1 || ht1 != ht32) {
+        fprintf(stderr, "FAIL #23a: 1-frame thumbnail mismatch nt1=%d nt32=%d ht1=%llx ht32=%llx\n",
+                nt1, nt32, (unsigned long long)ht1, (unsigned long long)ht32);
+        fail = 1;
+    }
+
+    /* 4. Full 48-frame bit-exact parity across 1T, 16T, 24T, 32T + mid-ramp 32T flush */
+    uint64_t h1 = 0, h16 = 0, h24 = 0, h32 = 0, h32f = 0;
+    int n1   = i028_decode_mpeg4_pkts(dec, pkts, nb_pkts, 1,  -1, 0, &h1);
+    int n16  = i028_decode_mpeg4_pkts(dec, pkts, nb_pkts, 16, -1, 0, &h16);
+    int n24  = i028_decode_mpeg4_pkts(dec, pkts, nb_pkts, 24, -1, 0, &h24);
+    int n32  = i028_decode_mpeg4_pkts(dec, pkts, nb_pkts, 32, -1, 0, &h32);
+    int n32f = i028_decode_mpeg4_pkts(dec, pkts, nb_pkts, 32, -1, 5, &h32f);
+    if (n1 != NFRAMES || n16 != NFRAMES || n24 != NFRAMES || n32 != NFRAMES || n32f != NFRAMES ||
+        h1 != h16 || h1 != h24 || h1 != h32 || h1 != h32f) {
+        fprintf(stderr, "FAIL #23b: parity n=%d/%d/%d/%d/%d h=%llx/%llx/%llx/%llx/%llx\n",
+                n1, n16, n24, n32, n32f,
+                (unsigned long long)h1, (unsigned long long)h16,
+                (unsigned long long)h24, (unsigned long long)h32, (unsigned long long)h32f);
+        fail = 1;
+    }
+
+    for (int i = 0; i < nb_pkts; i++)
+        av_packet_free(&pkts[i]);
+    if (fail)
+        return 1;
+
+    printf("PASS #23 (I-028: 32T lazy open/close, 1-frame thumbnail, partial-ramp flush & 1T==16T==24T==32T bit-exact parity)\n");
+    return 0;
+}
+
 int main(void)
 {
     int fails = 0;
@@ -1126,10 +1387,11 @@ int main(void)
     fails += test_issue18_libdav2d_skip_all();
     fails += test_issue21_prores_alpha_parity();
     fails += test_issue22_gif_battle_regressions();
+    fails += test_issue23_lazy_32t_threading();
     if (fails) {
         fprintf(stderr, "=== REGRESSION SUITE FAILED (%d failures) ===\n", fails);
         return 1;
     }
-    printf("=== ALL REGRESSION TESTS PASSED (11/11) ===\n");
+    printf("=== ALL REGRESSION TESTS PASSED (12/12) ===\n");
     return 0;
 }

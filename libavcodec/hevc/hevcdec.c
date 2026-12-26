@@ -4332,10 +4332,35 @@ static int hevc_update_thread_context(AVCodecContext *dst,
     for (int layer = 0; layer < FF_ARRAY_ELEMS(s->layers); layer++) {
         HEVCLayerContext        *l = &s->layers[layer];
         const HEVCLayerContext *l0 = &s0->layers[layer];
+        if (layer > 0 && !l->sps && !l0->sps &&
+            !(s->layers_active_decode & (1U << layer)) &&
+            !(s0->layers_active_decode & (1U << layer)))
+            continue;
         for (int i = 0; i < FF_ARRAY_ELEMS(l->DPB); i++) {
-            ff_hevc_unref_frame(&l->DPB[i], ~0);
-            if (l0->DPB[i].f) {
-                ret = hevc_ref_frame(&l->DPB[i], &l0->DPB[i]);
+            HEVCFrame       *dst_f = &l->DPB[i];
+            const HEVCFrame *src_f = &l0->DPB[i];
+            if (!dst_f->f && !src_f->f)
+                continue;
+            if (dst_f->f && src_f->f &&
+                dst_f->f == src_f->f &&
+                dst_f->tf.progress == src_f->tf.progress &&
+                dst_f->pps == src_f->pps &&
+                dst_f->tab_mvf == src_f->tab_mvf &&
+                dst_f->rpl_tab == src_f->rpl_tab &&
+                dst_f->rpl == src_f->rpl &&
+                dst_f->hwaccel_picture_private == src_f->hwaccel_picture_private &&
+                !dst_f->needs_fg && !src_f->needs_fg) {
+                dst_f->refPicList       = NULL;
+                dst_f->nb_rpl_elems     = src_f->nb_rpl_elems;
+                dst_f->poc              = src_f->poc;
+                dst_f->ctb_count        = src_f->ctb_count;
+                dst_f->flags            = src_f->flags;
+                dst_f->base_layer_frame = src_f->base_layer_frame;
+                continue;
+            }
+            ff_hevc_unref_frame(dst_f, ~0);
+            if (src_f->f) {
+                ret = hevc_ref_frame(dst_f, src_f);
                 if (ret < 0)
                     return ret;
             }
@@ -4349,13 +4374,16 @@ static int hevc_update_thread_context(AVCodecContext *dst,
     }
 
     for (int i = 0; i < FF_ARRAY_ELEMS(s->ps.vps_list); i++)
-        av_refstruct_replace(&s->ps.vps_list[i], s0->ps.vps_list[i]);
+        if (s->ps.vps_list[i] != s0->ps.vps_list[i])
+            av_refstruct_replace(&s->ps.vps_list[i], s0->ps.vps_list[i]);
 
     for (int i = 0; i < FF_ARRAY_ELEMS(s->ps.sps_list); i++)
-        av_refstruct_replace(&s->ps.sps_list[i], s0->ps.sps_list[i]);
+        if (s->ps.sps_list[i] != s0->ps.sps_list[i])
+            av_refstruct_replace(&s->ps.sps_list[i], s0->ps.sps_list[i]);
 
     for (int i = 0; i < FF_ARRAY_ELEMS(s->ps.pps_list); i++)
-        av_refstruct_replace(&s->ps.pps_list[i], s0->ps.pps_list[i]);
+        if (s->ps.pps_list[i] != s0->ps.pps_list[i])
+            av_refstruct_replace(&s->ps.pps_list[i], s0->ps.pps_list[i]);
 
     // PPS do not persist between frames
     av_refstruct_unref(&s->pps);

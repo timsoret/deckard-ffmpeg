@@ -120,11 +120,12 @@ av_cold int ff_slice_thread_init(AVCodecContext *avctx)
 
     if (!thread_count) {
         int nb_cpus = av_cpu_count();
+        int max_auto = (avctx->codec_id == AV_CODEC_ID_H264) ? 16 : MAX_AUTO_THREADS;
         if  (avctx->height)
             nb_cpus = FFMIN(nb_cpus, (avctx->height+15)/16);
         // use number of cores + 1 as thread count if there is more than one
         if (nb_cpus > 1)
-            thread_count = avctx->thread_count = FFMIN(nb_cpus + 1, MAX_AUTO_THREADS);
+            thread_count = avctx->thread_count = FFMIN(nb_cpus + 1, max_auto);
         else
             thread_count = avctx->thread_count = 1;
     }

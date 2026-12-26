@@ -22,6 +22,7 @@
  * @see doc/multithreading.txt
  */
 
+#include <limits.h>
 #include <stdatomic.h>
 
 #include "avcodec.h"
@@ -46,6 +47,20 @@
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/thread.h"
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <emmintrin.h>
+#endif
+
+static inline void pf_cpu_pause(void)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
 
 enum {
     /// Set when the thread is awaiting a packet.
@@ -70,6 +85,7 @@ typedef struct DecodedFrames {
 
 typedef struct ThreadFrameProgress {
     atomic_int progress[2];
+    atomic_int min_awaited[2];
 } ThreadFrameProgress;
 
 /**
@@ -83,6 +99,7 @@ typedef struct PerThreadContext {
     unsigned       pthread_init_cnt;///< Number of successfully initialized mutexes/conditions
     pthread_cond_t input_cond;      ///< Used to wait for a new packet from the main thread.
     pthread_cond_t progress_cond;   ///< Used by child threads to wait for progress to change.
+    pthread_cond_t setup_cond;      ///< Used by the main thread to wait for setup to finish.
     pthread_cond_t output_cond;     ///< Used by the main thread to wait for frames to finish.
 
     pthread_mutex_t mutex;          ///< Mutex used to protect the contents of the PerThreadContext.
@@ -113,6 +130,8 @@ typedef struct PerThreadContext {
 
     atomic_int debug_threads;       ///< Set if the FF_DEBUG_THREADS option is set.
     atomic_int progress_waiters;    ///< Number of threads waiting on progress_cond.
+    atomic_int setup_waiter;        ///< Set when the main thread is waiting on setup_cond.
+    atomic_int output_waiter;       ///< Set when the main thread is waiting on output_cond.
     uint8_t    pad[64];
 } PerThreadContext;
 
@@ -122,6 +141,8 @@ typedef struct PerThreadContext {
 typedef struct FrameThreadContext {
     PerThreadContext *threads;     ///< The contexts for each thread.
     PerThreadContext *prev_thread; ///< The last thread submit_packet() was called on.
+    int               threads_inited; ///< Number of lazily initialized PerThreadContext slots.
+    AVBufferRef      *init_hw_frames_ctx; ///< Snapshot of initial hw_frames_ctx for lazy workers.
 
     unsigned    pthread_init_cnt;  ///< Number of successfully initialized mutexes/conditions
     pthread_mutex_t buffer_mutex;  ///< Mutex used to protect get/release_buffer().
@@ -321,13 +342,20 @@ alloc_fail:
             async_unlock(p->parent);
         }
 
-        pthread_mutex_lock(&p->progress_mutex);
+        atomic_store_explicit(&p->state, STATE_INPUT_READY, memory_order_seq_cst);
 
-        atomic_store(&p->state, STATE_INPUT_READY);
-
-        pthread_cond_broadcast(&p->progress_cond);
-        pthread_cond_signal(&p->output_cond);
-        pthread_mutex_unlock(&p->progress_mutex);
+        if (atomic_load_explicit(&p->setup_waiter, memory_order_seq_cst) ||
+            atomic_load_explicit(&p->output_waiter, memory_order_seq_cst) ||
+            atomic_load_explicit(&p->progress_waiters, memory_order_seq_cst) > 0) {
+            pthread_mutex_lock(&p->progress_mutex);
+            if (atomic_load_explicit(&p->setup_waiter, memory_order_relaxed))
+                pthread_cond_signal(&p->setup_cond);
+            if (atomic_load_explicit(&p->progress_waiters, memory_order_relaxed) > 0)
+                pthread_cond_broadcast(&p->progress_cond);
+            if (atomic_load_explicit(&p->output_waiter, memory_order_relaxed))
+                pthread_cond_signal(&p->output_cond);
+            pthread_mutex_unlock(&p->progress_mutex);
+        }
     }
     pthread_mutex_unlock(&p->mutex);
 
@@ -491,13 +519,34 @@ static int update_context_from_user(AVCodecContext *dst, const AVCodecContext *s
     return 0;
 }
 
+static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
+                               FrameThreadContext *fctx, AVCodecContext *avctx,
+                               const FFCodec *codec, int first);
+static av_cold void free_thread_slot(PerThreadContext *p, const FFCodec *codec);
+
 static int submit_packet(PerThreadContext *p, AVCodecContext *user_avctx,
                          AVPacket *in_pkt)
 {
-    FrameThreadContext *fctx = p->parent;
+    FrameThreadContext *fctx = user_avctx->internal->thread_ctx;
     PerThreadContext *prev_thread = fctx->prev_thread;
-    const AVCodec *codec = p->avctx->codec;
+    const AVCodec *codec = user_avctx->codec;
     int ret;
+
+    if (p->thread_init == UNINITIALIZED) {
+        int idx = (int)(p - fctx->threads);
+        av_assert0(idx == fctx->threads_inited);
+        ret = init_thread(p, &fctx->threads_inited, fctx, user_avctx, ffcodec(codec), 0);
+        if (ret < 0) {
+            if (fctx->threads_inited > idx) {
+                free_thread_slot(p, ffcodec(codec));
+                memset(p, 0, sizeof(*p));
+                fctx->threads_inited = idx;
+            }
+            if (user_avctx->internal->draining)
+                user_avctx->internal->draining_done = 1;
+            return ret;
+        }
+    }
 
     pthread_mutex_lock(&p->mutex);
 
@@ -517,10 +566,19 @@ static int submit_packet(PerThreadContext *p, AVCodecContext *user_avctx,
                           memory_order_relaxed);
 
     if (prev_thread) {
-        if (atomic_load(&prev_thread->state) == STATE_SETTING_UP) {
+        if (atomic_load_explicit(&prev_thread->state, memory_order_acquire) == STATE_SETTING_UP) {
+            for (int spin = 0; spin < 8; spin++) {
+                pf_cpu_pause();
+                if (atomic_load_explicit(&prev_thread->state, memory_order_acquire) != STATE_SETTING_UP)
+                    break;
+            }
+        }
+        if (atomic_load_explicit(&prev_thread->state, memory_order_acquire) == STATE_SETTING_UP) {
             pthread_mutex_lock(&prev_thread->progress_mutex);
-            while (atomic_load(&prev_thread->state) == STATE_SETTING_UP)
-                pthread_cond_wait(&prev_thread->progress_cond, &prev_thread->progress_mutex);
+            atomic_store_explicit(&prev_thread->setup_waiter, 1, memory_order_seq_cst);
+            while (atomic_load_explicit(&prev_thread->state, memory_order_seq_cst) == STATE_SETTING_UP)
+                pthread_cond_wait(&prev_thread->setup_cond, &prev_thread->progress_mutex);
+            atomic_store_explicit(&prev_thread->setup_waiter, 0, memory_order_relaxed);
             pthread_mutex_unlock(&prev_thread->progress_mutex);
         }
 
@@ -601,10 +659,12 @@ int ff_thread_receive_frame(AVCodecContext *avctx, AVFrame *frame, unsigned flag
         p                   = &fctx->threads[fctx->next_finished];
         fctx->next_finished = (fctx->next_finished + 1) % avctx->thread_count;
 
-        if (atomic_load(&p->state) != STATE_INPUT_READY) {
+        if (atomic_load_explicit(&p->state, memory_order_acquire) != STATE_INPUT_READY) {
             pthread_mutex_lock(&p->progress_mutex);
-            while (atomic_load_explicit(&p->state, memory_order_relaxed) != STATE_INPUT_READY)
+            atomic_store_explicit(&p->output_waiter, 1, memory_order_seq_cst);
+            while (atomic_load_explicit(&p->state, memory_order_seq_cst) != STATE_INPUT_READY)
                 pthread_cond_wait(&p->output_cond, &p->progress_mutex);
+            atomic_store_explicit(&p->output_waiter, 0, memory_order_relaxed);
             pthread_mutex_unlock(&p->progress_mutex);
         }
 
@@ -633,48 +693,57 @@ finish:
 void ff_thread_report_progress(ThreadFrame *f, int n, int field)
 {
     PerThreadContext *p;
-    atomic_int *progress = f->progress ? f->progress->progress : NULL;
+    ThreadFrameProgress *tfp = f->progress;
 
-    if (!progress ||
-        atomic_load_explicit(&progress[field], memory_order_relaxed) >= n)
+    if (!tfp ||
+        atomic_load_explicit(&tfp->progress[field], memory_order_relaxed) >= n)
         return;
 
     p = f->owner[field]->internal->thread_ctx;
 
     if (atomic_load_explicit(&p->debug_threads, memory_order_relaxed))
         av_log(f->owner[field], AV_LOG_DEBUG,
-               "%p finished %d field %d\n", progress, n, field);
+               "%p finished %d field %d\n", tfp->progress, n, field);
 
-    atomic_store_explicit(&progress[field], n, memory_order_release);
-    atomic_thread_fence(memory_order_seq_cst);
-    if (atomic_load_explicit(&p->progress_waiters, memory_order_relaxed) == 0)
+    atomic_store_explicit(&tfp->progress[field], n, memory_order_seq_cst);
+    if (n < atomic_load_explicit(&tfp->min_awaited[field], memory_order_seq_cst))
         return;
 
     pthread_mutex_lock(&p->progress_mutex);
-    if (atomic_load_explicit(&p->progress_waiters, memory_order_relaxed) > 0)
-        pthread_cond_broadcast(&p->progress_cond);
+    if (atomic_load_explicit(&tfp->progress[field], memory_order_relaxed) >=
+        atomic_load_explicit(&tfp->min_awaited[field], memory_order_relaxed)) {
+        atomic_store_explicit(&tfp->min_awaited[field], INT_MAX, memory_order_relaxed);
+        if (atomic_load_explicit(&p->progress_waiters, memory_order_relaxed) > 0)
+            pthread_cond_broadcast(&p->progress_cond);
+    }
     pthread_mutex_unlock(&p->progress_mutex);
 }
 
 void ff_thread_await_progress(const ThreadFrame *f, int n, int field)
 {
     PerThreadContext *p;
-    atomic_int *progress = f->progress ? f->progress->progress : NULL;
+    ThreadFrameProgress *tfp = f->progress;
 
-    if (!progress ||
-        atomic_load_explicit(&progress[field], memory_order_acquire) >= n)
+    if (!tfp ||
+        atomic_load_explicit(&tfp->progress[field], memory_order_acquire) >= n)
         return;
 
     p = f->owner[field]->internal->thread_ctx;
 
     if (atomic_load_explicit(&p->debug_threads, memory_order_relaxed))
         av_log(f->owner[field], AV_LOG_DEBUG,
-               "thread awaiting %d field %d from %p\n", n, field, progress);
+               "thread awaiting %d field %d from %p\n", n, field, tfp->progress);
 
     pthread_mutex_lock(&p->progress_mutex);
     atomic_fetch_add_explicit(&p->progress_waiters, 1, memory_order_seq_cst);
-    while (atomic_load_explicit(&progress[field], memory_order_acquire) < n)
+    while (atomic_load_explicit(&tfp->progress[field], memory_order_acquire) < n) {
+        int cur_min = atomic_load_explicit(&tfp->min_awaited[field], memory_order_relaxed);
+        if (n < cur_min)
+            atomic_store_explicit(&tfp->min_awaited[field], n, memory_order_seq_cst);
+        if (atomic_load_explicit(&tfp->progress[field], memory_order_seq_cst) >= n)
+            break;
         pthread_cond_wait(&p->progress_cond, &p->progress_mutex);
+    }
     atomic_fetch_sub_explicit(&p->progress_waiters, 1, memory_order_relaxed);
     pthread_mutex_unlock(&p->progress_mutex);
 }
@@ -713,15 +782,18 @@ void ff_thread_finish_setup(AVCodecContext *avctx) {
         p->parent->stash_hwaccel_priv    = avctx->internal->hwaccel_priv_data;
     }
 
-    pthread_mutex_lock(&p->progress_mutex);
-    if(atomic_load(&p->state) == STATE_SETUP_FINISHED){
+    if (atomic_load_explicit(&p->state, memory_order_relaxed) == STATE_SETUP_FINISHED) {
         av_log(avctx, AV_LOG_WARNING, "Multiple ff_thread_finish_setup() calls\n");
     }
 
-    atomic_store(&p->state, STATE_SETUP_FINISHED);
+    atomic_store_explicit(&p->state, STATE_SETUP_FINISHED, memory_order_seq_cst);
 
-    pthread_cond_broadcast(&p->progress_cond);
-    pthread_mutex_unlock(&p->progress_mutex);
+    if (atomic_load_explicit(&p->setup_waiter, memory_order_seq_cst)) {
+        pthread_mutex_lock(&p->progress_mutex);
+        if (atomic_load_explicit(&p->setup_waiter, memory_order_relaxed))
+            pthread_cond_signal(&p->setup_cond);
+        pthread_mutex_unlock(&p->progress_mutex);
+    }
 }
 
 /// Waits for all threads to finish.
@@ -734,10 +806,12 @@ static av_cold void park_frame_worker_threads(FrameThreadContext *fctx, int thre
     for (i = 0; i < thread_count; i++) {
         PerThreadContext *p = &fctx->threads[i];
 
-        if (atomic_load(&p->state) != STATE_INPUT_READY) {
+        if (atomic_load_explicit(&p->state, memory_order_acquire) != STATE_INPUT_READY) {
             pthread_mutex_lock(&p->progress_mutex);
-            while (atomic_load(&p->state) != STATE_INPUT_READY)
+            atomic_store_explicit(&p->output_waiter, 1, memory_order_seq_cst);
+            while (atomic_load_explicit(&p->state, memory_order_seq_cst) != STATE_INPUT_READY)
                 pthread_cond_wait(&p->output_cond, &p->progress_mutex);
+            atomic_store_explicit(&p->output_waiter, 0, memory_order_relaxed);
             pthread_mutex_unlock(&p->progress_mutex);
         }
     }
@@ -754,64 +828,71 @@ DEFINE_OFFSET_ARRAY(FrameThreadContext, thread_ctx, pthread_init_cnt,
 #define OFF(member) offsetof(PerThreadContext, member)
 DEFINE_OFFSET_ARRAY(PerThreadContext, per_thread, pthread_init_cnt,
                     (OFF(progress_mutex), OFF(mutex)),
-                    (OFF(input_cond), OFF(progress_cond), OFF(output_cond)));
+                    (OFF(input_cond), OFF(progress_cond), OFF(setup_cond), OFF(output_cond)));
 #undef OFF
+
+static av_cold void free_thread_slot(PerThreadContext *p, const FFCodec *codec)
+{
+    AVCodecContext *ctx = p->avctx;
+
+    if (ctx && ctx->internal) {
+        if (p->thread_init == INITIALIZED) {
+            pthread_mutex_lock(&p->mutex);
+            p->die = 1;
+            pthread_cond_signal(&p->input_cond);
+            pthread_mutex_unlock(&p->mutex);
+
+            pthread_join(p->thread, NULL);
+        }
+        if (codec->close && p->thread_init != UNINITIALIZED)
+            codec->close(ctx);
+
+        /* When using a threadsafe hwaccel, this is where
+         * each thread's context is uninit'd and freed. */
+        ff_hwaccel_uninit(ctx);
+
+        if (ctx->priv_data) {
+            if (codec->p.priv_class)
+                av_opt_free(ctx->priv_data);
+            av_freep(&ctx->priv_data);
+        }
+
+        av_refstruct_unref(&ctx->internal->pool);
+        av_packet_free(&ctx->internal->in_pkt);
+        av_packet_free(&ctx->internal->last_pkt_props);
+        ff_decode_internal_uninit(ctx);
+        av_freep(&ctx->internal);
+        av_frame_side_data_free(&ctx->decoded_side_data,
+                                &ctx->nb_decoded_side_data);
+    }
+
+    decoded_frames_free(&p->df);
+
+    ff_pthread_free(p, per_thread_offsets);
+    av_packet_free(&p->avpkt);
+
+    if (ctx) {
+        av_buffer_unref(&ctx->hw_frames_ctx);
+        av_channel_layout_uninit(&ctx->ch_layout);
+    }
+    av_freep(&p->avctx);
+}
 
 av_cold void ff_frame_thread_free(AVCodecContext *avctx, int thread_count)
 {
     FrameThreadContext *fctx = avctx->internal->thread_ctx;
     const FFCodec *codec = ffcodec(avctx->codec);
+    int nb_inited = FFMIN(thread_count, fctx->threads_inited);
     int i;
 
-    park_frame_worker_threads(fctx, thread_count);
+    park_frame_worker_threads(fctx, nb_inited);
 
-    for (i = 0; i < thread_count; i++) {
-        PerThreadContext *p = &fctx->threads[i];
-        AVCodecContext *ctx = p->avctx;
-
-        if (ctx->internal) {
-            if (p->thread_init == INITIALIZED) {
-                pthread_mutex_lock(&p->mutex);
-                p->die = 1;
-                pthread_cond_signal(&p->input_cond);
-                pthread_mutex_unlock(&p->mutex);
-
-                pthread_join(p->thread, NULL);
-            }
-            if (codec->close && p->thread_init != UNINITIALIZED)
-                codec->close(ctx);
-
-            /* When using a threadsafe hwaccel, this is where
-             * each thread's context is uninit'd and freed. */
-            ff_hwaccel_uninit(ctx);
-
-            if (ctx->priv_data) {
-                if (codec->p.priv_class)
-                    av_opt_free(ctx->priv_data);
-                av_freep(&ctx->priv_data);
-            }
-
-            av_refstruct_unref(&ctx->internal->pool);
-            av_packet_free(&ctx->internal->in_pkt);
-            av_packet_free(&ctx->internal->last_pkt_props);
-            ff_decode_internal_uninit(ctx);
-            av_freep(&ctx->internal);
-            av_buffer_unref(&ctx->hw_frames_ctx);
-            av_frame_side_data_free(&ctx->decoded_side_data,
-                                    &ctx->nb_decoded_side_data);
-        }
-
-        decoded_frames_free(&p->df);
-
-        ff_pthread_free(p, per_thread_offsets);
-        av_packet_free(&p->avpkt);
-
-        av_channel_layout_uninit(&ctx->ch_layout);
-        av_freep(&p->avctx);
-    }
+    for (i = 0; i < nb_inited; i++)
+        free_thread_slot(&fctx->threads[i], codec);
 
     decoded_frames_free(&fctx->df);
     av_packet_free(&fctx->next_pkt);
+    av_buffer_unref(&fctx->init_hw_frames_ctx);
 
     av_freep(&fctx->threads);
     ff_pthread_free(fctx, thread_ctx_offsets);
@@ -834,6 +915,9 @@ static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
     int err;
 
     atomic_init(&p->state, STATE_INPUT_READY);
+    atomic_init(&p->progress_waiters, 0);
+    atomic_init(&p->setup_waiter, 0);
+    atomic_init(&p->output_waiter, 0);
 
     copy = av_memdup(avctx, sizeof(*avctx));
     if (!copy)
@@ -843,6 +927,18 @@ static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
     copy->decoded_side_data = NULL;
     copy->nb_decoded_side_data = 0;
     copy->ch_layout = (AVChannelLayout){ 0 };
+    if (!first) {
+        copy->hwaccel = NULL;
+        copy->hwaccel_context = NULL;
+        copy->hw_frames_ctx = NULL;
+        if (fctx->init_hw_frames_ctx) {
+            copy->hw_frames_ctx = av_buffer_ref(fctx->init_hw_frames_ctx);
+            if (!copy->hw_frames_ctx) {
+                av_free(copy);
+                return AVERROR(ENOMEM);
+            }
+        }
+    }
 
     /* From now on, this PerThreadContext will be cleaned up by
      * ff_frame_thread_free in case of errors. */
@@ -966,13 +1062,23 @@ av_cold int ff_frame_thread_init(AVCodecContext *avctx)
     }
 
     fctx->next_pkt = av_packet_alloc();
-    if (!fctx->next_pkt)
-        return AVERROR(ENOMEM);
+    if (!fctx->next_pkt) {
+        err = AVERROR(ENOMEM);
+        goto error;
+    }
 
     fctx->async_lock = 1;
 
     if (codec->p.type == AVMEDIA_TYPE_VIDEO)
         avctx->delay = avctx->thread_count - 1;
+
+    if (avctx->hw_frames_ctx) {
+        fctx->init_hw_frames_ctx = av_buffer_ref(avctx->hw_frames_ctx);
+        if (!fctx->init_hw_frames_ctx) {
+            err = AVERROR(ENOMEM);
+            goto error;
+        }
+    }
 
     fctx->threads = av_calloc(thread_count, sizeof(*fctx->threads));
     if (!fctx->threads) {
@@ -980,19 +1086,19 @@ av_cold int ff_frame_thread_init(AVCodecContext *avctx)
         goto error;
     }
 
-    for (; i < thread_count; ) {
-        PerThreadContext *p  = &fctx->threads[i];
-        int first = !i;
-
-        err = init_thread(p, &i, fctx, avctx, codec, first);
-        if (err < 0)
-            goto error;
-    }
+    /* Law 4 / I-028: eagerly initialize only thread 0 so metadata probing,
+     * codec opens, and 1-frame thumbnails avoid creating up to 31 idle worker
+     * threads and codec contexts. Remaining slots initialize lazily in
+     * submit_packet() on demand. */
+    (void)i;
+    err = init_thread(&fctx->threads[0], &fctx->threads_inited, fctx, avctx, codec, 1);
+    if (err < 0)
+        goto error;
 
     return 0;
 
 error:
-    ff_frame_thread_free(avctx, i);
+    ff_frame_thread_free(avctx, fctx->threads_inited);
     return err;
 }
 
@@ -1003,7 +1109,7 @@ av_cold void ff_thread_flush(AVCodecContext *avctx)
 
     if (!fctx) return;
 
-    park_frame_worker_threads(fctx, avctx->thread_count);
+    park_frame_worker_threads(fctx, fctx->threads_inited);
     if (fctx->prev_thread) {
         if (fctx->prev_thread != &fctx->threads[0])
             update_context_from_thread(fctx->threads[0].avctx, fctx->prev_thread->avctx, 0);
@@ -1015,7 +1121,7 @@ av_cold void ff_thread_flush(AVCodecContext *avctx)
     decoded_frames_flush(&fctx->df);
     fctx->result = 0;
 
-    for (i = 0; i < avctx->thread_count; i++) {
+    for (i = 0; i < fctx->threads_inited; i++) {
         PerThreadContext *p = &fctx->threads[i];
 
         decoded_frames_flush(&p->df);
@@ -1083,6 +1189,8 @@ int ff_thread_get_ext_buffer(AVCodecContext *avctx, ThreadFrame *f, int flags)
 
     atomic_init(&f->progress->progress[0], -1);
     atomic_init(&f->progress->progress[1], -1);
+    atomic_init(&f->progress->min_awaited[0], INT_MAX);
+    atomic_init(&f->progress->min_awaited[1], INT_MAX);
 
     ret = ff_thread_get_buffer(avctx, f->f, flags);
     if (ret)

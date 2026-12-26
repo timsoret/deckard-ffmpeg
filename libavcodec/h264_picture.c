@@ -62,16 +62,22 @@ void ff_h264_unref_picture(H264Picture *pic)
 
 static void h264_copy_picture_params(H264Picture *dst, const H264Picture *src)
 {
-    av_refstruct_replace(&dst->qscale_table_base, src->qscale_table_base);
-    av_refstruct_replace(&dst->mb_type_base,      src->mb_type_base);
-    av_refstruct_replace(&dst->pps, src->pps);
+    if (dst->qscale_table_base != src->qscale_table_base)
+        av_refstruct_replace(&dst->qscale_table_base, src->qscale_table_base);
+    if (dst->mb_type_base != src->mb_type_base)
+        av_refstruct_replace(&dst->mb_type_base,      src->mb_type_base);
+    if (dst->pps != src->pps)
+        av_refstruct_replace(&dst->pps, src->pps);
 
     for (int i = 0; i < 2; i++) {
-        av_refstruct_replace(&dst->motion_val_base[i], src->motion_val_base[i]);
-        av_refstruct_replace(&dst->ref_index[i],       src->ref_index[i]);
+        if (dst->motion_val_base[i] != src->motion_val_base[i])
+            av_refstruct_replace(&dst->motion_val_base[i], src->motion_val_base[i]);
+        if (dst->ref_index[i] != src->ref_index[i])
+            av_refstruct_replace(&dst->ref_index[i],       src->ref_index[i]);
     }
 
-    av_refstruct_replace(&dst->decode_error_flags, src->decode_error_flags);
+    if (dst->decode_error_flags != src->decode_error_flags)
+        av_refstruct_replace(&dst->decode_error_flags, src->decode_error_flags);
 
     dst->qscale_table = src->qscale_table;
     dst->mb_type      = src->mb_type;
@@ -136,15 +142,19 @@ int ff_h264_replace_picture(H264Picture *dst, const H264Picture *src)
     int ret;
 
     if (!src->f || !src->f->buf[0]) {
-        ff_h264_unref_picture(dst);
+        if ((dst->f && dst->f->buf[0]) || dst->tf.progress ||
+            dst->hwaccel_picture_private || dst->qscale_table_base ||
+            dst->mb_type_base || dst->pps || dst->reference)
+            ff_h264_unref_picture(dst);
         return 0;
     }
 
     av_assert0(src->tf.f == src->f);
 
     dst->tf.f = dst->f;
-    av_refstruct_replace(&dst->hwaccel_picture_private,
-                          src->hwaccel_picture_private);
+    if (dst->hwaccel_picture_private != src->hwaccel_picture_private)
+        av_refstruct_replace(&dst->hwaccel_picture_private,
+                              src->hwaccel_picture_private);
     ret = ff_thread_replace_frame(&dst->tf, &src->tf);
     if (ret < 0)
         goto fail;

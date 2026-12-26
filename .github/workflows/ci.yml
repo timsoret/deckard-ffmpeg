@@ -419,8 +419,8 @@ jobs:
               --disable-everything --disable-x86asm --disable-avdevice \
               --enable-avutil --enable-avcodec --enable-avformat --enable-swscale \
               --enable-swresample --enable-avfilter --enable-ffmpeg \
-              --enable-protocol=file,pipe --enable-decoder=gif --enable-demuxer=gif \
-              --enable-parser=gif --enable-encoder=rawvideo --enable-muxer=rawvideo,null \
+              --enable-protocol=file,pipe --enable-decoder=gif,hevc,h264 --enable-demuxer=gif,mov,hevc,h264 \
+              --enable-parser=gif,hevc,h264 --enable-encoder=rawvideo --enable-muxer=rawvideo,null \
               --enable-filter=null,format,scale
             make -j$(nproc) ffmpeg
           )
@@ -436,6 +436,8 @@ jobs:
           cat /tmp/tsan.log
           curl -fsSL -o /tmp/tsan_muybridge.gif "https://raw.githubusercontent.com/google/wuffs/main/test/data/gifplayer-muybridge.gif"
           curl -fsSL -o /tmp/tsan_redblue.gif "https://raw.githubusercontent.com/google/wuffs/main/test/data/animated-red-blue.gif"
+          curl -fsSL --retry 3 -o /tmp/tsan_hevc.mp4 "https://fate-suite.ffmpeg.org/hevc/hm10-bin-to-bit.mp4" || curl -fsSL --retry 3 -o /tmp/tsan_hevc.mp4 "https://repo.jellyfin.org/test-videos/HDR/HDR10/HEVC/Test%20Jellyfin%204K%20HEVC%20HDR10%2040M.mp4"
+          curl -fsSL --retry 3 -o /tmp/tsan_h264.mp4 "https://fate-suite.ffmpeg.org/h264/interlaced_crop.mp4" || curl -fsSL --retry 3 -o /tmp/tsan_h264.mp4 "https://repo.jellyfin.org/test-videos/SDR/AVC%208bit/Test%20Jellyfin%204K%20AVC%208bit%2040M.mp4"
           export LD_LIBRARY_PATH=$PWD/build-tsan/libavcodec:$PWD/build-tsan/libavformat:$PWD/build-tsan/libavutil:$PWD/build-tsan/libswscale:$PWD/build-tsan/libswresample:$PWD/build-tsan/libavfilter
           for gf in /tmp/tsan_muybridge.gif /tmp/tsan_redblue.gif; do
             if ! TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" \
@@ -445,7 +447,17 @@ jobs:
               exit 1
             fi
           done
-          echo "::notice title=TSan SliceThread + MT GIF Concurrency::$(cat /tmp/tsan.log | tr '\n' ' ') | MT-GIF 4T (muybridge 380f + animated-red-blue): 0 races"
+          for vf in /tmp/tsan_hevc.mp4 /tmp/tsan_h264.mp4; do
+            for th in 24 32; do
+              if ! TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" \
+                   setarch $(uname -m) -R timeout 120 ./build-tsan/ffmpeg -v error -threads $th -i "$vf" -frames:v 40 -c:v rawvideo -f null - > /tmp/tsan_vid.log 2>&1; then
+                cat /tmp/tsan_vid.log
+                echo "::error title=TSan Failure on I-028 ${th}T ($vf)::$(tail -n 30 /tmp/tsan_vid.log | tr '\n' ' ')"
+                exit 1
+              fi
+            done
+          done
+          echo "::notice title=TSan SliceThread + MT GIF + I-028 24T/32T HEVC/H.264::$(cat /tmp/tsan.log | tr '\n' ' ') | MT-GIF 4T + HEVC/H.264 24T/32T: 0 races"
       - name: AddressSanitizer + LeakSanitizer + UBSan — Regressions, Demuxers, File I/O & swscale
         run: |
           git clone https://code.videolan.org/videolan/dav2d.git /tmp/dav2d-san
@@ -470,7 +482,7 @@ jobs:
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-libdav2d --enable-protocol=file,pipe \
               --enable-decoder=h264,hevc,vp9,mpeg4,prores,dnxhd,png,exr,dpx,mjpeg,ffv1,cfhd,hap,utvideo,jpeg2000,rawvideo,pcm_s16le,pcm_s24le,flac,alac,aac,opus,libdav2d,gif \
-              --enable-encoder=rawvideo,prores_ks,prores_aw,dnxhd,png,exr,dpx,ljpeg,mjpeg,ffv1,cfhd,hap,utvideo,jpeg2000,flac,alac,aac,opus,gif,pcm_s16le \
+              --enable-encoder=rawvideo,mpeg4,prores_ks,prores_aw,dnxhd,png,exr,dpx,ljpeg,mjpeg,ffv1,cfhd,hap,utvideo,jpeg2000,flac,alac,aac,opus,gif,pcm_s16le \
               --enable-demuxer=mov,matroska,avi,ogg,rawvideo,wav,dsf,iff,av2,ivf,gif,flac,aac,image2 \
               --enable-muxer=mp4,mov,ipod,matroska,avi,ogg,opus,adts,image2,rawvideo,null,ivf,gif,flac \
               --enable-parser=gif,flac \
@@ -601,8 +613,11 @@ jobs:
             ./build-asan/ffmpeg -v error -y -i /tmp/asan_w9.aac -c:a pcm_s16le -f null -
             ./build-asan/ffmpeg -v error -y -i /tmp/asan_divert24.wav -t 1 -ar 48000 -strict -2 -c:a opus -b:a 128k /tmp/asan_w9.opus
             ./build-asan/ffmpeg -v error -y -i /tmp/asan_w9.opus -c:a pcm_s16le -f null -
+            ./build-asan/ffmpeg -v error -y -threads 24 -i /tmp/tsan_hevc.mp4 -frames:v 40 -c:v rawvideo -f null -
+            ./build-asan/ffmpeg -v error -y -threads 32 -i /tmp/tsan_hevc.mp4 -frames:v 1 -c:v rawvideo -f null -
+            ./build-asan/ffmpeg -v error -y -threads 24 -i /tmp/tsan_h264.mp4 -frames:v 40 -c:v rawvideo -f null -
           '
-          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (11/11, 0 leaks) + slicethread (6k iters, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (0 leaks) + Deckard GIF 1T/4T (5 real/truncated GIFs, 0 leaks) + FLAC/ALAC + DNxHR Slice-MT + Wave 9 (J2K/CFHD/HAP Q Snappy/DPX/LJPEG/AAC/Opus, 0 leaks)"
+          echo "::notice title=ASan/LSan/UBSan Regression Fortress::PASS test_regressions (12/12, 0 leaks) + slicethread (6k+32T lazy, 0 leaks) + 10-bit swscale parity (4/4) + AV2 libdav2d/av2dec (0 leaks) + Deckard GIF 1T/4T (5 real/truncated GIFs, 0 leaks) + FLAC/ALAC + DNxHR Slice-MT + Wave 9 (7 codecs) + I-028 24T/32T HEVC/H.264 (0 leaks)"
 
   linux-fate:
     name: Linux x86_64 (Upstream FFmpeg FATE Suite + 0-ULP gblur Proof)

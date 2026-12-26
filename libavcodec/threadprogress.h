@@ -34,8 +34,11 @@
  */
 
 #include <limits.h>
+#include <stdint.h>
 #include <stdatomic.h>
 #include "libavutil/thread.h"
+
+#define FF_THREAD_PROGRESS_BUCKETS 4
 
 /**
  * This struct should be treated as opaque by users.
@@ -44,9 +47,11 @@ typedef struct ThreadProgress {
     atomic_int progress;
     atomic_int min_awaited;
     unsigned   init;
-    AVMutex progress_mutex;
-    AVCond  progress_cond;
-    uint8_t pad[32];
+    uint8_t    waiter_mask;
+    int        bucket_min[FF_THREAD_PROGRESS_BUCKETS];
+    unsigned   bucket_waiters[FF_THREAD_PROGRESS_BUCKETS];
+    AVMutex    progress_mutex;
+    AVCond     progress_cond[FF_THREAD_PROGRESS_BUCKETS];
 } ThreadProgress;
 
 /**
@@ -75,6 +80,11 @@ static inline void ff_thread_progress_reset(ThreadProgress *pro)
 {
     atomic_init(&pro->progress, pro->init ? -1 : INT_MAX);
     atomic_init(&pro->min_awaited, INT_MAX);
+    pro->waiter_mask = 0;
+    for (int i = 0; i < FF_THREAD_PROGRESS_BUCKETS; i++) {
+        pro->bucket_min[i]     = INT_MAX;
+        pro->bucket_waiters[i] = 0;
+    }
 }
 
 /**
