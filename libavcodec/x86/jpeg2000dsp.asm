@@ -2727,8 +2727,8 @@ align 16
     vpabsd        m1, m1
     vmovdqu [ddataq],      m0
     vmovdqu [ddataq + 32], m1
-    vpord         m6, m6, m0
-    vpord         m7, m7, m1
+    vpor          m6, m6, m0
+    vpor          m7, m7, m1
     vpmaxsd       m8, m8, m0
     vpmaxsd       m8, m8, m1
     add         srcq, srcsq
@@ -2809,7 +2809,7 @@ align 16
     vmovdqu [dflagsq + offq*2 + 2], xm2
     vpabsd        m0, m0
     vmovdqu [ddataq + offq*4], m0
-    vpord         m1, m0, [colorq + offq*4]
+    vpor          m1, m0, [colorq + offq*4]
     vmovdqu [colorq + offq*4], m1
     vpmaxsd       m8, m8, m0
     add         offq, 8
@@ -2933,8 +2933,8 @@ align 16
     vpabsd        m1, m1
     vmovdqu [ddataq],      m0
     vmovdqu [ddataq + 32], m1
-    vpord         m6, m6, m0
-    vpord         m7, m7, m1
+    vpor          m6, m6, m0
+    vpor          m7, m7, m1
     vpmaxsd       m8, m8, m0
     vpmaxsd       m8, m8, m1
 
@@ -3020,7 +3020,7 @@ align 16
     vmovdqu [dflagsq + offq*2 + 2], xm2
     vpabsd        m0, m0
     vmovdqu [ddataq + offq*4], m0
-    vpord         m1, m0, [colorq + offq*4]
+    vpor          m1, m0, [colorq + offq*4]
     vmovdqu [colorq + offq*4], m1
     vpmaxsd       m8, m8, m0
     add         offq, 8
