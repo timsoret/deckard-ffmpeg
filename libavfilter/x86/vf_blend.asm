@@ -250,10 +250,14 @@ ALIGN 64
 .nextrow:
     mov        xq, widthq
     .loop2:
-        pxor           m0, m4, [topq + xq]
-        pxor           m1, m4, [bottomq + xq]
-        pxor           m2, m4, [topq + xq + mmsize]
-        pxor           m3, m4, [bottomq + xq + mmsize]
+        movu           m0, [topq + xq]
+        movu           m1, [bottomq + xq]
+        movu           m2, [topq + xq + mmsize]
+        movu           m3, [bottomq + xq + mmsize]
+        pxor           m0, m4
+        pxor           m1, m4
+        pxor           m2, m4
+        pxor           m3, m4
         pavg%2         m0, m1
         pavg%2         m2, m3
         pxor           m0, m4

@@ -524,7 +524,14 @@ static int test_issue5_idle_spin_ceiling(void)
     sleep_ms(30);
 
     double c0 = proc_cpu_us();
+#ifdef _WIN32
+    /* Windows GetProcessTimes() uses a 15.625 ms tick quantum; 60 calls keeps
+     * even 2 stray scheduler ticks at 520.8 us/call (well under 1000 us) while
+     * still catching real spin-wait regressions (>2200 us/call). */
+    const int calls = 60;
+#else
     const int calls = 30;
+#endif
     for (int i = 0; i < calls; i++) {
         avpriv_slicethread_execute2(ctx, nb >= 4 ? 4 : nb, 0);
         sleep_ms(16);

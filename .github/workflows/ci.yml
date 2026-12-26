@@ -55,6 +55,10 @@ jobs:
             --enable-filter=scale,format,null,anull,gblur,blend,colorspace,yadif,nlmeans
       - name: Build FFmpeg & checkasm
         run: make -C build -j$(nproc) ffmpeg ffprobe tests/checkasm/checkasm
+      - name: Static x86-64 NASM ISA & ABI Linter (I-029 — Zero EVEX/ICL/YMM/INIT_ZMM Violations)
+        run: |
+          git fetch --depth=1 origin release/9.1
+          python3 bench/lint_x86_isa.py --build-dir build --scope changed --abis unix64,win64
       - name: Verify LGPL-2.1+ license & run full checkasm
         run: |
           LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
