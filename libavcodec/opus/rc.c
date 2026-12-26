@@ -161,9 +161,10 @@ uint32_t ff_opus_rc_get_raw(OpusRangeCoder *rc, uint32_t count)
 void ff_opus_rc_put_raw(OpusRangeCoder *rc, uint32_t val, uint32_t count)
 {
     const int to_write = FFMIN(32 - rc->rb.cachelen, count);
+    const uint32_t masked = (to_write >= 32) ? val : av_zero_extend(val, to_write);
 
     rc->total_bits += count;
-    rc->rb.cacheval |= av_zero_extend(val, to_write) << rc->rb.cachelen;
+    rc->rb.cacheval |= masked << rc->rb.cachelen;
     rc->rb.cachelen = (rc->rb.cachelen + to_write) % 32;
 
     if (!rc->rb.cachelen && count) {
@@ -171,7 +172,7 @@ void ff_opus_rc_put_raw(OpusRangeCoder *rc, uint32_t val, uint32_t count)
         rc->rb.bytes    += 4;
         rc->rb.position -= 4;
         rc->rb.cachelen = count - to_write;
-        rc->rb.cacheval = av_zero_extend(val >> to_write, rc->rb.cachelen);
+        rc->rb.cacheval = (to_write >= 32) ? 0 : av_zero_extend(val >> to_write, rc->rb.cachelen);
         av_assert0(rc->rng_cur < rc->rb.position);
     }
 }
