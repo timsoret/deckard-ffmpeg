@@ -73,7 +73,7 @@ BLEND_INIT %1, 4, %3
 %if cpuflag(avx)
     test   widthd, mmsize
     jnz .odd_row
-ALIGN 32
+ALIGN 64
 .nextrow:
     mov        xq, widthq
     .loop2:
@@ -130,7 +130,7 @@ BLEND_INIT %1, 6, %4
 %endif
     test widthd, mmsize
     jnz .odd_row
-ALIGN 32
+ALIGN 64
 .nextrow:
     mov        xq, widthq
     .loop2:
@@ -246,18 +246,14 @@ BLEND_INIT %1, 5, %3
 %if cpuflag(avx)
     test   widthd, mmsize
     jnz .odd_row
-ALIGN 32
+ALIGN 64
 .nextrow:
     mov        xq, widthq
     .loop2:
-        movu           m0, [topq + xq]
-        movu           m1, [bottomq + xq]
-        movu           m2, [topq + xq + mmsize]
-        movu           m3, [bottomq + xq + mmsize]
-        pxor           m0, m4
-        pxor           m1, m4
-        pxor           m2, m4
-        pxor           m3, m4
+        pxor           m0, m4, [topq + xq]
+        pxor           m1, m4, [bottomq + xq]
+        pxor           m2, m4, [topq + xq + mmsize]
+        pxor           m3, m4, [bottomq + xq + mmsize]
         pavg%2         m0, m1
         pavg%2         m2, m3
         pxor           m0, m4
@@ -315,7 +311,7 @@ BLEND_INIT %1, 6, %4
 %endif
     test widthd, mmsize
     jnz .odd_row
-ALIGN 32
+ALIGN 64
 .nextrow:
     mov        xq, widthq
     .loop2:
@@ -369,7 +365,7 @@ BLEND_INIT hardmix, 5
     pcmpeqb              m4, m4
     test widthd, mmsize
     jnz .odd_row
-ALIGN 32
+ALIGN 64
 .nextrow:
     mov        xq, widthq
     .loop2:
@@ -447,7 +443,16 @@ BLEND_INIT %1, 6, %3
     pcmpeqb         m5, m5
     test widthd, mmsize
     jnz .odd_row
+%if cpuflag(avx)
+    ; Keep .nextrow at 32 mod 64 so the 14-op 2x loop splits evenly across
+    ; two 64B op-cache lines (<=12 macro-ops/line on AMD Zen 5) instead of
+    ; overflowing a single 64B op-cache window at 0 mod 64.
+    jmp .nextrow
+ALIGN 64
+    times 32 int3
+%else
 ALIGN 32
+%endif
 .nextrow:
     mov        xq, widthq
     .loop2:
@@ -494,7 +499,15 @@ RET
 BLEND_INIT %1, 6, %4
     test widthd, mmsize
     jnz .odd_row
+%if cpuflag(avx)
+    ; Place .nextrow at 32 mod 64 so .loop2 splits 6+12 mops across two 64B
+    ; op-cache lines instead of packing 13 ops into 0..63 on AMD Zen 5.
+    jmp .nextrow
+ALIGN 64
+    times 32 int3
+%else
 ALIGN 32
+%endif
 .nextrow:
     mov        xq, widthq
     .loop2:
@@ -539,7 +552,13 @@ BLEND_INIT %1, 6, %4
     pcmpeqb         m5, m5
     test widthd, mmsize
     jnz .odd_row
+%if cpuflag(avx)
+    jmp .nextrow
+ALIGN 64
+    times 32 int3
+%else
 ALIGN 32
+%endif
 .nextrow:
     mov        xq, widthq
     .loop2:
@@ -593,7 +612,13 @@ BLEND_INIT %1, 6, %4
     pcmpeqb         m5, m5
     test widthd, mmsize
     jnz .odd_row
+%if cpuflag(avx)
+    jmp .nextrow
+ALIGN 64
+    times 32 int3
+%else
 ALIGN 32
+%endif
 .nextrow:
     mov        xq, widthq
     .loop2:

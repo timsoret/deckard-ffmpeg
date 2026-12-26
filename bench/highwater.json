@@ -677,7 +677,7 @@
           "vf_blend:extremity_avx2": 2.08,
           "vf_blend:grainextract_16_avx2": 1.83,
           "vf_blend:grainextract_avx2": 1.78,
-          "vf_blend:grainmerge_16_avx2": 3.12,
+          "vf_blend:grainmerge_16_avx2": 1.82,
           "vf_blend:grainmerge_avx2": 1.91,
           "vf_blend:hardmix_avx2": 1.1,
           "vf_blend:lighten_16_avx2": 1.0,
