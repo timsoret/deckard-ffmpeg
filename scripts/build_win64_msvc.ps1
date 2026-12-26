@@ -407,7 +407,7 @@ Cflags: -I`${includedir}
         "--enable-demuxer=$demuxers",
         "--enable-muxer=$muxers",
         "--enable-parser=$parsers",
-        "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,av1_frame_split,av1_frame_merge,extract_extradata",
+        "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,av1_frame_split,av1_frame_merge,extract_extradata,dovi_split",
         "--enable-filter=$filters"
     ) + $nvCfgArgs + @(
         "--extra-cflags=`"$extraCFlags`"",

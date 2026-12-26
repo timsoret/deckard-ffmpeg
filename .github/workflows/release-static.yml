@@ -1,0 +1,254 @@
+name: Deckard FFmpeg Static Binaries Release
+
+on:
+  push:
+    tags:
+      - 'deckard-*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Version label for archives (e.g. deckard-9.1-p11; defaults to short SHA)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish/attach assets to GitHub Release for release_tag (false = dry-run artifacts only)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-tag:
+    name: Resolve Release Tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/deckard-* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUB="true"
+          else
+            INPUT_TAG="${{ inputs.release_tag }}"
+            if [[ -n "${INPUT_TAG}" ]]; then
+              TAG="${INPUT_TAG}"
+            else
+              TAG="dev-${GITHUB_SHA::10}"
+            fi
+            PUB="${{ inputs.publish_release }}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "should_publish=${PUB}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved tag=${TAG} should_publish=${PUB}"
+
+  linux-static:
+    name: Linux ${{ matrix.arch }} (musl 100% Static ELF)
+    needs: resolve-tag
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            apk_extra: nasm
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            apk_extra: ''
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build 100% static musl binaries inside Alpine 3.21
+        run: |
+          mkdir -p "${PWD}/static-out"
+          chmod +x scripts/build_static_linux.sh
+          docker run --rm \
+            -v "${PWD}:/src:ro" \
+            -v "${PWD}/static-out:/out" \
+            alpine:3.21 \
+            sh -eu -c "
+              apk add --no-cache bash git gcc g++ make cmake ninja meson pkgconf perl diffutils file binutils musl-dev linux-headers xz tar coreutils ${{ matrix.apk_extra }}
+              OUT_DIR=/out WORK_DIR=/tmp/dk-work EXTRA_VERSION=deckard-static bash /src/scripts/build_static_linux.sh
+              chmod -R a+rX /out
+            "
+      - name: Verify cross-distro portability directly on Ubuntu 24.04 host (zero musl libs on host)
+        run: |
+          file static-out/bin/ffmpeg static-out/bin/ffprobe
+          if readelf -d static-out/bin/ffmpeg 2>/dev/null | grep -q 'NEEDED'; then
+            echo "ERROR: ffmpeg has NEEDED entries!" >&2
+            exit 1
+          fi
+          ./static-out/bin/ffmpeg -version
+          ./static-out/bin/ffprobe -version
+          ./static-out/bin/ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=30:duration=0.5 \
+            -vf "gblur=sigma=2.5,scale=160:90:flags=lanczos" -c:v ffv1 -f matroska - \
+            | ./static-out/bin/ffmpeg -v error -i - -f null -
+          echo "PASS: Alpine musl static binary ran natively on Ubuntu 24.04 host!"
+      - name: Package static tar.xz & SHA-256
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          NAME="deckard-ffmpeg-${TAG}-linux-${ARCH}-lgpl-static"
+          STAGE="${PWD}/stage/${NAME}"
+          mkdir -p "${STAGE}"
+          cp -a static-out/* "${STAGE}/"
+          cp -f README.md DECKARD.md "${STAGE}/"
+          mkdir -p "${PWD}/dist"
+          tar -C "${PWD}/stage" -cJf "${PWD}/dist/${NAME}.tar.xz" "${NAME}"
+          (cd "${PWD}/dist" && sha256sum "${NAME}.tar.xz" > "${NAME}.tar.xz.sha256")
+          ls -lh "${PWD}/dist/"
+          cat "${PWD}/dist/${NAME}.tar.xz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: static-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  macos-static:
+    name: macOS ${{ matrix.arch }} (Self-Contained Static-Libs)
+    needs: resolve-tag
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            brew_extra: ''
+          - arch: x86_64
+            brew_extra: nasm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          brew install cmake meson ninja pkg-config ${{ matrix.brew_extra }}
+      - name: Build self-contained macOS ${{ matrix.arch }} static-libs binaries
+        run: |
+          chmod +x scripts/build_static_macos.sh
+          bash scripts/build_static_macos.sh \
+            --arch "${{ matrix.arch }}" \
+            --out-dir "/tmp/deckard-static-out-${{ matrix.arch }}" \
+            --work-dir "/tmp/deckard-static-work-${{ matrix.arch }}" \
+            --extra-version "deckard-static"
+      - name: Package static tar.xz & SHA-256
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          NAME="deckard-ffmpeg-${TAG}-macos-${ARCH}-lgpl-static"
+          STAGE="/tmp/stage/${NAME}"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}"
+          cp -a "/tmp/deckard-static-out-${ARCH}/"* "${STAGE}/"
+          cp -f README.md DECKARD.md "${STAGE}/"
+          mkdir -p "${PWD}/dist"
+          COPYFILE_DISABLE=1 tar -C "/tmp/stage" -cJf "${PWD}/dist/${NAME}.tar.xz" "${NAME}"
+          (cd "${PWD}/dist" && shasum -a 256 "${NAME}.tar.xz" > "${NAME}.tar.xz.sha256")
+          ls -lh "${PWD}/dist/"
+          cat "${PWD}/dist/${NAME}.tar.xz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: static-macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  win64-static:
+    name: Windows x64 (Zero-External-DLL Static /MT)
+    needs: resolve-tag
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NASM, GNU Make, Ninja, pkg-config, and Meson
+        shell: pwsh
+        run: |
+          choco install -y --no-progress nasm make ninja pkgconfiglite
+          python -m pip install --upgrade meson
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build zero-external-DLL static Win64 binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path C:\b\ff | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_static_win64.ps1 `
+            -Jobs 4 -OutDir C:\b\ff\static-out -WorkDir C:\b\ff\static-work -BuildRoot C:\b\ff *> C:\b\ff\win_static.log
+          $rc = $LASTEXITCODE
+          Get-Content C:\b\ff\win_static.log -Tail 100 -ErrorAction SilentlyContinue
+          if ($rc -ne 0) {
+            $tail = ((Get-Content C:\b\ff\win_static.log -Tail 35 -ErrorAction SilentlyContinue) -join ' | ')
+            Write-Host "::error title=Win64 Static Build Failed::$tail"
+            exit $rc
+          }
+      - name: Package static zip & SHA-256
+        shell: pwsh
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          $name = "deckard-ffmpeg-$($env:TAG)-win64-lgpl-static"
+          $stage = "C:\b\ff\stage\$name"
+          New-Item -ItemType Directory -Force -Path $stage, "$PWD\dist" | Out-Null
+          Copy-Item "C:\b\ff\static-out\*" $stage -Recurse -Force
+          Copy-Item "README.md", "DECKARD.md" $stage -Force
+          $zipPath = "$PWD\dist\$name.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content -Path "$PWD\dist\$name.zip.sha256" -Encoding ASCII
+          Get-Item "$PWD\dist\*" | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+          Get-Content "$PWD\dist\$name.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: static-win64
+          path: dist/*
+          if-no-files-found: error
+
+  publish-static-release:
+    name: Assemble SHA256SUMS-static & Publish Release
+    needs: [resolve-tag, linux-static, macos-static, win64-static]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all 5 static platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+      - name: Build combined SHA256SUMS-static.txt & Step Summary
+        run: |
+          cd all-artifacts
+          rm -f SHA256SUMS-static.txt
+          sha256sum deckard-ffmpeg-*.* | grep -v '\.sha256$' | sort > SHA256SUMS-static.txt
+          cat SHA256SUMS-static.txt
+          {
+            echo "## Deckard FFmpeg Static Binaries (\`${{ needs.resolve-tag.outputs.tag }}\`)"
+            echo ""
+            echo "| Artifact | Size | SHA-256 |"
+            echo "|---|---|---|"
+            while read -r hash fname; do
+              sz=$(du -h "$fname" | awk '{print $1}')
+              echo "| \`$fname\` | $sz | \`${hash:0:16}...\` |"
+            done < SHA256SUMS-static.txt
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Upload combined static bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deckard-ffmpeg-static-all-${{ needs.resolve-tag.outputs.tag }}
+          path: all-artifacts/*
+      - name: Attach static binaries to GitHub Release (on tag or publish_release=true)
+        if: needs.resolve-tag.outputs.should_publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          name: "Deckard FFmpeg ${{ needs.resolve-tag.outputs.tag }}"
+          append_body: true
+          body: |
+            ### Statically Linked LGPL-2.1+ CLI Binaries
+            - **Linux `x86_64` & `arm64`:** Fully statically linked ELF binaries (musl libc, zero `.so` dependencies, `FROM scratch`-ready) with Deckard-patched `libdav1d`, `libdav2d`, and `zlib-ng`.
+            - **Windows `x64`:** Zero-external-DLL static `ffmpeg.exe` / `ffprobe.exe` (`/MT` static CRT, delay-loaded `mfplat.dll`, D3D11VA/D3D12VA/MediaFoundation/SChannel intact).
+            - **macOS `arm64` & `x86_64`:** Self-contained binaries with all FFmpeg and third-party libraries statically linked (linking only Apple's built-in `libSystem` & system frameworks including VideoToolbox/AudioToolbox).
+
+            > Note: Prebuilt binaries use OS-provided hardware/system encoders where available (MediaFoundation on Windows, AudioToolbox/VideoToolbox on macOS) and omit software AAC encoding. Recipients are solely responsible for any codec patent compliance in their jurisdiction.
+          files: |
+            all-artifacts/deckard-ffmpeg-*
+            all-artifacts/SHA256SUMS-static.txt
