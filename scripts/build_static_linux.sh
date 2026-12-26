@@ -221,12 +221,13 @@ if grep -Eq '^[[:space:]]*A[[:graph:]]{5}[[:space:]]+aac[[:space:]]' <<< "${ENCS
 fi
 echo "  PASS: libdav1d, libdav2d, gblur, nlmeans, dovi_split present; SW aac encoder disabled"
 
-# Real encode + filter + decode functional smoke test
-"${OUT_DIR}/bin/ffmpeg" -v error -f lavfi -i testsrc2=size=320x180:rate=30:duration=0.5 \
+# Real encode + filter + decode functional smoke test (avoid EPIPE on early ffprobe EOF under pipefail)
+"${OUT_DIR}/bin/ffmpeg" -nostdin -v error -f lavfi -i testsrc2=size=320x180:rate=30:duration=0.5 \
     -vf "gblur=sigma=3,scale=160:90:flags=lanczos" -c:v prores_ks -profile:v 2 -f matroska - \
     | "${OUT_DIR}/bin/ffmpeg" -v error -i - -f null -
-"${OUT_DIR}/bin/ffmpeg" -v error -f lavfi -i sine=frequency=440:duration=0.5 -c:a flac -f flac - \
-    | "${OUT_DIR}/bin/ffprobe" -v error -show_entries stream=codec_name -of default=nw=1:nk=1 - | grep -qx 'flac'
+"${OUT_DIR}/bin/ffmpeg" -nostdin -y -v error -f lavfi -i sine=frequency=440:duration=0.5 -c:a flac /tmp/smoke_static.flac
+"${OUT_DIR}/bin/ffprobe" -v error -show_entries stream=codec_name -of default=nw=1:nk=1 /tmp/smoke_static.flac | grep -qx 'flac'
+rm -f /tmp/smoke_static.flac
 echo "  PASS: Real filter + ProRes + FLAC + ffprobe smoke tests succeeded"
 
 # 7. Bundle licenses & verbatim THIRD_PARTY_NOTICES.txt (LGPL-2.1+ § 4 + Legal §10.38)
