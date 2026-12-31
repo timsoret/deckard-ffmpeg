@@ -793,10 +793,12 @@ static CMVideoFormatDescriptionRef videotoolbox_format_desc_create(CMVideoCodecT
 
 static CFDictionaryRef videotoolbox_buffer_attributes_create(int width,
                                                              int height,
-                                                             OSType pix_fmt)
+                                                             OSType pix_fmt,
+                                                             bool use_metal)
 {
     CFMutableDictionaryRef buffer_attributes;
     CFMutableDictionaryRef io_surface_properties;
+    CFStringRef compatibility_key;
     CFNumberRef cv_pix_fmt;
     CFNumberRef w;
     CFNumberRef h;
@@ -820,10 +822,17 @@ static CFDictionaryRef videotoolbox_buffer_attributes_create(int width,
     CFDictionarySetValue(buffer_attributes, kCVPixelBufferWidthKey, w);
     CFDictionarySetValue(buffer_attributes, kCVPixelBufferHeightKey, h);
 #if TARGET_OS_IPHONE
-    CFDictionarySetValue(buffer_attributes, kCVPixelBufferOpenGLESCompatibilityKey, kCFBooleanTrue);
+    compatibility_key = kCVPixelBufferOpenGLESCompatibilityKey;
 #else
-    CFDictionarySetValue(buffer_attributes, kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey, kCFBooleanTrue);
+    compatibility_key = kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey;
+#if defined(MAC_OS_X_VERSION_10_11) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_11 && AV_HAS_BUILTIN(__builtin_available)
+    if (use_metal) {
+        if (__builtin_available(macOS 10.11, *))
+            compatibility_key = kCVPixelBufferMetalCompatibilityKey;
+    }
 #endif
+#endif
+    CFDictionarySetValue(buffer_attributes, compatibility_key, kCFBooleanTrue);
 
     CFRelease(io_surface_properties);
     CFRelease(cv_pix_fmt);
@@ -999,7 +1008,8 @@ static int videotoolbox_start(AVCodecContext *avctx)
 
     buf_attr = videotoolbox_buffer_attributes_create(avctx->width,
                                                      avctx->height,
-                                                     videotoolbox->cv_pix_fmt_type);
+                                                     videotoolbox->cv_pix_fmt_type,
+                                                     avctx->hwaccel_flags & AV_HWACCEL_FLAG_VT_METAL);
 
     decoder_cb.decompressionOutputCallback = videotoolbox_decoder_callback;
     decoder_cb.decompressionOutputRefCon   = avctx->internal->hwaccel_priv_data;

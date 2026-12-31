@@ -2051,6 +2051,13 @@ typedef struct AVHWAccel {
 #define AV_HWACCEL_FLAG_UNSAFE_OUTPUT (1 << 3)
 
 /**
+ * Request Metal-compatible pixel buffers from VideoToolbox on macOS 10.11
+ * or later. This replaces the default OpenGL texture compatibility request
+ * when built with the macOS 10.11 SDK or newer and __builtin_available.
+ */
+#define AV_HWACCEL_FLAG_VT_METAL (1 << 4)
+
+/**
  * @}
  */
 

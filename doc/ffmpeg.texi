@@ -2148,6 +2148,11 @@ and no filters must be used.
 
 @item videotoolbox
 Use Video Toolbox hardware acceleration.
+On macOS 10.11 or later, add @option{-hwaccel_flags +vt_metal} before
+@option{-i} to request Metal-compatible pixel buffers in place of the
+default OpenGL texture compatibility request. This requires a build with
+the macOS 10.11 SDK or later and a compiler that supports
+@code{__builtin_available}. Other builds keep the default request.
 @end table
 
 This option has no effect if the selected hwaccel is not available or not
