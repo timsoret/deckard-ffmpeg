@@ -556,12 +556,22 @@ jobs:
             exit 1
           fi
           cat /tmp/asan_sws.log
-          git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-san-td
-          git -C /tmp/dav2d-san-td sparse-checkout set --no-cone \
-            /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
-            /avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu \
-            /avm-10bit/avm.flower.352x288.l3.444.10bit.tools.obu \
-            /avm-10bit/avm.mandel.200x112.l10.12bit.fg13.obu
+          for attempt in 1 2 3; do
+            rm -rf /tmp/dav2d-san-td
+            if git clone --depth 1 --filter=blob:none --sparse https://code.videolan.org/videolan/dav2d-test-data.git /tmp/dav2d-san-td && \
+               git -C /tmp/dav2d-san-td sparse-checkout set --no-cone \
+                 /avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
+                 /avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu \
+                 /avm-10bit/avm.flower.352x288.l3.444.10bit.tools.obu \
+                 /avm-10bit/avm.mandel.200x112.l10.12bit.fg13.obu; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error title=dav2d-test-data clone failed::Failed after 3 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
           for s in \
             avm/avm.bus.352x288.l17.cdef-on-skip-txfm0.obu \
             avm-10bit/avm.flower.352x288.l10.422.10bit.tools.obu \
@@ -1520,7 +1530,7 @@ jobs:
           echo "::notice title=AV2 Bit-Exact Decode Parity (Apple Silicon ARM64)::2/2 conformance bitstreams (8b + 10b-422) SHA-256 bit-exact vs stock dav2d"
 
   windows-x64-msvc:
-    name: Windows x64 (MSVC LTO + 40-case swscale parity)
+    name: Windows x64 (MSVC LTO + 42-case swscale parity)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -1556,7 +1566,7 @@ jobs:
             Write-Host "::error title=Windows MSVC Build Failed::$tail"
             exit $rc
           }
-      - name: Build bench_ffmpeg & bench_swscale and run 40-case parity + OOB canary suite
+      - name: Build bench_ffmpeg & bench_swscale and run 42-case parity + OOB canary suite
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
