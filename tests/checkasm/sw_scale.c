@@ -642,7 +642,7 @@ static void check_hcscale_fast(void)
 #if ARCH_AARCH64
 static void check_yuv2packed24(enum AVPixelFormat fmt)
 {
-    static const int widths[] = { 2, 6, 8, 10, 12, 14, 16, 62, 64 };
+    static const int widths[] = { 2, 6, 7, 8, 10, 12, 14, 16, 62, 63, 64 };
     static const int16_t filter[] = { -128, 2176, 2176, -128 };
     int16_t luma[4][64], u[4][32], v[4][32];
     const int16_t *ys[4], *us[4], *vs[4];

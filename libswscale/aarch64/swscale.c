@@ -1059,20 +1059,51 @@ static void yuv2rgb24_X_neon(SwsInternal *c, const int16_t *lumFilter,
                               const int16_t **chrVSrc, int chrFilterSize,
                               const int16_t **alpSrc, uint8_t *dest, int dstW, int y)
 {
-    const SwsNeonFullXArgs args = {
-        lumFilter, lumSrc, chrFilter, chrUSrc, chrVSrc, c->yuv2rgb_half_params
-    };
+    const int pairs = (dstW + 1) >> 1;
+    const int pairs4 = (dstW >> 1) & ~3;
+    const int is_rgb = (c->opts.dst_format == AV_PIX_FMT_RGB24);
+    int i = 0;
 
-    if (!c->yuv2rgb_half_params[0] || (dstW & 7)) {
+    if (!c->yuv2rgb_half_params[0]) {
         c->yuv2packedX_fallback(c, lumFilter, lumSrc, lumFilterSize, chrFilter,
                                 chrUSrc, chrVSrc, chrFilterSize, alpSrc, dest, dstW, y);
         return;
     }
 
-    if (c->opts.dst_format == AV_PIX_FMT_RGB24)
-        ff_yuv2rgb24_half_X_neon_asm(&args, lumFilterSize, chrFilterSize, dest, dstW / 2);
-    else
-        ff_yuv2bgr24_half_X_neon_asm(&args, lumFilterSize, chrFilterSize, dest, dstW / 2);
+    if (pairs4 > 0) {
+        const SwsNeonFullXArgs args = {
+            lumFilter, lumSrc, chrFilter, chrUSrc, chrVSrc, c->yuv2rgb_half_params
+        };
+        if (is_rgb)
+            ff_yuv2rgb24_half_X_neon_asm(&args, lumFilterSize, chrFilterSize, dest, pairs4);
+        else
+            ff_yuv2bgr24_half_X_neon_asm(&args, lumFilterSize, chrFilterSize, dest, pairs4);
+        i = pairs4;
+    }
+
+    for (; i < pairs; i++) {
+        int Y1 = 1 << 18, Y2 = 1 << 18, U = 1 << 18, V = 1 << 18;
+        const uint8_t *r, *g, *b;
+        for (int j = 0; j < lumFilterSize; j++) {
+            Y1 += lumSrc[j][i * 2 + 0] * (unsigned)lumFilter[j];
+            Y2 += lumSrc[j][i * 2 + 1] * (unsigned)lumFilter[j];
+        }
+        for (int j = 0; j < chrFilterSize; j++) {
+            U += chrUSrc[j][i] * (unsigned)chrFilter[j];
+            V += chrVSrc[j][i] * (unsigned)chrFilter[j];
+        }
+        Y1 >>= 19; Y2 >>= 19; U >>= 19; V >>= 19;
+        r = (const uint8_t *)c->table_rV[V + YUVRGB_TABLE_HEADROOM];
+        g = (const uint8_t *)(c->table_gU[U + YUVRGB_TABLE_HEADROOM] +
+                              c->table_gV[V + YUVRGB_TABLE_HEADROOM]);
+        b = (const uint8_t *)c->table_bU[U + YUVRGB_TABLE_HEADROOM];
+        dest[i * 6 + 0] = is_rgb ? r[Y1] : b[Y1];
+        dest[i * 6 + 1] =          g[Y1];
+        dest[i * 6 + 2] = is_rgb ? b[Y1] : r[Y1];
+        dest[i * 6 + 3] = is_rgb ? r[Y2] : b[Y2];
+        dest[i * 6 + 4] =          g[Y2];
+        dest[i * 6 + 5] = is_rgb ? b[Y2] : r[Y2];
+    }
 }
 
 static void yuv2rgbx32_X_neon(SwsInternal *c, const int16_t *lumFilter,
