@@ -3408,8 +3408,8 @@ static int mpegts_resync(AVFormatContext *s, int seekback, const uint8_t *curren
 
         if (ffio_ensure_seekback(pb, read_len) >= 0) {
             int n = avio_read(pb, buf, read_len);
-            if (n > 2 * pkt_sz) {
-                int limit = FFMIN(fast_scan, n - 2 * pkt_sz);
+            if (n > 2 * pkt_sz + 3) {
+                int limit = FFMIN(fast_scan, n - 2 * pkt_sz - 3);
                 const uint8_t *p = buf;
                 const uint8_t *end = buf + limit;
                 while (p < end && (p = memchr(p, SYNC_BYTE, end - p))) {

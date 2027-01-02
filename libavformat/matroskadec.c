@@ -296,6 +296,9 @@ typedef struct MatroskaTrack {
 
     uint32_t palette[AVPALETTE_COUNT];
     int has_palette;
+    int has_cues;
+    int index_has_gap;
+    int64_t last_cue_pos;
 } MatroskaTrack;
 
 typedef struct MatroskaAttachment {
@@ -2130,11 +2133,16 @@ static void matroska_add_index_entries(MatroskaDemuxContext *matroska)
         for (j = 0; j < pos_list->nb_elem; j++) {
             MatroskaTrack *track = matroska_find_track_by_num(matroska,
                                                               pos[j].track);
-            if (track && track->stream)
+            if (track && track->stream) {
+                int64_t entry_pos = pos[j].pos + matroska->segment_start;
                 av_add_index_entry(track->stream,
-                                   pos[j].pos + matroska->segment_start,
+                                   entry_pos,
                                    index[i].time / index_scale, 0, 0,
                                    AVINDEX_KEYFRAME);
+                track->has_cues = 1;
+                if (entry_pos > track->last_cue_pos)
+                    track->last_cue_pos = entry_pos;
+            }
         }
     }
 }
@@ -2302,10 +2310,16 @@ static int matroska_cues_scan_buf(MatroskaDemuxContext *matroska,
                                         sti->index_entries = e;
                                 }
                             }
-                            av_add_index_entry(st,
-                                               (int64_t)(cluster_pos + matroska->segment_start),
-                                               (int64_t)cue_time, 0, 0,
-                                               AVINDEX_KEYFRAME);
+                            {
+                                int64_t entry_pos = (int64_t)(cluster_pos + matroska->segment_start);
+                                av_add_index_entry(st,
+                                                   entry_pos,
+                                                   (int64_t)cue_time, 0, 0,
+                                                   AVINDEX_KEYFRAME);
+                                track->has_cues = 1;
+                                if (entry_pos > track->last_cue_pos)
+                                    track->last_cue_pos = entry_pos;
+                            }
                         }
                     }
                     pos_entries++;
@@ -5256,7 +5270,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
                               int64_t timestamp, int flags)
 {
     MatroskaDemuxContext *matroska = s->priv_data;
-    MatroskaTrack *tracks = NULL;
+    MatroskaTrack *tracks = NULL, *seek_track = NULL;
     AVStream *st = s->streams[stream_index];
     FFStream *const sti = ffstream(st);
     int i, index;
@@ -5268,6 +5282,14 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
     }
 
     matroska->index_only = 1;
+
+    tracks = matroska->tracks.elem;
+    for (i = 0; i < matroska->tracks.nb_elem; i++) {
+        if (tracks[i].stream == st) {
+            seek_track = &tracks[i];
+            break;
+        }
+    }
 
     if (!sti->nb_index_entries) {
         /* Cue-less MKV/WebM: O(log N) Cluster-synced binary search */
@@ -5314,7 +5336,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
         if (!sti->nb_index_entries)
             goto err;
     }
-    if (!matroska->cues_loaded && (s->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
+    if ((!seek_track || !seek_track->has_cues) && (s->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
         sti->nb_index_entries > 0 &&
         timestamp < sti->index_entries[0].timestamp &&
         sti->index_entries[0].pos > matroska->segment_start) {
@@ -5362,19 +5384,13 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
     if ((index = av_index_search_timestamp(st, timestamp, flags)) < 0 ||
          index == sti->nb_index_entries - 1) {
         int64_t scan_start = sti->index_entries[sti->nb_index_entries - 1].pos;
+        int64_t orig_scan_start = scan_start;
         if ((s->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
             timestamp > sti->index_entries[sti->nb_index_entries - 1].timestamp) {
             int64_t filesize = avio_size(s->pb);
-            int64_t min_tail = matroska->cues_loaded ? (16LL * 1024 * 1024) : (2LL * 1024 * 1024);
+            int64_t min_tail = (seek_track && seek_track->has_cues) ? (16LL * 1024 * 1024) : (2LL * 1024 * 1024);
             if (filesize - scan_start > min_tail) {
-                MatroskaTrack *target_track = NULL;
-                tracks = matroska->tracks.elem;
-                for (i = 0; i < matroska->tracks.nb_elem; i++) {
-                    if (tracks[i].stream == st) {
-                        target_track = &tracks[i];
-                        break;
-                    }
-                }
+                MatroskaTrack *target_track = seek_track;
                 if (target_track) {
                     int64_t hop_pos = scan_start, hop_ts = AV_NOPTS_VALUE, hop_next = -1;
                     /* Try up to 16 lightweight 128-byte EBML Cluster-size hops first so
@@ -5396,6 +5412,8 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
                             scan_start = bpos;
                         }
                     }
+                    if (scan_start > orig_scan_start)
+                        target_track->index_has_gap = 1;
                 }
             }
         }
@@ -5408,7 +5426,10 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
         }
     }
 
-    if (!matroska->cues_loaded && (s->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
+    if ((!seek_track || !seek_track->has_cues || seek_track->index_has_gap ||
+         (index >= 0 && index + 1 < sti->nb_index_entries &&
+          sti->index_entries[index + 1].pos > seek_track->last_cue_pos)) &&
+        (s->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
         index >= 0 && index + 1 < sti->nb_index_entries &&
         timestamp > sti->index_entries[index].timestamp) {
         int64_t pos_gap = sti->index_entries[index + 1].pos - sti->index_entries[index].pos;

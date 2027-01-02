@@ -615,7 +615,7 @@ static int libdav1d_plan_skip(Libdav1dContext *dav1d, AVCodecContext *c,
                 else if (is_delayed_key) {
                     keep = 1;
                     dav1d->delayed_key_mask = 0;
-                } else if (skip >= AVDISCARD_NONREF) {
+                } else if (skip >= AVDISCARD_NONKEY) {
                     keep = 0;
                 } else {
                     keep = 1;

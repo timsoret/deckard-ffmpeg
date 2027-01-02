@@ -1654,8 +1654,8 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
             ff_progress_frame_replace(&s->next_refs[i], &s->s.refs[i]);
         ff_thread_finish_setup(avctx);
 
-        /* show_existing_frame never modifies refs or entropy state; skip await & output on discard */
-        if (avctx->skip_frame >= AVDISCARD_NONREF)
+        /* show_existing_frame never modifies refs or entropy state; skip await & output only on AVDISCARD_ALL */
+        if (avctx->skip_frame >= AVDISCARD_ALL)
             return pkt->size;
 
         ff_progress_frame_await(&s->s.refs[ref], INT_MAX);
@@ -1871,7 +1871,9 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                 }
             }
 
-            ff_slice_thread_execute_with_mainfunc(avctx, decode_tiles_mt, loopfilter_proc, s->td, NULL, s->s.h.tiling.tile_cols);
+            ret = ff_slice_thread_execute_with_mainfunc(avctx, decode_tiles_mt, loopfilter_proc, s->td, NULL, s->s.h.tiling.tile_cols);
+            if (ret < 0)
+                goto fail;
         } else
 #endif
         {

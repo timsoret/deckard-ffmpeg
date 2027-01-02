@@ -1647,6 +1647,380 @@ static int test_issue24_mov_virtual_index(void)
     return 0;
 }
 
+/* ---------- Issue #40: mpegts_resync fast path must not read past buf / n ---------- */
+static void mpegts204_write_null_pkt(uint8_t *dst)
+{
+    memset(dst, 0xFF, 204);
+    dst[0] = 0x47;
+    dst[1] = 0x1F;
+    dst[2] = 0xFF;
+    dst[3] = 0x10;
+}
+
+static int test_issue40_mpegts_204_resync(void)
+{
+    /* read_packet() reads TS_PACKET_SIZE (188) bytes starting at garbage[0] and
+     * calls mpegts_resync(..., seekback=204), seeking back to garbage[-16]
+     * (inside the previous packet's 16-byte 0xFF FEC trailer). Putting 1007 bytes
+     * of non-0x47 garbage places the next 0x47 sync byte at buf[1023], directly
+     * hitting the former p[2*204+3] = buf[1434] stack-buffer-overflow. */
+    static const int gaps[3] = { 1007, 1005, 1006 };
+    for (int gi = 0; gi < 3; gi++) {
+        char path[512];
+        FILE *f;
+        uint8_t pkt204[204];
+        uint8_t junk[1024];
+        AVFormatContext *fmt = NULL;
+        AVPacket *pkt = NULL;
+        const AVInputFormat *ifmt = av_find_input_format("mpegts");
+        int ret;
+
+        if (!ifmt) {
+            printf("SKIP #40 (mpegts demuxer disabled)\n");
+            return 0;
+        }
+
+        make_tmp_path(path, sizeof(path), "deckard_reg_issue40.ts");
+        f = fopen(path, "wb");
+        if (!f) { fprintf(stderr, "FAIL #40: fopen\n"); return 1; }
+        mpegts204_write_null_pkt(pkt204);
+        /* Lock raw_packet_size = 204 over >8 KiB probe window (45 * 204 = 9180 B) */
+        for (int i = 0; i < 45; i++)
+            fwrite(pkt204, 1, 204, f);
+        /* Non-0x47 garbage placing the sync candidate at buf[1021..1023] */
+        memset(junk, 0x00, sizeof(junk));
+        fwrite(junk, 1, (size_t)gaps[gi], f);
+        if (gi == 2) {
+            /* Short-read near EOF: only 2*204 + 2 bytes follow buf[1022] */
+            fwrite(pkt204, 1, 204, f);
+            fwrite(pkt204, 1, 204, f);
+            fwrite(pkt204, 1, 2, f);
+        } else {
+            for (int i = 0; i < 8; i++)
+                fwrite(pkt204, 1, 204, f);
+        }
+        fclose(f);
+
+        ret = avformat_open_input(&fmt, path, ifmt, NULL);
+        if (ret >= 0) {
+            pkt = av_packet_alloc();
+            if (pkt) {
+                int guard = 0;
+                while (guard++ < 128 && av_read_frame(fmt, pkt) >= 0)
+                    av_packet_unref(pkt);
+                av_packet_free(&pkt);
+            }
+            avformat_close_input(&fmt);
+        }
+        remove(path);
+    }
+    printf("PASS #40 (mpegts 204-byte resync at buf[1021..1023] + short EOF: 0 OOB reads)\n");
+    return 0;
+}
+
+/* ---------- Issue #39: gifdec seek with ignore_loop=0 must preserve loop PTS & iter ---------- */
+static int write_loop_gif(const char *path, uint16_t loop_count)
+{
+    static const uint8_t hdr[] = {
+        'G','I','F','8','9','a',
+        1, 0, 1, 0, 0x80, 0, 0,
+        0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+        0x21, 0xFF, 0x0B,
+        'N','E','T','S','C','A','P','E','2','.','0',
+        0x03, 0x01
+    };
+    static const uint8_t frame[] = {
+        0x21, 0xF9, 0x04, 0x00, 0x64, 0x00, 0x00, 0x00, /* delay = 100 cs (1.0 s) */
+        0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0x00,
+        0x02, 0x02, 0x4C, 0x01, 0x00
+    };
+    uint8_t lc[3] = { (uint8_t)(loop_count & 0xFF), (uint8_t)(loop_count >> 8), 0x00 };
+    uint8_t trailer = 0x3B;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fwrite(hdr, 1, sizeof(hdr), f);
+    fwrite(lc, 1, sizeof(lc), f);
+    fwrite(frame, 1, sizeof(frame), f);
+    fwrite(frame, 1, sizeof(frame), f);
+    fwrite(&trailer, 1, 1, f);
+    fclose(f);
+    return 0;
+}
+
+static int test_issue39_gif_ignore_loop_seek(void)
+{
+    char path[512];
+    AVFormatContext *fmt = NULL;
+    AVDictionary *opts = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    int64_t pts0 = -1, pts1 = -1;
+    int eof_ok = 0;
+
+    if (!pkt) return 1;
+    make_tmp_path(path, sizeof(path), "deckard_reg_issue39.gif");
+
+    /* Part 1: infinite loop (loop_count=0), 2 frames * 100cs = 200cs/loop.
+     * Seek to 700cs (7s) with ignore_loop=0 -> must land at loop 3 start (600cs). */
+    if (write_loop_gif(path, 0) < 0) {
+        av_packet_free(&pkt);
+        fprintf(stderr, "FAIL #39: write infinite gif\n");
+        return 1;
+    }
+    av_dict_set(&opts, "ignore_loop", "0", 0);
+    if (avformat_open_input(&fmt, path, NULL, &opts) < 0) {
+        av_dict_free(&opts);
+        av_packet_free(&pkt);
+        remove(path);
+        fprintf(stderr, "FAIL #39: open infinite gif\n");
+        return 1;
+    }
+    av_dict_free(&opts);
+    if (av_seek_frame(fmt, 0, 700, AVSEEK_FLAG_BACKWARD) < 0 ||
+        av_read_frame(fmt, pkt) < 0) {
+        avformat_close_input(&fmt);
+        av_packet_free(&pkt);
+        remove(path);
+        fprintf(stderr, "FAIL #39: seek/read infinite gif\n");
+        return 1;
+    }
+    pts0 = pkt->pts;
+    av_packet_unref(pkt);
+    if (av_read_frame(fmt, pkt) >= 0) {
+        pts1 = pkt->pts;
+        av_packet_unref(pkt);
+    }
+    avformat_close_input(&fmt);
+    remove(path);
+    if (pts0 != 600 || pts1 != 700) {
+        av_packet_free(&pkt);
+        fprintf(stderr, "FAIL #39: infinite loop seek got pts0=%lld pts1=%lld (expected 600, 700)\n",
+                (long long)pts0, (long long)pts1);
+        return 1;
+    }
+
+    /* Part 2: finite loop (loop_count=3 -> total_iter=3, loops 0..2, 600cs total).
+     * Seek to 400cs (loop 2 = final loop) -> must play 400, 500 then EOF (no extra loops). */
+    if (write_loop_gif(path, 3) < 0) {
+        av_packet_free(&pkt);
+        fprintf(stderr, "FAIL #39: write finite gif\n");
+        return 1;
+    }
+    av_dict_set(&opts, "ignore_loop", "0", 0);
+    if (avformat_open_input(&fmt, path, NULL, &opts) < 0) {
+        av_dict_free(&opts);
+        av_packet_free(&pkt);
+        remove(path);
+        fprintf(stderr, "FAIL #39: open finite gif\n");
+        return 1;
+    }
+    av_dict_free(&opts);
+    pts0 = pts1 = -1;
+    if (av_seek_frame(fmt, 0, 400, AVSEEK_FLAG_BACKWARD) >= 0) {
+        if (av_read_frame(fmt, pkt) >= 0) { pts0 = pkt->pts; av_packet_unref(pkt); }
+        if (av_read_frame(fmt, pkt) >= 0) { pts1 = pkt->pts; av_packet_unref(pkt); }
+        if (av_read_frame(fmt, pkt) == AVERROR_EOF)
+            eof_ok = 1;
+        else
+            av_packet_unref(pkt);
+    }
+    avformat_close_input(&fmt);
+    av_packet_free(&pkt);
+    remove(path);
+    if (pts0 != 400 || pts1 != 500 || !eof_ok) {
+        fprintf(stderr, "FAIL #39: finite loop seek got pts0=%lld pts1=%lld eof=%d (expected 400, 500, 1)\n",
+                (long long)pts0, (long long)pts1, eof_ok);
+        return 1;
+    }
+    printf("PASS #39 (gifdec ignore_loop=0 seek preserves loop PTS 600/700 and finite loop EOF)\n");
+    return 0;
+}
+
+/* ---------- Issue #37 (and #15): VP9 show_existing_frame must survive AVDISCARD_NONREF ---------- */
+static int test_issue37_vp9_skip_noref(void)
+{
+    static const uint8_t vp9_kf_pkt[] = {
+        0x82, 0x49, 0x83, 0x42, 0x00, 0x00, 0xf0, 0x00, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x42, 0x00,
+        0x00, 0x20, 0x20, 0x00, 0x7c, 0x64, 0xd2, 0xff, 0xff, 0x90, 0x3a, 0xbc, 0x0f, 0xcf, 0xaa, 0x91,
+        0xa1, 0xac, 0xe3, 0xff, 0xc9, 0x43, 0x1b, 0x08, 0xdf, 0xfb, 0xb8, 0xe9, 0x6c, 0x57, 0x0d, 0x36,
+        0x8b, 0x9e, 0x7f, 0xff, 0xf7, 0x16, 0xb0, 0x20, 0x8e, 0xb3, 0x2a, 0x67, 0xb5, 0x7e, 0xee, 0xdd,
+        0x5f, 0xff, 0xf5, 0x15, 0x98, 0x7a, 0xfa, 0xeb, 0xdc, 0x36, 0xf2, 0xc7, 0x0b, 0xd0, 0x9f, 0x84,
+        0x00, 0x6d, 0x32, 0xff, 0xf7, 0xaf, 0x9d, 0x49, 0x40, 0x48, 0xf7, 0xb7, 0xf9, 0x01, 0x32, 0x39,
+        0x32, 0xdc, 0x2b, 0xdd, 0xb9, 0x9d, 0x53, 0x74, 0xdf, 0xbd, 0xac, 0xad, 0x6b, 0x9b, 0xab, 0xff,
+        0xd2, 0x2d, 0xe3, 0x5c, 0x84, 0xcc, 0xd7, 0x60, 0xa6, 0x39, 0xf6, 0xa7, 0x15, 0x51, 0x69, 0x3a,
+        0x22, 0x54, 0xbf, 0xff, 0x13, 0xd5, 0xbd, 0x27, 0xf1, 0xbe, 0x9c, 0x38, 0x3a, 0x4f, 0x5e, 0x94,
+        0x3d, 0xcd, 0xca, 0xd9, 0x23, 0x97, 0xef, 0xd1, 0x53, 0xaa, 0x80, 0x56, 0x70, 0xe9, 0x9b, 0x3a,
+        0x89, 0x9a, 0xb7, 0xdf, 0x00, 0x7d, 0xd4, 0x91, 0x5b, 0x1f, 0xd6, 0xb2, 0xef, 0xaa, 0x97, 0x2b,
+        0xff, 0xaf, 0xfa, 0x22, 0x75, 0xdb, 0xce, 0xf4, 0x79, 0xb6, 0xb3, 0xaf, 0xc0, 0x28, 0x6f, 0x12,
+        0xf0, 0x97, 0x9d, 0xee, 0x69, 0x9b, 0xc9, 0x07, 0x1d, 0xba, 0x55, 0x37, 0xde, 0xcb, 0x74, 0x76,
+        0x73, 0xce, 0xaa, 0xb8, 0x92, 0xbe, 0x33, 0xdd, 0xa0, 0xf8, 0xbf, 0x7e, 0x62, 0x05, 0xa9, 0xbe,
+        0x94, 0x5d, 0x7f, 0x6f, 0xe3, 0x6d, 0x3e, 0x99, 0xf0, 0x13, 0xbf, 0x27, 0x14, 0xce, 0x5d, 0x2c,
+        0xdf, 0xfd, 0x37, 0x46, 0x67, 0xdf, 0x51, 0x8e, 0x9a, 0xfc, 0x42, 0x4d, 0xeb, 0xbc, 0x43, 0xe3,
+        0x6e, 0x3f, 0x38, 0x96, 0xf3, 0x49, 0x44, 0x5f, 0x87, 0xd6, 0xb8, 0x3b, 0x15, 0x87, 0x66, 0x40,
+        0x00
+    };
+    static const uint8_t vp9_sef_pkt[1] = { 0x88 }; /* show_existing_frame=1, idx=0 */
+    const AVCodec *dec = avcodec_find_decoder(AV_CODEC_ID_VP9);
+    int modes[2] = { AVDISCARD_NONREF, AVDISCARD_ALL };
+    int expected[2] = { 2, 0 };
+
+    if (!dec) {
+        printf("SKIP #37 (vp9 decoder disabled)\n");
+        return 0;
+    }
+
+    for (int m = 0; m < 2; m++) {
+        AVCodecContext *ctx = avcodec_alloc_context3(dec);
+        AVPacket *pkt = av_packet_alloc();
+        AVFrame *frm = av_frame_alloc();
+        int got = 0;
+
+        if (!ctx || !pkt || !frm) {
+            av_frame_free(&frm); av_packet_free(&pkt); avcodec_free_context(&ctx);
+            return 1;
+        }
+        ctx->thread_count = 1;
+        ctx->skip_frame = modes[m];
+        if (avcodec_open2(ctx, dec, NULL) < 0) {
+            av_frame_free(&frm); av_packet_free(&pkt); avcodec_free_context(&ctx);
+            fprintf(stderr, "FAIL #37: avcodec_open2\n");
+            return 1;
+        }
+        for (int p = 0; p < 2; p++) {
+            const uint8_t *src = p == 0 ? vp9_kf_pkt : vp9_sef_pkt;
+            int sz = p == 0 ? (int)sizeof(vp9_kf_pkt) : (int)sizeof(vp9_sef_pkt);
+            if (av_new_packet(pkt, sz) == 0) {
+                memcpy(pkt->data, src, (size_t)sz);
+                pkt->pts = p;
+                if (avcodec_send_packet(ctx, pkt) == 0) {
+                    while (avcodec_receive_frame(ctx, frm) == 0) {
+                        got++;
+                        av_frame_unref(frm);
+                    }
+                }
+                av_packet_unref(pkt);
+            }
+        }
+        avcodec_send_packet(ctx, NULL);
+        while (avcodec_receive_frame(ctx, frm) == 0) {
+            got++;
+            av_frame_unref(frm);
+        }
+        av_frame_free(&frm);
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+
+        if (got != expected[m]) {
+            fprintf(stderr, "FAIL #37: skip_frame mode %d got %d frames (expected %d)\n",
+                    m, got, expected[m]);
+            return 1;
+        }
+    }
+    printf("PASS #37 (VP9 show_existing_frame outputs 2/2 on AVDISCARD_NONREF and 0/2 on AVDISCARD_ALL)\n");
+    return 0;
+}
+
+/* ---------- Issue #36: MKV with video-only Cues must still bsearch audio interior gaps ---------- */
+static int test_issue36_mkv_video_cues_audio_seek(void)
+{
+    char path[512];
+    AVFormatContext *ofmt = NULL, *ifmt = NULL;
+    AVStream *vst, *ast;
+    AVPacket *pkt = av_packet_alloc();
+    uint8_t *vbuf = av_mallocz(16384);
+    uint8_t *abuf = av_mallocz(4096);
+    int64_t pts_fwd = -1, pts_back = -1;
+    int ret;
+
+    if (!pkt || !vbuf || !abuf) {
+        av_packet_free(&pkt); av_free(vbuf); av_free(abuf);
+        return 1;
+    }
+    make_tmp_path(path, sizeof(path), "deckard_reg_issue36.mkv");
+
+    if ((ret = avformat_alloc_output_context2(&ofmt, NULL, "matroska", path)) < 0) {
+        av_packet_free(&pkt); av_free(vbuf); av_free(abuf);
+        return 1;
+    }
+    vst = avformat_new_stream(ofmt, NULL);
+    ast = avformat_new_stream(ofmt, NULL);
+    if (!vst || !ast) {
+        avformat_free_context(ofmt); av_packet_free(&pkt); av_free(vbuf); av_free(abuf);
+        return 1;
+    }
+    vst->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    vst->codecpar->codec_id   = AV_CODEC_ID_MPEG4;
+    vst->codecpar->width      = 16;
+    vst->codecpar->height     = 16;
+    vst->time_base            = (AVRational){ 1, 1000 };
+
+    ast->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+    ast->codecpar->codec_id   = AV_CODEC_ID_PCM_S16LE;
+    ast->codecpar->sample_rate = 48000;
+    av_channel_layout_default(&ast->codecpar->ch_layout, 2);
+    ast->time_base            = (AVRational){ 1, 1000 };
+
+    if (avio_open(&ofmt->pb, path, AVIO_FLAG_WRITE) < 0 ||
+        avformat_write_header(ofmt, NULL) < 0) {
+        if (ofmt->pb) avio_closep(&ofmt->pb);
+        avformat_free_context(ofmt); av_packet_free(&pkt); av_free(vbuf); av_free(abuf);
+        remove(path);
+        return 1;
+    }
+
+    /* 200 clusters * 10s = 2000s (~4 MiB); matroska writes Cues for video track 0 only */
+    for (int i = 0; i < 200; i++) {
+        int64_t ts = (int64_t)i * 10000;
+        pkt->stream_index = 0;
+        pkt->data = vbuf; pkt->size = 16384;
+        pkt->pts = pkt->dts = ts;
+        pkt->flags = AV_PKT_FLAG_KEY;
+        av_write_frame(ofmt, pkt);
+
+        pkt->stream_index = 1;
+        pkt->data = abuf; pkt->size = 4096;
+        pkt->pts = pkt->dts = ts;
+        pkt->flags = AV_PKT_FLAG_KEY;
+        av_write_frame(ofmt, pkt);
+    }
+    av_write_trailer(ofmt);
+    avio_closep(&ofmt->pb);
+    avformat_free_context(ofmt);
+    av_free(vbuf);
+    av_free(abuf);
+
+    if (avformat_open_input(&ifmt, path, NULL, NULL) < 0) {
+        av_packet_free(&pkt); remove(path);
+        fprintf(stderr, "FAIL #36: open\n");
+        return 1;
+    }
+    /* Seek audio stream 1 forward to 1700s (leaves an interior gap on audio index),
+     * then seek audio stream 1 backward to 850s. */
+    if (av_seek_frame(ifmt, 1, 1700000, AVSEEK_FLAG_BACKWARD) >= 0) {
+        while (av_read_frame(ifmt, pkt) >= 0) {
+            if (pkt->stream_index == 1) { pts_fwd = pkt->pts; av_packet_unref(pkt); break; }
+            av_packet_unref(pkt);
+        }
+    }
+    if (av_seek_frame(ifmt, 1, 850000, AVSEEK_FLAG_BACKWARD) >= 0) {
+        while (av_read_frame(ifmt, pkt) >= 0) {
+            if (pkt->stream_index == 1) { pts_back = pkt->pts; av_packet_unref(pkt); break; }
+            av_packet_unref(pkt);
+        }
+    }
+    avformat_close_input(&ifmt);
+    av_packet_free(&pkt);
+    remove(path);
+
+    if (pts_fwd < 1650000 || pts_fwd > 1710000 || pts_back < 800000 || pts_back > 860000) {
+        fprintf(stderr, "FAIL #36: audio seek in video-Cued MKV got fwd=%lld back=%lld (expected ~1700000, ~850000)\n",
+                (long long)pts_fwd, (long long)pts_back);
+        return 1;
+    }
+    printf("PASS #36 (video-Cued MKV audio forward+backward seek: fwd=%lldms, back=%lldms)\n",
+           (long long)pts_fwd, (long long)pts_back);
+    return 0;
+}
+
 int main(void)
 {
     int fails = 0;
@@ -1664,10 +2038,14 @@ int main(void)
     fails += test_issue22_gif_battle_regressions();
     fails += test_issue23_lazy_32t_threading();
     fails += test_issue24_mov_virtual_index();
+    fails += test_issue40_mpegts_204_resync();
+    fails += test_issue39_gif_ignore_loop_seek();
+    fails += test_issue37_vp9_skip_noref();
+    fails += test_issue36_mkv_video_cues_audio_seek();
     if (fails) {
         fprintf(stderr, "=== REGRESSION SUITE FAILED (%d failures) ===\n", fails);
         return 1;
     }
-    printf("=== ALL REGRESSION TESTS PASSED (13/13) ===\n");
+    printf("=== ALL REGRESSION TESTS PASSED (17/17) ===\n");
     return 0;
 }

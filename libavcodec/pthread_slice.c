@@ -93,7 +93,16 @@ static int thread_execute(AVCodecContext *avctx, action_func* func, void *arg, i
     c->func = func;
     c->rets = ret;
 
-    avpriv_slicethread_execute2(c->thread, job_count, !!c->mainfunc  );
+    {
+        int exec_ret = avpriv_slicethread_execute2(c->thread, job_count, !!c->mainfunc);
+        if (exec_ret < 0) {
+            if (ret) {
+                for (int i = 0; i < job_count; i++)
+                    ret[i] = exec_ret;
+            }
+            return exec_ret;
+        }
+    }
     return 0;
 }
 

@@ -426,6 +426,69 @@ static int gif_read_packet(AVFormatContext *s, AVPacket *pkt)
     return ret;
 }
 
+static int gif_read_seek(AVFormatContext *s, int stream_index,
+                         int64_t timestamp, int flags)
+{
+    GIFDemuxContext *gdc = s->priv_data;
+    AVIOContext *pb = s->pb;
+    int64_t iter = 0;
+    int64_t in_loop_ts;
+    int target_idx = 0;
+
+    if (!gdc->use_index || gdc->nb_indexed_frames <= 0 ||
+        !(pb->seekable & AVIO_SEEKABLE_NORMAL) ||
+        (flags & (AVSEEK_FLAG_BYTE | AVSEEK_FLAG_FRAME)))
+        return -1;
+
+    if (timestamp < 0)
+        timestamp = 0;
+
+    if (!gdc->ignore_loop && gdc->total_pts_dur > 0) {
+        iter = timestamp / gdc->total_pts_dur;
+        if (gdc->total_iter > 0 && iter >= gdc->total_iter) {
+            iter = gdc->total_iter - 1;
+            in_loop_ts = gdc->total_pts_dur;
+        } else {
+            in_loop_ts = timestamp - iter * gdc->total_pts_dur;
+        }
+    } else {
+        iter = 0;
+        in_loop_ts = timestamp;
+    }
+
+    if (flags & AVSEEK_FLAG_ANY) {
+        int lo = 0, hi = gdc->nb_indexed_frames - 1;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo + 1) >> 1);
+            if (gdc->frames[mid].pts <= in_loop_ts)
+                lo = mid;
+            else
+                hi = mid - 1;
+        }
+        if (!(flags & AVSEEK_FLAG_BACKWARD) && gdc->frames[lo].pts < in_loop_ts &&
+            lo + 1 < gdc->nb_indexed_frames)
+            lo++;
+        target_idx = lo;
+    } else {
+        /* Only frame 0 of each loop resets the canvas (AV_PKT_FLAG_KEY). */
+        if (!(flags & AVSEEK_FLAG_BACKWARD) && in_loop_ts > gdc->frames[0].pts &&
+            !gdc->ignore_loop && gdc->total_pts_dur > 0 &&
+            (gdc->total_iter < 0 || iter + 1 < gdc->total_iter)) {
+            iter++;
+        }
+        target_idx = 0;
+    }
+
+    if (avio_seek(pb, gdc->frames[target_idx].pos, SEEK_SET) < 0)
+        return -1;
+
+    gdc->cur_frame_idx   = target_idx;
+    gdc->iter_count      = (int)FFMIN(iter, INT_MAX);
+    gdc->loop_pts_offset = iter * gdc->total_pts_dur;
+    avpriv_update_cur_dts(s, s->streams[0], gdc->frames[target_idx].pts + gdc->loop_pts_offset);
+    return 0;
+}
+
 static int gif_read_close(AVFormatContext *s)
 {
     GIFDemuxContext *gdc = s->priv_data;
@@ -459,5 +522,6 @@ const FFInputFormat ff_gif_demuxer = {
     .read_probe     = gif_probe,
     .read_header    = gif_read_header,
     .read_packet    = gif_read_packet,
+    .read_seek      = gif_read_seek,
     .read_close     = gif_read_close,
 };

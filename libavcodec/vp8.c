@@ -2787,11 +2787,15 @@ int vp78_decode_frame(AVCodecContext *avctx, AVFrame *rframe, int *got_frame,
             atomic_init(&td->wait_mb_pos, INT_MAX);
         }
         if (is_vp7)
-            avctx->execute2(avctx, vp7_decode_mb_row_sliced, s->thread_data, NULL,
-                            num_jobs);
+            ret = avctx->execute2(avctx, vp7_decode_mb_row_sliced, s->thread_data, NULL,
+                                  num_jobs);
         else
-            avctx->execute2(avctx, vp8_decode_mb_row_sliced, s->thread_data, NULL,
-                            num_jobs);
+            ret = avctx->execute2(avctx, vp8_decode_mb_row_sliced, s->thread_data, NULL,
+                                  num_jobs);
+        if (ret < 0) {
+            ff_progress_frame_report(&curframe->tf, INT_MAX);
+            goto err;
+        }
     }
 
     ff_progress_frame_report(&curframe->tf, INT_MAX);

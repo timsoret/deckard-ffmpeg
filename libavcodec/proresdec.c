@@ -584,7 +584,7 @@ static av_cold void prores_init_luts(void)
                 bias = (int)((switch_bits + 1) << rice_order) - (int)(1U << exp_order);
             } else {
                 bits = q + 1 + rice_order;
-                bias = ((int)q - 1) << rice_order;
+                bias = (int)((unsigned)((int)q - 1) << rice_order);
             }
             if (bits > 31) {
                 prores_run_q_lut[c][idx] = 0;
@@ -625,7 +625,7 @@ static av_cold void prores_init_luts(void)
                 bias = (int)((switch_bits + 1) << rice_order) - (int)(1U << exp_order);
             } else {
                 bits = q + 1 + rice_order;
-                bias = ((int)q - 1) << rice_order;
+                bias = (int)((unsigned)((int)q - 1) << rice_order);
             }
             prores_dc_q_lut[c][idx] = (bits > 31) ? 0 :
                 (uint16_t)(bits | ((uint16_t)(uint8_t)(int8_t)bias << 8));

@@ -151,32 +151,27 @@ static void run_jobs_work(AVSliceThread *ctx, unsigned threadnr,
 
     /* Fast 1:1 dispatch (e.g. swscale slices where nb_jobs == nb_active_threads):
      * zero atomic traffic on current_job. */
+    if (nb_active_threads <= 1) {
+        if (threadnr == 0)
+            run_job_range(ctx, 0, nb_jobs, 0, nb_jobs, 1);
+        return;
+    }
     if (nb_jobs <= nb_active_threads) {
         if (threadnr < nb_jobs)
             run_job_range(ctx, threadnr, threadnr + 1, threadnr, nb_jobs, nb_active_threads);
         return;
     }
 
-    /* Contiguous Guided Self-Scheduling (GSS) starting at job 0: preserves spatial
-     * strip locality with core-pinned threadnr and tapers smoothly to 1 at the tail. */
-    cur = atomic_load_explicit(&ctx->current_job, memory_order_relaxed);
-    while (cur < nb_jobs) {
-        unsigned rem, chunk;
+    /* One job at a time (lock-free relaxed fetch_add): preserves full wavefront
+     * parallelism for row-dependent codecs (HEVC WPP, RV60) where contiguous
+     * multi-row chunks would serialize adjacent rows onto one thread. */
+    for (;;) {
         if (atomic_load_explicit(&ctx->error, memory_order_relaxed))
             break;
-        rem = nb_jobs - cur;
-        chunk = rem / (2U * nb_active_threads);
-        if (chunk > 16U)
-            chunk = 16U;
-        else if (chunk < 1U)
-            chunk = 1U;
-        if (atomic_compare_exchange_weak_explicit(&ctx->current_job, &cur, cur + chunk,
-                                                  memory_order_relaxed,
-                                                  memory_order_relaxed)) {
-            run_job_range(ctx, cur, FFMIN(cur + chunk, nb_jobs),
-                          threadnr, nb_jobs, nb_active_threads);
-            cur = atomic_load_explicit(&ctx->current_job, memory_order_relaxed);
-        }
+        cur = atomic_fetch_add_explicit(&ctx->current_job, 1, memory_order_relaxed);
+        if (cur >= nb_jobs)
+            break;
+        run_job_range(ctx, cur, cur + 1, threadnr, nb_jobs, nb_active_threads);
     }
 }
 
@@ -347,13 +342,13 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
     return nb_threads;
 }
 
-static void slicethread_ensure_workers(AVSliceThread *ctx, int need_workers)
+static int slicethread_ensure_workers(AVSliceThread *ctx, int need_workers)
 {
     int start_from = ctx->nb_started_workers;
-    int i, created = start_from;
+    int i, created = start_from, err = 0;
 
     if (need_workers <= start_from)
-        return;
+        return 0;
 
     for (i = start_from; i < need_workers; i++) {
         WorkerContext *w = &ctx->workers[i];
@@ -364,13 +359,13 @@ static void slicethread_ensure_workers(AVSliceThread *ctx, int need_workers)
         w->init_epoch = ctx->caller_epoch;
         atomic_init(&w->sleeping, 0);
 
-        if (pthread_mutex_init(&w->mutex, NULL))
+        if ((err = pthread_mutex_init(&w->mutex, NULL)))
             break;
-        if (pthread_cond_init(&w->cond, NULL)) {
+        if ((err = pthread_cond_init(&w->cond, NULL))) {
             pthread_mutex_destroy(&w->mutex);
             break;
         }
-        if (pthread_create(&w->thread, NULL, thread_worker, w)) {
+        if ((err = pthread_create(&w->thread, NULL, thread_worker, w))) {
             pthread_cond_destroy(&w->cond);
             pthread_mutex_destroy(&w->mutex);
             break;
@@ -388,10 +383,9 @@ static void slicethread_ensure_workers(AVSliceThread *ctx, int need_workers)
     }
 
     ctx->nb_started_workers = created;
-    if (created < need_workers) {
-        /* OS refused further thread creation; clamp nb_threads safely. */
-        ctx->nb_threads = ctx->main_func ? created : (created + 1);
-    }
+    if (created < need_workers)
+        return err ? AVERROR(err) : AVERROR(EAGAIN);
+    return 0;
 }
 
 int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_main)
@@ -404,13 +398,9 @@ int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_mai
     nb_active  = (unsigned)FFMIN(nb_jobs, ctx->nb_threads);
     nb_workers = (int)nb_active - (run_main ? 0 : 1);
     if (nb_workers > ctx->nb_started_workers) {
-        slicethread_ensure_workers(ctx, nb_workers);
-        nb_active  = (unsigned)FFMIN(nb_jobs, ctx->nb_threads);
-        nb_workers = (int)nb_active - (run_main ? 0 : 1);
-        if (nb_workers > ctx->nb_started_workers) {
-            nb_workers = ctx->nb_started_workers;
-            nb_active  = (unsigned)(nb_workers + (run_main ? 0 : 1));
-        }
+        ret = slicethread_ensure_workers(ctx, nb_workers);
+        if (ret < 0)
+            return ret;
     }
     ctx->nb_jobs           = nb_jobs;
     ctx->nb_active_threads = (int)nb_active;
