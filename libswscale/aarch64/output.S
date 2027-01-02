@@ -2468,6 +2468,197 @@ YUV2PACKED32_FULL_X_NEON rgbx
 YUV2PACKED32_FULL_X_NEON xbgr
 YUV2PACKED32_FULL_X_NEON xrgb
 
+//-----------------------------------------------------------------------------
+// Deckard AArch64 NEON Full-Chroma yuv2packedX (RGB24/BGR24)
+// Bit-exact against libswscale/output.c yuv2rgb_full_X_c_template + yuv2rgb_write_full.
+// Processes 8 pixels per iteration (dstW must be a multiple of 8; scalar tail in swscale.c).
+//-----------------------------------------------------------------------------
+.macro YUV2PACKED24_FULL_X_NEON fmt
+// void ff_yuv2<fmt>24_full_X_neon_asm(const SwsNeonFullXArgs *args,
+//                                     int lumFilterSize, int chrFilterSize,
+//                                     uint8_t *dest, int dstW)
+function ff_yuv2\fmt\()24_full_X_neon_asm, export=1
+        cmp             w4, #8
+        b.lt            9f
+
+        ldr             x5,  [x0, #0]                   // lumFilter
+        ldr             x6,  [x0, #8]                   // lumSrc
+        ldr             x7,  [x0, #16]                  // chrFilter
+        ldr             x8,  [x0, #24]                  // chrUSrc
+        ldr             x9,  [x0, #32]                  // chrVSrc
+        ldr             x10, [x0, #40]                  // &c->yuv2rgb_y_offset
+
+        ld1r            {v24.4s}, [x10], #4             // y_offset
+        ld1r            {v25.4s}, [x10], #4             // y_coeff
+        ld1r            {v26.4s}, [x10], #4             // v2r_coeff
+        ld1r            {v27.4s}, [x10], #4             // v2g_coeff
+        ld1r            {v28.4s}, [x10], #4             // u2g_coeff
+        ld1r            {v29.4s}, [x10]                 // u2b_coeff
+
+        mov             w11, #512
+        dup             v22.4s, w11                     // Y_init = 1 << 9
+        movk            w11, #0xfc00, lsl #16           // UV_init = (1<<9) - (128<<19)
+        dup             v23.4s, w11
+        mov             w11, #0
+        movk            w11, #0x0020, lsl #16           // 1 << 21
+        dup             v30.4s, w11
+
+        mov             x11, #0                         // x = 0
+0:
+        mov             v16.16b, v22.16b                // Y0
+        mov             v17.16b, v22.16b                // Y1
+        mov             v18.16b, v23.16b                // U0
+        mov             v19.16b, v23.16b                // U1
+        mov             v20.16b, v23.16b                // V0
+        mov             v21.16b, v23.16b                // V1
+
+        // Luma vertical filter (2 taps/iter + odd tap)
+        mov             x12, x5
+        mov             x13, x6
+        mov             w0,  w1
+        cmp             w0, #2
+        b.lt            2f
+1:
+        ldp             x15, x16, [x13], #16
+        ldr             s0, [x12], #4
+        add             x15, x15, x11, lsl #1
+        add             x16, x16, x11, lsl #1
+        ld1             {v1.8h}, [x15]
+        ld1             {v2.8h}, [x16]
+        smlal           v16.4s, v1.4h, v0.h[0]
+        smlal2          v17.4s, v1.8h, v0.h[0]
+        smlal           v16.4s, v2.4h, v0.h[1]
+        smlal2          v17.4s, v2.8h, v0.h[1]
+        sub             w0, w0, #2
+        cmp             w0, #2
+        b.ge            1b
+2:
+        cbz             w0, 3f
+        ldr             x15, [x13]
+        ldr             h0, [x12]
+        add             x15, x15, x11, lsl #1
+        ld1             {v1.8h}, [x15]
+        smlal           v16.4s, v1.4h, v0.h[0]
+        smlal2          v17.4s, v1.8h, v0.h[0]
+
+3:
+        // Chroma vertical filter (2 taps/iter + odd tap)
+        mov             x12, x7
+        mov             x13, x8
+        mov             x14, x9
+        mov             w0,  w2
+        cmp             w0, #2
+        b.lt            5f
+4:
+        ldr             s0, [x12], #4
+        ldp             x15, x16, [x13], #16
+        add             x15, x15, x11, lsl #1
+        add             x16, x16, x11, lsl #1
+        ld1             {v1.8h}, [x15]
+        ld1             {v2.8h}, [x16]
+        ldp             x15, x16, [x14], #16
+        add             x15, x15, x11, lsl #1
+        add             x16, x16, x11, lsl #1
+        ld1             {v3.8h}, [x15]
+        ld1             {v4.8h}, [x16]
+        smlal           v18.4s, v1.4h, v0.h[0]
+        smlal2          v19.4s, v1.8h, v0.h[0]
+        smlal           v18.4s, v2.4h, v0.h[1]
+        smlal2          v19.4s, v2.8h, v0.h[1]
+        smlal           v20.4s, v3.4h, v0.h[0]
+        smlal2          v21.4s, v3.8h, v0.h[0]
+        smlal           v20.4s, v4.4h, v0.h[1]
+        smlal2          v21.4s, v4.8h, v0.h[1]
+        sub             w0, w0, #2
+        cmp             w0, #2
+        b.ge            4b
+5:
+        cbz             w0, 6f
+        ldr             h0, [x12]
+        ldr             x15, [x13]
+        ldr             x16, [x14]
+        add             x15, x15, x11, lsl #1
+        add             x16, x16, x11, lsl #1
+        ld1             {v1.8h}, [x15]
+        ld1             {v3.8h}, [x16]
+        smlal           v18.4s, v1.4h, v0.h[0]
+        smlal2          v19.4s, v1.8h, v0.h[0]
+        smlal           v20.4s, v3.4h, v0.h[0]
+        smlal2          v21.4s, v3.8h, v0.h[0]
+
+6:
+        // Y, U, V >>= 10; Y -= y_offset; Y = Y * y_coeff + (1 << 21)
+        sshr            v16.4s, v16.4s, #10
+        sshr            v17.4s, v17.4s, #10
+        sshr            v18.4s, v18.4s, #10
+        sshr            v19.4s, v19.4s, #10
+        sshr            v20.4s, v20.4s, #10
+        sshr            v21.4s, v21.4s, #10
+
+        sub             v16.4s, v16.4s, v24.4s
+        sub             v17.4s, v17.4s, v24.4s
+        mov             v0.16b, v30.16b
+        mov             v1.16b, v30.16b
+        mla             v0.4s,  v16.4s, v25.4s
+        mla             v1.4s,  v17.4s, v25.4s
+
+        mov             v2.16b, v0.16b                  // R0
+        mov             v3.16b, v1.16b                  // R1
+        mla             v2.4s,  v20.4s, v26.4s
+        mla             v3.4s,  v21.4s, v26.4s
+
+        mov             v4.16b, v0.16b                  // G0
+        mov             v5.16b, v1.16b                  // G1
+        mla             v4.4s,  v20.4s, v27.4s
+        mla             v5.4s,  v21.4s, v27.4s
+        mla             v4.4s,  v18.4s, v28.4s
+        mla             v5.4s,  v19.4s, v28.4s
+
+        mla             v0.4s,  v18.4s, v29.4s          // B0
+        mla             v1.4s,  v19.4s, v29.4s          // B1
+
+        // Exact av_clip_uintp2(X, 30) >> 22 via sqshrun #14 + uqshrn #8,
+        // landing directly in st3 channel order with zero extra movs.
+.ifc \fmt,rgb
+        sqshrun         v6.4h,  v0.4s,  #14
+        sqshrun2        v6.8h,  v1.4s,  #14             // B16
+
+        sqshrun         v0.4h,  v2.4s,  #14
+        sqshrun2        v0.8h,  v3.4s,  #14
+        uqshrn          v0.8b,  v0.8h,  #8              // R -> v0
+
+        sqshrun         v4.4h,  v4.4s,  #14
+        sqshrun2        v4.8h,  v5.4s,  #14
+        uqshrn          v1.8b,  v4.8h,  #8              // G -> v1
+
+        uqshrn          v2.8b,  v6.8h,  #8              // B -> v2
+.else
+        sqshrun         v0.4h,  v0.4s,  #14
+        sqshrun2        v0.8h,  v1.4s,  #14
+        uqshrn          v0.8b,  v0.8h,  #8              // B -> v0
+
+        sqshrun         v4.4h,  v4.4s,  #14
+        sqshrun2        v4.8h,  v5.4s,  #14
+        uqshrn          v1.8b,  v4.8h,  #8              // G -> v1
+
+        sqshrun         v2.4h,  v2.4s,  #14
+        sqshrun2        v2.8h,  v3.4s,  #14
+        uqshrn          v2.8b,  v2.8h,  #8              // R -> v2
+.endif
+
+        st3             {v0.8b, v1.8b, v2.8b}, [x3], #24
+        add             x11, x11, #8
+        sub             w4,  w4,  #8
+        cmp             w4,  #8
+        b.ge            0b
+9:
+        ret
+endfunc
+.endm
+
+YUV2PACKED24_FULL_X_NEON rgb
+YUV2PACKED24_FULL_X_NEON bgr
+
 .macro YUV2PACKED_HALF_X_NEON fmt, bpp
 function ff_yuv2\fmt\()\bpp\()_half_X_neon_asm, export=1
         cmp             w4, #0

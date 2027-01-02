@@ -685,6 +685,56 @@ static void check_yuv2packed24(enum AVPixelFormat fmt)
     }
     sws_freeContext(sws);
 }
+
+static void check_yuv2packed24_full(enum AVPixelFormat fmt)
+{
+    static const int widths[] = { 1, 2, 3, 6, 7, 8, 9, 10, 14, 15, 16, 62, 63, 64 };
+    static const int filter_sizes[] = { 1, 3, 4, 5 };
+    static const int16_t filter[5] = { -128, 1280, 1792, 1280, -128 };
+    int16_t luma[5][64], u[5][64], v[5][64];
+    const int16_t *ys[5], *us[5], *vs[5];
+    uint8_t ref[64 * 3 + 16], out[64 * 3 + 16];
+    SwsContext *sws = sws_getContext(128, 64, AV_PIX_FMT_YUV420P, 64, 16, fmt,
+                                     SWS_BICUBIC | SWS_FULL_CHR_H_INT, NULL, NULL, NULL);
+    SwsInternal *c;
+    declare_func(void, SwsInternal *, const int16_t *, const int16_t **, int,
+                 const int16_t *, const int16_t **, const int16_t **, int,
+                 const int16_t **, uint8_t *, int, int);
+
+    if (!sws) {
+        fail();
+        return;
+    }
+    c = sws_internal(sws);
+    ff_sws_init_scale(c);
+    for (int i = 0; i < 5; i++) {
+        ys[i] = luma[i];
+        us[i] = u[i];
+        vs[i] = v[i];
+        for (int j = 0; j < 64; j++) {
+            luma[i][j] = rnd() & 0x7fff;
+            u[i][j]    = rnd() & 0x7fff;
+            v[i][j]    = rnd() & 0x7fff;
+        }
+    }
+
+    if (check_func(c->yuv2packedX, "yuv2%s_full_X", fmt == AV_PIX_FMT_RGB24 ? "rgb24" : "bgr24")) {
+        for (int f = 0; f < FF_ARRAY_ELEMS(filter_sizes); f++) {
+            const int fsz = filter_sizes[f];
+            for (int i = 0; i < FF_ARRAY_ELEMS(widths); i++) {
+                const int w = widths[i];
+                memset(ref, 0xa5, sizeof(ref));
+                memset(out, 0xa5, sizeof(out));
+                call_ref(c, filter, ys, fsz, filter, us, vs, fsz, NULL, ref, w, 0);
+                call_new(c, filter, ys, fsz, filter, us, vs, fsz, NULL, out, w, 0);
+                if (memcmp(ref, out, sizeof(out)))
+                    fail();
+            }
+        }
+        bench_new(c, filter, ys, 4, filter, us, vs, 4, NULL, out, 64, 0);
+    }
+    sws_freeContext(sws);
+}
 #endif /* ARCH_AARCH64 */
 
 void checkasm_check_sw_scale(void)
@@ -694,6 +744,8 @@ void checkasm_check_sw_scale(void)
 #if ARCH_AARCH64
     check_yuv2packed24(AV_PIX_FMT_RGB24);
     check_yuv2packed24(AV_PIX_FMT_BGR24);
+    check_yuv2packed24_full(AV_PIX_FMT_RGB24);
+    check_yuv2packed24_full(AV_PIX_FMT_BGR24);
     report("yuv2packed24");
 #endif
 #if ARCH_LOONGARCH64

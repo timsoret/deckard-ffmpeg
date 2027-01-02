@@ -1046,6 +1046,93 @@ DECL_PACKED32_NEON(rgbx)
 DECL_PACKED32_NEON(xbgr)
 DECL_PACKED32_NEON(xrgb)
 
+void ff_yuv2rgb24_full_X_neon_asm(const SwsNeonFullXArgs *args,
+                                  int lumFilterSize, int chrFilterSize,
+                                  uint8_t *dest, int dstW);
+void ff_yuv2bgr24_full_X_neon_asm(const SwsNeonFullXArgs *args,
+                                  int lumFilterSize, int chrFilterSize,
+                                  uint8_t *dest, int dstW);
+
+static av_always_inline void
+yuv2packed24_full_X_neon_common(SwsInternal *c, const int16_t *lumFilter,
+                                const int16_t **lumSrc, int lumFilterSize,
+                                const int16_t *chrFilter, const int16_t **chrUSrc,
+                                const int16_t **chrVSrc, int chrFilterSize,
+                                uint8_t *dest, int dstW, int is_rgb)
+{
+    const int w8 = dstW & ~7;
+
+    if (w8 > 0) {
+        const SwsNeonFullXArgs args = {
+            lumFilter, lumSrc, chrFilter, chrUSrc, chrVSrc, &c->yuv2rgb_y_offset
+        };
+        if (is_rgb)
+            ff_yuv2rgb24_full_X_neon_asm(&args, lumFilterSize, chrFilterSize, dest, w8);
+        else
+            ff_yuv2bgr24_full_X_neon_asm(&args, lumFilterSize, chrFilterSize, dest, w8);
+    }
+
+    for (int i = w8; i < dstW; i++) {
+        int Y = 1 << 9;
+        int U = (1 << 9) - (128 << 19);
+        int V = (1 << 9) - (128 << 19);
+        int R, G, B;
+        uint8_t *d = dest + i * 3;
+
+        for (int j = 0; j < lumFilterSize; j++)
+            Y += lumSrc[j][i] * (unsigned)lumFilter[j];
+        for (int j = 0; j < chrFilterSize; j++) {
+            U += chrUSrc[j][i] * (unsigned)chrFilter[j];
+            V += chrVSrc[j][i] * (unsigned)chrFilter[j];
+        }
+        Y >>= 10;
+        U >>= 10;
+        V >>= 10;
+        Y -= c->yuv2rgb_y_offset;
+        Y *= (unsigned)c->yuv2rgb_y_coeff;
+        Y += 1U << 21;
+        R = (unsigned)Y + V * (unsigned)c->yuv2rgb_v2r_coeff;
+        G = (unsigned)Y + V * (unsigned)c->yuv2rgb_v2g_coeff + U * (unsigned)c->yuv2rgb_u2g_coeff;
+        B = (unsigned)Y + U * (unsigned)c->yuv2rgb_u2b_coeff;
+        if ((R | G | B) & 0xC0000000) {
+            R = av_clip_uintp2(R, 30);
+            G = av_clip_uintp2(G, 30);
+            B = av_clip_uintp2(B, 30);
+        }
+        if (is_rgb) {
+            d[0] = R >> 22;
+            d[1] = G >> 22;
+            d[2] = B >> 22;
+        } else {
+            d[0] = B >> 22;
+            d[1] = G >> 22;
+            d[2] = R >> 22;
+        }
+    }
+}
+
+static void yuv2rgb24_full_X_neon(SwsInternal *c, const int16_t *lumFilter,
+                                  const int16_t **lumSrc, int lumFilterSize,
+                                  const int16_t *chrFilter, const int16_t **chrUSrc,
+                                  const int16_t **chrVSrc, int chrFilterSize,
+                                  const int16_t **alpSrc, uint8_t *dest, int dstW, int y)
+{
+    yuv2packed24_full_X_neon_common(c, lumFilter, lumSrc, lumFilterSize,
+                                    chrFilter, chrUSrc, chrVSrc, chrFilterSize,
+                                    dest, dstW, 1);
+}
+
+static void yuv2bgr24_full_X_neon(SwsInternal *c, const int16_t *lumFilter,
+                                  const int16_t **lumSrc, int lumFilterSize,
+                                  const int16_t *chrFilter, const int16_t **chrUSrc,
+                                  const int16_t **chrVSrc, int chrFilterSize,
+                                  const int16_t **alpSrc, uint8_t *dest, int dstW, int y)
+{
+    yuv2packed24_full_X_neon_common(c, lumFilter, lumSrc, lumFilterSize,
+                                    chrFilter, chrUSrc, chrVSrc, chrFilterSize,
+                                    dest, dstW, 0);
+}
+
 void ff_yuv2rgb24_half_X_neon_asm(const SwsNeonFullXArgs *args,
                                   int lumFilterSize, int chrFilterSize,
                                   uint8_t *dest, int pairs4);
@@ -1753,6 +1840,8 @@ av_cold void ff_sws_init_swscale_aarch64(SwsInternal *c)
         if (!HAVE_BIGENDIAN && !c->needAlpha) {
             if (c->opts.flags & SWS_FULL_CHR_H_INT) {
                 switch (dstFormat) {
+                case AV_PIX_FMT_RGB24: c->yuv2packedX = yuv2rgb24_full_X_neon; break;
+                case AV_PIX_FMT_BGR24: c->yuv2packedX = yuv2bgr24_full_X_neon; break;
                 case AV_PIX_FMT_BGRA: c->yuv2packedX = yuv2bgrx32_full_X_neon; break;
                 case AV_PIX_FMT_RGBA: c->yuv2packedX = yuv2rgbx32_full_X_neon; break;
                 case AV_PIX_FMT_ABGR: c->yuv2packedX = yuv2xbgr32_full_X_neon; break;
